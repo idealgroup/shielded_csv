@@ -1,0 +1,345 @@
+# Shielded CSV wallet SDK
+
+A small typed JavaScript API for a Shielded CSV wallet, in the browser or on a
+server. One class, `ShieldedWallet`, shaped like Spark's `SparkWallet`. The
+wallet itself is a WebAssembly module served by the network's wallet host;
+this package loads it and wraps it.
+
+> [!WARNING]
+> Experimental and unaudited. The protocol's proof system is still stubbed and
+> `mint` issues unbacked demo coins, so use it for test funds only.
+
+It is not on npm. [Build it](#build) and copy the `dist/` folder into your
+project (it has no dependencies), or install this directory
+(`npm install <path to this repository>/sdk`). The doc comments of
+[`src/index.ts`](src/index.ts), and of [`src/engine.ts`](src/engine.ts) for
+the groups, are the reference; the build writes them to `dist/*.d.ts`.
+
+## Quick start
+
+```js
+import { ShieldedWallet, ShieldedWalletEvent } from "./dist/index.js";
+
+// Opens the wallet kept in this browser, or makes a new one.
+const { wallet, mnemonic } = await ShieldedWallet.initialize();
+if (mnemonic) showOnce(mnemonic); // a new wallet's 12 backup words
+
+// Or bring a wallet back from its words:
+// const { wallet } = await ShieldedWallet.initialize({ mnemonicOrSeed: "twelve words ..." });
+
+const { balance } = await wallet.getBalance(); // bigint, in sats
+
+wallet.on(ShieldedWalletEvent.TransferClaimed, (transferId, newBalance) => {
+  console.log(`received ${transferId}, balance ${newBalance}`);
+});
+
+// Get paid: an invoice on a fresh address.
+const { invoice } = await wallet.createInvoice({ amountSats: 1000, memo: "coffee" });
+show(invoice.encodedInvoice);
+await wallet.waitForInvoice(invoice.encodedInvoice); // paid and confirmed
+
+// Pay.
+const transfer = await wallet.transfer({ receiverAddress: theirInvoiceOrAddress, amountSats: 1000 });
+
+const { transfers } = await wallet.getTransfers(20, 0);
+await wallet.cleanup();
+```
+
+[`examples/wallet.html`](examples/wallet.html) is a complete minimal wallet,
+[`examples/accept.html`](examples/accept.html) a page that takes payments and
+pays out.
+
+## On a server
+
+```js
+import { ShieldedWallet } from "shielded-csv-wallet-sdk/node";
+
+const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir: "./wallet" } });
+const { invoice } = await wallet.createInvoice({ amountSats: 5, memo: "Order 17" });
+sendToCustomer(wallet.getPayLink(invoice.encodedInvoice));
+await wallet.waitForInvoice(invoice.encodedInvoice);
+```
+
+The same class, with the wallet kept in a directory.
+[`examples/server.mjs`](examples/server.mjs) runs as is
+(`node examples/server.mjs ./wallet`). Needs Node.js 22 or newer.
+
+- **The directory is the wallet.** `dir` holds the keyfile, seed included
+  (`storage.json`, readable by its owner only), of every wallet kept in it
+  (see Several wallets). Keep it private and backed up.
+  One process uses it at a time: a second is refused at start, and every
+  save checks that no other process wrote since, so one that got in anyway
+  (another container on the same volume) cannot save over the first.
+- **It runs the host's code.** With a URL as `source` (the default), the
+  wallet module is fetched at every start and run on your server. To fix
+  what runs, pass `moduleHash` (see Pinning the module); a copy of the
+  manifest and the two files it names, in a directory passed as `source`,
+  is checked against it the same way.
+- **It needs a module with the storage option.** A wallet module without
+  `GlassWallet.use_storage` is refused.
+- **One directory per process,** loaded from one `source` for one network: a
+  call that names another directory, source or network is refused. Its
+  wallets are told apart by `name`.
+
+## Several wallets
+
+`options.name` picks one of the wallets a storage keeps: a page's
+`localStorage`, your `options.storage`, or `dir` in Node. Each name is a
+wallet of its own, with its own 12 words and its own backup, and any number
+of them can be open at once in one page or process.
+
+```js
+const options = { dir: "./wallets" };
+const { wallet: house } = await ShieldedWallet.initialize({ options: { ...options, name: "house" } });
+const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...options, name: "prizes" } });
+```
+
+- A name is 1 to 64 of the characters `A-Z`, `a-z`, `0-9`, `_` and `-`.
+  Without one the wallet is the storage's unnamed wallet, which is another
+  wallet again.
+- `exists`, `remove` and `importKeyfile` take the same `name`.
+- **A storage keeps a wallet once.** Restoring a wallet from its words, or
+  importing its keyfile, under a second name is refused while the first is
+  there: two open copies of one wallet would both sign from the same state.
+  To rename one, export its keyfile, `remove` it and import it under the new
+  name.
+- Each wallet makes one transaction per block and syncs by itself; more
+  wallets do not make one of them faster.
+- In Node all of a directory's wallets are in one file, written whole at
+  every save: meant for a handful of wallets, not for thousands.
+
+## Coming from Spark
+
+| Spark | Here | |
+| --- | --- | --- |
+| `SparkWallet.initialize({ mnemonicOrSeed, options })` | `ShieldedWallet.initialize({ mnemonicOrSeed, options })` | Returns `{ wallet, mnemonic }`; see the first difference below. |
+| `getBalance()` | `getBalance()` | `{ balance: bigint }`. |
+| `getSparkAddress()` | `getAddress()` | Static, for any amount. |
+| `createLightningInvoice({ amountSats, memo })` | `createInvoice({ amountSats, memo })` | `invoice.encodedInvoice`; a Shielded CSV invoice, not a Lightning one. |
+| `transfer({ receiverSparkAddress, amountSats })` | `transfer({ receiverAddress, amountSats })` | An address or an invoice; optional `intent`. |
+| `getTransfers(limit, offset)` | `getTransfers(limit, offset)` | `{ transfers, offset }`; `totalValue`, `createdTime`. |
+| `on(SparkWalletEvent.TransferClaimed, (id, balance) => …)` | `on(ShieldedWalletEvent.TransferClaimed, (id, balance) => …)` | |
+| `cleanup()` | `cleanup()` | |
+| `payLightningInvoice`, `withdraw`, deposits, tokens | not in this API | Lightning payouts and on-chain withdrawals exist in the wallet module; deposits, Lightning receive and tokens do not exist in the protocol. |
+
+What is different, and stays different:
+
+- **The wallet is kept on the device.** Its coins live in the wallet's own
+  keyfile (`localStorage`, `options.storage`, or `dir` in Node), not with an
+  operator. So a storage holds its wallets, one per `name`; and the 12 words
+  alone do not rebuild a wallet: `initialize({ mnemonicOrSeed })` restores from the encrypted
+  backup the wallet keeps at the network's courier, and fails if there is
+  none. Whatever is already stored is replaced only with `options.replace`.
+- **A transfer settles with the next block.** `transfer` resolves once the
+  transfer is published; `transfer:confirmed` follows. The account makes one
+  transaction per block, so transfers take turns, and `batchTransfer` puts
+  several in one. The background sync that confirms, delivers and receives
+  runs by itself while the wallet is open.
+- **Retries are safe with an `intent`.** As in Spark, a `transfer` repeated
+  blindly pays twice. Pass `intent` (your own id, at most 128 bytes) and a
+  second transfer with it is refused. A failed transfer throws with
+  `paymentOutcome`: `not-made` may be retried; `made` and `unknown` must not
+  be paid again under a new intent; `paymentInterrupted` says an earlier one
+  was cut short after it was signed and still stands.
+- **Know a payment by its invoice.** A transfer does not say who sent it.
+  Make one invoice per payment you expect: `getInvoiceStatus(invoice)` and
+  `waitForInvoice(invoice)` go by it, and an incoming transfer's `address`
+  equals `invoice.address` of the invoice it settled. `getAddress()` is for
+  when you do not need to tell payments apart.
+
+## API
+
+`ShieldedWallet.initialize({ mnemonicOrSeed?, options? })` returns
+`{ wallet, mnemonic }`. Also static: `exists(options?)`, `remove(options?)`,
+`importKeyfile(bytes, options?)`, `getModuleHash({ source? })`. Options:
+`network`, `source`, `moduleHash`, `storage`, `name`, `walletUrl`, `replace`,
+`sync`, `syncIntervalMs`; in Node, `dir`.
+
+| `wallet.` | |
+| --- | --- |
+| `getBalance()` | `{ balance }` in sats, a bigint. |
+| `getAddress()` | The static address. |
+| `createInvoice({ amountSats?, memo? })` | `{ invoice: { encodedInvoice, address, amountSats, memo } }`. |
+| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full; for one without an amount, at the next payment. |
+| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice; a link that opens the wallet app to pay it. |
+| `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s). |
+| `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first; incoming transfers whose block has not landed. |
+| `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed`, `TransferConfirmed`, `TransferDelivered`, `BalanceUpdated`, `MailArrived`, `SyncError`. |
+| `getTransferProof(id)`, `claimProof(proof)` | Hand a confirmed transfer over by hand, for an address that names no courier; the claim returns `{ claimed, rejected, deferred }`. |
+| `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
+| `mint(amountSats)` | Unbacked demo coins. |
+| `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
+| `cleanup()` | Stop and release the wallet. |
+| `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
+
+### `wallet.contacts`
+
+Two wallets become contacts like this: A hands out `publicCard()`; B calls
+`add(name, card)` and may `request(id, ...)` a payment, which reaches A as an
+introduction; A calls `acceptIntroduction(mailbox, name)`. Everything between
+contacts travels through the courier, sealed to the recipient, and arrives
+with the background sync; `mail:arrived` says when a list changed.
+
+| | |
+| --- | --- |
+| `publicCard()`, `rotatePublicCard()` | The card others introduce themselves to. |
+| `list()`, `add(name, card)`, `rename(id, name)`, `remove(id)`, `newCard(id)` | The contacts. |
+| `introductions()`, `acceptIntroduction(mailbox, name)`, `dismissIntroduction(mailbox, hashes)`, `dismissSettledIntroduction(mailbox, hashes)` | People who introduced themselves. |
+| `request(id, { amount?, memo? })`, `cancelRequest(id, hash)`, `sentRequests()` | Ask a contact to pay. |
+| `incomingRequests()`, `receivedRequests()`, `dismissRequest(hash)` | What contacts asked of you. |
+| `payee(invoice)`, `attribution(invoice)`, `canAttachCard(invoice)` | Whom a transfer goes to, and what it may disclose. |
+| `shareCard()`, `setShareCard(on)` | Send your card with transfers to non-contacts. |
+
+A transfer discloses nothing unless asked: `transfer({ ..., tell })` tells the
+contact `attribution(receiverAddress)` names who paid, and `attachCard` sends
+your card so the receiver can add you (`payerCard` on their transfer).
+`requireUnpaid` and `listed` refuse an invoice that was settled meanwhile.
+
+The memo of a request is the only free text; there are no other messages.
+
+### `wallet.couriers`
+
+| | |
+| --- | --- |
+| `set(courier \| null)` | The courier new invoices name and mail is pulled from. |
+| `collectFrom(couriers)` | Also pull mail at these couriers. The network's own is always pulled. |
+| `forContacts()`, `setForContacts(courier \| null, { contact? })` | The courier your cards for contacts name. |
+| `withCourier(invoice, courier \| null)`, `withTerms(invoice, { amount?, memo? })` | Re-sign one of your invoices with another courier or other terms; a term left out stays, `null` removes it. |
+
+### `wallet.gifts`
+
+A gift is coins paid to a throwaway account named by a secret; whoever holds
+the secret can sweep them, so send it like cash.
+
+```js
+const secret = wallet.gifts.newSecret();
+save(secret);                                  // before paying: only the secret reaches the coins
+await wallet.gifts.give(secret, 5);
+// ...the recipient, in their wallet:
+const claim = await wallet.gifts.claim(secret); // { status: "received", coin } | "landing" | "already_claimed" | "empty"
+```
+
+`claim` is safe to repeat until it says `received`, and two calls for one
+gift at the same time are one claim. Two wallets of one page or process
+claiming the same gift take turns: one receives it, and the other is told
+`landing` until the first has it, then `already_claimed`. The giver takes an unclaimed gift back
+the same way. `getStatus(secret)` says where a gift stands.
+
+### `wallet.steps`
+
+The payment flow one step at a time, for a wallet initialized with
+`sync: false`: `createCoin` (any number) → `publish` → `ratchet` until it
+lands → `deliver` each transfer. Also `ratchetPending`, `holdsReceipt`,
+`pendingNullifier`, `deliverPending`, `refreshPublications`,
+`updateLedgerState`, `backUp`.
+
+The module refuses a step out of order, so a mistake stalls a transfer rather
+than losing money: while a published transaction awaits its block no new coin
+can be made, and nothing confirms or is delivered until you call `ratchet` and
+`deliver`. `wallet.sync()` is these same steps in the right order.
+
+## Rules that matter
+
+- **Amounts are whole sats.** Parameters are numbers (`amountSats`); balances
+  are bigints.
+- **One tab at a time per wallet.** A second `initialize` of the same wallet
+  (the same `name`) throws `WalletInUseError` while it is open, here or in
+  another tab. That needs a secure context (https or localhost), and
+  `initialize` refuses a page that is not one.
+- **In a page, the wallet is in `localStorage`** unless you pass
+  `options.storage`: an object with `getItem`, `setItem` and `removeItem`
+  whose `setItem` has stored the value by the time it returns. A page or
+  process has one such storage.
+- **The 12 words and the keyfile are the money.** Never log or send them.
+  `ShieldedWallet.remove()` without them loses the coins.
+
+## Hosting
+
+`initialize` reads `manifest.json` at its `source`, by default
+`https://wallet.shieldedcsv.com/sdk/`, and loads what it names:
+
+```json
+{ "glue": "ac73dffec3c44d50/glass_wallet.js",
+  "wasm": "ac73dffec3c44d50/glass_wallet_bg.wasm",
+  "network": { "publisher": "...", "chain": "test" } }
+```
+
+- `glue` and `wasm` are the wasm-bindgen output of the wallet (`--target
+  web`), in a directory named by their content, so they never change under
+  their names and are cached for good;
+- `network` is the network description the wallet app itself uses.
+
+One reading of the manifest names both files, so the glue and the wasm are
+always of one build. If a named file is gone (the host deployed a new build
+since), `initialize` reads the manifest again and loads what it names now.
+
+The host serves all of it with `Access-Control-Allow-Origin: *`, the wasm as
+`application/wasm`, and the manifest without long-lived caching, so that every
+site picks up a new wallet build when the network upgrades. A redirect on the
+way needs the same header. A page with a Content Security Policy must allow
+the source in `script-src` with `'wasm-unsafe-eval'`, and the source and the
+network's services in `connect-src`.
+
+The module runs with the wallet's keys, so `source` is a constant of your
+page: never take it from the URL or from user input. `options.network` uses
+another network description, and `options.walletUrl` points `getPayLink` at
+another wallet app (by default the site `source` belongs to).
+
+`initialize` checks that the module has every call this SDK makes and fails
+with "this SDK is out of date" if the hosted module has moved on.
+
+### Pinning the module
+
+The module holds the wallet's keys, and without a pin your users run
+whatever build the source serves at that moment: whoever controls the source
+controls their coins. `options.moduleHash` names the one build to run:
+
+```js
+const moduleHash = "326f4412b0d5fd91…"; // 64 hex digits, a constant of your app
+const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
+```
+
+- The hash is SHA-256 over the build's glue followed by its wasm.
+  `await ShieldedWallet.getModuleHash()` gives it for the build the source
+  serves now. That says what is served, not that it is good: take the hash
+  of a build you have reason to trust.
+- The build is fetched from its own directory under the source (the first
+  16 digits of the hash, the name the host gives it) and checked before any
+  of it runs. Other bytes are refused and nothing is run or stored.
+- A pinned app keeps running its build after the host moves to a new one,
+  for as long as the source still has that build's directory. The host
+  keeps a few earlier builds; to depend on none of that, serve a copy of
+  the directory yourself and name it as `source`.
+- When the network changes its rules, an older build can no longer talk to
+  it: a pinned app then needs the new build's hash. That is the price of the
+  pin, and why it is not required.
+- The network description (which services to talk to, and the keys the
+  wallet checks them against) still comes from the source's manifest. Pass
+  `options.network` to fix that as well.
+- In a page the pinned module is imported from a `blob:` URL: a Content
+  Security Policy must allow `blob:` in `script-src`.
+
+## Not covered
+
+Withdrawals to Bitcoin and Lightning, tips and faucet claims are in the wallet
+module but not in this API. Attaching app data to a payment (a note) is not
+in the module yet.
+
+## Build
+
+From this directory, in the repository's `nix develop` shell, which has
+`tsc`:
+
+```sh
+npm run build   # src/ -> dist/
+```
+
+Outside it, `npm ci` first installs the TypeScript the lock file pins.
+`dist/` is not committed. The tests run the built package in Node.js against
+the wallet module built from this checkout
+(`scripts/build-wasm.sh web/client/pkg` from the repository root), with no
+network:
+
+```sh
+npm test
+```

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minimal wallet</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+  input, button, textarea { font: inherit; padding: .4rem .6rem; }
+  textarea, input[type=text] { width: 100%; box-sizing: border-box; }
+  section { margin: 1.5rem 0; }
+  #balance { font-size: 2rem; font-weight: 600; }
+  code, textarea { font-family: ui-monospace, monospace; font-size: .85rem; word-break: break-all; }
+  li { margin: .3rem 0; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Minimal wallet</h1>
+<p id="status">Loading…</p>
+
+<section id="setup" hidden>
+  <button id="create">Create wallet</button>
+  <p>or restore one from its 12 words:</p>
+  <textarea id="words" rows="2" autocomplete="off" spellcheck="false"></textarea>
+  <button id="restore">Restore</button>
+</section>
+
+<section id="main" hidden>
+  <div id="balance">0 sats</div>
+  <button id="mint">Mint 10 (demo coins)</button>
+
+  <h2>Receive</h2>
+  <input id="ask" type="number" min="0" placeholder="amount (optional)">
+  <button id="request">New invoice</button>
+  <p><code id="requestText"></code></p>
+
+  <h2>Send</h2>
+  <input id="to" type="text" placeholder="address or invoice" autocomplete="off" spellcheck="false">
+  <input id="amount" type="number" min="1" placeholder="amount (if the invoice names none)">
+  <button id="pay">Pay</button>
+
+  <h2>History</h2>
+  <ul id="history"></ul>
+
+  <h2>Backup</h2>
+  <button id="showWords">Show the 12 words</button>
+  <p><code id="mnemonic"></code></p>
+</section>
+
+<script type="module">
+import { ShieldedWallet, ShieldedWalletEvent } from "../dist/index.js";
+
+// Where the wallet module is loaded from; undefined is the SDK's default.
+// Keep this a constant of your page: whatever is named here runs with the
+// wallet's keys, so it must never come from the URL or from user input.
+const SOURCE = undefined;
+const options = { source: SOURCE };
+
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $("status").textContent = text; };
+
+let wallet;
+
+async function render() {
+  $("balance").textContent = `${(await wallet.getBalance()).balance} sats`;
+  const { transfers } = await wallet.getTransfers(50);
+  $("history").replaceChildren(...transfers.map((t) => {
+    const li = document.createElement("li");
+    li.textContent = `${t.transferDirection === "INCOMING" ? "received" : "sent"} ${t.totalValue} sats, ${t.status.toLowerCase()}`;
+    return li;
+  }));
+}
+
+function show(opened) {
+  wallet = opened;
+  window.wallet = wallet; // for the console
+  $("setup").hidden = true;
+  $("main").hidden = false;
+  for (const event of [ShieldedWalletEvent.BalanceUpdated, ShieldedWalletEvent.TransferClaimed, ShieldedWalletEvent.TransferConfirmed, ShieldedWalletEvent.TransferDelivered]) wallet.on(event, render);
+  wallet.on(ShieldedWalletEvent.SyncError, (step, error) => console.warn("sync", step, error));
+  say(`Connected to the ${wallet.network.chain} network.`);
+  return render();
+}
+
+// Run a button's action once at a time, showing what went wrong.
+const action = (id, fn) => $(id).addEventListener("click", async () => {
+  $(id).disabled = true;
+  try {
+    await fn();
+  } catch (e) {
+    const made = e.paymentOutcome === "made" || e.paymentOutcome === "unknown" || e.paymentInterrupted;
+    say(made ? `Do not pay again before checking the history: ${e.message}` : e.message);
+  } finally {
+    $(id).disabled = false;
+  }
+});
+
+action("create", async () => {
+  const made = await ShieldedWallet.initialize({ options });
+  await show(made.wallet);
+  $("mnemonic").textContent = made.mnemonic;
+});
+action("restore", async () => show((await ShieldedWallet.initialize({ mnemonicOrSeed: $("words").value, options })).wallet));
+action("mint", async () => { await wallet.mint(10); await render(); });
+action("request", async () => {
+  const amountSats = $("ask").value === "" ? undefined : Number($("ask").value);
+  $("requestText").textContent = (await wallet.createInvoice({ amountSats })).invoice.encodedInvoice;
+});
+action("pay", async () => {
+  const amountSats = $("amount").value === "" ? undefined : Number($("amount").value);
+  await wallet.transfer({ receiverAddress: $("to").value, amountSats });
+  say("Paid. It confirms with the next block.");
+  await render();
+});
+action("showWords", async () => { $("mnemonic").textContent = await wallet.getMnemonic(); });
+
+try {
+  if (await ShieldedWallet.exists(options)) await show((await ShieldedWallet.initialize({ options })).wallet);
+  else { $("setup").hidden = false; say("No wallet in this browser yet."); }
+} catch (e) {
+  say(e.message);
+}
+</script>
+</body>
+</html>

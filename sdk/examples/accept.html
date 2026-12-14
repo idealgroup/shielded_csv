@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accept and pay out</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+  input, button { font: inherit; padding: .4rem .6rem; }
+  input[type=text] { width: 100%; box-sizing: border-box; }
+  code { font-family: ui-monospace, monospace; font-size: .85rem; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Accept and pay out</h1>
+<p id="status">Loading…</p>
+<p id="words"></p>
+
+<h2>Accept 5 sats</h2>
+<button id="charge">New invoice</button>
+<p><a id="link" target="_blank" rel="noopener"></a></p>
+<p><code id="invoice"></code></p>
+
+<h2>Pay out 5 sats</h2>
+<input id="to" type="text" placeholder="the receiver's address or invoice" autocomplete="off" spellcheck="false">
+<button id="payout">Pay out</button>
+
+<script type="module">
+import { ShieldedWallet, ShieldedWalletEvent } from "../dist/index.js";
+
+// Where the wallet module is loaded from; undefined is the SDK's default.
+// Keep this a constant of your page: whatever is named here runs with the
+// wallet's keys, so it must never come from the URL or from user input.
+const SOURCE = undefined;
+
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $("status").textContent = text; };
+
+const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { source: SOURCE } });
+window.wallet = wallet; // for the console
+if (mnemonic) $("words").textContent = `New wallet. Write down its backup words: ${mnemonic}`;
+const showBalance = (balance) => say(`Balance: ${balance} sats`);
+wallet.on(ShieldedWalletEvent.BalanceUpdated, showBalance);
+showBalance((await wallet.getBalance()).balance);
+
+let order = 0;
+$("charge").addEventListener("click", async () => {
+  const number = ++order;
+  const { invoice } = await wallet.createInvoice({ amountSats: 5, memo: `Order ${number}` });
+  $("link").href = wallet.getPayLink(invoice.encodedInvoice);
+  $("link").textContent = `Pay order ${number} with your wallet`;
+  $("invoice").textContent = invoice.encodedInvoice;
+  await wallet.waitForInvoice(invoice.encodedInvoice);
+  say(`Order ${number} is paid. Balance: ${(await wallet.getBalance()).balance} sats`);
+});
+
+$("payout").addEventListener("click", async () => {
+  try {
+    // The intent makes a retry safe: the same intent is never paid twice. Use
+    // your own record's id (at most 128 bytes); here, the address being paid.
+    const receiverAddress = $("to").value;
+    const intent = `payout:${wallet.parseInvoice(receiverAddress).address}`;
+    await wallet.transfer({ receiverAddress, amountSats: 5, intent });
+    say("Paid out.");
+  } catch (e) {
+    say(e.paidIntents ? "This payout was already made." : e.message);
+  }
+});
+</script>
+</body>
+</html>
