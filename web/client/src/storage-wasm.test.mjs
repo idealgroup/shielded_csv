@@ -228,3 +228,73 @@ test("WASM refuses a wallet its storage keeps under another name", async () => {
     GlassWallet.use_storage(undefined);
   }
 });
+
+test("WASM leaves nothing stored by a create that fails to record its name", async () => {
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const saved = new Map();
+  let full = true;
+  GlassWallet.use_storage({
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => {
+      if (full && key.startsWith("glass_wallet_name_")) throw new Error("quota exceeded");
+      saved.set(key, value);
+    },
+    removeItem: (key) => saved.delete(key),
+  });
+  try {
+    // The keyfile was stored before the record failed: it goes again.
+    await assert.rejects(GlassWallet.create(network, "alice"), /quota exceeded/);
+    assert.deepEqual([...saved.keys()], []);
+    full = false;
+    const alice = await GlassWallet.create(network, "alice");
+    alice.wallet.free();
+    assert.deepEqual([...saved.keys()].sort(), ["glass_wallet_keyfile_alice", `glass_wallet_name_${alice.identity}`]);
+  } finally {
+    GlassWallet.use_storage(undefined);
+  }
+});
+
+test("WASM removes the record of a wallet replaced under a name", async () => {
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const saved = new Map();
+  let stuck = false;
+  GlassWallet.use_storage({
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => {
+      if (stuck && key.startsWith("glass_wallet_name_")) throw new Error("storage locked");
+      saved.delete(key);
+    },
+  });
+  const records = () => [...saved.keys()].filter((key) => key.startsWith("glass_wallet_name_")).sort();
+  try {
+    const w = await GlassWallet.create(network, "alice");
+    const v = await GlassWallet.create(network, "spare");
+    const u = await GlassWallet.create(network, "other");
+    const [fileV, fileU] = [v.wallet.export_keyfile(), u.wallet.export_keyfile()];
+    for (const made of [w, v, u]) made.wallet.free();
+    GlassWallet.clear_keyfile("spare");
+    GlassWallet.clear_keyfile("other");
+
+    GlassWallet.import_keyfile(network, fileV, true, "alice");
+    assert.deepEqual(records(), [`glass_wallet_name_${v.identity}`]);
+    GlassWallet.clear_keyfile("alice");
+    assert.deepEqual(records(), []);
+    assert.deepEqual([...saved.keys()], []);
+
+    // A record that cannot be removed is only stale: the replace stands.
+    GlassWallet.import_keyfile(network, fileV, false, "alice");
+    stuck = true;
+    GlassWallet.import_keyfile(network, fileU, true, "alice");
+    assert.equal(GlassWallet.keyfile_identity(saved.get("glass_wallet_keyfile_alice")), u.identity);
+    assert.deepEqual(records(), [`glass_wallet_name_${u.identity}`, `glass_wallet_name_${v.identity}`].sort());
+    // And it stands in no one's way.
+    stuck = false;
+    GlassWallet.import_keyfile(network, fileV, false, "bob");
+    assert.equal(saved.get(`glass_wallet_name_${v.identity}`), "glass_wallet_keyfile_bob");
+  } finally {
+    GlassWallet.use_storage(undefined);
+  }
+});

@@ -282,14 +282,20 @@ impl BrowserStorage {
     }
 
     /// Take the wallet `identity` (hex) for this key, or refuse when the
-    /// storage keeps that wallet under another: two copies of one wallet,
-    /// each opened, would sign from the same account state.
+    /// storage keeps that wallet under another: a storage keeps a wallet
+    /// under one key. Open handles are not tracked: one key can be opened
+    /// twice, and a keyfile cleared or replaced under an open handle can be
+    /// stored under another key while that handle lives. The host keeps one
+    /// handle per wallet (the app's Web Lock) and closes it before it clears
+    /// or replaces that wallet's keyfile.
     ///
     /// A named wallet leaves `glass_wallet_name_<identity>`, holding its
-    /// key, before its keyfile is stored. The unnamed one leaves nothing,
+    /// key: `restore` and `import_keyfile` write it before the keyfile is
+    /// stored, and `create` once its new keyfile is, which it removes again
+    /// when the record cannot be written. The unnamed one leaves nothing,
     /// so the app's storage is as it was, and is looked at itself. A record
     /// whose key no longer holds that wallet (its keyfile was replaced, or
-    /// never stored) is taken over.
+    /// never stored) is taken over. Keys are compared as written.
     fn claim(&self, identity: &str) -> Result<(), StorageError> {
         let record = format!("glass_wallet_name_{identity}");
         let recorded = self.store.get(&record)?;
@@ -322,8 +328,33 @@ impl BrowserStorage {
         self.may_replace(replace)?;
         let wallet = glass_wallet::Wallet::from_keyfile(bytes)
             .map_err(|e| StorageError::from(e.to_string()))?;
-        self.claim(&hex::encode(wallet.identity()))?;
-        self.save_sync(bytes)
+        let identity = hex::encode(wallet.identity());
+        self.claim(&identity)?;
+        // The unnamed wallet's key is never recorded, so the app's storage
+        // is read here only as before.
+        let replaced = if self.key == KEYFILE_KEY {
+            None
+        } else {
+            self.store
+                .identity_at(&self.key)?
+                .filter(|replaced| *replaced != identity)
+        };
+        self.save_sync(bytes)?;
+        // The replaced wallet's record would name this key for good once it
+        // is cleared. The keyfile is saved, so a record that cannot be
+        // removed does not fail the replace: it is only stale, and taken
+        // over by the next claim of that wallet.
+        if let Some(replaced) = replaced {
+            let record = format!("glass_wallet_name_{replaced}");
+            if self
+                .store
+                .get(&record)
+                .is_ok_and(|key| key.as_deref() == Some(self.key.as_str()))
+            {
+                let _ = self.store.remove(&record);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a wallet may be stored over the one here: only over one this
@@ -1604,8 +1635,18 @@ impl GlassWallet {
     /// this one in `open` and the other calls on a stored keyfile. Its
     /// keyfile goes under `glass_wallet_keyfile_<name>`; without a name the
     /// wallet is the storage's unnamed one, the app's. A storage keeps a
-    /// wallet once: `open`, `restore` and `import_keyfile` refuse one it
-    /// already keeps under another name.
+    /// wallet under one key: `open`, `restore` and `import_keyfile` refuse
+    /// one it already keeps under another name. That is all that is
+    /// checked. Open handles are not tracked: one name can be opened twice,
+    /// and a keyfile cleared or replaced under an open handle can be stored
+    /// under another name while that handle lives. The host keeps one handle
+    /// per wallet, as the app does with its Web Lock, and closes it before
+    /// it clears or replaces that wallet's keyfile. Keys are compared as
+    /// written, so the storage must keep them case-sensitive: in one that
+    /// folds case, `open` under `Alice` finds the wallet created under
+    /// `alice` and refuses it as one kept under another name.
+    ///
+    /// A `create` that fails leaves nothing stored under its key.
     pub fn create(network: JsValue, name: Option<String>) -> js_sys::Promise {
         console_error_panic_hook::set_once();
         // The storage is taken as the call is made. The rest runs in the
@@ -1621,9 +1662,14 @@ impl GlassWallet {
             )
             .await
             .map_err(error)?;
-            storage
-                .claim(&hex::encode(created.identity))
-                .map_err(error)?;
+            // The keyfile is stored by now, and its words never reach the
+            // caller when the record cannot be written: it goes again (a new
+            // seed, with nothing to lose), so a create that fails leaves
+            // nothing in the way of the next.
+            if let Err(e) = storage.claim(&hex::encode(created.identity)) {
+                let _ = storage.store.remove(&storage.key);
+                return Err(error(e));
+            }
             let wallet = GlassWallet::new(service, storage);
             let result = js_sys::Object::new();
             js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
@@ -1660,7 +1706,8 @@ impl GlassWallet {
 
     /// Open the wallet in the storage in use: the one `name` names, or the
     /// unnamed one. Refused for a wallet the storage also keeps under
-    /// another name.
+    /// another name; a name already open is opened again all the same, so
+    /// the host keeps one handle per wallet (see `create`).
     pub fn open(network: JsValue, name: Option<String>) -> js_sys::Promise {
         console_error_panic_hook::set_once();
         // Taken as the call is made, as in `create`.
@@ -1731,6 +1778,11 @@ impl GlassWallet {
     /// it (`replace` included). The caller commits it where its tabs share
     /// the keyfile before it replaces the stored one, so a restore that
     /// cannot be committed leaves the stored wallet untouched.
+    ///
+    /// For the app's restore across tabs: the stored wallet looked at is the
+    /// storage's unnamed one, whatever wallets a host has named, and no
+    /// record of a name (`glass_wallet_name_<identity>`) is checked.
+    /// A host that names its wallets uses `restore`.
     pub fn restored_keyfile(network: JsValue, words: String, replace: bool) -> js_sys::Promise {
         console_error_panic_hook::set_once();
         // Taken as the call is made, as in `create`. With `replace` nothing
@@ -1763,7 +1815,10 @@ impl GlassWallet {
     /// returns a promise is refused as a failed one. The wallet's keyfile
     /// goes under `glass_wallet_keyfile`, a named wallet's under
     /// `glass_wallet_keyfile_<name>` with `glass_wallet_name_<identity>`
-    /// beside it, and a gift account's under `glass_gift_<address>`.
+    /// beside it, and a gift account's under `glass_gift_<address>`. Keys
+    /// are compared as written: the storage keeps them case-sensitive, as
+    /// `localStorage` does, or wallets named `Alice` and `alice` share one
+    /// entry (see `create`).
     ///
     /// Static: it names the storage for the calls made from then on, each
     /// taking the one named as it is called, whenever its promise settles. A
@@ -1829,7 +1884,10 @@ impl GlassWallet {
     /// or when `network` itself is incomplete or has windows out of bounds
     /// (settings to correct, under which the wallet may open again); an
     /// unparseable `network` is an error. The app offers to save such a wallet's file
-    /// (`previous_network_keyfile`) and to start over only on `true`.
+    /// (`previous_network_keyfile`) and to start over only on `true`. The
+    /// stored wallet is the storage's unnamed one, the app's, whatever
+    /// wallets a host has named; a host that names its wallets is told by
+    /// `open`, which refuses one made on another network.
     pub fn stored_on_other_network(network: JsValue) -> Result<bool, JsValue> {
         let network = parse_network(network)?;
         let storage = BrowserStorage::named(None).map_err(error)?;
@@ -1943,7 +2001,9 @@ impl GlassWallet {
     /// storing it: what `import_keyfile` would save, checked as it checks
     /// (a wallet, made on `network`, and `replace`). For the caller that
     /// commits a restore between tabs before it replaces the stored
-    /// keyfile, as with `restored_keyfile`.
+    /// keyfile, as with `restored_keyfile`: the stored wallet looked at is
+    /// the storage's unnamed one, and no record of a name is checked. A
+    /// host that names its wallets uses `import_keyfile`.
     pub fn checked_keyfile(
         network: JsValue,
         bytes: Uint8Array,
