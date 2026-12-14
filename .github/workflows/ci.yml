@@ -67,3 +67,12 @@ jobs:
           npm ci
           node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
           npm run build
+
+      # The SDK other sites and servers load the wallet with, run in Node.js
+      # against the wallet module built above.
+      - name: Build and test the wallet SDK
+        working-directory: sdk
+        run: |
+          npm ci
+          npm run build
+          npm test

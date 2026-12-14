@@ -1,0 +1,27 @@
+// What the web build publishes under sdk/, made here from the wallet module
+// built from this checkout (scripts/build-wasm.sh web/client/pkg): a
+// manifest, and the module's two files in a directory named by their hash.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const pkg = new URL("../../web/client/pkg/", import.meta.url);
+export const glue = fs.readFileSync(new URL("glass_wallet.js", pkg));
+export const wasm = fs.readFileSync(new URL("glass_wallet_bg.wasm", pkg));
+export const hash = crypto.createHash("sha256").update(glue).update(wasm).digest("hex");
+
+// No call of these tests reaches it: wallets are made and opened offline.
+const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+
+export const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "wallet-sdk-test-"));
+
+/** A source directory at `dir` holding `files`, under the name the real build's hash gives. */
+export function source(dir, files = { glue, wasm }) {
+  const build = hash.slice(0, 16);
+  fs.mkdirSync(path.join(dir, build), { recursive: true });
+  fs.writeFileSync(path.join(dir, build, "glass_wallet.js"), files.glue);
+  fs.writeFileSync(path.join(dir, build, "glass_wallet_bg.wasm"), files.wasm);
+  fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ glue: `${build}/glass_wallet.js`, wasm: `${build}/glass_wallet_bg.wasm`, network }));
+  return dir;
+}

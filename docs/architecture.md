@@ -30,7 +30,11 @@ static files that load that package, served by a small Node.js static file
 server. Coins, gifts, payment links and the wallet's encrypted backup
 all go through the node's courier (every message in a mailbox is sealed to the
 recipient's mailbox key, and mailbox reads are signed by it), and the explorer reads the node's explorer service ([its
-README](../web/README.md)).
+README](../web/README.md)). `sdk/` is a typed JavaScript API over the same
+package for other sites and for servers: it loads the package the web server
+publishes under `/sdk/`, in a browser page or in Node.js, and adds what the
+app otherwise does around it, the queue of calls, the lock and the background
+cycle ([its README](../sdk/README.md)).
 
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency
