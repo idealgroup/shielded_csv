@@ -270,7 +270,10 @@ on X earns one batch per campaign, for one wallet.
   wallet of a storage keeping its own, and whoever reads one can use it up:
   treat that storage as you treat the keyfile. The same post gives the same
   tokens again (as after a restore), and the wallet's own record says which
-  of them its withdrawals used.
+  of them its withdrawals used. A record there that cannot be read is not
+  written over: what needs it (a gated withdrawal, a Lightning payment)
+  throws, naming its storage key, until it is repaired or removed. Another
+  wallet's record, as after a restore with `replace`, is replaced.
 - A token is counted as used, in storage, before its withdrawal is made, so
   two calls never go out with one token and a page closed halfway does not
   reuse one. One whose withdrawal ended with an `unknown` outcome stays

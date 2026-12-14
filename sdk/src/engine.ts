@@ -997,7 +997,7 @@ interface Gate {
 
 /**
  * What {@link keptKey} holds, for the wallet `owner` (its identity) alone:
- * a record of another wallet reads as none.
+ * a record of another wallet reads as none, and is written over.
  *
  * `gates`: the tokens a post earned at each bridge's gate, in hex. `spent`
  * are those used; `reserved`, those of them taken for a withdrawal whose
@@ -1665,6 +1665,8 @@ export class Wallet {
         const link = post.trim();
         if (!POST_ADDRESS.test(link)) throw refused("not_a_post", new TypeError("this is not the link to a post on X"));
         const payment = options.withdrawalId === undefined ? undefined : paymentId(options.withdrawalId);
+        // Read first: a record that cannot be read is not written over, and the post is not looked up for nothing.
+        const kept = this.#kept(raw);
         let gate: Gate | null;
         let tokens: string[] = [];
         try {
@@ -1674,7 +1676,6 @@ export class Wallet {
           throw refused("not_issued", e);
         }
         if (!gate) throw refused("no_gate", new Error("this bridge asks for no post"));
-        const kept = this.#kept(raw);
         const had = keptGate(kept, gate);
         // The same post gives the same tokens, so what is known of them stays,
         // but those the bridge refused are offered again: the refusal may have
@@ -1759,18 +1760,29 @@ export class Wallet {
   };
 
   // What the SDK keeps for this wallet beside its keyfile. Read and written
-  // in the wallet's turn alone.
+  // in the wallet's turn alone. A record that cannot be read is refused, not
+  // read as none: the next write would replace it, and with it the tokens
+  // and the Lightning payments it keeps from being paid twice.
   #kept(raw: Raw): Kept {
     const owner: string = raw.identity();
+    const key = keptKey(this.#sdk.name);
+    const stored = this.#sdk.storage.getItem(key);
+    if (stored == null) return { owner, gates: [], pending: [] };
+    let kept: any;
     try {
-      const kept = JSON.parse(this.#sdk.storage.getItem(keptKey(this.#sdk.name)) ?? "null");
-      if (kept?.owner === owner && Array.isArray(kept.gates) && Array.isArray(kept.pending)) {
-        // Kept before tokens were set apart as refused.
-        for (const g of kept.gates) g.refused ??= [];
-        return kept;
-      }
+      kept = JSON.parse(stored);
     } catch {}
-    return { owner, gates: [], pending: [] };
+    // Another wallet's, as after a restore or an import under this name with `replace`: it went with that wallet.
+    if (typeof kept?.owner === "string" && kept.owner !== owner) return { owner, gates: [], pending: [] };
+    const lists = (g: any) => Array.isArray(g?.tokens) && Array.isArray(g.spent) && Array.isArray(g.reserved);
+    if (kept?.owner !== owner || !Array.isArray(kept.gates) || !kept.gates.every(lists) || !Array.isArray(kept.pending)) {
+      throw new Error(
+        `the withdrawal tokens and Lightning payments kept for this wallet (storage key "${key}") cannot be read, and are left as they are: repair that entry, or remove it to go on without them`,
+      );
+    }
+    // Kept before tokens were set apart as refused.
+    for (const g of kept.gates) g.refused ??= [];
+    return kept;
   }
 
   #keep(kept: Kept): void {
