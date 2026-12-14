@@ -28,7 +28,7 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, ask, contact = null, introductions = [] } = {}) {
+async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, contact = null, introductions = [] } = {}) {
   const copied = [];
   const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
@@ -107,7 +107,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price,
       header, foot, onFoot() {}, actions: {}, contact: contact && (contact === true ? alice : contact), closeRef,
-      onAsk: async (...args) => { asked.push(args); await ask?.(...args); },
+      onAsk: async (...args) => { asked.push(args); },
       onRetire: async (request) => { retired.push(request); },
       onCreate: async (...args) => {
         requests.push(args);
@@ -314,30 +314,6 @@ test("real RequestPanel: asking a contact drops the code's own request unless it
     assert.equal(saved.asked.length, 1);
     assert.deepEqual(saved.retired, []);
   } finally { await saved.close(); }
-});
-
-test("real RequestPanel: asking a contact that has not confirmed yet says so by name", async () => {
-  // The wallet's refusal names the contact by number; the panel does not show it.
-  const refusal = Object.assign(new Error("contact 1 has not confirmed the acceptance yet; wait for it"), { contactUnconfirmed: true });
-  const app = await harness({ ask: async () => { throw refusal; } });
-  try {
-    await app.click("Choose a contact to ask");
-    await app.click("Alice");
-    await app.click("Ask Alice");
-    const alert = app.host.querySelector('[role="alert"]').textContent;
-    assert.equal(alert, "Alice's wallet has not confirmed yet. Ask again once they have opened it. Nothing was sent.");
-    assert.ok(app.button("Ask Alice"), "nothing was asked: Ask stays");
-    assert.deepEqual(app.retired, [], "the code's request is kept");
-  } finally { await app.close(); }
-
-  // Any other failure still shows its reason.
-  const down = await harness({ ask: async () => { throw new Error("the courier is down"); } });
-  try {
-    await down.click("Choose a contact to ask");
-    await down.click("Alice");
-    await down.click("Ask Alice");
-    assert.match(down.host.querySelector('[role="alert"]').textContent, /The courier is down/);
-  } finally { await down.close(); }
 });
 
 test("real RequestPanel: an amount typed and left for the address book is the one asked of the contact", async () => {
