@@ -977,13 +977,16 @@ export class ShieldedWallet {
    * follows the payment to `PAID` or `REFUNDED`. The service holds the coins
    * in between and is trusted with them.
    *
-   * Throws a {@link PaymentError}. After `made` or `unknown`, do not pay
+   * Throws a {@link PaymentError}. After `made` the payment stands and the
+   * sync finishes it: do not pay it again. After `unknown`, do not pay
    * under a new `intent`: calling again with the same invoice and amount,
    * or the same `intent`, is answered with the payment this one made, if it
-   * made one (`recovered`). `paymentInterrupted` says that nothing was made
-   * now and that an earlier payment, cut short after it was signed, still
-   * stands: look at `lightning.list()` before paying again, since the
-   * wallet refuses for that once only.
+   * made one (`recovered`); for one asked without an intent, a call under
+   * a new `intent` is refused (`earlierIntent`) until that payment is paid
+   * or refunded. `paymentInterrupted` says that nothing was made now and
+   * that an earlier payment, cut short after it was signed, still stands:
+   * look at `lightning.list()` before paying again, since the wallet
+   * refuses for that once only.
    */
   payLightningInvoice(params: PayLightningParams): Promise<LightningSend> {
     return this.#spend(() =>

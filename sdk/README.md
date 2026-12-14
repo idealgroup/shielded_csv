@@ -333,14 +333,17 @@ back. A Lightning address makes a new invoice every time, so paying it
 again pays again. Pass an `intent`, as with `transfer`: asked again with
 it, the payment is answered with the one already made (`recovered: true`)
 and pays nothing, also after a restart. Without one, a payment whose
-outcome was never heard (the page closed, or it failed as `made` or
-`unknown`) is remembered in the wallet's storage, and asking for it again
-(the same invoice, or the same address and amount) is answered with it,
-once. A failure with `paymentInterrupted` means an earlier payment was cut
-short after it was signed and still stands: look at `lightning.list()` and
-the transfers before paying again, because the wallet does not refuse a
-second time. `LOST` and `KEPT` are not final either, and no reason to pay
-again.
+outcome was never heard (the page closed, or it failed as `unknown`) is
+remembered in the wallet's storage, and asking for it again (the same
+invoice, or the same address and amount) is answered with it, once; asking
+for it under an `intent` of your own is refused with `earlierIntent`. It
+is forgotten once the sync finds it paid or refunded. One that failed as
+`made` is not remembered: it stands, the sync finishes it, and it must not
+be asked again. A failure with `paymentInterrupted` means an earlier
+payment was cut short after it was signed and still stands: look at
+`lightning.list()` and the transfers before paying again, because the
+wallet does not refuse a second time. `LOST` and `KEPT` are not final
+either, and no reason to pay again.
 
 ### `wallet.contacts`
 
