@@ -60,14 +60,16 @@
 //!   [`SubmitError::PublicationUndated`]), to be claimed again.
 //! - `POST /gated-claims` — a withdrawal token and then the claim: how a
 //!   coin the bridge holds no claim for is admitted when it has a post gate
-//!   ([`crate::gate`]). There and on `POST /claims`, `403` is a claim
-//!   refused for its token: missing, not this epoch's, or spent.
+//!   ([`crate::gate`]). There and on `POST /claims`, `403` with
+//!   `{ error, reason }` is a claim refused for its token: missing
+//!   (`token_required`), not this epoch's (`token_invalid`), or spent
+//!   (`token_spent`).
 //! - `POST /tokens` — the withdrawal tokens a post on X earns (JSON
 //!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate;
 //!   outside the withdrawal window `422` for a new batch, while a batch on
 //!   record is signed again, so a restored wallet recovers its tokens.
 //! - `POST /tokens/check` — whether a withdrawal token would admit a new
-//!   coin now: `204`, or `403` with the reason (`422` outside the window,
+//!   coin now: `204`, or `403` refused as there (`422` outside the window,
 //!   when no new coin is to be made; a claim for a coin made in time goes
 //!   to `POST /gated-claims` with its token all the same).
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
@@ -754,6 +756,19 @@ pub enum SubmitError {
     PublicationUndated {
         closes: String,
     },
+}
+
+impl SubmitError {
+    /// The word a refusal for the withdrawal token is named by in its
+    /// `403` answer ([`refusal`]); `None` for every other refusal.
+    pub fn token_refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::TokenRequired => Some("token_required"),
+            Self::BadToken => Some("token_invalid"),
+            Self::TokenSpent => Some("token_spent"),
+            _ => None,
+        }
+    }
 }
 
 /// How a withdrawal window's close was resolved ([`Bridge::closing_point`]).
@@ -2562,11 +2577,11 @@ where
 }
 
 /// `POST /tokens/check`: whether a withdrawal token would admit a new coin
-/// now. `204` if so, and on a bridge with no gate; `403` with the reason;
-/// `422` outside the withdrawal window, for any token, a recovered one
-/// included: a wallet asks only before it makes a coin, and makes none
-/// then. The claim of a coin made in time is not asked about; with its
-/// token it is judged by where the coin was published
+/// now. `204` if so, and on a bridge with no gate; `403` refused for the
+/// token ([`refusal`]); `422` outside the withdrawal window, for any token,
+/// a recovered one included: a wallet asks only before it makes a coin, and
+/// makes none then. The claim of a coin made in time is not asked about;
+/// with its token it is judged by where the coin was published
 /// ([`Bridge::submit_with`]).
 async fn check_token<S, P>(State(bridge): State<SharedBridge<S, P>>, body: Bytes) -> Response
 where
@@ -2575,11 +2590,27 @@ where
 {
     match bridge.check_token(&body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        // Not the token's fault: no token would admit a coin now.
-        Err(e @ SubmitError::Shut(_)) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
-        }
-        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+        // Besides the token's refusals only `Shut` comes here: not the
+        // token's fault, since no token would admit a coin now.
+        Err(e) => refusal(StatusCode::UNPROCESSABLE_ENTITY, e),
+    }
+}
+
+/// `e` answered with `status` and its reason as text; a refusal for the
+/// withdrawal token, though, with `403` and `{ "error": word, "reason":
+/// text }` ([`SubmitError::token_refusal`]). The status is the bridge's own
+/// for those, so a wallet may make the claim again with another token; the
+/// word is what tells it the bridge said so, since a proxy or firewall in
+/// front of the bridge answers `403` too, and that says nothing of the
+/// token.
+fn refusal(status: StatusCode, e: SubmitError) -> Response {
+    match e.token_refusal() {
+        Some(error) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": error, "reason": e.to_string() })),
+        )
+            .into_response(),
+        None => (status, e.to_string()).into_response(),
     }
 }
 
@@ -2664,17 +2695,13 @@ where
             SubmitError::Storage.to_string(),
         )
             .into_response(),
-        // A status of its own, so a wallet knows a claim was refused for
-        // its token, and may be made again with another, without reading
-        // the reason's words.
-        Err(e @ (SubmitError::TokenRequired | SubmitError::BadToken | SubmitError::TokenSpent)) => {
-            (StatusCode::FORBIDDEN, e.to_string()).into_response()
-        }
         // Neither admitted nor refused: the claim is to be made again.
         Err(
             e @ (SubmitError::ClosingPointPending { .. } | SubmitError::PublicationUndated { .. }),
         ) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
-        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        // A refusal for the token is `403` with its word, so a wallet knows
+        // the claim may be made again with another token.
+        Err(e) => refusal(StatusCode::UNPROCESSABLE_ENTITY, e),
     }
 }
 
@@ -6054,6 +6081,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(record.status().as_u16(), 200, "still served");
+    }
+
+    /// Each refusal for the token is `403` with its word beside its reason,
+    /// over HTTP on the claim routes and the token check, so a wallet can
+    /// tell it from a `403` of a proxy in front of the bridge; the bridge's
+    /// other refusals stay text.
+    #[tokio::test]
+    async fn a_refusal_for_the_token_is_named_by_its_word() {
+        use crate::gate::{Gate, GateConfig};
+        let named = |error: SubmitError| {
+            serde_json::json!({ "error": error.token_refusal(), "reason": error.to_string() })
+                .to_string()
+        };
+        for (error, word) in [
+            (SubmitError::TokenRequired, "token_required"),
+            (SubmitError::BadToken, "token_invalid"),
+            (SubmitError::TokenSpent, "token_spent"),
+        ] {
+            assert_eq!(error.token_refusal(), Some(word));
+            let body = named(error.clone());
+            let response = refusal(StatusCode::UNPROCESSABLE_ENTITY, error);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let answered = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(answered, body.as_bytes(), "{word}");
+        }
+        assert_eq!(SubmitError::Storage.token_refusal(), None);
+
+        let dir = temp_dir("token-refusals");
+        let gate = Gate::open(
+            GateConfig {
+                issuer: "https://bridge.example".into(),
+                epoch: "test".into(),
+                tokens: 1,
+                require: Vec::new(),
+                oembed: "http://127.0.0.1:9/oembed".into(),
+            },
+            &dir,
+        )
+        .unwrap();
+        let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let (vrpc, pending, _) = sender(&[coin], 0);
+        let claim = glass_core::wire::encode(&WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        });
+        let bridge = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(vrpc)),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(gate)
+        .unwrap();
+        let url = crate::testing::spawn_router(router(Arc::new(bridge))).await;
+        let http = reqwest::Client::new();
+        let post = |route: &str, body: Vec<u8>| {
+            let request = http.post(format!("{url}/{route}")).body(body);
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let nobodys = vec![0u8; TOKEN_LEN];
+        assert_eq!(
+            post("claims", claim.clone()).await,
+            (403, named(SubmitError::TokenRequired))
+        );
+        assert_eq!(
+            post("gated-claims", [nobodys.as_slice(), &claim].concat()).await,
+            (403, named(SubmitError::BadToken))
+        );
+        assert_eq!(
+            post("tokens/check", nobodys).await,
+            (403, named(SubmitError::BadToken))
+        );
+        assert_eq!(
+            post("gated-claims", vec![0; 3]).await,
+            (400, "not a token and a withdrawal claim".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The closing point is the tip at the first look due, logged once and
