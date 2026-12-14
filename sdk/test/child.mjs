@@ -1,8 +1,17 @@
 // The other process of a test: node test/child.mjs <action> <json>. Prints
 // one JSON line, what the action returned or the error it threw.
-import { _storage } from "../dist/node.js";
+import { _storage, ShieldedWallet } from "../dist/node.js";
 
 const actions = {
+  // Open or make a wallet and let go of it again.
+  async open({ options }) {
+    const { wallet } = await ShieldedWallet.initialize({ options });
+    try {
+      return { identity: await wallet.getIdentity() };
+    } finally {
+      await wallet.cleanup();
+    }
+  },
   // Save `count` keys one by one, from `start` on: which saves returned, and
   // how many were refused (after which the file is read again).
   async race({ file, prefix, count, start }) {

@@ -203,48 +203,93 @@ function storage(file) {
 /** @internal For the tests: a directory's storage, over its `storage.json`. */
 export { storage as _storage };
 
+// The source as one URL ending in "/" (a directory as a file: URL), so that
+// spellings of one source are one, and names resolve under it as in the
+// browser entry.
+function normalise(source) {
+  if (/^(https?|file):/i.test(source)) {
+    const url = new URL(source);
+    if (!url.pathname.endsWith("/")) url.pathname += "/";
+    return url.href;
+  }
+  return pathToFileURL(path.resolve(source) + path.sep).href;
+}
+
+// Whether the source is another machine. In Node the module runs with all of
+// the server's rights: over plain http anyone on the way could swap it, so
+// that is refused but to this machine.
+function remote(source) {
+  const url = new URL(source);
+  const host = url.hostname;
+  if (url.protocol === "file:" || host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)) return false;
+  if (url.protocol === "http:") {
+    throw new Error(`the wallet module is not loaded over plain http from ${url.host}: anyone on the way could change the code this server runs. Use https`);
+  }
+  return true;
+}
+
 // One of the source's files, from a directory or a URL.
 async function read(source, name) {
-  if (!/^https?:/i.test(source)) {
-    const base = source.startsWith("file:") ? new URL(source) : pathToFileURL(path.resolve(source) + path.sep);
-    return fs.readFileSync(new URL(name, base));
-  }
-  const response = await fetch(new URL(name, source.endsWith("/") ? source : `${source}/`));
+  const url = new URL(name, source);
+  if (url.protocol === "file:") return fs.readFileSync(url);
+  const response = await fetch(url);
   if (!response.ok) throw new Error(`could not load ${name} from ${source}: HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
-// The manifest and the two files it names: of one build, since one reading
-// of the manifest names both. With `hash`, the build it names instead, from
-// its own directory, refused unless its bytes are that build's.
-async function load(source, hash) {
-  if (hash !== undefined) {
-    const files = pinnedFiles(hash);
-    const [glue, wasm] = await Promise.all([read(source, files.glue), read(source, files.wasm)]);
-    if ((await moduleHash(glue, wasm)) !== hash) {
-      throw new Error(`the wallet module in ${files.glue.split("/")[0]}/ at ${source} is not the build options.moduleHash names: it was not run`);
-    }
-    return { glue, wasm, network: JSON.parse((await read(source, "manifest.json")).toString("utf8")).network };
+async function manifest(source) {
+  const named = JSON.parse((await read(source, "manifest.json")).toString("utf8"));
+  if (typeof named?.glue !== "string" || typeof named?.wasm !== "string" || !named.network) {
+    throw new Error(`manifest.json at ${source} does not describe a wallet module`);
   }
-  const manifest = async () => {
-    const named = JSON.parse((await read(source, "manifest.json")).toString("utf8"));
-    if (typeof named?.glue !== "string" || typeof named?.wasm !== "string" || !named.network) {
-      throw new Error(`manifest.json at ${source} does not describe a wallet module`);
-    }
-    return named;
-  };
-  let named = await manifest();
+  return named;
+}
+
+// The manifest and the two files it names: of one build, since one reading
+// of the manifest names both.
+async function load(source) {
+  let named = await manifest(source);
   for (let attempt = 0; ; attempt++) {
     try {
       const [glue, wasm] = await Promise.all([read(source, named.glue), read(source, named.wasm)]);
       return { glue, wasm, network: named.network };
     } catch (e) {
       // A deploy since the manifest was read removed the files it named: the manifest now names the new ones.
-      const now = await manifest();
+      const now = await manifest(source);
       if (attempt > 0 || (now.glue === named.glue && now.wasm === named.wasm)) throw e;
       named = now;
     }
   }
+}
+
+// The build `hash` names, refused unless its bytes are that build's. Kept in
+// `cache` once checked, so that a pinned server starts while the host is down
+// or after it dropped the build; what is kept is checked like a download.
+async function loadPinned(source, hash, cache) {
+  const files = pinnedFiles(hash);
+  const kept = [path.join(cache, `${hash}.js`), path.join(cache, `${hash}.wasm`)];
+  try {
+    const [glue, wasm] = kept.map((file) => {
+      if (!fs.lstatSync(file).isFile()) throw new Error(`${file} is not a file`);
+      return fs.readFileSync(file);
+    });
+    if ((await moduleHash(glue, wasm)) === hash) return { glue, wasm };
+  } catch {}
+  const [glue, wasm] = await Promise.all([read(source, files.glue), read(source, files.wasm)]);
+  if ((await moduleHash(glue, wasm)) !== hash) {
+    throw new Error(`the wallet module in ${files.glue.split("/")[0]}/ at ${source} is not the build options.moduleHash names: it was not run`);
+  }
+  try {
+    fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
+    fs.chmodSync(cache, 0o700);
+    for (const [file, bytes] of [[kept[0], glue], [kept[1], wasm]]) {
+      fs.rmSync(file, { force: true });
+      fs.writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
+    }
+  } catch {
+    // Not kept: the next start downloads it again.
+  }
+  return { glue, wasm };
 }
 
 // What the wallets in `options.dir` need of Node: the module, loaded, and
@@ -256,7 +301,15 @@ const prepared = new Map();
 async function prepare(options) {
   if (typeof options?.dir !== "string") throw new TypeError("options.dir names the wallet's directory");
   const dir = path.resolve(options.dir);
-  const asked = JSON.stringify([options.source ?? null, options.network ?? null, options.walletUrl ?? null, options.moduleHash ?? null]);
+  const source = normalise(options.source ?? DEFAULT_SOURCE);
+  if (remote(source) && options.moduleHash === undefined) {
+    throw new Error(
+      `the wallet module from ${source} would run on this server with all of its rights, as whatever that host serves at each start: ` +
+        "pass options.moduleHash, the hash of a build you trust (ShieldedWallet.getModuleHash({ source }) gives the one served now), " +
+        "or a local copy of the module as options.source",
+    );
+  }
+  const asked = JSON.stringify([source, options.network ?? null, options.walletUrl ?? null, options.moduleHash ?? null]);
   let known = prepared.get(dir);
   if (known && known.asked !== asked) {
     // Not taken silently: the source decides whose code runs with the keys.
@@ -274,31 +327,37 @@ async function prepare(options) {
       try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         release = lock(dir);
-        const source = options.source ?? DEFAULT_SOURCE;
-        const { glue, wasm, network } = await load(source, options.moduleHash);
-        // Kept in the wallet directory, since Node imports a module from a
-        // file and not from a URL; named by its content, since Node keeps
-        // the module it first loaded under a name.
         const cache = path.join(dir, "module");
-        fs.mkdirSync(cache, { recursive: true });
-        const name = `glass_wallet-${crypto.createHash("sha256").update(glue).digest("hex").slice(0, 16)}.mjs`;
-        for (const old of fs.readdirSync(cache)) {
-          if (old !== name && /^glass_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old));
+        // Copies an earlier version imported the module from: nothing is run from this directory now.
+        try {
+          for (const old of fs.readdirSync(cache)) {
+            if (/^glass_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old), { force: true });
+          }
+        } catch {}
+        let glue, wasm;
+        let network = options.network;
+        if (options.moduleHash !== undefined) {
+          ({ glue, wasm } = await loadPinned(source, options.moduleHash, cache));
+          // The manifest only for the network, and not at all if that is given.
+          network ??= (await manifest(source)).network;
+        } else {
+          const loaded = await load(source);
+          ({ glue, wasm } = loaded);
+          network ??= loaded.network;
         }
-        fs.writeFileSync(path.join(cache, name), glue);
-
-        const module = await import(pathToFileURL(path.join(cache, name)).href);
+        // From memory: the bytes just read (and checked, if pinned) are
+        // the ones that run, and nothing on disk can stand in for them.
+        const module = await import(`data:text/javascript;base64,${glue.toString("base64")}`);
         if (typeof module.GlassWallet?.use_storage !== "function") {
           throw new Error(`the wallet module at ${source} does not take a storage yet: it cannot run outside a browser`);
         }
         await module.default({ module_or_path: wasm });
-        const remote = /^https?:/i.test(source);
         return {
           module,
-          source: remote ? source : pathToFileURL(path.resolve(source) + path.sep).href,
+          source,
           storage: storage(path.join(dir, "storage.json")),
-          network: options.network ?? network,
-          walletUrl: options.walletUrl ?? new URL("..", remote ? source : DEFAULT_SOURCE).href,
+          network,
+          walletUrl: options.walletUrl ?? new URL("..", source.startsWith("file:") ? DEFAULT_SOURCE : source).href,
         };
       } catch (e) {
         // Nothing is open: a later call may try again.
@@ -318,7 +377,10 @@ async function prepare(options) {
 
 export const ShieldedWallet = {
   async getModuleHash(options = {}) {
-    const { glue, wasm } = await load(options.source ?? DEFAULT_SOURCE);
+    // Only read, not run: a remote source needs no pin for it, but plain http to another machine is still refused.
+    const source = normalise(options.source ?? DEFAULT_SOURCE);
+    remote(source);
+    const { glue, wasm } = await load(source);
     return moduleHash(glue, wasm);
   },
   async initialize(params = {}) {
