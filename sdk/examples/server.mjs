@@ -7,10 +7,13 @@ import path from "node:path";
 import { ShieldedWallet } from "../dist/node.js";
 
 const dir = process.argv[2] ?? "./wallet";
-// To pin the wallet module, copy the host's manifest.json and the two files it names, and name that directory here.
+// The module runs with this process's rights, so from the wallet host it is
+// run only as the build WALLET_MODULE_HASH names (see the README, Pinning the
+// module). WALLET_MODULE_DIR runs a local copy of the host's sdk/ files instead.
 const source = process.env.WALLET_MODULE_DIR;
+const moduleHash = process.env.WALLET_MODULE_HASH;
 
-const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir, source } });
+const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir, source, moduleHash } });
 if (mnemonic) {
   // The backup words go to a file beside the keyfile, never to the log.
   const file = path.join(dir, "backup-words.txt");

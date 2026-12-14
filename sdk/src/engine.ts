@@ -627,7 +627,7 @@ export type WalletEvent =
 
 export type WalletEventType = WalletEvent["type"];
 
-/** Thrown when the wallet (the one its name names) is already open, here or in another tab. */
+/** Thrown when the wallet (the one its name names) is already open, here or in another tab; in Node, when another process has the directory. */
 export class WalletInUseError extends Error {
   constructor(message = "the wallet is already open, here or in another tab") {
     super(message);

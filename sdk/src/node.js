@@ -19,11 +19,7 @@ function alive(pid) {
   }
 }
 
-function inUse(pid, dir) {
-  const error = new WalletInUseError();
-  error.message = `the wallet in ${dir} is open in another process (pid ${pid})`;
-  return error;
-}
+const inUse = (pid, dir) => new WalletInUseError(`the wallet in ${dir} is open in another process (pid ${pid})`);
 
 // One process per wallet directory while it has a wallet open, refused
 // early. It is a courtesy: what keeps two processes from saving over each
@@ -215,7 +211,7 @@ function storage(file) {
     data = next;
   };
   return {
-    getItem: (key) => data[key] ?? null,
+    getItem: (key) => (Object.hasOwn(data, key) ? data[key] : null),
     setItem: (key, value) => save({ ...data, [key]: String(value) }),
     removeItem: (key) => {
       const { [key]: _removed, ...rest } = data;
@@ -338,6 +334,13 @@ function hold(dir) {
     ownDirectory(dir);
     const release = lock(dir);
     try {
+      // What a save that died left behind: a copy of every keyfile, under a
+      // name no later save uses. A save takes milliseconds, so an old one is
+      // nobody's any more.
+      for (const name of fs.readdirSync(dir)) {
+        const left = path.join(dir, name);
+        if (/^storage\.json\..+\.tmp$/.test(name) && Date.now() - fs.statSync(left).mtimeMs > STALE_MS) fs.rmSync(left, { force: true });
+      }
       // Read again at every taking: another process may have used the directory meanwhile.
       if (held.storage) held.storage.reload();
       else held.storage = storage(path.join(dir, "storage.json"));
@@ -467,8 +470,11 @@ export const ShieldedWallet = {
       // The directory stays held until the last of its wallets is cleaned up.
       const cleanup = made.wallet.cleanup;
       made.wallet.cleanup = async () => {
-        await cleanup.call(made.wallet);
-        release();
+        try {
+          await cleanup.call(made.wallet);
+        } finally {
+          release();
+        }
       };
       return made;
     } catch (e) {
