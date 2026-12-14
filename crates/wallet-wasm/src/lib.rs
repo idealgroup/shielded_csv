@@ -4129,6 +4129,82 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// Claim withdrawal `payment` once more, asking its bridge alone and
+    /// polling none: for a caller that just found it refused for its token
+    /// (`withdrawals`) and has a spare `token` (hex) of its bridge's gate.
+    /// As in `withdrawals`, the claim is made first as it stands, and the
+    /// token given only if the bridge refuses it for its own token; a
+    /// recorded payout is not claimed. `{ id, state, needs_token,
+    /// token_tried, held }`, as `withdrawals` names them for this
+    /// withdrawal, `held` set where its bridge acknowledged the claim: the
+    /// wallet keeps a token tried with it, whatever the bridge answered.
+    pub async fn retry_withdrawal_claim(
+        &self,
+        payment: u64,
+        token: String,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            id: u64,
+            state: &'static str,
+            needs_token: bool,
+            token_tried: bool,
+            held: bool,
+        }
+        let token = hex::decode(token).map_err(error)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let recorded = service
+            .borrow()
+            .withdrawals()
+            .iter()
+            .find(|w| w.payment == payment)
+            .map(|w| {
+                matches!(
+                    w.outcome,
+                    Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
+                )
+            })
+            .ok_or_else(|| error("not a withdrawal of this wallet"))?;
+        let token_refused = |result: &Result<_, glass_wallet::service::Error>| {
+            matches!(
+                result,
+                Err(glass_wallet::service::Error::Bridge(
+                    glass_wallet::bridge::ClientError::Token(_),
+                ))
+            )
+        };
+        let mut needs_token = false;
+        let mut token_tried = false;
+        let mut held = false;
+        if !recorded {
+            let mut result = service.borrow_mut().claim_withdrawal(payment).await;
+            if token_refused(&result) {
+                token_tried = true;
+                result = service
+                    .borrow_mut()
+                    .claim_withdrawal_with(payment, token)
+                    .await;
+            }
+            needs_token = token_refused(&result);
+            held = result.is_ok();
+        }
+        let service = service.borrow();
+        let state = service
+            .withdrawals()
+            .iter()
+            .find(|w| w.payment == payment)
+            .map_or("unclaimed", |w| w.state_name());
+        to_js(&View {
+            id: payment,
+            state,
+            needs_token,
+            token_tried,
+            held,
+        })
+    }
+
     /// The token requests this wallet makes of the faucet `issuer` for a
     /// sign-in with `slot` (the provider), in hex: one for each of `keys`,
     /// the faucet's day keys `[{ day, key }]`. They derive from the seed, so

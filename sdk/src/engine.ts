@@ -991,7 +991,7 @@ const WALLET_CALLS = [
   "requests", "sent_requests", "received_requests", "dismiss_request", "payee", "attribution",
   "can_attach_card", "share_card", "set_share_card",
   "bridge_status", "withdrawal_tokens", "withdraw", "withdrawals", "withdrawal_states", "withdrawal_address_used",
-  "withdrawal_token_used", "is_l1_address", "l1_address_type",
+  "withdrawal_token_used", "retry_withdrawal_claim", "is_l1_address", "l1_address_type",
   "parse_lightning_invoice", "lightning_terms", "lightning_address", "pay_lightning", "cancel_unpaid_lightning",
   "lightning_payments", "lightning_statuses", "apply_lightning_statuses",
 ];
@@ -1944,8 +1944,9 @@ export class Wallet {
   }
 
   // Ask the bridges about every withdrawal and make the claims they do not
-  // hold, then hand a kept token to each claim its bridge refused for its
-  // own. A token is of one bridge's gate, and a withdrawal's claim goes to
+  // hold, once, then hand a kept token to each claim its bridge refused for
+  // its own, claiming that withdrawal alone again with it, so a round asks
+  // the bridges after each withdrawal once however many wait. A token is of one bridge's gate, and a withdrawal's claim goes to
   // the bridge it was made for, so each is offered only tokens kept for that
   // bridge's gate, to that withdrawal alone; a bridge that cannot be asked
   // is passed over. The wallet keeps a token it gives a withdrawal with that
@@ -1976,17 +1977,9 @@ export class Wallet {
       const before = this.#withdrawalsOf(raw);
       this.#withdrawalsChecked = Date.now();
       this.#settleInDoubt(raw);
-      type View = { id: number; state: string; needs_token: boolean; token_tried: boolean; held: boolean };
-      let views: View[] = await raw.withdrawals(undefined, undefined);
-      // The withdrawals whose bridge said this round that it holds the claim, as last said.
-      const held = new Set<number>();
-      const heard = (views: View[]) => {
-        for (const w of views) {
-          if (w.held) held.add(w.id);
-          else if (w.needs_token) held.delete(w.id);
-        }
-      };
-      heard(views);
+      const views: { id: number; needs_token: boolean; held: boolean }[] = await raw.withdrawals(undefined, undefined);
+      // The withdrawals whose bridge said this round that it holds the claim.
+      const held = new Set(views.filter((w) => w.held).map((w) => w.id));
       const says = new Map<number, boolean>();
       for (const { id } of views.filter((w) => w.needs_token)) {
         let gate: Gate | null;
@@ -2007,19 +2000,18 @@ export class Wallet {
         }
         // Whether the wallet gave the token to the withdrawal; not known if the call fails.
         let given: boolean | null = null;
-        let view: View | undefined;
+        let retried: { needs_token: boolean; token_tried: boolean; held: boolean } | undefined;
         try {
-          views = await raw.withdrawals(token, BigInt(id));
-          heard(views);
-          view = views.find((w) => w.id === id);
-          given = view?.token_tried === true;
+          retried = await raw.retry_withdrawal_claim(BigInt(id), token);
+          given = retried!.token_tried === true;
         } finally {
           this.#returnToken(raw, gate, token, given);
         }
+        if (retried?.held) held.add(id);
         // The token given was refused too: it waits for a post until a round finds another taken.
-        if (given && view?.needs_token) says.set(id, true);
+        else if (given && retried?.needs_token) says.set(id, true);
       }
-      for (const w of views) {
+      for (const w of raw.withdrawal_states() as { id: number; state: string }[]) {
         let needs = says.get(w.id);
         // A refusal this round (no token left, or the one offered refused)
         // stands over an earlier `held`: a record held is no promise to pay.
