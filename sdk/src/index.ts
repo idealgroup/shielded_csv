@@ -25,7 +25,7 @@
  * device (`localStorage`, or the `storage` given), a transfer settles with
  * the next block, and an `intent` makes a retried transfer safe.
  */
-import { connect, servedModuleHash } from "./engine.js";
+import { connect, lightningOf, servedModuleHash } from "./engine.js";
 import type {
   ConnectOptions,
   Contacts,
@@ -33,6 +33,8 @@ import type {
   Gifts,
   GiftStatus,
   IncomingCoin,
+  Lightning,
+  LightningPayment,
   NetworkConfig,
   PaymentError as EnginePaymentError,
   PublisherStatus,
@@ -41,6 +43,9 @@ import type {
   Steps,
   Transfer,
   Wallet,
+  Withdrawal,
+  WithdrawalFeeQuote,
+  Withdrawals,
 } from "./engine.js";
 
 import { WalletNotFoundError } from "./engine.js";
@@ -59,6 +64,11 @@ export type {
   IncomingRequest,
   Introduction,
   LedgerState,
+  Lightning,
+  LightningAddress,
+  LightningInvoice,
+  LightningPayment,
+  LightningTerms,
   NetworkConfig,
   Published,
   PublisherStatus,
@@ -66,7 +76,13 @@ export type {
   ReceivedRequest,
   SentRequest,
   Steps,
+  UnlockError,
   WalletStorage,
+  Withdrawal,
+  WithdrawalFeeQuote,
+  WithdrawalGate,
+  WithdrawalStatus,
+  Withdrawals,
 } from "./engine.js";
 
 /** The wallet's events, for {@link ShieldedWallet.on}. */
@@ -89,6 +105,10 @@ export const ShieldedWalletEvent = {
   TransferIncoming: "transfer:incoming",
   /** `(newBalance)`: the balance changed. */
   BalanceUpdated: "balance:updated",
+  /** `(withdrawal)`: a withdrawal's status, or whether it needs a post, changed. */
+  WithdrawalUpdated: "withdrawal:updated",
+  /** `(payment)`: a Lightning payment's status or reason changed. */
+  LightningPaymentUpdated: "lightning:updated",
   /** `()`: contacts, introductions or the requests between contacts changed. Not raised for a payment. */
   MailArrived: "mail:arrived",
   /** `(step, error)`: a step of the background sync failed; the next round tries it again. */
@@ -102,6 +122,8 @@ export interface ShieldedWalletEvents {
   "transfer:delivered": (transferId: string) => void;
   "transfer:incoming": (pending: PendingTransfer) => void;
   "balance:updated": (newBalance: bigint) => void;
+  "withdrawal:updated": (withdrawal: Withdrawal) => void;
+  "lightning:updated": (payment: LightningPayment) => void;
   "mail:arrived": () => void;
   "sync:error": (step: string, error: unknown) => void;
 }
@@ -147,9 +169,10 @@ export interface WalletOptions {
   /** An already loaded wallet module, instead of importing it from `source`. */
   module?: unknown;
   /**
-   * Run the background sync (confirm, deliver, receive, back up), every
-   * `syncIntervalMs` (4000). On by default; turn it off only to drive the
-   * wallet yourself with {@link ShieldedWallet.steps}.
+   * Run the background sync (confirm, deliver, receive, follow withdrawals
+   * and Lightning payments, back up), every `syncIntervalMs` (4000). On by
+   * default; turn it off only to drive the wallet yourself with
+   * {@link ShieldedWallet.steps}.
    */
   sync?: boolean;
   syncIntervalMs?: number;
@@ -185,23 +208,27 @@ export interface PendingTransfer {
 }
 
 /**
- * What a failed `transfer`, `batchTransfer` or `gifts.give` throws.
- * `paymentOutcome` says what happened to the money:
+ * What a failed `transfer`, `batchTransfer`, `gifts.give`, `withdraw`,
+ * `payLightningInvoice` or `lightning.payAddress` throws. `paymentOutcome`
+ * says what happened to the money:
  *
  * - `not-made`: nothing was made, and the call may be made again;
  * - `paid-before`: nothing was made now, because intents of this call
  *   (`paidIntents`) were paid earlier, by the transfers `paymentIdsPaid`.
  *   That earlier payment stands: do not retry it;
- * - `made`: the transfers `paymentIds` are in the wallet and the sync
- *   finishes them: never pay it again;
+ * - `made`: the transfers `paymentIds` (for a withdrawal, `withdrawalId`)
+ *   are in the wallet and the sync finishes them: never pay it again;
  * - `unknown`: look at the history before paying again.
  */
-export interface PaymentError extends Omit<EnginePaymentError, "paymentOutcome" | "paymentIds" | "paymentIdsPaid" | "interruptedIds"> {
+export interface PaymentError
+  extends Omit<EnginePaymentError, "paymentOutcome" | "paymentIds" | "paymentIdsPaid" | "interruptedIds" | "withdrawalId"> {
   paymentOutcome: "made" | "not-made" | "paid-before" | "unknown";
   /** Transfer ids, as {@link WalletTransfer.id}. */
   paymentIds?: string[];
   paymentIdsPaid?: string[];
   interruptedIds?: string[];
+  /** A withdrawal that failed with its coin made: its transfer, which the sync finishes. Never withdraw it again. */
+  withdrawalId?: string;
 }
 
 /** A transfer in the wallet's history. */
@@ -240,6 +267,14 @@ export interface WalletTransfer {
   contactId: number | undefined;
   /** Incoming: the card its payer attached, to add them with `contacts.add`. */
   payerCard: string | undefined;
+  /** Set on the transfer that paid a withdrawal to a Bitcoin address: where that stands. */
+  withdrawal: Withdrawal | undefined;
+  /**
+   * Set on the transfer to the payout service that pays a Lightning payment:
+   * where that stands. What comes back of it (the fee not used, or all of
+   * it when Lightning failed) is an incoming transfer of its own.
+   */
+  lightning: LightningPayment | undefined;
 }
 
 export interface TransferParams {
@@ -265,6 +300,55 @@ export interface TransferParams {
   /** Where the invoice was listed as open, which must still hold it. */
   listed?: Recipient["listed"];
 }
+
+export interface WithdrawParams {
+  /** A Bitcoin address of the network's chain. */
+  onchainAddress: string;
+  /** What leaves the wallet, in sats. The bridge takes its network fee from it: {@link ShieldedWallet.getWithdrawalFeeQuote}. */
+  amountSats: number | bigint;
+  /**
+   * Spark's parameter, taken so that code written for Spark runs. It changes
+   * nothing: there is one speed here, the bridge paying once the
+   * withdrawal's block has the confirmations its status names.
+   */
+  exitSpeed?: "FAST" | "MEDIUM" | "SLOW";
+  /**
+   * Withdraw to an address this wallet already withdrew to. Payouts are
+   * public on Bitcoin and two to one address are linked there, so without
+   * this such a withdrawal is refused (`scriptReused`) before anything is
+   * spent. An address withdrawn to before is also what keeps a blind retry
+   * from withdrawing twice, which this turns off.
+   */
+  reuseAddress?: boolean;
+}
+
+export interface PayLightningParams {
+  /** A BOLT11 invoice (`lnbc…`, `lntb…`, `lnbcrt…`). */
+  invoice: string;
+  /**
+   * The routing fee cap, in sats: the wallet is debited the amount plus
+   * this, and what the route did not take comes back as an incoming
+   * transfer. At most the service's `feeLimitSats`;
+   * {@link ShieldedWallet.getLightningSendFeeEstimate} gives a figure. With
+   * 0 the invoice is paid only over a route that charges nothing.
+   */
+  maxFeeSats: number | bigint;
+  /** What the payee receives, for an invoice that names no amount. */
+  amountSatsToSend?: number | bigint;
+  /**
+   * Your name for this payment, at most 128 bytes: asked again with it, the
+   * payment is answered with the one already made and pays nothing, even
+   * after a restart or with another fee. Another payment under a name
+   * already used is refused.
+   */
+  intent?: string;
+}
+
+/** A Lightning payment as the call that made it returns it. */
+export type LightningSend = LightningPayment & {
+  /** This call paid nothing: the payment is one an earlier call made, under the same intent or of the same destination and amount with its outcome never heard. */
+  recovered: boolean;
+};
 
 /** An invoice of this wallet, shaped like Spark's Lightning invoice result. */
 export interface WalletInvoice {
@@ -326,25 +410,10 @@ function paymentError(e: any, outcome?: PaymentError["paymentOutcome"]): any {
   for (const ids of ["paymentIds", "paymentIdsPaid", "interruptedIds"]) {
     if (Array.isArray(error[ids])) error[ids] = error[ids].map(String);
   }
+  if (error.withdrawalId !== undefined) error.withdrawalId = String(error.withdrawalId);
   if (!error.paymentOutcome && outcome) error.paymentOutcome = outcome;
   if (error.paymentOutcome === "not-made" && error.paidIntents?.length) error.paymentOutcome = "paid-before";
   return error;
-}
-
-function toTransfer(t: Transfer): WalletTransfer {
-  return {
-    id: String(t.id),
-    transferDirection: t.direction === "sent" ? "OUTGOING" : "INCOMING",
-    totalValue: t.amount,
-    status: STATUS[t.confirmation],
-    delivery: delivery(t),
-    createdTime: t.timestamp == null ? undefined : new Date(t.timestamp * 1000),
-    address: t.counterparty,
-    coin: t.coin,
-    txid: t.txid ?? undefined,
-    contactId: t.payee ?? undefined,
-    payerCard: t.payer_card ?? undefined,
-  };
 }
 
 function transferId(id: string): number {
@@ -381,6 +450,35 @@ export class ShieldedWallet {
   };
   /** The payment flow one step at a time, for a wallet initialized with `sync: false`. */
   readonly steps: Steps;
+  /**
+   * Withdrawals to Bitcoin besides {@link withdraw}: what the bridge pays
+   * and whether it asks for a post on X first (`getStatus`), earning its
+   * tokens with the post (`unlock`), and where each withdrawal stands.
+   */
+  readonly withdrawals: Withdrawals;
+  /**
+   * Lightning besides {@link payLightningInvoice}: the payout service's
+   * terms, reading an invoice, looking up and paying a Lightning address
+   * (`payAddress`), and where each payment stands.
+   */
+  readonly lightning: Lightning & {
+    /**
+     * Pay a Lightning address `amountSats`, with `maxFeeSats` and `intent`
+     * as in {@link PayLightningParams}. `metadata` is the address's payment
+     * details as the payer saw them (`lookupAddress`): the address is paid
+     * only while it gives the same, and with none given, under whatever it
+     * gives now. An address makes a new invoice for every payment, so
+     * nothing but the `intent`, or this wallet's memory of a payment never
+     * heard of, keeps a repeated call from paying twice.
+     */
+    payAddress(params: {
+      address: string;
+      amountSats: number | bigint;
+      maxFeeSats: number | bigint;
+      metadata?: string;
+      intent?: string;
+    }): Promise<LightningSend>;
+  };
 
   private constructor(sdk: Sdk, wallet: Wallet, syncs: boolean) {
     this.#sdk = sdk;
@@ -390,6 +488,11 @@ export class ShieldedWallet {
     this.contacts = wallet.contacts;
     this.couriers = wallet.couriers;
     this.steps = wallet.steps;
+    this.withdrawals = wallet.withdrawals;
+    this.lightning = {
+      ...wallet.lightning,
+      payAddress: (params) => this.#spend(() => wallet.payLightning(params)),
+    };
     this.gifts = {
       ...wallet.gifts,
       // A gift is paid by a transfer of this wallet, so it waits its turn as one.
@@ -416,6 +519,8 @@ export class ShieldedWallet {
     wallet.on("payment_delivered", (e) => this.#emit("transfer:delivered", String(e.transfer.id)));
     wallet.on("coin_incoming", (e) => this.#emit("transfer:incoming", toPending(e.coin)));
     wallet.on("balance_update", (e) => this.#emit("balance:updated", (this.#balance = BigInt(e.balance))));
+    wallet.on("withdrawal_updated", (e) => this.#emit("withdrawal:updated", e.withdrawal));
+    wallet.on("lightning_updated", (e) => this.#emit("lightning:updated", e.payment));
     wallet.on("mail_arrived", () => this.#emit("mail:arrived"));
     wallet.on("sync_error", (e) => this.#emit("sync:error", e.step, e.error));
   }
@@ -513,6 +618,22 @@ export class ShieldedWallet {
   static async importKeyfile(keyfile: Uint8Array, options: WalletOptions = {}, { replace = false }: { replace?: boolean } = {}): Promise<void> {
     await (await connect(options)).importKeyfile(keyfile, { replace });
   }
+
+  #toTransfer = (t: Transfer): WalletTransfer => ({
+    id: String(t.id),
+    transferDirection: t.direction === "sent" ? "OUTGOING" : "INCOMING",
+    totalValue: t.amount,
+    status: STATUS[t.confirmation],
+    delivery: delivery(t),
+    createdTime: t.timestamp == null ? undefined : new Date(t.timestamp * 1000),
+    address: t.counterparty,
+    coin: t.coin,
+    txid: t.txid ?? undefined,
+    contactId: t.payee ?? undefined,
+    payerCard: t.payer_card ?? undefined,
+    withdrawal: this.#wallet.withdrawalOf(t),
+    lightning: lightningOf(t),
+  });
 
   #emit(event: string, ...args: unknown[]): void {
     if (!this.#open) return;
@@ -698,7 +819,7 @@ export class ShieldedWallet {
           paymentIds: paid.ids,
         });
       }
-      return paid.transfers.map(toTransfer);
+      return paid.transfers.map(this.#toTransfer);
     });
   }
 
@@ -727,9 +848,91 @@ export class ShieldedWallet {
     return run;
   }
 
+  /**
+   * Withdraw to a Bitcoin address through the network's bridge, where
+   * {@link withdrawals}`.getStatus()` says it has one. Resolves once the
+   * withdrawal's transfer is published. The bridge pays the address the
+   * amount less its network fee once it holds the withdrawal's claim and
+   * the transfer's block has its confirmations: the background sync sends
+   * the claim until the bridge has it, and `withdrawal:updated` follows it
+   * to `PAYOUT_RECORDED`. A withdrawal takes its turn among the transfers.
+   *
+   * At a bridge with a post gate it needs a token: with none kept it throws
+   * with `noTokens`, and `withdrawals.unlock(post)` comes first. Throws a
+   * {@link PaymentError}: `paymentOutcome` says whether the money moved, and
+   * a failure after it did names the transfer (`withdrawalId`), which the
+   * sync then finishes. `paymentInterrupted` says an earlier payment was cut
+   * short after it was signed and still stands: look at the transfers
+   * before withdrawing again.
+   */
+  withdraw(params: WithdrawParams): Promise<Withdrawal> {
+    return this.#spend(() =>
+      this.#wallet.withdraw(params.onchainAddress, params.amountSats, { reuseAddress: params.reuseAddress }),
+    );
+  }
+
+  /**
+   * What the bridge would take from a withdrawal as its network fee, and
+   * about what the address would receive. Throws, with the reason, for an
+   * address or an amount the bridge does not pay. Unlike Spark's, the quote
+   * is not handed back to {@link withdraw}, and it fixes nothing: the fee is
+   * the bridge's when it pays.
+   */
+  getWithdrawalFeeQuote(params: { amountSats: number | bigint; withdrawalAddress: string }): Promise<WithdrawalFeeQuote> {
+    return this.#wallet.withdrawalFeeQuote(params.withdrawalAddress, params.amountSats);
+  }
+
+  /**
+   * Pay a BOLT11 invoice through the network's Lightning payout service.
+   * The payee receives the invoice's amount (`amountSatsToSend` for one
+   * that names none); the wallet transfers that plus `maxFeeSats` to the
+   * service, which pays the invoice within seconds of holding the transfer
+   * and sends back what the route did not take of the fee, or all of it
+   * once Lightning has kept failing (`lightning.getTerms()` says for how
+   * long). Resolves once the transfer is published; `lightning:updated`
+   * follows the payment to `PAID` or `REFUNDED`. The service holds the coins
+   * in between and is trusted with them.
+   *
+   * Throws a {@link PaymentError}. After `made` or `unknown`, do not pay
+   * under a new `intent`: calling again with the same invoice and amount,
+   * or the same `intent`, is answered with the payment this one made, if it
+   * made one (`recovered`). `paymentInterrupted` says that nothing was made
+   * now and that an earlier payment, cut short after it was signed, still
+   * stands: look at `lightning.list()` before paying again, since the
+   * wallet refuses for that once only.
+   */
+  payLightningInvoice(params: PayLightningParams): Promise<LightningSend> {
+    return this.#spend(() =>
+      this.#wallet.payLightning({
+        invoice: params.invoice,
+        amountSats: params.amountSatsToSend,
+        maxFeeSats: params.maxFeeSats,
+        intent: params.intent,
+      }),
+    );
+  }
+
+  /**
+   * The routing fee cap the payout service quotes for an invoice, in sats,
+   * to show the payer and pass as `maxFeeSats`. `encodedInvoice` may also be
+   * a Lightning address; `amountSats` is what the payee is to receive, for
+   * an address and for an invoice that names no amount. The service reads
+   * such an amount as a total the fee comes out of, so it refuses one
+   * within a fee of its minimum. Throws, with the service's reason, when it
+   * has no route or does not pay the amount.
+   */
+  getLightningSendFeeEstimate(params: { encodedInvoice: string; amountSats?: number | bigint }): Promise<number> {
+    return this.#wallet.lightningFeeQuote(params.encodedInvoice, params.amountSats);
+  }
+
+  /** A Lightning payment by its id, as last recorded. */
+  getLightningSendRequest(id: string): Promise<LightningPayment | undefined> {
+    return this.#wallet.lightning.get(id);
+  }
+
   /** The wallet's transfers, newest first. `offset` in the result is where the next page starts. */
   async getTransfers(limit = 20, offset = 0): Promise<{ transfers: WalletTransfer[]; offset: number }> {
-    const transfers = (await this.#wallet.history()).slice(offset, offset + limit).map(toTransfer);
+    const transfers = (await this.#wallet.history()).slice(offset, offset + limit).map(this.#toTransfer);
     return { transfers, offset: offset + transfers.length };
   }
 
@@ -737,7 +940,7 @@ export class ShieldedWallet {
   async getTransfer(id: string): Promise<WalletTransfer | undefined> {
     const number = transferId(id);
     const found = (await this.#wallet.history()).find((t) => t.id === number);
-    return found && toTransfer(found);
+    return found && this.#toTransfer(found);
   }
 
   /** Transfers handed to this wallet whose block has not landed: not yet in the balance. */
@@ -764,7 +967,7 @@ export class ShieldedWallet {
   async claimProof(proof: string): Promise<{ claimed: WalletTransfer[]; rejected: number; deferred: number }> {
     const result = await this.#wallet.receive(proof);
     return {
-      claimed: result.received.map((received) => toTransfer(received.transfer)),
+      claimed: result.received.map((received) => this.#toTransfer(received.transfer)),
       rejected: result.rejected,
       deferred: result.deferred,
     };
