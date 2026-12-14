@@ -2197,12 +2197,12 @@ export class Wallet {
     });
     // Whether a withdrawal waits for a post is known only by asking its
     // bridge: asked in the wallet's first turn, so that every later call,
-    // with the sync off too, reads what the bridge said.
-    if (sdk.network.withdraw) {
-      this.#checkWithdrawals(true).catch((error) => {
-        if (this.#release) this.#emit({ type: "sync_error", step: "withdrawals", error });
-      });
-    }
+    // with the sync off too, reads what the bridge said. Each withdrawal
+    // names its own bridge, so it is asked whether or not the network names
+    // one now; a wallet with none open asks nothing.
+    this.#checkWithdrawals(true).catch((error) => {
+      if (this.#release) this.#emit({ type: "sync_error", step: "withdrawals", error });
+    });
   }
 
   #call<T>(fn: (raw: Raw) => T | Promise<T>): Promise<T> {
@@ -2829,9 +2829,9 @@ export class Wallet {
     const after = await mail();
     if (before !== null && after !== null && after !== before) this.#emit({ type: "mail_arrived" });
     // Withdrawals and Lightning payments are followed as often as the wallet
-    // app follows them: a withdrawal already spent is claimed wherever the
-    // network names a bridge, and a Lightning payment is asked about at the
-    // service it was made through.
+    // app follows them: a withdrawal already spent is claimed at the bridge
+    // it was made for, whether or not the network names one now, and a
+    // Lightning payment is asked about at the service it was made through.
     const follow = async (name: string, check: () => Promise<unknown>) => {
       try {
         await check();
@@ -2839,11 +2839,9 @@ export class Wallet {
         if (this.#release) this.#emit({ type: "sync_error", step: name, error });
       }
     };
-    if (this.#sdk.network.withdraw) {
-      await follow("withdrawals", async () => {
-        if (await this.#call((raw) => this.#withdrawalsDue(raw))) await this.#checkWithdrawals();
-      });
-    }
+    await follow("withdrawals", async () => {
+      if (await this.#call((raw) => this.#withdrawalsDue(raw))) await this.#checkWithdrawals();
+    });
     // Payments settled since are forgotten here too, whether or not one is still open.
     const open = async (raw: Raw) => {
       const payments: LightningView[] = await raw.lightning_payments(false);

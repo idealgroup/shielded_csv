@@ -246,7 +246,9 @@ A withdrawal is a transfer to the network's bridge and a claim the bridge
 must hold to pay it. `withdraw` resolves once the transfer is published; the
 background sync then sends the claim until the bridge has it and asks where
 it stands: `UNCLAIMED` → `ACKNOWLEDGED` → `PAYOUT_RECORDED`, or `EXPIRED` or
-`REJECTED`, which the sync claims again. `PAYOUT_RECORDED` is the bridge
+`REJECTED`, which the sync claims again. Each claim goes to the bridge the
+withdrawal was made for, so the sync follows a withdrawal also after the
+network stops naming that bridge. `PAYOUT_RECORDED` is the bridge
 saying it recorded the payout, checked against the withdrawal's address and
 amount; the wallet does not look at Bitcoin, and the owner sees the coins
 arrive in their Bitcoin wallet. The bridge's limits, fees and gate come
