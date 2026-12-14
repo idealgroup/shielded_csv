@@ -35,14 +35,23 @@ test("a call that is wrong in itself is refused at once, as not made", async () 
     for (const call of [
       () => alice.transfer(),
       () => alice.transfer({ amountSats: 5 }),
+      // Sparse: a hole is no transfer, though `some` and `map` skip it.
+      () => alice.batchTransfer(new Array(1)),
+      () => alice.batchTransfer([, { receiverAddress: invoice.encodedInvoice }]),
       () => alice.transfer({ receiverAddress: invoice.encodedInvoice, intent: 42 }),
       () => alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: invoice.encodedInvoice }]),
       () => alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice, intent: "a" }, { receiverAddress: "other", intent: "a" }]),
+      // One address in other texts: a prefix, capitals, a pay link, a second text of the wallet's address.
+      () => alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: `scsv:${invoice.encodedInvoice}` }]),
+      () => alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: invoice.encodedInvoice.toUpperCase() }]),
+      () => alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: bob.getPayLink(invoice.encodedInvoice) }]),
+      async () => alice.batchTransfer([{ receiverAddress: await bob.getAddress(), amountSats: 1 }, { receiverAddress: await bob.getAddress(), amountSats: 1 }]),
     ]) {
       const error = await refused(call());
       assert.ok(error instanceof TypeError, error.message);
       assert.equal(error.paymentOutcome, "not-made");
     }
+    assert.equal((await refused(alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: "no invoice" }]))).paymentOutcome, "not-made");
     assert.deepEqual(await alice.batchTransfer([]), []);
     await assert.rejects(bob.createInvoice({ amountSats: 0 }), /more than 0 sats/);
     await assert.rejects(alice.mint(0), /more than 0 sats/);
@@ -68,8 +77,20 @@ test("an invoice is known by its address, and waited for without a thrown error"
     const { invoice } = await bob.createInvoice({ amountSats: 20 });
     assert.notEqual(invoice.address, bob.parseInvoice(first).address);
     assert.deepEqual(await bob.getInvoiceStatus(invoice.encodedInvoice), { status: "OPEN", receivedSats: 0, pendingSats: 0, transferIds: [] });
+    // A pay link is read as the invoice it carries.
+    const link = bob.getPayLink(invoice.encodedInvoice);
+    assert.deepEqual(alice.parseInvoice(link), alice.parseInvoice(invoice.encodedInvoice));
+    assert.deepEqual(alice.parseInvoice(` ${link.replace("#pay=", "#x=1&pay=")} `), alice.parseInvoice(invoice.encodedInvoice));
+    assert.deepEqual(await bob.getInvoiceStatus(link), await bob.getInvoiceStatus(invoice.encodedInvoice));
     await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { timeoutMs: 0 }), /not paid in time/);
     await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { timeoutMs: -1 }), TypeError);
+    // Nothing asked for or waited for would be paid at once.
+    await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { minSats: 0 }), /more than 0 sats/);
+    await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { minSats: -1n }), { name: "TypeError", message: /more than 0 sats/ });
+    await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { minSats: 1.5 }), { name: "TypeError", message: /whole number/ });
+    // A total is a bigint, and may be waited for past what a number holds exactly.
+    await assert.rejects(bob.waitForInvoice(invoice.encodedInvoice, { minSats: 2n ** 53n, timeoutMs: 0 }), /not paid in time/);
+    await assert.rejects(bob.couriers.withTerms(invoice.encodedInvoice, { amount: 0 }), /more than 0 sats/);
     await assert.rejects(alice.waitForInvoice(invoice.encodedInvoice, { timeoutMs: 0 }), /not an invoice of this wallet/);
     const wait = bob.waitForInvoice("no invoice");
     assert.ok(wait instanceof Promise);
@@ -82,5 +103,36 @@ test("an invoice is known by its address, and waited for without a thrown error"
   } finally {
     await alice.cleanup();
     await bob.cleanup();
+  }
+});
+
+test("a transfer pays what was asked when it was called, whatever the caller changes before its turn", async () => {
+  const payer = await open("payer");
+  const payee = await open("payee");
+  try {
+    await payer.mint(100);
+    const [a, b] = [(await payee.createInvoice()).invoice, (await payee.createInvoice()).invoice];
+    // A call that takes the turn first: the batch waits behind it.
+    const before = payer.claimProof("no proof").catch(() => {});
+    const params = [
+      { receiverAddress: a.encodedInvoice, amountSats: 1 },
+      { receiverAddress: b.encodedInvoice, amountSats: 2 },
+    ];
+    const batch = refused(payer.batchTransfer(params));
+    // Changed to one address twice, which the call's check would have refused.
+    params[1].receiverAddress = a.encodedInvoice;
+    params[1].amountSats = 50;
+    await before;
+    // The network is not reached: the transfers are made, not published.
+    const error = await batch;
+    assert.equal(error.paymentOutcome, "made", error.message);
+    const made = (await payer.getTransfers()).transfers.map((t) => [t.address, t.totalValue]).sort((x, y) => x[1] - y[1]);
+    assert.deepEqual(made, [
+      [a.address, 1],
+      [b.address, 2],
+    ]);
+  } finally {
+    await payer.cleanup();
+    await payee.cleanup();
   }
 });

@@ -209,7 +209,7 @@ closed. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
 | `getAddress()` | The wallet's address as text for a payer. The address is the same every time; the text is signed anew and differs, so compare `parseInvoice(text).address`. |
 | `createInvoice({ amountSats?, memo? })` | `{ invoice: { encodedInvoice, address, amountSats, memo } }`. |
 | `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already; for one without an amount, at the next payment, or with `minSats` once it has received that much in all (so a payment made before the wait counts). Without `timeoutMs` it has no end. |
-| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
+| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice, or the one a pay link carries (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
 | `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s): `id`, `transferDirection`, `totalValue`, `status`, `delivery`, `address`, `coin`, `createdTime`. `receiverAddress` is an address, an invoice or a pay link. A batch is made whole or not at all. |
 | `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. |
 | `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed` (received and in the balance), `TransferIncoming` (seen, its block not landed; not every transfer is seen that early), `TransferConfirmed` (an outgoing one is settled), `TransferDelivered` (handed to the receiver's courier, usually before it is settled), `BalanceUpdated`, `MailArrived` (contacts and requests, not payments), `SyncError`. |
@@ -306,8 +306,11 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 ## Rules that matter
 
 - **Amounts are whole sats, and more than none.** A transfer, gift, invoice
-  or mint of 0 is refused. An amount you pass (`amountSats`, `minSats`)
-  is a number or a bigint. What comes back is a bigint for a balance, as in
+  (`couriers.withTerms` included) or mint of 0 is refused, and so is a
+  transfer without `amountSats` to an invoice that asks for 0, and a wait
+  for 0 (`minSats`). An amount you pass (`amountSats`, `minSats`) is a
+  number or a bigint; `minSats`, a total, may be past what a number holds
+  exactly. What comes back is a bigint for a balance, as in
   Spark, and a number everywhere else (`totalValue`, `receivedSats`), so
   convert before you subtract one from the other.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
@@ -322,9 +325,10 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 - **The 12 words and the keyfile are the money.** Never log or send them.
   `ShieldedWallet.remove()` without them loses the coins.
 - **What is wrong with a call is said at once.** A transfer that names no
-  receiver, an intent that is no text, one intent or one invoice named
-  twice in a batch: refused as `not-made` before the call waits for its
-  turn. `batchTransfer([])` does nothing.
+  receiver, an intent that is no text, a receiver that is no address or
+  invoice of this network, one intent or one address named twice in a batch
+  (whatever texts name it): refused as `not-made` before the call waits for
+  its turn. `batchTransfer([])` does nothing.
 - **`cleanup()` finishes what was asked.** A transfer already asked for is
   made before the wallet closes; one asked for afterwards is refused.
 - **The sync runs every `syncIntervalMs`,** 4000 by default and at least

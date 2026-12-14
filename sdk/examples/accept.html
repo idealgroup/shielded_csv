@@ -22,7 +22,7 @@
 <p><code id="invoice"></code></p>
 
 <h2>Pay out 5 sats</h2>
-<input id="to" type="text" placeholder="the receiver's address or invoice" autocomplete="off" spellcheck="false">
+<input id="to" type="text" placeholder="the receiver's address, invoice or pay link" autocomplete="off" spellcheck="false">
 <button id="payout">Pay out</button>
 
 <script type="module">
@@ -54,16 +54,72 @@ $("charge").addEventListener("click", async () => {
   say(`Order ${number} is paid. Balance: ${(await wallet.getBalance()).balance} sats`);
 });
 
+// The payouts not yet settled, by their receiver's address, each with its
+// own intent. The intent makes a retry safe, since the same intent is never
+// paid twice; so a payout keeps it until its own outcome is known (paid,
+// paid before, or refused for good), and only then is a new payout to that
+// receiver given a new one. Each payout keeps its own entry, so one that
+// settles never takes the intent of another still under way: that one,
+// tried again, would get a new intent and could be paid twice. The intent is
+// saved in localStorage before the transfer starts, so a payout whose answer
+// was lost is still the same payout after a reload: pressed again, it is
+// retried under its intent rather than paid a second time. The receiver is
+// compared by address, not text: the same one pasted as an address, an
+// invoice or a pay link is the same payout. Use your own record's id if you
+// have one (at most 128 bytes), and keep it wherever your own records are.
+const PAYOUT_KEY = "accept-example-payout:";
+// The receivers whose transfer this page is waiting on.
+const running = new Set();
 $("payout").addEventListener("click", async () => {
+  const receiverAddress = $("to").value.trim();
+  let address;
   try {
-    // The intent makes a retry safe: the same intent is never paid twice. Use
-    // your own record's id (at most 128 bytes); here, the address being paid.
-    const receiverAddress = $("to").value;
-    const intent = `payout:${wallet.parseInvoice(receiverAddress).address}`;
+    address = wallet.parseInvoice(receiverAddress).address;
+  } catch (e) {
+    say(e.message);
+    return;
+  }
+  // Its outcome is not known until the call answers: wait for it, rather
+  // than start a second transfer of the same payout.
+  if (running.has(address)) {
+    say("A payout to this receiver is under way.");
+    return;
+  }
+  const key = PAYOUT_KEY + address;
+  let intent;
+  try {
+    intent = localStorage.getItem(key);
+    if (!intent) localStorage.setItem(key, (intent = crypto.randomUUID()));
+  } catch (e) {
+    // Without a saved intent a lost answer could not be retried safely.
+    say(`This payout cannot be saved: ${e.message}`);
+    return;
+  }
+  running.add(address);
+  // Only the call that settles a payout forgets it, and only its own entry.
+  // The outcome is said whatever forgetting does: a saved intent that could
+  // not be removed is harmless, since pressed again it is answered as paid
+  // before, and removed then.
+  const settle = () => {
+    try {
+      if (localStorage.getItem(key) === intent) localStorage.removeItem(key);
+    } catch {}
+  };
+  try {
     await wallet.transfer({ receiverAddress, amountSats: 5, intent });
+    settle();
     say("Paid out.");
   } catch (e) {
+    if (e.paymentOutcome === "not-made" || e.paymentOutcome === "unknown") {
+      // Pressed again, here or after a reload, the same payout is tried
+      // again under its intent.
+      say(`${e.message}. Press Pay out again to retry this payout.`);
+      return;
+    }
+    settle();
     say(e.paymentOutcome === "paid-before" ? "This payout was already made." : e.message);
+  } finally {
+    running.delete(address);
   }
 });
 </script>

@@ -357,6 +357,14 @@ function toTransfer(t: Transfer): WalletTransfer {
   };
 }
 
+// A total to wait for: more than 0 sats, and as large as a total can be
+// (a bigint), where an amount to pay is at most what a number holds exactly.
+function atLeastOne(minSats: number | bigint): bigint {
+  if (typeof minSats !== "bigint" && !Number.isSafeInteger(minSats)) throw new TypeError("minSats must be a whole number of sats");
+  if (minSats <= 0) throw new TypeError("minSats must be more than 0 sats");
+  return BigInt(minSats);
+}
+
 function transferId(id: string): number {
   const number = Number(id);
   if (!/^(0|[1-9]\d*)$/.test(id) || !Number.isSafeInteger(number)) throw new TypeError(`"${id}" is not a transfer id`);
@@ -405,7 +413,11 @@ export class ShieldedWallet {
     this.gifts = {
       ...wallet.gifts,
       // A gift is paid by a transfer of this wallet, so it waits its turn as one.
-      give: (secret, amount, options) => this.#spend(() => wallet.gifts.give(secret, amount, options)),
+      // Its options are read as the call is made, not at its turn.
+      give: (secret, amount, options) => {
+        const waitMs = options?.waitMs;
+        return this.#spend(() => wallet.gifts.give(secret, amount, { waitMs }));
+      },
       newSecret: () => sdk.newGiftSecret(),
       getStatus: (secret) => sdk.giftStatus(secret),
       getAddress: (secret) => sdk.giftAddress(secret),
@@ -622,7 +634,9 @@ export class ShieldedWallet {
    */
   async waitForInvoice(encodedInvoice: string, options: { timeoutMs?: number; minSats?: number | bigint } = {}): Promise<InvoiceStatus> {
     const { address, amountSats } = this.parseInvoice(encodedInvoice);
-    const wanted = options.minSats === undefined ? undefined : BigInt(options.minSats);
+    // A wait for nothing would end at once, as if paid.
+    if (amountSats === 0) throw new TypeError("this invoice asks for 0 sats: it cannot tell a payment");
+    const wanted = options.minSats === undefined ? undefined : atLeastOne(options.minSats);
     if (options.timeoutMs !== undefined && !(options.timeoutMs >= 0)) throw new TypeError("timeoutMs is 0 or more");
     if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
     // What an address received is all that is known of an invoice. One made
@@ -688,7 +702,11 @@ export class ShieldedWallet {
     return this.#reading;
   }
 
-  /** Read an address or invoice and check its signature. Throws if it is not one for this network. */
+  /**
+   * Read an address or invoice, or the one a pay link ({@link getPayLink})
+   * carries, and check its signature. Throws if it is not one for this
+   * network.
+   */
   parseInvoice(encodedInvoice: string): ParsedInvoice {
     const parsed = this.#sdk.parseRequest(encodedInvoice);
     return {
@@ -729,18 +747,47 @@ export class ShieldedWallet {
   async batchTransfer(params: TransferParams[]): Promise<WalletTransfer[]> {
     // What is wrong with the call itself is said at once, before its turn.
     const refuse = (message: string) => paymentError(new TypeError(message), "not-made");
-    if (!Array.isArray(params) || params.some((p) => p === null || typeof p !== "object")) throw refuse("a transfer is an object of parameters");
-    if (params.length === 0) return [];
-    for (const p of params) {
+    if (!Array.isArray(params)) throw refuse("a transfer is an object of parameters");
+    // Every index, holes too: `some` and `map` skip a hole of a sparse array.
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i];
+      if (p === null || typeof p !== "object") throw refuse("a transfer is an object of parameters");
+    }
+    // Read once, as the call is made: what is checked is what is paid, even
+    // if the caller changes its objects before the transfer's turn.
+    let taken: TransferParams[];
+    try {
+      taken = params.map((p) => ({
+        receiverAddress: p.receiverAddress,
+        amountSats: p.amountSats,
+        intent: p.intent,
+        tell: p.tell,
+        attachCard: p.attachCard,
+        requireUnpaid: p.requireUnpaid,
+        listed: p.listed === undefined ? undefined : structuredClone(p.listed),
+      }));
+    } catch (e) {
+      throw paymentError(e, "not-made");
+    }
+    if (taken.length === 0) return [];
+    for (const p of taken) {
       if (typeof p.receiverAddress !== "string") throw refuse("receiverAddress is the receiver's address or invoice, as text");
       if (p.intent !== undefined && typeof p.intent !== "string") throw refuse("intent is a text of your own, at most 128 bytes");
     }
     const once = (values: (string | undefined)[]) => new Set(values).size === values.length;
-    if (!once(params.flatMap((p) => p.intent ?? []))) throw refuse("two transfers of one call have the same intent");
-    if (!once(params.map((p) => p.receiverAddress.trim()))) throw refuse("two transfers of one call go to the same invoice: name it once");
+    if (!once(taken.flatMap((p) => p.intent ?? []))) throw refuse("two transfers of one call have the same intent");
+    // By the address paid, not the text: one request has many texts (with a
+    // prefix, in capitals, in a pay link, each `getAddress()` signed anew).
+    let addresses: string[];
+    try {
+      addresses = taken.map((p) => this.#sdk.parseRequest(p.receiverAddress).address);
+    } catch (e) {
+      throw paymentError(e, "not-made");
+    }
+    if (!once(addresses)) throw refuse("two transfers of one call go to the same address: name it once");
     return this.#spend(async () => {
       const paid = await this.#wallet.pay(
-        params.map((p) => ({
+        taken.map((p) => ({
           to: p.receiverAddress,
           amount: p.amountSats,
           intent: p.intent,

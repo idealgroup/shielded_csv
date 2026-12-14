@@ -163,7 +163,7 @@ export interface RequestStatus {
 }
 
 export interface Recipient {
-  /** The recipient's payment request (`scsv1…`, `tscsv1…`, `rscsv1…`). */
+  /** The recipient's payment request (`scsv1…`, `tscsv1…`, `rscsv1…`), or a pay link ({@link Sdk.payLink}) carrying one. */
   to: string;
   /** In sats. Required unless the request names an amount; must equal it if it does. */
   amount?: number | bigint;
@@ -574,7 +574,7 @@ export interface Couriers {
   /**
    * One of this wallet's own requests with another amount or memo; same
    * address and courier. A term left out stays as it is, and `null` removes
-   * it (no amount: any amount).
+   * it (no amount: any amount). An amount is more than 0 sats.
    */
   withTerms(request: string, terms: { amount?: number | null; memo?: string | null }): Promise<string>;
 }
@@ -764,6 +764,28 @@ function payable(amount: number | bigint, what: string): bigint {
   const value = sats(amount, what);
   if (value === 0n) throw new TypeError(`${what} must be more than 0 sats`);
   return value;
+}
+
+/**
+ * The payment request a caller's text names. A pay link ({@link Sdk.payLink}:
+ * an http or https URL whose fragment carries `pay=`) gives the request
+ * after `pay=`, URI-decoded; any other text is the request itself, trimmed.
+ */
+export function requestText(text: string): string {
+  const trimmed = text.trim();
+  const hash = trimmed.indexOf("#");
+  if (!/^https?:\/\//i.test(trimmed) || hash < 0) return trimmed;
+  const pay = trimmed
+    .slice(hash + 1)
+    .split("&")
+    .find((part) => part.startsWith("pay="));
+  if (pay === undefined) return trimmed;
+  try {
+    return decodeURIComponent(pay.slice("pay=".length)).trim();
+  } catch {
+    // Not URI-encoded as a link is: the module refuses it as it stands.
+    return trimmed;
+  }
 }
 
 /** What a source's `manifest.json` says: the module's two files, relative to it, and the network. */
@@ -1087,9 +1109,12 @@ export class Sdk {
     }
   }
 
-  /** Read a payment request and check its signature. Throws if it is not one for this network. */
+  /**
+   * Read a payment request, or the one a pay link carries, and check its
+   * signature. Throws if it is not one for this network.
+   */
   parseRequest(request: string): ParsedRequest {
-    return this.#module.parse_request(this.network, request.trim());
+    return this.#module.parse_request(this.network, requestText(request));
   }
 
   /** A new gift secret, 32 hex digits. Store it before {@link Gifts.give}. */
@@ -1134,7 +1159,7 @@ export class Wallet {
 
   /** The payment flow one step at a time; see {@link Steps}. */
   readonly steps: Steps = {
-    createCoin: ({ to, amount }) => this.#call((raw) => raw.create_outgoing_coin(to.trim(), sats(amount, "amount"))),
+    createCoin: ({ to, amount }) => this.#call((raw) => raw.create_outgoing_coin(requestText(to), sats(amount, "amount"))),
     publish: () =>
       this.#call(async (raw) => {
         const published = await raw.publish();
@@ -1182,9 +1207,9 @@ export class Wallet {
     incomingRequests: () => this.#call((raw) => raw.requests()),
     receivedRequests: () => this.#call((raw) => raw.received_requests()),
     dismissRequest: (hash) => this.#call((raw) => raw.dismiss_request(hash)),
-    payee: (request) => this.#call((raw) => raw.payee(request.trim()) ?? null),
-    attribution: (request) => this.#call((raw) => raw.attribution(request.trim()) ?? null),
-    canAttachCard: (request) => this.#call((raw) => raw.can_attach_card(request.trim())),
+    payee: (request) => this.#call((raw) => raw.payee(requestText(request)) ?? null),
+    attribution: (request) => this.#call((raw) => raw.attribution(requestText(request)) ?? null),
+    canAttachCard: (request) => this.#call((raw) => raw.can_attach_card(requestText(request))),
     shareCard: () => this.#call((raw) => raw.share_card()),
     setShareCard: (on) => this.#call((raw) => raw.set_share_card(on)),
   };
@@ -1200,15 +1225,15 @@ export class Wallet {
     forContacts: () => this.#call((raw) => raw.contacts_courier() ?? null),
     setForContacts: (courier, options = {}) =>
       this.#call((raw) => raw.set_contacts_courier(options.contact, courier ?? undefined)),
-    withCourier: (request, courier) => this.#call((raw) => raw.with_courier(request.trim(), courier ?? undefined)),
+    withCourier: (request, courier) => this.#call((raw) => raw.with_courier(requestText(request), courier ?? undefined)),
     withTerms: (request, terms) =>
       this.#call((raw) => {
         // The module replaces both terms, so the one not named is read from the request.
-        const text = request.trim();
+        const text = requestText(request);
         const now = this.#sdk.parseRequest(text);
         const amount = terms.amount === undefined ? now.amount : terms.amount;
         const memo = terms.memo === undefined ? now.memo : terms.memo;
-        return raw.with_terms(text, amount == null ? undefined : sats(amount, "amount"), memo ?? undefined);
+        return raw.with_terms(text, amount == null ? undefined : payable(amount, "amount"), memo ?? undefined);
       }),
   };
 
@@ -1240,6 +1265,8 @@ export class Wallet {
       // This wallet's are one claim; another wallet's waits for it, and
       // then finds the gift as that claim left it.
       secret = secret.trim();
+      // Read as the call is made, not once its turn comes.
+      const waitMs = options.waitMs;
       let gift: string;
       try {
         gift = this.#sdk.giftAddress(secret);
@@ -1248,7 +1275,7 @@ export class Wallet {
       }
       let claim = this.#claims.get(gift);
       if (!claim) {
-        const run = (giftTurns.get(gift) ?? Promise.resolve()).then(() => giftLocked(gift, () => this.#claim(secret, options)));
+        const run = (giftTurns.get(gift) ?? Promise.resolve()).then(() => giftLocked(gift, () => this.#claim(secret, { waitMs })));
         const turn: Promise<void> = run
           .then(
             () => {},
@@ -1453,7 +1480,7 @@ export class Wallet {
 
   /** What one of this wallet's own requests has received. */
   requestStatus(request: string): Promise<RequestStatus> {
-    return this.#call((raw) => raw.request_status(request.trim()));
+    return this.#call((raw) => raw.request_status(requestText(request)));
   }
 
   /**
@@ -1468,12 +1495,15 @@ export class Wallet {
     try {
       return await this.#call(async (raw) => {
         const items = list.map((r) => {
-          const to = r.to.trim();
+          const to = requestText(r.to);
+          const parsed = this.#sdk.parseRequest(to);
+          // Without an amount the module pays the request's own, which must be more than 0 too.
+          if (r.amount === undefined && parsed.amount === 0) throw new TypeError("this request asks for 0 sats: pay it an amount of more than 0");
           return {
             to,
             amount: r.amount === undefined ? undefined : Number(payable(r.amount, "amount")),
             // A request naming no courier is handed over by the payer: `proof`.
-            manual: !this.#sdk.parseRequest(to).courier,
+            manual: !parsed.courier,
             disclosure: {
               tell: r.tell ?? null,
               attach: r.attachCard ?? ((raw.share_card() as boolean) && (raw.can_attach_card(to) as boolean)),
