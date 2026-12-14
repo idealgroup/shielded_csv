@@ -517,9 +517,10 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
 fields. An amount above `MAX_MONEY` is refused when read and never signed
-(`PaymentRequest::decode`, `PaymentRequest::signed`): no coin can pay it, and
-it would not fit the JS number a front end reads an amount as (exact to
-2^53 - 1), failing every list that holds it. Every request has one encoding,
+(`PaymentRequest::decode`, `PaymentRequest::signed`): no coin can pay it.
+The cap also keeps every amount a wallet accepts within the JS number a front
+end reads it as, exact to 2^53 - 1, well above `MAX_MONEY`; an amount past
+2^53 - 1 would fail every list that holds it. Every request has one encoding,
 up to letter case — non-minimal BigSize, out-of-order or repeated types,
 trailing bytes, and bech32 padding that is not zero or runs to a whole
 character are refused; all-uppercase reads as the same request, as bech32

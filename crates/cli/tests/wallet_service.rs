@@ -9958,12 +9958,12 @@ async fn an_introduction_never_makes_a_request_the_contacts_card() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A request for more than the maximum money, which no coin can pay and a
-/// front end could not list, is not made, and uses up no address nor opts
-/// one in to note-derived coins. It is refused like any malformed message
-/// where it arrives: in an introduction on the public card, deleted, and
-/// from a contact, left in its mailbox. Neither stops the wallet listing its
-/// introductions and requests, nor taking the next coin.
+/// A request for more than the maximum money, which no coin can pay (and,
+/// past 2^53 - 1, a front end could not list), is not made, and uses up no
+/// address nor opts one in to note-derived coins. It is refused like any
+/// malformed message where it arrives: in an introduction on the public
+/// card, deleted, and from a contact, left in its mailbox. Neither stops the
+/// wallet listing its introductions and requests, nor taking the next coin.
 #[tokio::test]
 async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
     let (mut nodes, courier, dir, network) = contact_fixture().await;

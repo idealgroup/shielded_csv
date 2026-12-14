@@ -1648,9 +1648,10 @@ impl Contacts {
 
     /// Drop the requests received and sent that ask more than
     /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY), which no coin can
-    /// pay and no front end can list: only a keyfile or backup saved before
-    /// request amounts were bounded holds one, since nothing reads or signs
-    /// one now ([`PaymentRequest::decode`], [`PaymentRequest::signed`]).
+    /// pay; dropping them all also drops any past 2^53 - 1, which a front end
+    /// could not list. Only a keyfile or backup saved before request amounts
+    /// were bounded holds one, since nothing reads or signs one now
+    /// ([`PaymentRequest::decode`], [`PaymentRequest::signed`]).
     pub(crate) fn drop_unpayable_requests(&mut self) {
         self.received.retain(|r| r.request.is_payable());
         for contact in &mut self.contacts {
