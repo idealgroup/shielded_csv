@@ -203,12 +203,16 @@ jobs:
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app-l2
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app-l2
             # The wallet module's earlier builds stay beside the new one
-            # (dist/sdk/<hash>/), as on main.
-            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app-l2 "$stage/sdk-builds"
+            # (dist/sdk/<hash>/), as on main, with the published ones
+            # listed in /etc/glasscoins/sdk-builds-l2, which only root
+            # writes, and the new one read from the release in this stage.
+            sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-l2.tar.gz")
+            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app-l2 "$stage/sdk-builds" /etc/glasscoins/sdk-builds-l2
             rm -rf /opt/glasscoins/app-l2/*
             tar xzf "$stage/app-l2.tar.gz" -C /opt/glasscoins/app-l2
-            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app-l2 "$stage/sdk-builds"
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app-l2 "$stage/sdk-builds" /etc/glasscoins/sdk-builds-l2 "$sdk_build"
             chown -R glasscoins:glasscoins /opt/glasscoins/app-l2
+            sh "$stage/keep-sdk-builds.sh" record /etc/glasscoins/sdk-builds-l2 "$sdk_build"
             install -m 644 "$stage/glasscoins-app-l2.service" /etc/systemd/system/glasscoins-app-l2.service
             rm -f "$stage/app-l2.tar.gz" "$stage/glasscoins-app-l2.service"
             systemctl daemon-reload

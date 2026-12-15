@@ -362,13 +362,19 @@ jobs:
             fi
             # Earlier builds of the wallet module stay beside the new one
             # (dist/sdk/<hash>/): whoever read the manifest before this
-            # deploy still finds the pair it named. No apostrophe here: the
+            # deploy still finds the pair it named. Which builds were
+            # published is kept in /etc/glasscoins/sdk-builds, which only
+            # root writes, and the new one is read from the release in this
+            # stage, never from the app the service user owns. It is
+            # recorded once the app is installed. No apostrophe here: the
             # script is one quoted argument, which it would end.
-            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds"
+            sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
+            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds
             rm -rf /opt/glasscoins/app/*
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
-            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app "$stage/sdk-builds"
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds "$sdk_build"
             chown -R glasscoins:glasscoins /opt/glasscoins/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/glasscoins/sdk-builds "$sdk_build"
             install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
             install -m 644 "$stage/glasscoins-ip-intel.service" /etc/systemd/system/glasscoins-ip-intel.service
             install -m 644 "$stage/glasscoins-ip-intel.timer" /etc/systemd/system/glasscoins-ip-intel.timer

@@ -9958,6 +9958,134 @@ async fn an_introduction_never_makes_a_request_the_contacts_card() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A request for more than the maximum money, which no coin can pay (and,
+/// past 2^53 - 1, a front end could not list), is not made, and uses up no
+/// address nor opts one in to note-derived coins. It is refused like any
+/// malformed message where it arrives: in an introduction on the public
+/// card, deleted, and from a contact, left in its mailbox. Neither stops the
+/// wallet listing its introductions and requests, nor taking the next coin.
+#[tokio::test]
+async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let (alices_id, _) = befriend(&mut alice, &mut bob).await;
+    let issued = alice.wallet().addresses_issued();
+    let noted = |w: &WalletService| {
+        (0..w.wallet().addresses_issued())
+            .filter(|&index| w.wallet().accepts_noted_at(index))
+            .count()
+    };
+    let opted_in = noted(&alice);
+    let too_much = Some(Value(MAX_MONEY + 1));
+    let refused = [
+        alice.send_contact_request(alices_id, too_much, None).await,
+        alice.new_request(too_much, None).await,
+        alice.new_noted_request(too_much, None).await,
+    ];
+    for result in refused {
+        assert!(matches!(
+            result,
+            Err(Error::Request(
+                glass_wallet::request::RequestError::Malformed(_)
+            ))
+        ));
+    }
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    assert_eq!(noted(&alice), opted_in);
+    // Signed by hand, as a wallet signed one before amounts were bounded.
+    let over = |from: &WalletService, index: u32| {
+        let request = PaymentRequest {
+            amount: Some(Value(MAX_MONEY + 1)),
+            ..from.request_at(index, None, None).unwrap()
+        };
+        let key = from.wallet().mailbox_key(index);
+        PaymentRequest {
+            signature: Some(glass_core::courier::sign(
+                &key,
+                &request.request_hash().unwrap(),
+            )),
+            ..request
+        }
+    };
+    let hrp = Chain::Local.hrp();
+    // From Alice, a contact, beside a request that can be paid.
+    let asked = alice
+        .send_contact_request(alices_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let contact = alice.contact(alices_id).unwrap();
+    let mine = contact.my_card();
+    let from_alice = glass_wallet::message::seal_message(
+        hrp,
+        &contact.card.0.opening,
+        Some(&alice.wallet().mailbox_key(mine)),
+        &CourierMessage::Request {
+            request: over(&alice, mine),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&contact.card.0.mailbox(), &from_alice, unix_now())
+        .unwrap();
+    // From Carol, in an introduction, beside one that carries no request.
+    let public = bob.public_card().await.unwrap();
+    let from_carol = glass_wallet::message::seal_message(
+        hrp,
+        &public.opening,
+        Some(&carol.wallet().mailbox_key(0)),
+        &CourierMessage::Introduction {
+            card: card_at(&carol, 0),
+            request: Some(Box::new(over(&carol, 0))),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&public.mailbox(), &from_carol, unix_now())
+        .unwrap();
+    courier
+        .post(
+            &public.mailbox(),
+            &sealed_introduction(&carol, 0, &public.opening),
+            unix_now() + 1,
+        )
+        .unwrap();
+
+    // The introduction is deleted on the first pull; Alice's request stays
+    // in its mailbox, skipped by each.
+    for rejected in [1, 0] {
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(receipts.rejected, rejected);
+        let [introduction] = bob.introductions() else {
+            panic!("Carol's introduction");
+        };
+        assert_eq!(introduction.card.mailbox(), card_at(&carol, 0).mailbox());
+        assert!(introduction.requests.is_empty());
+        let requests: Vec<_> = bob.requests().into_iter().map(|r| r.request).collect();
+        assert_eq!(requests, std::slice::from_ref(&asked));
+        assert_eq!(courier.list(&public.mailbox(), 0).unwrap().len(), 1);
+    }
+
+    // The next coin is taken.
+    let to = alice.contact_card(alices_id).unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.requests().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Adding a contact sends nothing; a request to one that has not accepted
 /// goes in an introduction, and several from one card are listed as one.
 #[tokio::test]
@@ -18080,6 +18208,212 @@ async fn a_withdrawal_is_recovered_with_no_bridge_named() {
     assert!(unset.withdrawals()[0].claimed());
     assert!(unset.wallet().used_withdrawal_token(&tokens[1]));
     assert!(bridge.record(&withdrawn.key).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `403` from a firewall in front of a gated bridge is not the bridge
+/// refusing the token. Token checks answered so make no coin and use no
+/// token, and the withdrawal is made once they reach the bridge; a claim
+/// answered so leaves its withdrawal to be claimed again with the token it
+/// has, asking for no other, and it is taken once claims reach the bridge.
+/// The bridge holds every token unspent but the ones its claims took.
+#[tokio::test]
+async fn a_403_in_front_of_the_bridge_spends_no_token() {
+    use axum::response::IntoResponse;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig, SubmitError};
+    use glass_node::gate::{Gate, GateConfig};
+    use glass_wallet::bridge::ClientError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (x, post) = x_stand_in().await;
+    let mut nodes = Nodes::start().await;
+    let dir = std::env::temp_dir().join(format!("glass-token-firewall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gate = Gate::open(
+        GateConfig {
+            issuer: "https://a.example".into(),
+            epoch: "a-epoch".into(),
+            tokens: 3,
+            require: Vec::new(),
+            oembed: format!("{x}/oembed"),
+        },
+        &dir,
+    )
+    .unwrap();
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
+                key: BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap()),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(gate)
+        .unwrap(),
+    );
+    // The firewall: while a switch is set, it answers the token checks or
+    // the gated claims itself, with a page of its own.
+    let (block_checks, block_claims) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (checks, claims) = (block_checks.clone(), block_claims.clone());
+    nodes.network.withdraw = Some(
+        spawn_router(
+            glass_node::bridge::router(bridge.clone()).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let blocked = match request.uri().path() {
+                        "/tokens/check" => checks.load(Ordering::SeqCst),
+                        "/gated-claims" => claims.load(Ordering::SeqCst),
+                        _ => false,
+                    };
+                    async move {
+                        if blocked {
+                            (
+                                axum::http::StatusCode::FORBIDDEN,
+                                "<html><body><h1>403 Forbidden</h1>Request blocked.</body></html>",
+                            )
+                                .into_response()
+                        } else {
+                            next.run(request).await
+                        }
+                    }
+                },
+            )),
+        )
+        .await,
+    );
+
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(20_000)).await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().expect("gated");
+    post("1", alice.withdrawal_post_code(&gate));
+    let tokens = alice
+        .withdrawal_tokens(&gate, "https://x.com/alice/status/1")
+        .await
+        .unwrap();
+    assert_eq!(tokens.len(), 3);
+    let unspent_at_bridge = |from: usize| {
+        let (bridge, tokens) = (bridge.clone(), tokens.clone());
+        async move {
+            for token in &tokens[from..] {
+                assert_eq!(bridge.check_token(token).await, Ok(()));
+            }
+        }
+    };
+
+    // The token check is answered by the firewall: nothing is made, and
+    // the failure is not a refusal for the token.
+    block_checks.store(true, Ordering::SeqCst);
+    let error = alice
+        .withdraw_with(
+            p2wpkh(1),
+            Value(5_000),
+            Some(tokens[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Bridge(ClientError::Rejected { status: 403, .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.payment_outcome(), PaymentOutcome::NotMade);
+    assert!(alice.history().is_empty());
+    assert!(
+        tokens
+            .iter()
+            .all(|t| !alice.wallet().used_withdrawal_token(t))
+    );
+    unspent_at_bridge(0).await;
+    // Past the firewall the same token makes the withdrawal.
+    block_checks.store(false, Ordering::SeqCst);
+    let first = alice
+        .withdraw_with(
+            p2wpkh(1),
+            Value(5_000),
+            Some(tokens[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(first.acknowledged.expect("admitted").new);
+    assert_eq!(
+        bridge.check_token(&tokens[0]).await,
+        Err(SubmitError::TokenSpent)
+    );
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+
+    // The claim is answered by the firewall: the coin is made, and its
+    // withdrawal keeps its token, wanting no other.
+    block_claims.store(true, Ordering::SeqCst);
+    let second = alice
+        .withdraw_with(
+            p2wpkh(2),
+            Value(5_000),
+            Some(tokens[1].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(second.acknowledged.is_none() && second.claim_error.is_some());
+    assert!(!second.claim_token_refused);
+    // A recovery pass, the CLI's and the service's: the claim is not taken,
+    // and is not taken for a refusal of its token.
+    assert!(
+        glass_cli::wallet::claim_withdrawals(&mut alice, None, None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        alice.claim_withdrawal(second.id).await,
+        Err(Error::Bridge(ClientError::Rejected { status: 403, .. }))
+    ));
+    let withdrawal = &alice.withdrawals()[1];
+    assert_eq!(withdrawal.payment, second.id);
+    assert_eq!(withdrawal.token, Some(tokens[1].clone()));
+    assert_eq!(withdrawal.token_ids.len(), 1);
+    assert!(!alice.wallet().used_withdrawal_token(&tokens[2]));
+    unspent_at_bridge(1).await;
+    // Past the firewall the same claim, with its own token, is taken.
+    block_claims.store(false, Ordering::SeqCst);
+    assert!(alice.claim_withdrawal(second.id).await.unwrap().new);
+    assert_eq!(
+        bridge.check_token(&tokens[1]).await,
+        Err(SubmitError::TokenSpent)
+    );
+    unspent_at_bridge(2).await;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+
+    // The token left makes the next withdrawal.
+    let third = alice
+        .withdraw_with(
+            p2wpkh(3),
+            Value(5_000),
+            Some(tokens[2].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(third.acknowledged.expect("admitted").new);
+    assert_eq!(bridge.records().len(), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
