@@ -1069,10 +1069,10 @@ fn a_publisher_log_of_another_version_has_its_own_exit_status() {
     let invalid = |inner: Box<dyn std::error::Error + Send + Sync>| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, inner)
     };
-    for logged in [Some(11), None] {
+    for logged in [Some(29), None] {
         let refusal = LogOfAnotherVersion {
             logged,
-            running: 12,
+            running: glass_core::parameters::CONSENSUS_VERSION,
         };
         assert_eq!(
             publisher_open_exit_status(&invalid(Box::new(refusal))),
@@ -1620,7 +1620,7 @@ async fn reopened_replay_does_not_cross_explicit_origin() {
 }
 
 #[test]
-fn version_six_replay_state_is_refused_without_changing_files() {
+fn prepublication_replay_state_is_refused_without_changing_files() {
     fn files(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         let mut result = std::collections::BTreeMap::new();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -1633,7 +1633,10 @@ fn version_six_replay_state_is_refused_without_changing_files() {
         }
         result
     }
-    let dir = std::env::temp_dir().join(format!("glass-replay-v6-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "glass-replay-prepublication-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let config = LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
@@ -1642,7 +1645,7 @@ fn version_six_replay_state_is_refused_without_changing_files() {
         ..LedgerConfig::new(8)
     };
     let mut old_config = config;
-    old_config.consensus.version = 6;
+    old_config.consensus.version = 29;
     let mut old = Ledger::<Pruned>::open(old_config, dir.clone()).unwrap();
     old.start_trail(&[Cursor {
         height: 99,
@@ -1656,7 +1659,7 @@ fn version_six_replay_state_is_refused_without_changing_files() {
     let before = files(&dir);
     let error = Ledger::<Pruned>::open(config, dir.clone())
         .err()
-        .expect("version 6 history requires a fresh ledger");
+        .expect("pre-publication history requires a fresh ledger");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("consensus"), "{error}");
     assert_eq!(files(&dir), before);

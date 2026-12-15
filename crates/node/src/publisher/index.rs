@@ -27,10 +27,8 @@ const CARRIED_QUERY: &str =
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?1) OR EXISTS(SELECT 1 FROM carriers WHERE scanned>?1)";
 const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL) OR EXISTS(SELECT 1 FROM carriers WHERE scanned IS NOT NULL)";
 
-/// Format 13 holds blocks and batches whose sigils carry their anchor's
-/// leaf count in place of its root. Format 14 holds them with a 16-byte
-/// tag.
-const INDEX_FORMAT: u32 = 14;
+/// SQLite schema version of the cache rebuilt from the publisher log.
+const INDEX_FORMAT: u32 = 1;
 
 /// The newest ordinal, how many blocks are open, and the oldest open one
 /// with whether it is in no batch yet, in one statement, so one consistent
@@ -955,7 +953,8 @@ mod tests {
     /// found, and neither touches the signed log or the queue.
     #[test]
     fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
-        for version in [0, 1, 2, 4, 5, 6, 7, 9, 99] {
+        // Include the last pre-publication schema.
+        for version in [0, INDEX_FORMAT + 1, 14] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
             let queue = dir.join(QUEUE_FILE);

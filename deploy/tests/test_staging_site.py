@@ -347,14 +347,14 @@ class StagingSite(unittest.TestCase):
     # What a network leaves on the host, by the section of the config whose
     # data_dir holds it.
     OLD = {
-        'node-v12/archive/state.bin': 'old ledger',
-        'node-v12/archive/bundles.jsonl': 'signed blocks',
-        'node-v12/archive/queue.bin': 'pending sigil',
-        'node-v12/archive/.hidden': 'old ledger',
-        'node-v12/courier/mailbox/1': 'old proof',
-        'node-v12/courier/backup/2': 'old backup',
-        'bridge-v12/withdrawals.jsonl': 'old claims',
-        'bridge-v12/gate.key': 'old gate',
+        'node-v1/archive/state.bin': 'old ledger',
+        'node-v1/archive/bundles.jsonl': 'signed blocks',
+        'node-v1/archive/queue.bin': 'pending sigil',
+        'node-v1/archive/.hidden': 'old ledger',
+        'node-v1/courier/mailbox/1': 'old proof',
+        'node-v1/courier/backup/2': 'old backup',
+        'bridge-v1/withdrawals.jsonl': 'old claims',
+        'bridge-v1/gate.key': 'old gate',
         f'names/{"ab" * 32}/names.json': 'old names',
         f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
         'faucet/wallet/wallet.bin': 'old faucet wallet',
@@ -369,6 +369,8 @@ class StagingSite(unittest.TestCase):
         'validator/subtree-0': 'bottom subtree cache',
         'lightning/lightning.lock': '',
         'bridge-v7/withdrawals.jsonl': 'an earlier store',
+        'bridge-v12/withdrawals.jsonl': 'a pre-release store',
+        'node-v12/archive/state.bin': 'a pre-release ledger',
         'validator/roots.leaves': 'used root leaves',
         'validator/blocks.leaves': 'used block leaves',
         'validator/receipts.leaves': 'used receipt leaves',
@@ -434,7 +436,7 @@ class StagingSite(unittest.TestCase):
             # Nothing of the old network is where a service would read it,
             # and each directory is still there for its service.
             self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
-            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v12', 'names', 'faucet']:
+            for directory in ['node-v1/archive', 'node-v1/courier', 'bridge-v1', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
             # The new network's genesis deposit pays the faucet's new wallet.
             config = (Path(temporary) / 'first/glass_coins.toml').read_text()
@@ -631,7 +633,7 @@ class StagingSite(unittest.TestCase):
     def test_only_the_last_network_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.restart(Path(temporary) / 'first')
-            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v12/gate.key': 'later gate'}
+            later = {'node-v1/archive/state.bin': 'later ledger', 'bridge-v1/gate.key': 'later gate'}
             host, data, result = self.restart(Path(temporary) / 'second', files=later)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.files(data / 'previous-network'), later)
@@ -665,14 +667,14 @@ class StagingSite(unittest.TestCase):
 
     def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
         outside = [
-            lambda config, data: config.replace(f'{data}/bridge-v12', '/var/lib/another-site/bridge'),
-            lambda config, data: config.replace(f'{data}/bridge-v12', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'{data}/bridge-v1', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v1', f'{data}/../another-site'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),
             lambda config, data: config.replace(f'{data}/faucet"', '/var/lib/another-site/faucet"'),
             # The validator's leaf stores where the reset would empty them.
-            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/node-v12/archive/validator"'),
+            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/node-v1/archive/validator"'),
             lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/faucet"'),
             lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/previous-network/validator"'),
         ]

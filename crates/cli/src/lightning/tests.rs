@@ -333,15 +333,18 @@ fn a_torn_last_line_is_cut_off_and_any_other_refused() {
             &WALLET,
         )
     };
-    let header = format!(
-        "{}\n",
-        serde_json::to_string(&Entry::Format {
-            version: LOG_FORMAT,
-            node: "node".into(),
-            wallet: Some(hex::encode(WALLET)),
-        })
-        .unwrap()
-    );
+    let format_line = |version| {
+        format!(
+            "{}\n",
+            serde_json::to_string(&Entry::Format {
+                version,
+                node: "node".into(),
+                wallet: Some(hex::encode(WALLET)),
+            })
+            .unwrap()
+        )
+    };
+    let header = format_line(LOG_FORMAT);
     let whole = serde_json::to_string(&failed("aa")).unwrap();
     std::fs::write(&path, format!("{header}{}", &whole[..whole.len() / 2])).unwrap();
     let mut book = open().unwrap();
@@ -372,22 +375,18 @@ fn a_torn_last_line_is_cut_off_and_any_other_refused() {
     )
     .unwrap();
     assert!(open().is_err());
-    // A log of another format, or of none, is refused as it is: the
-    // format before this one too, whose coins could be received twice.
-    let other = header.replace(&LOG_FORMAT.to_string(), "0");
-    std::fs::write(&path, &other).unwrap();
-    assert!(open().err().unwrap().to_string().contains("format 0"));
-    assert_eq!(LOG_FORMAT, 3);
-    let previous = header.replace(&LOG_FORMAT.to_string(), "2");
-    std::fs::write(&path, &previous).unwrap();
-    assert!(
-        open()
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("format 2, not 3")
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), previous);
+    // Refuse other formats, including the last pre-publication log,
+    // without altering a record of payouts.
+    for version in [0, LOG_FORMAT + 1, 3] {
+        let other = format_line(version);
+        std::fs::write(&path, &other).unwrap();
+        let error = open().err().unwrap().to_string();
+        assert!(
+            error.contains(&format!("format {version}, not {LOG_FORMAT}")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+    }
     let earlier = format!("{}\n", serde_json::to_string(&failed("cc")).unwrap());
     std::fs::write(&path, &earlier).unwrap();
     assert!(open().err().unwrap().to_string().contains("earlier format"));

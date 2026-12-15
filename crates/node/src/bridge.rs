@@ -138,27 +138,11 @@ const LOCK_FILE: &str = "withdrawals.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// Interval between attempts while waiting for the lock.
 const LOCK_POLL: Duration = Duration::from_millis(2);
-/// Version 1 introduces typed withdrawal destinations and durable LN intent.
-/// Version 2 records the proof's consensus uniqueness window in each claim.
-/// Version 3 keeps the coin proof a pending coin's settlement completed, so
-/// its payout is re-decided with the verifier that holds the log.
-/// Version 4 drops Lightning claim state; older stores are refused as before.
-/// Version 5 holds claims and completed coins under consensus version 23: a
-/// coin is a prepare proof with its paths and publication, not a coin proof.
-/// Version 6 holds them under consensus version 24: a sigil record names its
-/// nullifier by digest and its publisher as optional.
-/// Version 7 logs when the withdrawal window's close was resolved
-/// ([`Bridge::closing_point`]) and the deadline each claim first admitted
-/// after it is judged by ([`Record::cutoff`]).
-/// Version 8 holds claims proved by the network's prover: a proof carries its
-/// proof system.
-/// Version 9 holds sigils with their tag `t`
-/// (`docs/shielded-csv-sigil-mac.md` §3.2).
-/// Version 10 holds a pending coin's receipt by sequencing mode, the
-/// validator's a service signature (idealgroup/shielded_csv#318, "Receipt").
-/// Version 11 holds sigils anchored by their anchor's leaf count.
-/// Version 12 holds sigils with a 16-byte tag.
-const STORE_FORMAT: u32 = 12;
+/// The withdrawal store records claims, their settlement, and when the
+/// withdrawal window's close was resolved ([`Bridge::closing_point`]).
+/// Each claim first admitted after the close records its deadline
+/// ([`Record::cutoff`]). A store of any other format is refused.
+const STORE_FORMAT: u32 = 1;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -3099,11 +3083,13 @@ mod tests {
         assert!(
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
-        for older in [b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n"] {
-            std::fs::write(dir.join(FORMAT_FILE), older).unwrap();
+        // Include the last pre-publication store.
+        for other in [0, STORE_FORMAT + 1, 12] {
+            std::fs::write(dir.join(FORMAT_FILE), format!("{other}\n")).unwrap();
             assert!(
                 matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
             );
+            assert_eq!(std::fs::read(dir.join(LOG_FILE)).unwrap(), b"{}\n");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

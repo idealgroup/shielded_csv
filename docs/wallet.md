@@ -579,7 +579,7 @@ publisher key (`Network::publisher_key`, `[publisher] pubkey`,
 identity and checks every receipt, so nothing else in the wallet tells the
 modes apart for keys. It verifies the receipt against it, the pending sigil
 and the ledger the sigil anchors at (`ReceiptKey::verify`), and keeps it with
-the pending sigil (`Pending::receipt`, keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
+the pending sigil (`Pending::receipt`). The payment is then **preconfirmed**: its admitting party promises inclusion,
 but it is not yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
 `WalletService::holds_receipt` is true. Under either sequencing, `ratchet` advances each payment's independent
@@ -966,17 +966,30 @@ sweep signs only for the recipient it was prepared for; a sweep resumed with
 its sigil dead still replaces it through `publish`, as before. No other path
 re-signs a state, at any rotation index.
 
-The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
-version; [keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
-says when a format change must read the one before) stores the seed, the
-BIP39 entropy it derives from, and the account record: the committed `AccountRecord` whole, plus the wallet-only material
-around it (rotation index, state blind, ID ledger, issued-address
-counter, the pending sigil as prepared, the pending incoming coins, the
-account proof, the transfer history, the plaintext received coins, sent coins
-(batch by batch, each filler kept as its seed alone, since fillers differ only
-in their seeds) and finalisations behind the record's tree roots, and a revision counting the saves). It keeps no prepare proof of a
-finalised batch: `coin_proof` proves one from the current account for any
-finalised coin. On load, `AccountState` rebuilds the active trees and checks
+**Keyfile format.** Keyfiles and encrypted backups share format 1
+(`KEYFILE_FORMAT` in `crates/wallet/src/wallet.rs`). This is the publication
+baseline. There is no migration from the development builds that preceded
+the reset. Start a fresh wallet on the new network. The 12 words
+cannot convert an incompatible backup or recover coins from a previous
+network. [Keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
+describes when a future format change must include a migration.
+
+`Wallet::from_keyfile` refuses every other format. Once the file decodes,
+`WalletService` also checks the saved network identity and the proof's
+uniqueness window against the local configuration. A readable wallet from
+another network fails with `Error::OtherNetwork`. An unsupported keyfile
+fails before this check, so the browser cannot offer to save it as a wallet
+from another network.
+
+The keyfile stores the seed, the BIP39 entropy it derives from, and the
+account record. Alongside the committed `AccountRecord` it keeps the rotation
+index, state blind, ID ledger, issued-address counter, prepared pending sigil,
+pending incoming coins, account proof, transfer history and a revision counting
+the saves. It stores the plaintext received coins, sent coins and finalisations
+behind the record's tree roots. The sent coins are grouped by batch, with just
+the seed for each filler because fillers differ only in their seeds. For a
+finalised batch, `coin_proof` generates a prepare proof from the current account
+when needed. On load, `AccountState` rebuilds the active trees and checks
 them against the account record. It also checks the coins of each finalised
 batch against its committed root so they can be re-delivered under the
 original publication. The active trees stay current with each transition.
@@ -1009,6 +1022,15 @@ accepted publication against the pending sigil. Storing the
 struct rather than the handful of
 non-derivable fields keeps one field list instead of two as the state grows its
 finalisation half.
+
+**Wallet copies.** The keyfile also holds 16 random bytes that identify this
+copy of the wallet (`Wallet::instance`, `WalletService::instance`, wasm
+`instance()`). Saving and reloading preserve them, so tabs sharing a keyfile
+agree on the instance. Creation, restore and keyfile import (`import_keyfile`
+or `checked_keyfile`) each generate a fresh instance. Two copies of the
+same account can have different addresses, contacts, requests and history.
+The instance tells them apart even when their account identity matches.
+It stays out of backups, signatures and proofs.
 
 **The ledger in those preimages is the history tree's `(root, n)`** — the
 identity hashes the pair (`ID::ledger`), and the key schedule its signed root
@@ -1174,8 +1196,8 @@ courier goes to a recipient-sealed file or download. The web app publishes
 the payment first and prepares the sealed file for the share action in the
 payment's history row. The CLI also accepts sealed handoff text, for example
 from `deliver <id> -`. A sender can export a sealed handoff for a payment
-the current wallet holds. Resolve handoffs from before version 19 on the
-earlier deployment before cutover. A payer may also choose a file over the request's
+the current wallet holds. Resolve outstanding handoffs on their original
+network before a reset. A payer may also choose a file over the request's
 courier: the payment's `courier` (where it delivers on its own) is then
 empty, and `request_courier` keeps the request's for a later `deliver` that
 names no destination.
@@ -3555,8 +3577,8 @@ logged once, so no keyfile that may hold an unacknowledged payout is ever
 removed but by its claimant's `received`, and an upload that finds such a
 keyfile answers `410 spent` and leaves it. The directory must lie apart
 from every directory another component may move aside or wipe: the
-faucet's `data_dir` (its `wallet/` is set aside on a keyfile format
-change) and the `data_dir`s of `[publisher]`, `[vrpc]`, `[archive]`,
+faucet's `data_dir` (a faucet without a genesis deposit can set its
+`wallet/` aside) and the `data_dir`s of `[publisher]`, `[vrpc]`, `[archive]`,
 `[bridge]` and `[courier]` in the same config. Each is compared where it
 resolves on the filesystem (absolute, symbolic links in the part that
 exists followed, `.` and `..` taken a component at a time), so neither
@@ -3643,9 +3665,24 @@ blind, issued-address counter, history and
 revision — and never the seed, the BIP39 entropy or any private key: the keys,
 salt and address blinds re-derive from the seed and the record
 (`Wallet::seal_backup`; a test checks the plaintext holds none of them). Its
-plaintext is versioned by the keyfile format; a backup in an older format
-does not restore (`WalletError::OlderBackup`), and the next upload replaces
-it.
+plaintext starts with the same format number as the keyfile. Only format 1
+restores. A lower number gives `WalletError::OlderBackup` and allows the
+next upload to replace the backup. A higher number, including the one used
+immediately before the reset, gives `WalletError::BadBackup`. The wallet
+will not overwrite that backup.
+
+The saved account also keeps the payment in progress, the intent of each
+sent payment and independent confirmation and delivery progress. Updating
+the publication retry metadata and refresh cursor leaves the account proof,
+pending signed sigil, receipt and coin witnesses unchanged.
+[Contact records](#contacts-and-authenticated-messages) preserve card
+rotations, removed contacts and their collection routes, request outcomes,
+paid requests received through introductions, and the contact behind each
+authenticated handoff. The record also retains
+[notes and their mailbox openings](#notes-with-coins),
+[tips and escrow recovery](#names-and-tips), the bridge address, key and
+opening for each [withdrawal](#withdrawals), and the approved fee cap for
+each [Lightning payment](#lightning-payments).
 
 **App data.** The keyfile and backup also carry an opaque blob of at most
 64 KiB (`MAX_APP_DATA_BYTES`; `WalletService::set_app_data` refuses more with
@@ -3751,7 +3788,7 @@ that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it, or opens under this seed and holds
-an older format (`WalletError::OlderBackup`). Before it replaces an earlier
+a lower format number (`WalletError::OlderBackup`). Before it replaces an earlier
 state, it takes over that state's noted pending coins and kept proofs ([backup
 takeover](#notes-with-coins)), the further-along states of the Lightning
 payments both hold ([Lightning payments](#lightning-payments)), and the routes
@@ -3883,7 +3920,7 @@ of its own for a new withdrawal, and a wallet that withdrew there would hold
 that party's acknowledgement for a coin the real bridge never saw. What the
 wallet does keep is the bridge's address and the key it was told, with the
 withdrawal (`Withdrawal::bridge` and `Withdrawal::bridge_key`, in the keyfile
-and the backup, from format 46), saved with the coin before it is published.
+and the backup), saved with the coin before it is published.
 A withdrawal belongs to that bridge from then on: its claim, with the opening
 and any withdrawal token, is handed to the saved address on every retry and
 asked after there on every poll, so a wallet pointed at another bridge later
@@ -4213,52 +4250,6 @@ Both Bitcoin test chains use the `tscsv` payment-request prefix, mainnet `scsv`;
 memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
-
-Earlier withdrawal compatibility: consensus version 11 introduced the three
-on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
-rules are unchanged, but repository versioning policy versions these protocol
-formats together: all wallets and services must match, and existing node data
-directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
-19, format 21 the withdrawal token of an unacknowledged claim, and format 22
-drops the DA height and confirmations from a paid outcome. Format 23 adds
-typed Lightning withdrawal openings and pending payout state. Format 24 adds
-the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
-identifier and root a keyfile holds. Format 29 introduced the compact
-publication proofs of consensus version 16, and format 30 stored the complete
-account proof statement. Format 31 added the consensus window to proof
-statements. Format 32 holds state under consensus version 18's hashes. Format
-33 holds version-19 network state and deployment-bound requests, and format
-34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 53, which keeps the coins of failed incoming payments, on format 52,
-which keeps a pending sigil's receipt in its sequencing mode's form, on
-format 51, which holds the MAC-authenticated account, on format 50, whose
-proofs carry their proof system. Format 49 keeps the requests introductions carried that it paid once
-their introduction is dismissed as settled, the payment that paid each
-signed request, and the contact who told it it paid each coin, on
-format 48, which records the contacts removed (see Removing a contact), on
-format 47, which records each received coin's kind (`Received`), on
-format 46, which keeps with each withdrawal the address and key of the bridge
-it was made for on top of format 45. Format 45 records [tips and escrow
-recovery](#names-and-tips) on
-format 44, which adds the approved routing fee cap of each Lightning payment to
-format 43. Format 43 holds consensus version 23's account records, sent coins and
-finalisations, and keeps what format 42 added: the notes sent and received
-with coins (`Recipient::note`), a pending coin's with each of its candidates,
-so the coin credited keeps the note its accepted handoff came with, the
-addresses whose mailboxes take note-derived coins, with a pending coin so paid
-the index of the mailbox that took it, the completed coins such a mailbox
-refused for want of the note that opens them, kept until a pending handoff of
-the same coin brings it ([notes](#notes-with-coins)), and the Lightning
-payments made through the Lightning payout service
-([Lightning payments](#lightning-payments)). Format 42 no longer holds
-Lightning withdrawal openings or pending payout state: consensus version 22
-removed the Lightning withdrawal opening, so a withdrawal is on-chain only. It is on
-format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
-keeps one record of each request a contact sent (see Contacts) and records
-the contact each payment went to, on format 39's share-card setting and format
-38; format 36 adds the record of a payment a `pay` is making and the intent each
-sent payment was made under. Format 35 is for consensus version 21. Older
-formats are refused and a wallet is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -4667,9 +4658,10 @@ faucet is set up in this order:
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
-   same address. It reads the current keyfile format without writing it. It
-   leaves older formats and other networks' keyfiles in place. For a new network, move `<data_dir>/wallet` aside deliberately
-   first. It takes the faucet's lock, so it fails while the faucet runs.
+   same address. It reads format 1 without rewriting the file and leaves
+   incompatible keyfiles and other networks' wallets in place. For a new
+   network, move the previous `<data_dir>/wallet` aside first. The command
+   takes the faucet's lock, so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
    every node and the faucet.
 4. Start the network; then start the faucet, which credits block 1.
@@ -4720,17 +4712,16 @@ its removal of the permit, followed by the ledger's loss before the next
 start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
-A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. It reads the current format, 53, only:
-formats 47 to 49 belong to consensus version 24 and its networks, and a
-network of a later version is a new network with a new faucet wallet and genesis deposit.
-A faucet configured without a genesis deposit can set an older wallet's
-directory aside and start empty, under its `faucet.lock`.
-Only the keyfile's leading format tells older from corrupt: corruption that
-leaves it intact stops the faucet, corruption of that one integer cannot be
-told from an older version, and either way nothing is deleted.
+A genesis-backed faucet uses the same keyfile reader as every other wallet.
+It refuses a missing, unsupported or incompatible wallet and keeps its data
+in place. A faucet without a genesis deposit can move its wallet directory
+aside under `faucet.lock` and start empty if the wallet belongs to another
+network or its leading format number is lower than the current one
+(`Wallet::keyfile_is_older`). Corruption of that number can look like a
+lower format. A higher number, including the one used just before the reset,
+stops startup and leaves the directory in place.
 
-It then pays social logins — GitHub or X, whichever have their OAuth client
+The faucet pays social logins — GitHub or X, whichever have their OAuth client
 id and secret configured — at most once per day during one **campaign**
 of `campaign_days` days (fourteen by default) from `campaign_start`.
 Each day starts at `campaign_start_hour_utc` (0 to 23, default 0 UTC).
@@ -5570,108 +5561,3 @@ Retry welcome uses the same saved address; a queued sign-in lets the user
 choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
-
-Wallet keyfile and backup format 56 holds an account's append-tree
-frontiers as open or full; it belongs to consensus version 29, and no
-earlier format is read.
-
-Wallet keyfile and backup format 53 keeps the coins of failed incoming
-payments (`Wallet::failed_incoming`), without their proofs or sigils; it
-belongs to consensus version 28, and no earlier format is read.
-
-Wallet keyfile and backup format 50 holds proofs that carry their proof
-system; it belongs to consensus version 25.
-
-Wallet keyfile and backup format 49 keeps the requests introductions carried
-that the wallet paid, recorded as each introduction is dismissed as settled,
-the history id of the payment that paid each signed request, and, by coin
-identifier, the contact whose card key authenticated each coin's handoff
-(see Contacts). Its history entries keep format 48's layout. Wallet opens and encrypted backup restores refuse
-format 48, the faucet's included.
-
-Wallet keyfile and backup format 48 adds the contacts removed, each with the
-mailboxes it was given and the couriers they are still collected at, and lets
-a request's record name a removed contact. Wallet opens and
-encrypted backup restores refuse format 47, the faucet's included.
-
-Wallet keyfile and backup format 46 keeps, with each withdrawal, the address
-and key of the bridge it was made for ([withdrawals](#withdrawals)); a format 45
-keyfile or backup is refused as older, like every earlier one.
-
-Wallet keyfile and backup format 45 adds the escrow records of tips to X
-handles, one per tip with its coin, the count of escrow accounts
-opened and the coins of lost take-back sweeps, the bundles kept for
-registered ones, the handle a sent payment tipped and the tip list it
-belongs to ([names and tips](#names-and-tips)). A format 44 keyfile or backup
-is refused as older.
-
-Format 44 records the approved routing fee cap with each Lightning payment; a format 43 keyfile or backup is refused as older, like every earlier one.
-
-Wallet keyfile and backup format 43 holds consensus version 23's state: the
-account record's keys, ledger and coins fields (ledgers as `(root, n)` pairs,
-the pending and finalisations frontiers, the received set's root and next
-index), every sent coin with the fillers of its Send (a filler as its seed
-alone, any other coin whole), the finalisations, the
-ID's ledger, and a pending sigil as its prepare proof, sigil and receipt; it
-keeps no publication or prepared range of a finalised batch. The completed
-coins a mailbox refused for want of their note (`Wallet::kept_proofs`) are
-sent coins.
-Wallet keyfile and backup format 42 keeps the notes sent and received with
-coins, a pending coin's with each of its candidates, the issued addresses
-whose mailboxes take note-derived coins, with a pending coin paid to the
-address its note derives the issued index of the mailbox that took it, the
-completed proofs such a mailbox refused for want of their note
-([notes](#notes-with-coins)), and the Lightning
-payments made through the Lightning payout service. Wallet keyfile and backup format 41 adds the keyfile's instance
-(`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
-bytes that name this copy of the wallet. Every save and reload of the keyfile
-keeps them, so two tabs on one keyfile share them; a creation, every restore
-(from the words or the backup) and every keyfile import (`import_keyfile`,
-`checked_keyfile`, which re-encode the file, the one stored here included)
-make fresh ones. A copy of the same seed put in place of another, which can
-differ in addresses, contacts, requests and history, is told apart by it,
-where the identity, which the seed derives, cannot tell them. The backup holds
-no instance, and nothing signed or proved covers it. Format 40 records the courier each card given with a
-payment names, and keeps one record of each request a contact sent, with where its
-messages were found, in place of the bounded received history, the decline queue
-and the separate tombstone list; a dropped settled record leaves a tombstone;
-and it records with each payment the contact it went to (`Transfer::payee`).
-Format 39 adds the share-card setting, the cards
-given with payments, and a transfer's attached or received card. Format 38
-adds the application data a front end keeps
-with the wallet. Format 37 adds the outcomes of requests sent and listed and
-the declines owed to contacts. Format 36 adds the record of a payment a `pay`
-is making, kept until it has returned, and the intent each sent payment was
-made under. Format 35 drops the finalised index from the
-account state, its commitment and the account proof; the wallet reads the
-finalised count off the last finalisation it keeps. Format 34 holds coins and
-history that pay version-20 addresses, the blinded ID alone. Format 33 holds
-version-19 ledger roots and signed requests that bind the deployment. Format
-31 recorded the configured
-uniqueness window in account proof and handoff statements, with version-17
-ledger roots. Opening or restoring a wallet through `WalletService` checks the
-proof window against the local network configuration. The wallet refuses
-earlier keyfiles and backups. Format 30 stored the complete account-state
-commitment and latest ledger root in the account validity proof. Format 29
-introduced the compact publication proof and version-16 ledger roots.
-Format 28 records pending and applied contact-card
-rotations and the known courier routes for restored lookahead addresses.
-Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
-with each sent payment the mailbox opening of the address it paid, which a post to its
-courier carries; format 25 follows the mailbox-key preimage (old addresses no
-longer open); format 24 adds the identity of the network the account
-was made on, under consensus version 14's hashes: a wallet opened or restored
-under another network's configuration is refused (`Error::OtherNetwork`). Format 23 added typed Lightning withdrawal openings and
-pending payout state; format 22 keeps only the recording time of a paid
-withdrawal, without the DA height and confirmations the bridge no longer
-tells; format 21 added the withdrawal token an
-unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
-openings and settlement
-outcomes to format 19's prepared sigils, pending incoming candidates, independent
-confirmation progress, completed-proof and successful-handoff delivery, and
-per-publication retry metadata. Formats 18 and 19 introduced the independent
-delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 53.
-Retry metadata and the refresh cursor change no account proof, signed pending
-sigil, receipt or coin witness. The deterministic format-11 history fixture in
-`crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

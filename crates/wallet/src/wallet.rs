@@ -132,7 +132,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, ReceivedRequest};
+use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -312,128 +312,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 44 keyfiles and backups lack format 45's tip records, so they no
-// longer decode and are refused as older.
-// Format 45 adds the escrow accounts the wallet tipped unregistered X
-// handles through, one per tip, each with its tip's coin and, while a
-// take-back runs, the escrow account without its seed ([`Escrow`]); a count
-// of the escrow accounts opened across all handles (the next escrow's
-// epoch) and the coins of its take-back sweeps that lost
-// ([`Wallet::lost_sweeps`]), both kept apart from the records; the bundles
-// it keeps for registered handles ([`TipPayee`]); the handle a sent
-// payment tipped ([`Transfer::tip`]) and the tip list it belongs to
-// ([`crate::history::TipBatch`]); the bundles a top-up issued that no
-// accepted upload named yet ([`PendingUpload`]), with the X account it was
-// built for; each escrow's refund address ([`Escrow::refund`]); and which
-// of its addresses it handed a names service, for which account
-// ([`NamedRange`]).
-// Format 46 keeps, with each withdrawal, the address and key of the bridge it
-// was made for ([`Withdrawal::bridge`], [`Withdrawal::bridge_key`]), neither
-// of which the wallet has pinned in its network settings.
-// Format 47 holds state under consensus version 24: each received coin
-// records its kind (sent or deposit), which fixes the ID its received set
-// holds; publications name nullifiers by digest and a publisher as optional.
-// Format 48 adds the contacts removed: each mailbox each was given (its
-// cards, and the address of each request sent it with that request's hash),
-// each with the couriers it is still collected at. A request's record may
-// name a removed contact.
-// Format 56 holds an account's append-tree frontiers as open or full
-// (consensus version 29).
-// Format 55 holds sigils and list entries with a 16-byte tag.
-// Format 54 holds sigils anchored by their anchor's leaf count, 8 bytes,
-// in place of its 32-byte root (consensus version 28).
-// Format 53 keeps the coins of failed incoming payments
-// (`Wallet::failed_incoming`), without their proofs or sigils.
-// Format 52 keeps a pending sigil's receipt in its sequencing mode's form
-// (`Receipt`: the L1 publisher's BIP340 signature or the validator's service
-// signature).
-// Format 51 holds the MAC-authenticated account (`docs/shielded-csv-sigil-mac.md`
-// §3): the record's core, excluded point `(q, anchor, x)`, mode and key
-// slots `(nf_cur, c_cur, next_slot)`; a pending sigil with its tag `t` and a
-// prepare proof stating its entry, sigil anchor, excluded point and form;
-// and coins carrying a landing in place of a publication. The MAC keys are
-// derived from the seed and not stored. A new network: formats before 51
-// are refused, with no migration.
-// Format 50 holds proofs that carry their proof system: a binary saves its
-// wallet under its network's prover (`glass_morps::network::NetworkProver`).
-// Format 49 keeps the requests introductions carried that the wallet paid,
-// once each introduction is dismissed as settled: the introducer's card
-// mailbox, the signed request, and when it was first posted and paid
-// ([`crate::contacts::PaidIntroduced`]), the payment that paid each signed
-// request, and the contact whose card key authenticated each coin's handoff
-// ([`crate::contacts::Contacts::payer`]).
-// Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
-// restore or an import makes afresh, so a copy put in place of another of the
-// same seed is told apart from it, and the requests dismissed with an
-// introduction, by its card and their hashes.
-// Format 44 adds the payer-approved routing fee cap to Lightning payments.
-// Format 42 keeps the notes sent and received with coins, a pending coin's
-// with each of its candidates; the issued addresses whose mailboxes take
-// coins paid to the address their note derives; with a pending coin so
-// paid, the issued index of the mailbox that took it, under which its note
-// opens it again on every reload; the completed proofs such a mailbox
-// refused for want of the note that opens them, kept until a pending handoff
-// of the same coin brings it; and the Lightning payments made through
-// the Lightning payout service. It no longer holds Lightning withdrawal
-// openings or pending payout state, and holds consensus version 22's ledger
-// roots.
-// Format 43 holds state under consensus version 23: the account record with
-// its pending and finalisation trees, every coin sent (fillers included)
-// and the finalisations in place of prepared sigils, coin proofs and
-// publications; every commitment, identifier and root changed. It keeps
-// format 42's notes, note-taking mailboxes and Lightning payments; the
-// coins a mailbox refused for want of their note are kept as sent coins,
-// not coin proofs.
-// Format 40 records the courier each card given with a payment names, and
-// keeps one record of each request a contact sent, with where its messages
-// were found, in place of the bounded received history, its decline queue
-// and its tombstones of settled requests; a dropped settled record leaves a
-// tombstone.
-// Format 39 adds the share-card setting and the cards given with payments,
-// and a transfer's attached or received card.
-// Format 38 adds the opaque application data a front end keeps with the
-// wallet (bounded by `MAX_APP_DATA_BYTES`), in the keyfile and the backup.
-// Format 37 adds the outcomes of requests sent and listed, and the declines
-// owed to contacts.
-// Format 36 adds the payment a `pay` is making, kept until it has returned,
-// and the caller's intent each sent payment was made under.
-// Format 35 drops the finalised index from the account state, its commitment
-// and the account proof (consensus version 21); the finalised count is read
-// off the last finalisation.
-// Format 34 holds coins under consensus version 20's addresses: a coin's
-// recipient is the address binding alone, so a format 33 keyfile's coins
-// and history name addresses no relation opens.
-// Format 33 requires deployment-bound payment requests and version-19 ledger roots.
-// Format 32 holds state under consensus version 18's hashes: every
-// commitment, identifier and root a format 31 keyfile holds changed.
-// Format 31 adds the consensus uniqueness window to the account, prepared
-// sigil and coin proof statements, so a proof verifies only under the window
-// it was made for.
-// Format 30 stored the account proof statement for the PCD interface.
-// Format 29 uses compact publication proofs and the corresponding ledger roots.
-// Format 28 persists contact-card rotations, the first card held for each
-// contact and restored lookahead courier routes.
-// Format 27 adds the contacts, the public card and the request tombstones,
-// and the card that tells a payee who paid.
-// Format 26 keeps the mailbox opening of the address each sent payment paid, which a
-// post to its courier carries. Format 25 follows the mailbox-key preimage: old
-// addresses no longer open.
-// Format 24 adds the identity of the network the account was made on, under
-// consensus version 14's hashes: the account commitment, coin identifiers and
-// leaves, and the roots an account binds all changed, so a format 23 keyfile
-// holds state no relation accepts.
-// Format 23 adds typed Lightning withdrawal openings and pending payout state.
-// Format 22 drops the DA height and confirmations from a paid withdrawal's
-// outcome: the bridge no longer tells them. Format 21 adds the withdrawal
-// token an unacknowledged claim goes to a
-// gated bridge with, and the hashes of the tokens each withdrawal used. Format 20 adds withdrawal openings and outcomes to format 19's
-// prepared handoffs, publication retries and independent delivery tracking.
-// Formats 18 and 19 track completed-proof and successful-handoff delivery;
-// neither includes withdrawal state. Older formats are refused without migration.
+const KEYFILE_FORMAT: u32 = 1;
+
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
-
-const KEYFILE_FORMAT: u32 = 56;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1047,8 +929,8 @@ pub enum EscrowState {
 /// Also the constructor argument for [`Wallet::build`], so there is one list
 /// of fields rather than two.
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "C: Serialize", deserialize = "C: Deserialize<'de>"))]
-struct Persisted<P: AccountProver, C = Contacts> {
+#[serde(bound = "")]
+struct Persisted<P: AccountProver> {
     /// Always [`KEYFILE_FORMAT`].
     format: u32,
     seed: [u8; 32],
@@ -1056,7 +938,7 @@ struct Persisted<P: AccountProver, C = Contacts> {
     entropy: Option<[u8; 16]>,
     /// [`Wallet::instance`]: the keyfile's, not the backup's.
     instance: [u8; 16],
-    account: SavedAccount<P, C>,
+    account: SavedAccount<P>,
 }
 
 /// What a wallet's backup holds, encrypted ([`Wallet::seal_backup`]): the
@@ -1081,8 +963,8 @@ struct Backup<P: AccountProver> {
 /// unchanged; carrying the struct just keeps one field list instead of two as
 /// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "C: Serialize", deserialize = "C: Deserialize<'de>"))]
-struct SavedAccount<P: AccountProver, C = Contacts> {
+#[serde(bound = "")]
+struct SavedAccount<P: AccountProver> {
     /// How many times the wallet has been saved.
     revision: u64,
     /// Next publication-key position to refresh, across wallet reopen.
@@ -1111,7 +993,7 @@ struct SavedAccount<P: AccountProver, C = Contacts> {
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
     /// The contacts, the public card, and the records of requests contacts
     /// sent with the tombstones settled ones leave.
-    contacts: C,
+    contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Box<Pending<P>>>,
     /// The payment a `pay` is making (see [`Wallet`]).
@@ -1418,14 +1300,14 @@ impl<P: AccountProver> Wallet<P> {
     /// disagree: the coins and finalisations must be the ones the record's
     /// trees hold, one finalisation a ratchet, and a pending sigil the one
     /// prepared over the state. `prover` decides every proof it holds.
-    fn build<C: Into<Contacts>>(
+    fn build(
         Persisted {
             seed,
             entropy,
             instance,
             account: p,
             ..
-        }: Persisted<P, C>,
+        }: Persisted<P>,
         prover: P,
     ) -> Result<Self, WalletError> {
         // The words the wallet shows for backup must be the ones its seed
@@ -1456,7 +1338,7 @@ impl<P: AccountProver> Wallet<P> {
         // record's trees, so the roots have to be theirs.
         let state = AccountState::new(record, p.received_coins, p.sent_coins, p.finalisations)
             .ok_or(WalletError::BadKeyfile)?;
-        let mut contacts: Contacts = p.contacts.into();
+        let mut contacts = p.contacts;
         contacts.drop_unpayable_requests();
         if !contacts.valid_rotations(p.addresses_issued)
             || !contacts.valid_requests(p.addresses_issued)
@@ -4766,33 +4648,6 @@ impl Wallet {
         })
     }
 
-    /// Open formats 47 and 48 as well as the current keyfile format,
-    /// exclusively for a faucet whose wallet is named by the network's
-    /// genesis deposit. Format 48 adds contact removal bookkeeping, and
-    /// format 49 the paid introduced requests and the contacts who told this
-    /// wallet they paid a coin (all in [`Contacts`]; history's layout is
-    /// unchanged since format 48), neither changing wallet
-    /// identity, proofs or signed payments. The next state save uses the
-    /// current format.
-    pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        fn open<C: serde::de::DeserializeOwned + Into<Contacts>>(
-            bytes: &[u8],
-        ) -> Result<Wallet, WalletError> {
-            let saved = glass_core::wire::decode_exact::<Persisted<Mock, C>>(bytes)
-                .ok_or(WalletError::BadKeyfile)?;
-            let prover = Mock {
-                uniqueness_window: saved.account.proof.uniqueness_window,
-            };
-            Wallet::build(saved, prover)
-        }
-        match glass_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
-            Some(47) => open::<Contacts47>(bytes),
-            Some(48) => open::<Contacts48>(bytes),
-            Some(49) => open::<Contacts>(bytes),
-            _ => Self::from_keyfile(bytes),
-        }
-    }
-
     /// Whether `bytes` are a keyfile an older version of the wallet saved:
     /// they start with a format below [`KEYFILE_FORMAT`]. Such a keyfile
     /// is refused by ordinary wallet opening, so a service may set it aside
@@ -6346,31 +6201,45 @@ mod tests {
     fn a_backup_in_another_format_is_older_only_when_its_format_is() {
         let mut rng: StdRng = rand::make_rng();
         let w = Wallet::generate(&mut rng);
-        let mut seal = |format: u32| {
-            let plaintext =
-                bincode::serde::encode_to_vec((format, [7u8; 32]), bincode::config::standard())
-                    .unwrap();
+        let with_format = |format| {
+            glass_core::wire::encode(&Backup {
+                format,
+                account: w.saved_account(),
+            })
+        };
+        let mut seal = |plaintext: &[u8]| {
             let nonce: [u8; BACKUP_NONCE_BYTES] = rng.random();
             let sealed = XChaCha20Poly1305::new(&IDSeed(w.seed).backup_cipher_key().into())
                 .encrypt(
                     &nonce.into(),
                     Payload {
-                        msg: &plaintext,
+                        msg: plaintext,
                         aad: &w.backup_key().to_bytes(),
                     },
                 )
                 .unwrap();
             [&nonce[..], &sealed].concat()
         };
-        for format in 14..KEYFILE_FORMAT {
-            assert_eq!(w.open_backup(&seal(format)), Err(WalletError::OlderBackup));
+        // Even an otherwise intact backup must have the right format.
+        assert_eq!(
+            w.open_backup(&seal(&with_format(KEYFILE_FORMAT))).unwrap(),
+            w
+        );
+        for format in 0..KEYFILE_FORMAT {
+            for bytes in [with_format(format), glass_core::wire::encode(&format)] {
+                assert_eq!(w.open_backup(&seal(&bytes)), Err(WalletError::OlderBackup));
+            }
+        }
+        // The last development format is numerically above the baseline.
+        // It must not be treated as an older backup safe to replace.
+        for format in [KEYFILE_FORMAT + 1, 56] {
+            assert_eq!(
+                w.open_backup(&seal(&with_format(format))),
+                Err(WalletError::BadBackup)
+            );
         }
         assert_eq!(
-            w.open_backup(&seal(KEYFILE_FORMAT + 1)),
-            Err(WalletError::BadBackup)
-        );
-        assert_eq!(
-            w.open_backup(&seal(KEYFILE_FORMAT)),
+            w.open_backup(&seal(&glass_core::wire::encode(&KEYFILE_FORMAT))),
             Err(WalletError::BadBackup),
             "this format, but not a wallet in it"
         );
@@ -6435,43 +6304,6 @@ mod tests {
         assert!(w.to_keyfile().windows(32).any(|window| window == w.seed));
     }
 
-    #[test]
-    fn main_format_eleven_with_transfer_history_is_recognised_as_older() {
-        // Generated by origin/main (format 11), using a seeded test RNG,
-        // a demo mint and one outgoing payment. This is not a real wallet.
-        let bytes = include_bytes!("../tests/fixtures/main-format11-history.bin");
-        assert!(Wallet::keyfile_is_older(bytes));
-        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
-    }
-
-    #[test]
-    fn the_format_before_deployment_bound_payments_is_refused() {
-        // The format 32 fixture, as the revision that hashes with SHA3-256
-        // and has no deployment-bound payments wrote it. Not a real wallet.
-        let bytes = include_bytes!("../tests/fixtures/pending-format32-no-sent.bin");
-        assert!(Wallet::keyfile_is_older(bytes));
-        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
-    }
-
-    /// Format 51 changed the account record, so a faucet keyfile of format
-    /// 47 to 49 no longer decodes, as the faucet's own path or otherwise:
-    /// formats before 51 are refused, with no migration.
-    #[test]
-    fn format_47_to_49_faucet_keyfiles_are_refused() {
-        for older in [
-            &include_bytes!("../tests/fixtures/pending-format47-no-sent.bin")[..],
-            &include_bytes!("../tests/fixtures/pending-format48-no-sent.bin")[..],
-            &include_bytes!("../tests/fixtures/pending-format49-no-sent.bin")[..],
-        ] {
-            assert!(Wallet::keyfile_is_older(older));
-            assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
-            assert_eq!(
-                Wallet::from_faucet_keyfile(older),
-                Err(WalletError::BadKeyfile)
-            );
-        }
-    }
-
     /// A paid introduced request recorded in the contacts is saved with the
     /// keyfile, and a reload holds it as it was.
     #[test]
@@ -6502,37 +6334,20 @@ mod tests {
     }
 
     #[test]
-    fn a_format_39_keyfile_with_a_shared_card_is_refused_as_older() {
-        // Format 39 as the revision before shared cards recorded their
-        // courier wrote it: one card given with a payment, kept as a bare
-        // index. Not a real wallet. Refused by its format, before its
-        // contacts would fail to decode under the current layout.
-        let bytes = include_bytes!("../tests/fixtures/format39-shared-card.bin");
-        assert!(Wallet::keyfile_is_older(bytes));
-        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
-        // With its format rewritten to the current one it is no keyfile of
-        // this version at all, which is not older.
-        let mut current = bytes.to_vec();
-        current[0] = KEYFILE_FORMAT as u8;
-        assert!(!Wallet::keyfile_is_older(&current));
-        assert_eq!(Wallet::from_keyfile(&current), Err(WalletError::BadKeyfile));
-    }
-
-    #[test]
-    fn an_old_format_keyfile_is_refused() {
+    fn a_keyfile_in_another_format_is_refused() {
         let w = wallet(1);
         let mut bytes = w.to_keyfile();
-        // The format is the leading field.
-        bytes[0] += 1;
-        assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
-        // That made the format newer, not older; one below is older, and
-        // the current one or no keyfile at all is not.
-        assert!(!Wallet::keyfile_is_older(&bytes));
+        // Even with an intact body, refuse the former faucet formats and
+        // the last development keyfile without marking them for replacement.
+        for format in [KEYFILE_FORMAT + 1, 47, 48, 49, 56] {
+            bytes[0] = format as u8;
+            assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
+            assert!(!Wallet::keyfile_is_older(&bytes));
+        }
         assert!(!Wallet::keyfile_is_older(&w.to_keyfile()));
         assert!(!Wallet::keyfile_is_older(&[]));
-        // Refuse both earlier branches' schemas, even if their trailing
-        // fields cannot decode as the current wallet.
-        for format in 14..KEYFILE_FORMAT {
+        // An older prefix is recognised even if the body cannot be decoded.
+        for format in 0..KEYFILE_FORMAT {
             let prefix = glass_core::wire::encode(&format);
             assert!(Wallet::keyfile_is_older(&prefix));
             assert_eq!(Wallet::from_keyfile(&prefix), Err(WalletError::BadKeyfile));
@@ -9339,7 +9154,7 @@ mod tests {
         assert_eq!(restored.pending, pending);
         assert_eq!(restored, wallet);
         let mut old = wallet.to_keyfile();
-        old[0] = 13;
+        old[0] = 0;
         assert!(Wallet::keyfile_is_older(&old));
         assert!(Wallet::from_keyfile(&old).is_err());
     }

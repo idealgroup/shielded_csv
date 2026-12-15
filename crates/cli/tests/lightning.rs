@@ -4709,7 +4709,7 @@ async fn a_wallet_set_aside_leaves_lnds_earlier_payouts_to_it() {
 
     let keyfile = data_dir.join("wallet").join("wallet.bin");
     let mut older = std::fs::read(&keyfile).unwrap();
-    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+    older[0] = 0; // Simulate a format older than the first release.
     std::fs::write(&keyfile, &older).unwrap();
     let payouts = open_in(&s, &data_dir).await;
     let aside: Vec<_> = std::fs::read_dir(&data_dir)
@@ -5158,7 +5158,7 @@ async fn a_start_stopped_after_setting_the_wallet_aside_still_leaves_lnds_payout
 
     let keyfile = data_dir.join("wallet").join("wallet.bin");
     let mut older = std::fs::read(&keyfile).unwrap();
-    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+    older[0] = 0; // Simulate a format older than the first release.
     std::fs::write(&keyfile, &older).unwrap();
     lnd.no_index.store(true, Ordering::SeqCst);
     let refused = open_in_over(&s, &data_dir, lnd.clone())

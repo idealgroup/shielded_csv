@@ -404,7 +404,7 @@ pub enum Destination {
 /// log of any other is refused, and neither replayed nor set aside: it
 /// records payouts, and one forgotten could be paid again, so an operator
 /// settles it.
-const LOG_FORMAT: u32 = 3;
+const LOG_FORMAT: u32 = 1;
 
 /// One line of the payout log: its format, first, then each about one coin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
