@@ -67,9 +67,9 @@ class StagingUpgrade(unittest.TestCase):
         (self.stage / 'staging-config.sha256').write_text(f'{digest}  -\n')
 
         self.durable = {
-            'node-v1/archive/state.bin': 'checkpoint',
-            'node-v1/courier/messages': 'message',
-            'bridge-v1/claims': 'claims',
+            'node-v12/archive/state.bin': 'checkpoint',
+            'node-v12/courier/messages': 'message',
+            'bridge-v12/claims': 'claims',
             'faucet/wallet/wallet.bin': ADDRESS,
             'names/registry': 'names',
             'lightning/wallet/wallet.bin': 'payout wallet',
@@ -203,7 +203,7 @@ fi
         self.assert_installed_release()
 
     def test_changed_data_paths_require_operator_action(self):
-        result = self.prepare(self.config.replace('bridge-v1', 'bridge-v2'))
+        result = self.prepare(self.config.replace('bridge-v12', 'bridge-v13'))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('reset_staging_network=true', result.stderr)
         self.assertFalse(self.calls.exists())
@@ -308,7 +308,7 @@ esac
 
     def test_main_reset_does_not_authorize_staging_reset(self):
         main = (ROOT / '.github/workflows/deploy.yml').read_text().split('  deploy-dev:\n', 1)[1]
-        self.assertNotIn('reset_network', main)
+        self.assertNotIn('with:', main)
         self.assertNotIn('reset_staging_network', main)
         source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
         self.assertIn('  workflow_call:\n  workflow_dispatch:\n', source)

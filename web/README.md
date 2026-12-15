@@ -573,14 +573,10 @@ Done once, in order, before external testers get the staging wallet. From
 the last step on, changes must keep testers' wallets
 ([keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)).
 
-- [ ] Land the remaining breaking changes on `main` before the reset.
-  The publication baseline starts `KEYFILE_FORMAT`, `CONSENSUS_VERSION` and
-  the store formats at 1. Keyfiles and backups from the preceding development
-  builds cannot be restored on the new network. After the next step, changes
-  to these formats or the network identity need a migration or another reset.
-- [ ] Dispatch `Deploy staging` from `main` with
-  `reset_staging_network=true`: the last reset before testers. From then
-  on staging upgrades in place.
+- [ ] Resolve compatibility with the installed staging network before opening
+  it to testers. If a staging reset is needed, schedule it separately and
+  dispatch `Deploy staging` with `reset_staging_network=true`. From then on,
+  staging upgrades in place.
 - [ ] Confirm the campaign in `[faucet]` of
   [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml)
   before testers sign in. The campaign repeats (`campaign_repeat = true`)
@@ -601,8 +597,7 @@ the last step on, changes must keep testers' wallets
   `/etc/glass-faucet-test/faucet.env`. These settings change in a normal
   upgrade; `[genesis_deposit] amount`, what the faucet can pay in all,
   takes effect only with a reset (an upgrade keeps the running network's,
-  `deploy/staging/preserve-network.py`), so the reset step above must come
-  after it is set.
+  `deploy/staging/preserve-network.py`), so set it before any staging reset.
 - [ ] Confirm the withdrawal window in `[bridge]`: `opens` and `closes`
   bound the days new Bitcoin and Lightning withdrawals are taken
   ([withdrawals](../docs/wallet.md#withdrawals)); unset `closes` means no
@@ -943,12 +938,20 @@ together when compatible with the installed staging network. A `Deploy`
 dispatch's staging call uses the same path, and dispatching `Deploy staging`
 from `main` upgrades staging alone.
 
-Main upgrades require the recorded network by default. To intentionally
-start a new main network, dispatch `Deploy` from `main` with
-`reset_network=true` and a new network identity. The staging call still
-checks compatibility with staging's own installed identity. A main-only
-nonce change leaves staging's identity in place. A consensus-version
-change that also changes staging's identity requires its own explicit reset.
+Main upgrades require the recorded network by default. The publication
+baseline starts main at consensus and store format 1 on a fresh network
+before public launch. Use staging's configuration for validator sequencing,
+the faucet campaign, Bitcoin withdrawals, Lightning and X tips. Supply
+main's own domains, service credentials, funded services, DA marker,
+network identity and state directories. The public withdrawal gate uses
+X directly. Staging keeps its test stand-in.
+
+After the launch configuration is ready, dispatch `Deploy` from `main` with
+`reset_network=true`. An explicit main reset skips the staging deploy that
+follows the main one. A regular deploy still checks staging's installed identity before
+upgrading it. Since both environments compile the same consensus version,
+the new build cannot upgrade staging's existing development ledger in place.
+Staging can continue serving its installed release.
 
 If a candidate node fails, the main installer tries to resume the previously
 healthy node using its prior release, regardless of the faucet's prior

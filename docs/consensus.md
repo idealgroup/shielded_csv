@@ -874,8 +874,8 @@ Use fresh wallets and data directories for the reset. Development builds
 also used some of these numbers, so a matching number alone cannot identify
 compatible data. Settle pending activity on the original network and keep
 its signed state separate. The [demo reset rules](../CONTRIBUTING.md#the-nonce-rule)
-require an unused network identity. Staging also requires an explicit reset
-under a fresh DA marker.
+require an unused network identity. The public launch reset runs on main.
+Staging's installed release can continue serving its own network.
 
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
