@@ -708,6 +708,14 @@ function takeLock(name: string | undefined): Promise<() => Promise<void>> {
   });
 }
 
+// The module checks that a storage keeps a wallet under one key, then
+// writes; across tabs the two are not one step, so each call that claims,
+// loads or clears a stored wallet runs under one lock over the storage.
+function storageTurn<T>(run: () => T | Promise<T>): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  return locks ? locks.request("shielded-csv-wallet-sdk:storage", async () => run()) : Promise.resolve().then(run);
+}
+
 function sats(amount: number | bigint, what: string): bigint {
   const whole = typeof amount === "bigint" ? amount >= 0n && amount <= BigInt(Number.MAX_SAFE_INTEGER) : Number.isSafeInteger(amount) && amount >= 0;
   if (!whole) throw new TypeError(`${what} must be a whole number of sats`);
@@ -912,7 +920,7 @@ export class Sdk {
   async createWallet(): Promise<CreatedWallet> {
     const release = await takeLock(this.name);
     try {
-      const created = await this.#module.create(this.network, this.name);
+      const created = await storageTurn(() => this.#module.create(this.network, this.name));
       return { wallet: new Wallet(created.wallet, this, this.#module, release), mnemonic: created.mnemonic, address: created.address };
     } catch (e) {
       await release();
@@ -924,7 +932,7 @@ export class Sdk {
   async openWallet(): Promise<Wallet> {
     const release = await takeLock(this.name);
     try {
-      return new Wallet(await this.#module.open(this.network, this.name), this, this.#module, release);
+      return new Wallet(await storageTurn(() => this.#module.open(this.network, this.name)), this, this.#module, release);
     } catch (e) {
       await release();
       throw e;
@@ -939,8 +947,11 @@ export class Sdk {
   async restoreWallet(words: string, options: { replace?: boolean } = {}): Promise<Wallet> {
     const release = await takeLock(this.name);
     try {
-      await this.#module.restore(this.network, words.trim().split(/\s+/).join(" "), options.replace === true, this.name);
-      return new Wallet(await this.#module.open(this.network, this.name), this, this.#module, release);
+      const opened = await storageTurn(async () => {
+        await this.#module.restore(this.network, words.trim().split(/\s+/).join(" "), options.replace === true, this.name);
+        return this.#module.open(this.network, this.name);
+      });
+      return new Wallet(opened, this, this.#module, release);
     } catch (e) {
       await release();
       throw e;
@@ -951,7 +962,7 @@ export class Sdk {
   async importKeyfile(bytes: Uint8Array, options: { replace?: boolean } = {}): Promise<void> {
     const release = await takeLock(this.name);
     try {
-      this.#module.import_keyfile(this.network, bytes, options.replace === true, this.name);
+      await storageTurn(() => this.#module.import_keyfile(this.network, bytes, options.replace === true, this.name));
     } finally {
       await release();
     }
@@ -964,7 +975,7 @@ export class Sdk {
   async deleteWallet(): Promise<void> {
     const release = await takeLock(this.name);
     try {
-      this.#module.clear_keyfile(this.name);
+      await storageTurn(() => this.#module.clear_keyfile(this.name));
     } finally {
       await release();
     }

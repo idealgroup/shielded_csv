@@ -301,8 +301,10 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
   another tab. That needs a secure context (https or localhost), and
-  `initialize` refuses a page that is not one. In Node another process is
-  refused the whole directory while a wallet of it is open.
+  `initialize` refuses a page that is not one. Creating, opening, restoring,
+  importing and removing a wallet take turns over the whole storage, whatever
+  the name, so two tabs cannot store one wallet under two names. In Node
+  another process is refused the whole directory while a wallet of it is open.
 - **In a page, the wallet is in `localStorage`** unless you pass
   `options.storage`: an object with `getItem`, `setItem` and `removeItem`
   whose `setItem` has stored the value by the time it returns. A page or
