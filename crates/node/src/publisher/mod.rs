@@ -4901,7 +4901,8 @@ mod tests {
     #[tokio::test]
     async fn incompatible_index_rebuilds_from_the_retained_log_without_resigning() {
         use glass_core::testing::{sigil_anchored, test_validator};
-        for version in [Some(0), Some(1), Some(2), Some(4), Some(5), Some(99), None] {
+        // Include the last pre-publication schema and a corrupt cache.
+        for version in [Some(0), Some(14), None] {
             let base = std::env::temp_dir().join(format!(
                 "glass-index-rebuild-{}-{}",
                 std::process::id(),

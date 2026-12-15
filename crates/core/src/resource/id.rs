@@ -147,9 +147,8 @@ pub(crate) mod tag {
     /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
     /// tokens derive from.
     pub const FAUCET_TOKEN_KEY: Label = Label(0x11);
-    // 0x12 is retired: it was the Lightning withdrawal commitment, removed
-    // in consensus version 22 (Lightning is paid through the Lightning payout service).
-    // Never reuse it.
+    // 0x12 was the Lightning withdrawal commitment. It is retired and
+    // must never be reused. Lightning now uses the payout service.
     /// The message a validator's signature over a block it sequenced is
     /// over: the network's identity, the block's ordinal, its body digest
     /// and its root (`crate::validator`).

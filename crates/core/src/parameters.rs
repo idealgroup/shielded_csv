@@ -51,68 +51,9 @@ pub const EXCLUSION_TILES: usize = 3;
 pub const DISPROVE_ENTRIES: usize = 56;
 
 /// The version of the consensus rules this build runs.
-// Version 9 keeps deferred replay inside the configured scan origin.
-// Versions 7 and 8 were already used by prepared-payment and withdrawal
-// networks with the earlier replay rule and cannot identify this one.
-// Version 6 preserves replay-chain identity and stable publication metadata.
-// Version 5 removes cache-dependent candidate selection. Version 4 adds sequencing to the consensus wire identity and validator
-// batches as an alternative ingest rule; version 3 introduced counted MMR roots.
-// Version 10 adds prepared sigils and binds their anchors to exclusion endpoints.
-// Version 11 adds withdrawal commitments, claims and bridge acknowledgements.
-// Version 12 adds typed onchain/Lightning withdrawal openings and the
-// Lightning invoice commitment domain. Existing onchain hashes are unchanged.
-// Version 13 carries each validator-sequenced block in a batch as a signed
-// bundle with its root, under a validator signature over the whole block.
-// Version 14 tags every hashed byte string, binds the sigil count into a
-// block's sigil root, and commits the network identity in the genesis leaf
-// and in the validator's root and block signatures. It changes every hash,
-// root and signature.
-// Version 15 commits each address to its own key, a free witness of the
-// receive relation: `H_addr(Q, H_bid(identity, blind))`.
-// Version 16 authenticates compact sigil bundles by a BIP 458 aggregate and
-// commits anchors and public nonces in inclusion leaves.
-// Version 17 binds the configured uniqueness window in the proof statements
-// and passes it through recursive verification.
-// Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
-// tag, the node merge included. It changes every hash, root and signature.
-// Version 19 scopes signed payment requests and detached handoffs to the
-// deployment. The consensus version also scopes the network's genesis.
-// Version 20 makes an address the account binding alone, `H_bid(identity,
-// blind)`: a coin pays it and the receive relation takes no key. `H_addr(Q,
-// b)` only names the courier mailbox.
-// Version 21 removes the finalised index from account commitments.
-// Version 22 removes the Lightning withdrawal opening, its claim encoding and
-// hash domain 0x12; on-chain withdrawal hashes are unchanged.
-// Version 23 lays proven objects out as MORPS records (`docs/morps.md`)
-// under side channel 0x14 and every other hash under 0x17, makes every tree
-// 4-ary of fixed depth, names ledgers by `(root, count)` pairs, and proves an account by
-// the two-proof design: Exclude moves the anchor, Prepare replaces the
-// prepared sigil and coin proof, a Send appends 16 coins to a pending tree,
-// and each ratchet appends one finalisation to the history tree. It
-// changes every hash, root, proof and signature.
-// Version 24 keys the window, the sigil log and every lookup by nullifier
-// digest, and adds the genesis deposit: a configured coin in a deposit sigil
-// that leads block 1, credited by ReceiveDeposit. A ledger with one has
-// another block 1; one without keeps its roots. The network identity hashes
-// the network's nonce.
-// Version 25 names the network's proof system ([`ProofSystem`]) in the
-// consensus and the network identity.
-// Version 26 authenticates sigils by MAC (`docs/shielded-csv-sigil-mac.md`):
-// a sigil carries its tag `t`, signed and on the wire; admission accepts every
-// distinct pair `(d, t)` under a nullifier and suppresses an exact repeat in
-// the window; each window gap leaf carries the head of its key's list; the
-// account commitment splits into the core a sigil commits to and the excluded
-// point; and the identity names the first key slot's MAC key commitment.
-// Version 28 makes a published sigil's sigil-tree leaf `H_PUBL(auth ‖
-// publisher ‖ head)` (kind 0x46), binding the head of its nullifier's list
-// after its block and no part of its signature, and the deposit sigil's
-// `H_SIGIL(d ‖ 0 ‖ 0)`.
-// Version 29 states the relations as the MORPS circuit does: an append tree
-// holds up to `4^D` leaves, so a Send may fill the pending tree's last
-// position and a Ratchet the finalisations', and ReceiveDeposit requires an
-// anchor holding a block; the circuit pins the deposit leaf's two other
-// slots to zero, as the clear relation already did.
-pub const CONSENSUS_VERSION: u32 = 29;
+/// Version 1 is the publication baseline. Changing this value also changes
+/// the network identity and genesis, even when the other parameters match.
+pub const CONSENSUS_VERSION: u32 = 1;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

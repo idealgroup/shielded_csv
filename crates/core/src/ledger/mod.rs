@@ -567,15 +567,8 @@ const SIDECAR_FILE: &str = "state.bin";
 
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
-/// clear error instead of a decode artifact. Format 25 keys the window, the
-/// sigil log and the grid snapshots by nullifier digest, and records the
-/// genesis deposit. Format 26 records a consensus that names its proof
-/// system. Format 27 keeps each sigil's tag and each block's list heads.
-/// Format 28 records the 49-byte validator key and the 32-byte publisher ID.
-/// Format 29 keeps each sigil record's head in place of its nonce.
-/// Format 30 keeps each block's body digest in its history opening.
-/// Format 31 keeps each sigil's tag in 16 bytes.
-const SIDECAR_FORMAT: u32 = 31;
+/// clear error instead of a decode artifact.
+const SIDECAR_FORMAT: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -4547,13 +4540,11 @@ mod tests {
         assert!(pruned.retained_block_commitment(3).is_some());
     }
 
-    /// The layout is unchanged by count-bound history roots. The saved consensus
-    /// must reject old-root data before restoration can trim its crash tail.
+    /// Check the saved consensus before opening files can trim a crash tail,
+    /// even if the sidecar layout matches. The last pre-release used version 29.
     #[test]
-    fn old_root_consensus_is_refused_before_restoring_same_format_files() {
-        // Published versions 7 and 8 share this store shape; the version
-        // guard must run before opening files can trim a crash tail.
-        for version in [2, 7, 8] {
+    fn other_consensus_is_refused_before_restoring_same_format_files() {
+        for version in [0, 29, crate::parameters::CONSENSUS_VERSION + 1] {
             let dir = std::env::temp_dir().join(format!("scsv_old_root_consensus_test_{version}"));
             let _ = std::fs::remove_dir_all(&dir);
             let config = LedgerConfig::new(4);
@@ -4713,8 +4704,8 @@ mod tests {
 
     #[test]
     fn open_refuses_the_previous_mandatory_scan_start_layout() {
-        // Format 13 encoded an unconditional u32 at this position. Even a
-        // zero there must not be reinterpreted as the new `None` policy.
+        // An earlier layout required an unconditional u32 for the scan
+        // start. Even zero must not be reinterpreted as the `None` policy.
         #[derive(Serialize)]
         struct PreviousSidecar<'a> {
             format: u32,
@@ -4737,7 +4728,7 @@ mod tests {
         }
         let saved = Sidecar::load(&dir).unwrap();
         let previous = PreviousSidecar {
-            format: 15,
+            format: 0,
             block_log: &saved.block_log,
             last_height: saved.last_height,
             trail: &saved.trail,
@@ -5955,20 +5946,20 @@ mod tests {
     }
 
     #[test]
-    fn counted_mmr_version_three_is_not_the_sequencing_consensus() {
-        let dir = std::env::temp_dir().join("scsv_presequencing_version_test");
+    fn a_pruned_ledger_refuses_another_consensus_with_the_same_sidecar_layout() {
+        let dir = std::env::temp_dir().join("scsv_pruned_consensus_test");
         let _ = std::fs::remove_dir_all(&dir);
         let mut old = LedgerConfig::new(8);
-        old.consensus.version = 3;
+        old.consensus.version = 0;
         {
             // Keep the current sidecar shape to isolate the version guard
             // from unrelated sidecar-layout rejection.
-            let mut ledger = Ledger::<Archival>::open_for_testing(old, dir.clone()).unwrap();
+            let mut ledger = Ledger::<Pruned>::open_for_testing(old, dir.clone()).unwrap();
             ledger.commit_block(1, [1; 32], [block(&[1])]).unwrap();
         }
-        let Err(error) = Ledger::<Archival>::open_for_testing(LedgerConfig::new(8), dir.clone())
+        let Err(error) = Ledger::<Pruned>::open_for_testing(LedgerConfig::new(8), dir.clone())
         else {
-            panic!("the pre-sequencing consensus must require a fresh directory");
+            panic!("another consensus must require a fresh directory");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("consensus"));
@@ -6092,15 +6083,15 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("format"), "{err}");
 
-        // Both the previous format and an unknown newer one are refused,
-        // even if their remaining bytes happen to decode as this layout.
+        // Refuse the last pre-release format (31) and unknown versions
+        // even if the remaining bytes happen to decode as this layout.
         let _ = std::fs::remove_dir_all(&dir);
         {
             let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
         }
         let mut sidecar = Sidecar::load(&dir).unwrap();
-        for format in [SIDECAR_FORMAT - 1, SIDECAR_FORMAT + 1] {
+        for format in [0, 31, SIDECAR_FORMAT + 1] {
             sidecar.format = format;
             sidecar.save(&dir).unwrap();
             let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {

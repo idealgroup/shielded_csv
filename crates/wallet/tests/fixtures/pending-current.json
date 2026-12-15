@@ -1,5 +1,5 @@
 {
-  "consensus_version": 29,
-  "keyfile": "pending-format56-no-sent.bin",
-  "keyfile_format": 56
+  "consensus_version": 1,
+  "keyfile": "pending-format1-no-sent.bin",
+  "keyfile_format": 1
 }

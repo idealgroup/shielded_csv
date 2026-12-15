@@ -87,20 +87,15 @@ bundle. A single sigil's aggregate is its own response (the first BIP 458
 coefficient is one), so a bundle of one sigil is checked as the ordinary
 BIP340 signature `nonce ‖ response`.
 
-Two things keep publications of different versions apart. A node scans only
-transactions whose txid starts with its **marker prefix**, so a network that
-takes a new marker with a new DA format never sees the earlier format's
-publications. The L1-sequenced demo network does this: it uses `5c07` for
-half-aggregated bundles, after "5c05" (a full signature per sigil), "5c04"
-(an anchor per sigil), "5c03" (a stored Schnorr challenge) and "5c02" (the
-SHA-256-hashed v2). A network that keeps its marker across consensus
-versions reads earlier versions' batches when it replays, and ingest
-rejects them: a validator's block signature is over the network identity,
-which includes the consensus version. Staging, validator-sequenced, avoids
-even that on a reset: a reset starts a new network under a marker no staging
-network has had (`deploy/staging/fresh-network.py`) and a scan start height
-just below the chain's tip, so it reads none of the batches of the networks
-before it.
+A node scans only transactions whose txid starts with its **marker prefix**.
+The L1-sequenced demo uses `5c07` for half-aggregated bundles. A network that
+keeps its marker across consensus versions reads earlier versions' batches
+when it replays, and ingest rejects them: a validator's block signature covers
+the network identity, which includes the consensus version. Staging keeps its
+marker for upgrades. An explicit reset starts a new network under a marker no
+staging network has had (`deploy/staging/fresh-network.py`) and a scan start
+height just below the chain's tip, so it reads none of the batches of the
+networks before it.
 
 On Bitcoin a bundle travels in one of two **carriers**
 (`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
@@ -128,20 +123,15 @@ after — the order of bundles within a block, ingest, the publication index —
 unchanged by which carrier brought them. A node reads both carriers whatever it
 publishes in.
 
-Reading the witness carrier is an ingest rule, so adding it bumped
-`CONSENSUS_VERSION` from 1 to 2 (`crates/core/src/parameters.rs`) without
-changing the marker: the bundle encoding and the annex framing were unchanged,
-and every annex publication was just as valid under version 2. A version-1
-node and a version-2 node scanning the same marker diverge from the first
-block in which the pinned publisher's bundle reaches the chain only in a
-reveal, or in a reveal earlier than in an annex — which anyone can arrange by
-copying a signed bundle into an envelope. The version makes that divergence
-refused rather than silent ([consensus](consensus.md#consensus-version)): a
-node refuses a data directory written under another version (exit 65), wallets
-refuse a validator root, proof or publisher on another version, and nodes
-relay no signature across versions. The protocol has no users yet, so a
-re-sync was the whole migration. Where a re-synced node starts scanning
-depends on its configuration. With a `scan_start_height` it replays from that
+Recognizing both carriers is a consensus rule. A node that reads only
+annexes would diverge as soon as a valid bundle first arrived in a reveal.
+Nodes refuse data directories written under another consensus version
+(exit 65). Wallets reject proofs, validator roots and publishers from
+another consensus, and nodes refuse to relay such signatures
+([consensus](consensus.md#consensus-version)).
+
+Where a re-synced node starts scanning depends on its configuration.
+With a `scan_start_height` it replays from that
 height. With none, a fresh L1-sequenced node, or a fresh validator-sequenced
 node that publishes, starts at the DA tip, and the ledger history it built
 under the earlier version is not rebuilt. There are two exceptions under
@@ -158,42 +148,11 @@ log has a checkpoint and no scan cursor, so it scans from DA height 0 and its
 services wait until the scan reaches the tip; the node warns of this at
 startup.
 
-Consensus version 17 binds the configured uniqueness window in the account,
-prepared-sigil and coin proof statements. It changes the proof and handoff
-encodings. Wallet keyfiles and backups took format 31 with it, and bridge
-stores format 2 (now 3, which also keeps a settled pending coin's completed
-proof). Earlier files are refused. The version changes the network identity
-and genesis root. L2 block and signature encodings and the ledger sidecar
-layout (format 23) remain the same, and nodes require a fresh version-17 history.
-
-Consensus version 20 makes a coin's recipient the address binding
-`b = H(0x14 ‖ identity ‖ blind)` alone; `H(0x04 ‖ Q ‖ b)` only names the
-courier mailbox, and the receive relation takes no key. Wallet keyfiles and
-backups use format 34. Nodes require a fresh version-20 history.
-
-Consensus version 18 replaces the hash function (see [Hashing](#hashing)). It
-changes every hash, root, signature and network identity. Wallet keyfiles and
-backups use format 32. No encoding changes, and nodes require a fresh
-version-18 history.
-
-Consensus version 16 changed bundle verification, inclusion leaves, and
-publication proof fields. Wallet keyfile format 29 introduced the compact
-publication proofs, and format 30 stored the complete account proof statement
-in the wallet record. Historical v15 publications and pending wallet state
-belong to the earlier network. The L1-sequenced demo scans under a new
-marker and sees none of the earlier publications. A consensus version
-change also changes staging's network identity, which an ordinary staging
-deploy refuses; an explicit reset (`reset_staging_network`) starts the new
-network under a fresh marker and a scan start height just below the chain's
-tip, so it too sees none of the earlier publications.
-
-Consensus version 19 introduces deployment-bound requests and sealed detached
-handoffs. The new consensus version derives a new network identity and genesis
-while retaining version 17's DA, Merkle and proof encodings. Use a fresh
-history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Keyfile format 46, under the same consensus version, keeps with each withdrawal the address and key of the bridge it was made for. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 47, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
-
-
+The publication baseline uses consensus version 1. The version is an
+input to the [network identity](consensus.md#network-identity), so the
+reset changes genesis and all deployment-bound payment requests and
+handoffs. Resolve outstanding payments on their original network. Start
+with a fresh history and wallets, and reissue requests and contact cards.
 
 A standalone **sigil** is 152 bytes in `Sigil::canonical_bytes`.
 
@@ -687,9 +646,8 @@ acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 
 
 The commitment is a hiding, binding commitment to a raw `scriptPubKey`
 (at most 10 000 bytes, length-prefixed) under a fresh 32-byte salt, in a
-domain apart from addresses. Tag `0x12` was the Lightning withdrawal
-commitment until consensus version 22 removed it; it is retired and never
-reused. Lightning is paid through the Lightning payout service instead, as an ordinary
+domain apart from addresses. The former Lightning withdrawal commitment
+tag `0x12` is retired and must never be reused. Lightning is paid through the Lightning payout service instead, as an ordinary
 payment to its wallet ([wallet](wallet.md#lightning-payments)): no Lightning
 invoice is committed to on the ledger, and the BOLT11 parsing both sides use
 (`glass_core::lightning`) is no protocol format.
@@ -702,20 +660,15 @@ the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
 
 A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
-`opening` is `Onchain { script, salt }` (bincode variant 0, the only one; the
-enum keeps the encoding claims have had since version 12). Its bincode form is hex on the
+`opening` is `Onchain { script, salt }` (bincode variant 0, the only one).
+Its bincode form is hex on the
 command line, and the bridge's answers are
 JSON ([API](../API.md#bridge)). The wallet's seed binds the sender state,
 pending index, recipient and amount, so its independent debits to the same
 commitment and amount have distinct withdrawal keys.
 
-Consensus version 12 added the typed opening and a Lightning hash domain;
-version 22 removed the Lightning variant and its domain. Across both the
-onchain commitment, withdrawal key and acknowledgement preimages and the
-onchain opening's encoding are unchanged. All services and wallets must agree
-on the consensus version, and older node directories are refused and
-re-synced. `Send`, account relations and sigil ingestion rules are unchanged:
-the recipient remains an opaque commitment.
+The recipient remains an opaque commitment to `Send`, the account
+relations and sigil ingest. Only the bridge checks the opening.
 
 ## Bincode values
 
@@ -795,7 +748,7 @@ the same values.
   and `0x0c` (the backup upload message, the per-seed contact key and the
   request message, moved to the courier's tagged hashes and per-address keys),
   `0x0d` (the history's root, now `H_LEDGER`), `0x12` (the Lightning
-  withdrawal commitment, removed in consensus version 22) and `0x14` (the
+  withdrawal commitment) and `0x14` (the
   address binding, now `H_ADDRESS`). `0x17` through `0x1a` label escrow secrets, names signatures, name keys and payout hints, `0x1b` the MAC key and `0x1c` the blind of the account's core (`IDSeed::state_blind`, fresh at every change to the core). `0x1d` to `0x1f` are unassigned. The ledger-side labels
   start at `0x20`:
 

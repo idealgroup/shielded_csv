@@ -9,9 +9,8 @@ max_anchor_age = 100
 # Shared TEST-ONLY key (public in this repo); fund via https://faucet.mutinynet.com/
 secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
-# Protocol version marker: "5c07" = BIP 458 half-aggregated bundle (each anchor written once
-# per group of sigils sharing it). Publications are mined to this txid prefix,
-# so a v4 scanner never sees them and this scanner never sees v4's.
+# The txid marker prefix for BIP 458 half-aggregated bundles. The scanner
+# reads only publications mined to this prefix.
 marker = "5c07"
 # The network's nonce (32 bytes of hex), part of its identity: a new chain
 # draws one at random (`openssl rand -hex 32`) when its config is written, so

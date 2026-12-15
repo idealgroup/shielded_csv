@@ -1845,7 +1845,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let message = format!("{:#}", refused.expect_err("another network's wallet"));
     assert!(message.contains("was made on another network"), "{message}");
     assert!(message.contains("genesis deposit pays"), "{message}");
-    assert_eq!(std::fs::read(&keyfile).unwrap(), saved);
+    assert!(std::fs::read(&keyfile).unwrap() == saved);
     assert_eq!(entries(), before);
 
     // Any other error opening it (here a newer format) is refused just the
@@ -1859,12 +1859,12 @@ async fn faucet_address_never_sets_a_wallet_aside() {
         message.contains("keyfile is not a valid wallet"),
         "{message}"
     );
-    assert_eq!(std::fs::read(&keyfile).unwrap(), newer);
+    assert!(std::fs::read(&keyfile).unwrap() == newer);
     assert_eq!(entries(), before);
 
     // An older format's.
     let mut older = saved.clone();
-    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+    older[0] = 0;
     std::fs::write(&keyfile, &older).unwrap();
     let refused = glass_cli::faucet::address(network(""), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("an older wallet"));
@@ -1873,7 +1873,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
         "{message}"
     );
     assert!(message.contains("genesis deposit pays"), "{message}");
-    assert_eq!(std::fs::read(&keyfile).unwrap(), older);
+    assert!(std::fs::read(&keyfile).unwrap() == older);
     assert_eq!(entries(), before);
 
     // Restored, it is read again: the same address.
@@ -1937,7 +1937,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
             format!("{:#}", refused.err().expect("corrupt keyfile"))
                 .contains("keyfile is not a valid wallet")
         );
-        assert_eq!(std::fs::read(&keyfile).unwrap(), corrupt);
+        assert!(std::fs::read(&keyfile).unwrap() == corrupt);
     }
 
     // Another faucet starting from the same directory holds its lock: this
@@ -1956,7 +1956,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
     // A configured deposit requires the existing wallet. Without a deposit
     // the old wallet moves to a `wallet.bak-` sibling inside `data_dir`.
     let mut older = saved.clone();
-    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+    older[0] = 0;
     std::fs::write(&keyfile, &older).unwrap();
     let refused = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit)).await;
     assert!(
@@ -1979,7 +1979,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
         .unwrap();
     assert_eq!(status["balance"].as_u64(), Some(0));
     let fresh = std::fs::read(&keyfile).unwrap();
-    assert_ne!(fresh, older);
+    assert!(fresh != older);
     assert!(!wallet_dir.join("claims.json").exists());
     let aside: Vec<_> = std::fs::read_dir(&data_dir)
         .unwrap()
@@ -1991,7 +1991,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
         })
         .collect();
     assert_eq!(aside.len(), 1, "{aside:?}");
-    assert_eq!(std::fs::read(aside[0].join("wallet.bin")).unwrap(), older);
+    assert!(std::fs::read(aside[0].join("wallet.bin")).unwrap() == older);
     assert!(aside[0].join("claims.json").exists());
     let above: Vec<_> = std::fs::read_dir(&parent)
         .unwrap()

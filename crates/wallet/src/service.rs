@@ -1868,15 +1868,12 @@ enum PublicationRefresh {
     Linked,
 }
 
-type KeyfileReader<P> = fn(&[u8], P) -> Result<Wallet<P>, WalletError>;
-
 /// A wallet and the network it operates on.
 pub struct WalletService<P: AccountProver = Mock> {
     wallet: Wallet<P>,
     network: Network,
     transport: SharedTransport,
     storage: Arc<dyn Storage>,
-    keyfile_reader: KeyfileReader<P>,
     clock: Option<SharedClock>,
     /// How far the couriers' clocks are ahead of this wallet's own, which
     /// courier clients keep up to date ([`CourierClient::with_clock`]).
@@ -2592,7 +2589,6 @@ impl<P: AccountProver> WalletService<P> {
             |bytes| self.read_keyfile(bytes),
         )
         .await?;
-        reopened.keyfile_reader = self.keyfile_reader;
         reopened.local_delivery.clone_from(&self.local_delivery);
         if reopened.wallet.same_backup_state(&self.wallet) {
             reopened.backed_up = self.backed_up;
@@ -2672,7 +2668,6 @@ impl<P: AccountProver> WalletService<P> {
             network,
             transport,
             storage: storage.into(),
-            keyfile_reader: Wallet::from_keyfile_with_prover,
             clock: default_clock(),
             courier_skew: Arc::default(),
             local_delivery: None,
@@ -10423,7 +10418,7 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     fn read_keyfile(&self, bytes: &[u8]) -> Result<Wallet<P>, WalletError> {
-        (self.keyfile_reader)(bytes, self.wallet.prover().clone())
+        Wallet::from_keyfile_with_prover(bytes, self.wallet.prover().clone())
     }
 
     /// [`Self::persist`] the wallet unless it is the keyfile committed, as a
@@ -10716,29 +10711,6 @@ impl WalletService {
     ) -> Result<Self, Error> {
         mock_of(&network)?;
         Self::open_loaded(network, transport, storage, Wallet::from_keyfile).await
-    }
-
-    /// Open an existing genesis-backed faucet wallet without writing it.
-    /// The faucet can also resume format 47, since the network's genesis
-    /// deposit is committed to its receiving address. The caller checks
-    /// that address against the configured deposit before using the wallet.
-    pub async fn open_faucet(
-        network: Network,
-        transport: SharedTransport,
-        storage: Box<dyn Storage>,
-    ) -> Result<Self, Error> {
-        mock_of(&network)?;
-        let mut service =
-            Self::open_loaded(network, transport, storage, Wallet::from_faucet_keyfile).await?;
-        // A write can fail before replacing the old keyfile. Read it back
-        // with the same decoder when resolving a failed or interrupted save.
-        service.keyfile_reader = |bytes, prover| {
-            let wallet = Wallet::from_faucet_keyfile(bytes)?;
-            (wallet.prover() == &prover)
-                .then_some(wallet)
-                .ok_or(WalletError::BadKeyfile)
-        };
-        Ok(service)
     }
 
     /// Restore from the backup courier with [`Mock`]; see
@@ -11386,11 +11358,6 @@ mod tests {
         ));
         assert!(refused(
             WalletService::open(network.clone(), transport(), storage())
-                .await
-                .map(drop)
-        ));
-        assert!(refused(
-            WalletService::open_faucet(network.clone(), transport(), storage())
                 .await
                 .map(drop)
         ));

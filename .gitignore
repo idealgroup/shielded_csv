@@ -10,8 +10,7 @@ node-mainnet.env
 node-mainnet.env.sha256
 .env
 *.bin
-!/crates/wallet/tests/fixtures/pending-format35-no-sent.bin
-!/crates/wallet/tests/fixtures/pending-format43-no-sent.bin
+!/crates/wallet/tests/fixtures/pending-format1-no-sent.bin
 docs/demo-raw.gif
 .data/
 
