@@ -91,7 +91,11 @@ export const ShieldedWalletEvent = {
   BalanceUpdated: "balance:updated",
   /** `()`: contacts, introductions or the requests between contacts changed. Not raised for a payment. */
   MailArrived: "mail:arrived",
-  /** `(step, error)`: a step of the background sync failed; the next round tries it again. */
+  /**
+   * `(step, error)`: a step of the background sync failed; the next round
+   * tries it again. Step `gift_cleanup`: a claimed gift is in the balance,
+   * but its own keyfile could not be removed; claiming it again removes it.
+   */
   SyncError: "sync:error",
 } as const;
 

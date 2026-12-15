@@ -587,7 +587,9 @@ export interface GiftStatus {
 
 /**
  * What {@link Gifts.claim} did. `received`: the coin `coin` is in this
- * wallet. `landing`: the gift is on its way or its sweep is not confirmed
+ * wallet; if the gift's own keyfile could not be removed from the storage
+ * then, a `sync_error` event with the step `gift_cleanup` says so, and a
+ * later claim of the gift answers `received` again and removes it. `landing`: the gift is on its way or its sweep is not confirmed
  * yet; call `claim` again. `already_claimed`: someone swept it. `empty`:
  * nothing is at the gift's address (not arrived, or expired at the courier).
  */
@@ -629,7 +631,11 @@ export type WalletEvent =
   | { type: "mail_arrived" }
   /** The wallet was closed. */
   | { type: "closed" }
-  /** A step of the background sync failed; the next sync tries it again. */
+  /**
+   * A step of the background sync failed; the next sync tries it again. Also
+   * `gift_cleanup`: a gift claimed here is in the balance, but its own keyfile
+   * could not be removed from the storage; the next claim of it removes it.
+   */
   | { type: "sync_error"; step: string; error: unknown };
 
 export type WalletEventType = WalletEvent["type"];
@@ -1238,8 +1244,16 @@ export class Wallet {
         return has();
       });
       if (!credited) return { status: "landing" };
-      // The gift's own keyfile is kept until its coin is credited here.
-      this.#module.clear_gift(network, secret);
+      // The gift's own keyfile is kept until its coin is credited here. The
+      // coin is in the balance now, whatever removing it does: a storage
+      // that refuses is said as a `sync_error` ("gift_cleanup"), and the
+      // keyfile kept lets a later claim of this gift answer `received`
+      // again and remove it then.
+      try {
+        this.#module.clear_gift(network, secret);
+      } catch (error) {
+        this.#emit({ type: "sync_error", step: "gift_cleanup", error });
+      }
       return { status: "received", coin };
     } catch (e: any) {
       if (e?.giftCode === "AlreadySwept") return { status: "already_claimed" };

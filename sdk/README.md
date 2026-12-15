@@ -281,6 +281,11 @@ where a gift stands.
   giving again.
 - A claim under way is finished before `cleanup()` returns, which can take
   as long as the claim waits for its block.
+- `received` means the coin is in the balance. The gift's own keyfile,
+  kept in the storage until then, is removed after it; a storage that
+  refuses that does not fail the claim but fires `sync:error` with the
+  step `gift_cleanup`, and claiming the gift again answers `received` and
+  removes it.
 
 ### `wallet.steps`
 
