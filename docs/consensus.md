@@ -231,13 +231,13 @@ A permit is used once, so a later loss of the ledger is refused instead of
 started over. A permit found beside a checkpointed ledger, left by a crash
 between the checkpoint and its removal, is removed at start-up; one that
 cannot be removed stops the node (status 1), so none stays valid under a
-serving node. The key needs a `data_dir`. Unset, as on development and test
-nodes and on a staging node just after a reset, a directory without a
-checkpoint starts a new ledger as before. Every ordinary staging upgrade
-sets the key and supplies no permit (`deploy/staging/preserve-network.py`),
-so an upgraded staging node is guarded. Under the key, a node whose directory was set aside after a
-status-65 refusal starts with no checkpoint too, so that re-sync needs a
-permit as well.
+serving node. This setting requires a `data_dir`. Without the setting, a
+directory with no checkpoint starts a new ledger. Staging uses that behaviour
+only for an explicit reset. An in-place staging upgrade installs the guard
+with no permit and requires an existing checkpoint
+(`deploy/staging/preserve-network.py`, `deploy/staging/upgrade.sh`). A
+guarded node also needs a permit to re-sync into a fresh directory after
+a status-65 refusal.
 
 A disk-backed ledger keeps the history tree's complete nodes in completion
 order (`history/`), the archival sigil
@@ -927,9 +927,9 @@ The consensus travels with every root a wallet relies on and every status:
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `glass node` then exits 65, and a version bump re-syncs every node into a
-  fresh directory (the main demo: a new network, as the version is part of
-  its identity).
+  `glass node` then exits 65. A change of consensus version requires a
+  fresh history under the new network identity. Main and staging require
+  an explicit reset before they will start that network.
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
   root with its ledger's consensus and marker. The two labels are not signed.
   `ValidatorClient::attest` compares the consensus with the wallet's first, so
@@ -1746,12 +1746,14 @@ remain if an earlier carrier settles the bundle after the current generation
 has saved a signed attempt that never relayed. This includes an outstanding
 legacy carrier landing after an undrained upgrade.
 
-The main L1 deploy fails on status 65 or 66 with the data in place, and
-moves the entire node directory aside only when it starts a new network
-(`deploy/install-node.sh`); an explicit staging reset sets the staging
-node's whole state aside, since it starts a new network
-(`deploy/staging/restart-node.sh`). Pending attempts are then absent from
-the active directory, so a resubmission can fund a new anchor.
+On the main L1 demo and staging, status 65 or 66 fails an in-place
+upgrade with the data in place. Only an explicit reset starts a new
+network. Main requires an unused network identity and keeps the courier
+directory while setting aside the previous ledger, publisher and faucet
+data (`deploy/install-node.sh`). Staging draws a fresh marker and sets
+aside the contents of its configured state directories
+(`deploy/staging/restart-node.sh`). The new network has no pending
+publication attempts, so a resubmission can fund a new anchor.
 
 A validator setup requires its pinned signing key before it can admit
 transactions or persist. The publisher audit log includes `carried` events,
@@ -1762,16 +1764,13 @@ log, unposted blocks, and queued submissions.
 A rollback that keeps the signed publisher state works only between
 builds that are otherwise compatible: the same consensus version, and the
 same publisher log apart from `carried`. Across a consensus-version change
-the older binary refuses the log (status 66), and its deploy sets the
-signed state aside. An ordinary staging deploy refuses a build that
-changes the network identity, as a consensus-version change does; only an
-explicit reset (`reset_staging_network`) starts a new network there, and it
-retains none of the old one's signed state. Between compatible
-builds, to roll back a validator node while retaining its signed publisher
-state, pause
-submissions, drain pending publications, and wait until the newest landing
-has six confirmations. Stop the node and back up
-its data directory. Remove only the `carried` lines from `bundles.jsonl` and
+the older binary refuses the newer log. A rollback on main or staging
+must preserve the running network's identity and be able to read its
+state. To roll back a validator node between compatible builds while
+retaining its signed publisher state, pause submissions, drain pending
+publications, and wait until the newest landing has six confirmations.
+Stop the node and back up its data directory. Remove only the `carried`
+lines from `bundles.jsonl` and
 set aside `publisher-index.sqlite`, its WAL and SHM files, and
 `da-publications.json`. The older binary rebuilds the index from the
 retained log. A reorganisation of six blocks or more can still reopen a
@@ -1874,8 +1873,8 @@ a rebuild under the same consensus version a receipt of the old network
 still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
 network, which the new ledger refuses as stale. The same applies to the
-L1 demo if it keeps the publisher key. A change to the receipt signing digest itself would also
-invalidate the signature.
+L1 demo if it keeps the publisher key. A change to the receipt signing
+digest itself would also invalidate the signature.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip
