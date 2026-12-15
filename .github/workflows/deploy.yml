@@ -191,8 +191,11 @@ jobs:
           # a link or a bookmark to it would otherwise find an empty page.
           # A wallet saved in the browser under that address does not come
           # along (storage is per origin); its words restore it at the new one.
+          # Another site's page that loads the wallet SDK's files (sdk/) by
+          # the former address follows the redirect only if it, too, may be
+          # read from any origin.
           if [ -n "$FORMER_HOST" ] && [ "$FORMER_HOST" != "$HOST" ]; then
-            printf '\n# The address this site had before %s: everything goes on to it.\nhttps://%s {\n\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}\n\tredir https://%s{uri} permanent\n}\n' \
+            printf '\n# The address this site had before %s: everything goes on to it.\nhttps://%s {\n\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}\n\theader /sdk/* Access-Control-Allow-Origin *\n\tredir https://%s{uri} permanent\n}\n' \
               "$HOST" "$FORMER_HOST" "$HOST" >> ../deploy/Caddyfile
           fi
           tail -n 12 ../deploy/Caddyfile
@@ -295,7 +298,7 @@ jobs:
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env app.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
-            app.tar.gz deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
+            app.tar.gz deploy/keep-sdk-builds.sh deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 
       # deploy/install-node.sh installs the binary, the config (with the
@@ -357,9 +360,21 @@ jobs:
               install -d -m 755 /etc/glasscoins
               install -m 600 "$stage/app.env" /etc/glasscoins/app.env
             fi
+            # Earlier builds of the wallet module stay beside the new one
+            # (dist/sdk/<hash>/): whoever read the manifest before this
+            # deploy still finds the pair it named. Which builds were
+            # published is kept in /etc/glasscoins/sdk-builds, which only
+            # root writes, and the new one is read from the release in this
+            # stage, never from the app the service user owns. It is
+            # recorded once the app is installed. No apostrophe here: the
+            # script is one quoted argument, which it would end.
+            sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
+            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds
             rm -rf /opt/glasscoins/app/*
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds "$sdk_build"
             chown -R glasscoins:glasscoins /opt/glasscoins/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/glasscoins/sdk-builds "$sdk_build"
             install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
             install -m 644 "$stage/glasscoins-ip-intel.service" /etc/systemd/system/glasscoins-ip-intel.service
             install -m 644 "$stage/glasscoins-ip-intel.timer" /etc/systemd/system/glasscoins-ip-intel.timer

@@ -10,6 +10,8 @@ caddy_dir=${4:-/etc/caddy}
 user=${5:-glass-faucet-test}
 permit=${6:-/run/glass-faucet-test-node/first-start}
 caddy=${7:-/usr/local/bin/caddy}
+# The wallet module builds published, which only root writes (keep-sdk-builds.sh).
+sdk_list=${8:-/etc/glass-faucet-test/sdk-builds}
 config=$root/glass_coins.toml
 site=$caddy_dir/conf.d/faucet-test.caddy
 node=glass-faucet-test-node
@@ -163,6 +165,14 @@ install -d -m 755 "$transaction/new"
 install -d -m 700 "$transaction/old"
 tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C "$transaction/new"
 test -s "$transaction/new/dist/network.json"
+# Earlier builds of the wallet module stay beside the new one
+# (dist/sdk/<hash>/), as on main. The installed app keeps its own, for
+# the rollback. The new build is read from the release, and recorded in
+# $sdk_list only once the upgrade has succeeded, below: a rollback leaves
+# the list as it was.
+sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-staging.tar.gz")
+sh "$stage/keep-sdk-builds.sh" save "$root/app" "$transaction/sdk-builds" "$sdk_list"
+sh "$stage/keep-sdk-builds.sh" restore "$transaction/new" "$transaction/sdk-builds" "$sdk_list" "$sdk_build"
 cp -p "$root/glass" "$config" "$root/x-standin.mjs" "$transaction/old/"
 cp -p "$site" "$transaction/old/site.caddy"
 for unit_file in "${unit_files[@]}"; do
@@ -197,3 +207,8 @@ systemctl enable --now "$timer"
 systemctl enable "${services[@]}"
 start_faucet
 start_lightning
+# The upgrade stands: nothing below rolls it back.
+restore=
+if ! sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"; then
+    echo "::warning::Could not record the wallet module build $sdk_build in $sdk_list: the next upgrade keeps it only if it is recorded." >&2
+fi

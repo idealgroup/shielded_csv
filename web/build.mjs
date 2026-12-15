@@ -134,7 +134,8 @@ function withCsp(html) {
   );
 }
 
-const network = JSON.stringify(JSON.parse(fs.readFileSync("client/network.json", "utf8"))).replace(/</g, "\\u003c");
+const networkDescription = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+const network = JSON.stringify(networkDescription).replace(/</g, "\\u003c");
 const html = fs
   .readFileSync("client/index.html", "utf8")
   .replace("{{css}}", () => css)
@@ -175,6 +176,27 @@ if (process.env.WALLET_TEST_GUIDE === "1") {
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
+// The wallet for other sites' pages and for servers (the wallet SDK), which
+// the server lets any origin read: the wasm-bindgen pair as built, in a
+// directory of sdk/ named by its content, kept by its readers for good, and
+// sdk/manifest.json, which names that pair and carries this network's
+// description. The manifest is the one name that stays the same, so whoever
+// reads it loads a glue and a wasm of one build, whatever is deployed between
+// its requests. The wasm follows below. The directory's name is the first 16
+// hex digits of the SHA-256 of the two files' own SHA-256s, in hex, glue then
+// wasm, each followed by a newline: each file is bound whole, so no bytes can
+// move from one to the other under the same name. A deploy checks the builds
+// it keeps against it (deploy/keep-sdk-builds.sh).
+const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
+fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
+fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
+fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
+  glue: `${sdkPair}/glass_wallet.js`,
+  wasm: `${sdkPair}/glass_wallet_bg.wasm`,
+  network: networkDescription,
+}));
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
 fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
@@ -184,6 +206,10 @@ for (const file of fs.readdirSync(DIST, { recursive: true })) {
   const content = fs.readFileSync(full);
   fs.writeFileSync(full + ".br", zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
   fs.writeFileSync(full + ".gz", zlib.gzipSync(content, { level: 9 }));
+}
+// sdk/'s wasm is the app's own, compressed once above under its hashed name.
+for (const suffix of ["", ".br", ".gz"]) {
+  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", sdkPair, "glass_wallet_bg.wasm") + suffix);
 }
 
 for (const file of fs.readdirSync(ASSETS)) {

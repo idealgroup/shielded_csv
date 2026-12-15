@@ -213,7 +213,7 @@ jobs:
           [[ "$stage" =~ ^/tmp/glass-staging\.[a-zA-Z0-9]+$ ]]
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass app-staging.tar.gz \
+            target/release/glass app-staging.tar.gz deploy/keep-sdk-builds.sh \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
@@ -277,8 +277,17 @@ jobs:
             rm -rf /opt/glass-faucet-test/app.new
             install -d /opt/glass-faucet-test/app.new
             tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/glass-faucet-test/app.new
+            # The wallet module's earlier builds stay beside the new one
+            # (dist/sdk/<hash>/), as on main, with the published ones
+            # listed in /etc/glass-faucet-test/sdk-builds, which only root
+            # writes, and the new one read from the release in this stage
+            # and recorded once the app is in place (as upgrade.sh does).
+            sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-staging.tar.gz")
+            sh "$stage/keep-sdk-builds.sh" save /opt/glass-faucet-test/app "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glass-faucet-test/app.new "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds "$sdk_build"
             rm -rf /opt/glass-faucet-test/app
             mv /opt/glass-faucet-test/app.new /opt/glass-faucet-test/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/glass-faucet-test/sdk-builds "$sdk_build"
             systemctl enable --now glass-faucet-test-ip-intel.timer
             systemctl enable glass-faucet-test-app
             systemctl restart glass-faucet-test-app
