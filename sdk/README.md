@@ -337,8 +337,8 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 - `glue` and `wasm` are the wasm-bindgen output of the wallet (`--target
   web`), so they never change under their names and are cached for good.
   The directory's name is fixed, since a pinned app goes to it without the
-  manifest: the first 16 hex digits of the SHA-256 over the glue followed by
-  the wasm, with the files called `glass_wallet.js` and
+  manifest: the first 16 hex digits of the build's hash (see Pinning the
+  module), with the files called `glass_wallet.js` and
   `glass_wallet_bg.wasm`. A host that names them otherwise serves unpinned
   apps and no pinned one;
 - `network` is the network description the wallet app itself uses.
@@ -373,7 +373,9 @@ const moduleHash = "326f4412b0d5fd91…"; // 64 lowercase hex digits, a constant
 const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
 ```
 
-- The hash is SHA-256 over the build's glue followed by its wasm.
+- The hash is the SHA-256 of the two files' own SHA-256s, in lowercase
+  hex, the glue's then the wasm's, each followed by a newline: in a shell,
+  `{ sha256sum <glass_wallet.js | cut -c1-64; sha256sum <glass_wallet_bg.wasm | cut -c1-64; } | sha256sum`.
   `await ShieldedWallet.getModuleHash()` gives it for the build the source
   serves now. That says what is served, not that it is good: take the hash
   of a build you have reason to trust.

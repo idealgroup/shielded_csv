@@ -740,15 +740,16 @@ async function readManifest(source: URL): Promise<Manifest> {
 }
 
 /**
- * A build's hash, hex: SHA-256 over its glue followed by its wasm. The host
- * names the build's directory by the first 16 digits.
+ * A build's hash, hex: the SHA-256 of the two files' own SHA-256s, in hex,
+ * glue then wasm, each followed by a newline. The host names the build's
+ * directory by its first 16 digits (web/build.mjs, and a deploy checks the
+ * builds it keeps against it), and each file is bound whole, so no bytes can
+ * move from one to the other under the same hash.
  */
 export async function moduleHash(glue: Uint8Array, wasm: Uint8Array): Promise<string> {
-  const pair = new Uint8Array(glue.byteLength + wasm.byteLength);
-  pair.set(glue);
-  pair.set(wasm, glue.byteLength);
-  const hash = await crypto.subtle.digest("SHA-256", pair);
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const hex = (hash: ArrayBuffer) => Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const sha256 = async (bytes: Uint8Array) => hex(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
+  return sha256(new TextEncoder().encode(`${await sha256(glue)}\n${await sha256(wasm)}\n`));
 }
 
 /** Where a source keeps the build `hash` names: the two files of the directory its first 16 digits name. */

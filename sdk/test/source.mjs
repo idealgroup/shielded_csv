@@ -10,7 +10,10 @@ import path from "node:path";
 const pkg = new URL("../../web/client/pkg/", import.meta.url);
 export const glue = fs.readFileSync(new URL("glass_wallet.js", pkg));
 export const wasm = fs.readFileSync(new URL("glass_wallet_bg.wasm", pkg));
-export const hash = crypto.createHash("sha256").update(glue).update(wasm).digest("hex");
+// As web/build.mjs names the build: the SHA-256 of the two files' own SHA-256s, in hex, each followed by a newline.
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+export const buildHash = (glue, wasm) => sha256(`${sha256(glue)}\n${sha256(wasm)}\n`);
+export const hash = buildHash(glue, wasm);
 
 // No call of these tests reaches it: wallets are made and opened offline.
 export const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
