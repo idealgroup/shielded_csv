@@ -302,22 +302,19 @@ on X earns one batch per campaign, for one wallet.
   two calls never go out with one token and a page closed halfway does not
   reuse one. One whose withdrawal ended with an `unknown` outcome stays
   reserved while the wallet does not record it, for ten minutes at most.
-- The bridge answers a token it will not take with one status, whatever
-  the cause: a spent token, but also a proxy or a rate limit in front of it.
-  So `withdraw` passes over one refused token for the next before anything
-  is spent, and a second refusal, or one for the last token, throws with
-  `tokenRefused`. Refused tokens are set apart, not counted as spent:
-  `unlock` with the same post offers them again. With no token kept at
-  all, `withdraw` throws with `noTokens`.
+- The bridge names its refusal of a token (spent, or not of its gate), and
+  the wallet takes only that for one, not a 403 from a proxy in front of
+  the bridge. `withdraw` counts a refused token as spent and passes over it
+  for the next before anything is spent, which is how a restored wallet
+  finds its unspent tokens; with none left it throws with `noTokens`.
 - A withdrawal whose claim the bridge refuses for its token is given one
-  kept token by each round of the sync, so a bridge that refuses whatever
-  it is offered does not use them all up at once. With none left, or the
-  one offered refused too, it waits, costing nothing, with `needsUnlock`
-  set: `unlock(post, { withdrawalId })` clears it and finishes the
-  withdrawal, and so does a bridge that says it holds the claim. The bridges
-  are asked once when the wallet is opened, with the sync off too, so
-  `needsUnlock` holds from the first read; a round that gets no answer from
-  a withdrawal's bridge leaves it as it was.
+  kept token by each round of the sync. With none left, or the one offered
+  refused too, it waits, costing nothing, with `needsUnlock` set:
+  `unlock(post, { withdrawalId })` clears it and finishes the withdrawal,
+  and so does a bridge that says it holds the claim. The bridges are asked
+  once when the wallet is opened, with the sync off too, so `needsUnlock`
+  holds from the first read; a round that gets no answer from a
+  withdrawal's bridge leaves it as it was.
 
 **Not twice.** A failed `withdraw` says whether the money moved
 (`paymentOutcome`), and one that failed after it did names its transfer

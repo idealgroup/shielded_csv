@@ -459,16 +459,12 @@ export interface PaymentError extends Error {
   withdrawalId?: number;
   /** The address was withdrawn to before, and `reuseAddress` was not given. Nothing was spent. */
   scriptReused?: boolean;
-  /** The bridge's post gate needs a token and none is kept: {@link Withdrawals.unlock} first. Nothing was spent. */
-  noTokens?: boolean;
   /**
-   * The bridge would not take the withdrawal tokens offered: two in one
-   * call, or the last one kept. Nothing was spent. A bridge refuses a spent
-   * token and one it will not take for another cause (a proxy, a rate
-   * limit) alike, so these are set apart, not counted as spent, and
-   * {@link Withdrawals.unlock} with the post offers them again.
+   * The bridge's post gate needs a token and no unspent one is kept: none
+   * was, or the bridge refused every one left as spent or not its own.
+   * {@link Withdrawals.unlock} first. Nothing was spent.
    */
-  tokenRefused?: boolean;
+  noTokens?: boolean;
   /**
    * A Lightning payment to this destination (of this amount, for an
    * address) was asked before without an intent and its outcome never
@@ -1026,10 +1022,8 @@ interface Gate {
  * are those used; `reserved`, those of them taken for a withdrawal whose
  * outcome was not written back here (the page or process ended meanwhile),
  * which the wallet's own record of the tokens its withdrawals were given
- * then settles. `refused`, not spent, are those the bridge would not take
- * and the wallet did not record: set apart until the post's tokens are
- * claimed again, since a refusal can have causes besides a spent token.
- * They are kept here and not in the keyfile because the post gives the
+ * then settles. A token the bridge refused is spent too: the wallet reads
+ * only the bridge's own refusal of a token as one. They are kept here and not in the keyfile because the post gives the
  * same tokens again: the wallet app does the same.
  *
  * `pending`: for each Lightning payment asked without an intent, digests of
@@ -1054,7 +1048,6 @@ interface Kept {
     tokens: string[];
     spent: string[];
     reserved: string[];
-    refused: string[];
   }[];
   pending: { key: string; details: string; intent: string; superseded?: true }[];
 }
@@ -1829,9 +1822,7 @@ export class Wallet {
         if (!gate) throw refused("no_gate", new Error("this bridge asks for no post"));
         const had = keptGate(kept, gate);
         // The same post gives the same tokens, so what is known of them stays,
-        // but those the bridge refused are offered again: the refusal may have
-        // had another cause than a spent token, and a token the wallet used is
-        // found spent by its record. A gate may issue another batch size within
+        // and a token the wallet used is found spent by its record. A gate may issue another batch size within
         // its epoch. Another gate's record stays while it has a token to give
         // or one in doubt: a withdrawal waiting at an earlier bridge is
         // finished with those.
@@ -1844,7 +1835,6 @@ export class Wallet {
           tokens: [...new Set([...tokens, ...(had?.tokens ?? [])])],
           spent: had?.spent ?? [],
           reserved: had?.reserved ?? [],
-          refused: [],
         });
         this.#keep(kept);
         // A claim that waits for a token is made with the next sync round.
@@ -1935,8 +1925,9 @@ export class Wallet {
         `the withdrawal tokens and Lightning payments kept for this wallet (storage key "${key}") cannot be read, and are left as they are: repair that entry, or remove it to go on without them`,
       );
     }
-    // Kept before tokens were set apart as refused.
-    for (const g of kept.gates) g.refused ??= [];
+    // Kept when a refused token was set apart, since a refusal then could
+    // have another cause: it is offered again, and is spent if refused now.
+    for (const g of kept.gates) delete g.refused;
     // Kept before older entries were marked superseded: only the newest of each key answers.
     const newest = new Set<string>();
     for (let i = kept.pending.length - 1; i >= 0; i--) {
@@ -1953,13 +1944,13 @@ export class Wallet {
 
   // Bring the tokens kept for `gate` in line with the wallet's own record of
   // the tokens its withdrawals were given, which a restore brings back. One
-  // the wallet used is used here, refused or not. One still reserved that the
+  // the wallet used is used here. One still reserved that the
   // wallet knows nothing of was taken for a withdrawal that made no coin, and
   // is unused again: this runs in the wallet's turn, where no withdrawal of
   // this page is under way, and no other page or process has the wallet
   // open. One whose withdrawal ended here without an outcome stays reserved
   // while the wallet does not record it, for IN_DOUBT_MS, and is then unused
-  // again too. Returns how many are left to offer: neither spent nor refused.
+  // again too. Returns how many are left to offer.
   #settleTokens(raw: Raw, gate: Pick<Gate, "issuer" | "epoch" | "key">): number {
     const kept = this.#kept(raw);
     const record = keptGate(kept, gate);
@@ -1972,14 +1963,12 @@ export class Wallet {
     const spent = record.tokens.filter(
       (token) => used.includes(token) || reserved.includes(token) || (record.spent.includes(token) && !record.reserved.includes(token)),
     );
-    const refused = record.refused.filter((token) => !spent.includes(token));
-    if (reserved.length !== record.reserved.length || spent.length !== record.spent.length || refused.length !== record.refused.length) {
+    if (reserved.length !== record.reserved.length || spent.length !== record.spent.length) {
       record.spent = spent;
       record.reserved = reserved;
-      record.refused = refused;
       this.#keep(kept);
     }
-    return record.tokens.length - spent.length - refused.length;
+    return record.tokens.length - spent.length;
   }
 
   // Settle every gate's tokens while one taken here is in doubt, so that it
@@ -1997,7 +1986,7 @@ export class Wallet {
   #takeToken(raw: Raw, gate: Gate): string | null {
     const kept = this.#kept(raw);
     const record = keptGate(kept, gate);
-    const token = record?.tokens.find((t) => !record.spent.includes(t) && !record.refused.includes(t));
+    const token = record?.tokens.find((t) => !record.spent.includes(t));
     if (!record || !token) return null;
     record.spent.push(token);
     record.reserved.push(token);
@@ -2005,13 +1994,12 @@ export class Wallet {
     return token;
   }
 
-  // What became of a token taken: `used`, it went with a withdrawal;
-  // `refused`, the bridge would not take it and the wallet did not record it,
-  // so it is set apart, not spent; not `used`, it went nowhere and is unused
-  // again; null, that cannot be said, and it stays reserved. The record is
+  // What became of a token taken: `used`, it went with a withdrawal or the
+  // bridge refused it; not `used`, it went nowhere and is unused again;
+  // null, that cannot be said, and it stays reserved. The record is
   // bookkeeping, so a write that fails is passed over: the token then stays
   // reserved too, for `#settleTokens` to settle from the wallet's record.
-  #returnToken(raw: Raw, gate: Gate, token: string, used: boolean | "refused" | null): void {
+  #returnToken(raw: Raw, gate: Gate, token: string, used: boolean | null): void {
     if (used === null) {
       this.#inDoubt.set(token, Date.now());
       return;
@@ -2021,8 +2009,7 @@ export class Wallet {
       const record = keptGate(kept, gate);
       if (!record) return;
       record.reserved = record.reserved.filter((t) => t !== token);
-      if (used !== true) record.spent = record.spent.filter((t) => t !== token);
-      if (used === "refused" && !record.refused.includes(token)) record.refused.push(token);
+      if (!used) record.spent = record.spent.filter((t) => t !== token);
       this.#keep(kept);
     } catch {}
   }
@@ -2070,12 +2057,10 @@ export class Wallet {
   // bridge's gate, to that withdrawal alone; a bridge that cannot be asked
   // is passed over. The wallet keeps a token it gives a withdrawal with that
   // withdrawal whatever the bridge answers, so the token is taken before it
-  // is offered and given back only if the wallet did not give it. A bridge
-  // refuses with one status whatever the cause (a spent token, a proxy, a
-  // rate limit), so a withdrawal is offered one token a round: one refused
-  // is passed over for the next in the next round, which is how a restored
-  // wallet, its post claimed again, finds an unspent one, without a refusal
-  // for another cause using up every kept token at once.
+  // is offered and given back only if the wallet did not give it. A
+  // withdrawal is offered one token a round: one the bridge refused is
+  // passed over for the next in the next round, which is how a restored
+  // wallet, its post claimed again, finds an unspent one.
   //
   // `needsUnlock` changes only on what a bridge said this round: set where
   // the claim was refused for its token and no kept token was left to
@@ -2496,8 +2481,8 @@ export class Wallet {
    * sends its claim until the bridge holds it, and follows it. At a bridge
    * with a post gate it goes out with the next token kept
    * ({@link Withdrawals.unlock}): one the bridge will not take, which the
-   * module asks before it makes any coin, is passed over for the next, and
-   * a second one refused ends the call (`tokenRefused`).
+   * module asks before it makes any coin, is spent and passed over for the
+   * next, and with none left the call ends (`noTokens`).
    *
    * An address this wallet already withdrew to is refused (`scriptReused`)
    * unless `reuseAddress` is given: payouts are public on Bitcoin, and two
@@ -2513,33 +2498,27 @@ export class Wallet {
           return raw.withdraw(to.trim(), value, token, 0, options.reuseAddress === true);
         };
         // With the next kept token the bridge will take, at a bridge with a
-        // post gate. The bridge answers a token it will not take with one
-        // status whatever the cause (a spent token, a proxy, a rate limit),
-        // so one refused token is passed over for the next and a second is
-        // said, not the next tried: a refusal for another cause would use up
-        // every kept token in one call. A refused token the wallet did not
-        // record is set apart, for `unlock` with its post to offer again.
+        // post gate. The wallet takes only the bridge's own refusal of a token
+        // (spent, or not of its gate) as one, so a refused token is spent and
+        // the next is tried: a restored wallet finds its unspent ones that way.
         const withToken = async (gate: Gate): Promise<{ id: number }> => {
           this.#settleTokens(raw, gate);
-          let refusal: any = null;
-          const refusedTokens = () =>
-            Object.assign(
-              new Error(
-                `the bridge would not take the withdrawal tokens ${refusal ? `offered (${refusal.message})` : "kept for it"}. It refuses a spent token and one it will not take for another cause alike, so refused tokens are set apart: unlock withdrawals with the post again to offer them anew`,
-              ),
-              { paymentOutcome: "not-made", tokenRefused: true, ...(refusal ? { cause: refusal } : {}) },
-            );
+          let refused = 0;
           for (;;) {
             outcome = "not-made";
             const token = this.#takeToken(raw, gate);
             if (!token) {
-              if (refusal || keptGate(this.#kept(raw), gate)?.refused.length) throw refusedTokens();
-              throw Object.assign(new Error("no withdrawal token is kept for this bridge: unlock withdrawals with a post first"), {
-                noTokens: true,
-              });
+              throw Object.assign(
+                new Error(
+                  refused
+                    ? `the bridge refused the ${refused} withdrawal token${refused === 1 ? "" : "s"} left as spent or not its own: unlock withdrawals with a post first`
+                    : "no withdrawal token is kept for this bridge: unlock withdrawals with a post first",
+                ),
+                { noTokens: true },
+              );
             }
             // What became of the token, as `#returnToken` takes it; null while that cannot be said, which leaves it reserved.
-            let used: boolean | "refused" | null = true;
+            let used: boolean | null = true;
             try {
               return await make(token);
             } catch (e: any) {
@@ -2547,20 +2526,16 @@ export class Wallet {
               const passedOver = did === "not-made" && e.tokenRefused === true;
               if (did === "unknown") {
                 used = null;
-              } else if (did === "not-made") {
-                // Nothing was made: the token is given back, or set apart if refused, when the wallet knows of no withdrawal with it.
+              } else if (did === "not-made" && !passedOver) {
+                // Nothing was made: the token is given back when the wallet knows of no withdrawal with it.
                 try {
-                  used = raw.withdrawal_token_used(token) ? true : passedOver ? "refused" : false;
+                  used = raw.withdrawal_token_used(token);
                 } catch {
                   used = null;
                 }
               }
               if (!passedOver) throw e;
-              if (refusal) {
-                refusal = e;
-                throw refusedTokens();
-              }
-              refusal = e;
+              refused += 1;
             } finally {
               this.#returnToken(raw, gate, token, used);
             }
