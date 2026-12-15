@@ -261,7 +261,8 @@ do across the blocks it dropped: the node imports it when it starts, before it p
 `publisher address: …`, and only what that address receives afterwards is seen. Fund
 it after that line, or set `[bitcoind] rescan_since` to a Unix time before the funding,
 whose blocks the node still holds. A full rescan, or `rescan_since = 0`, which asks for
-one, is refused on mainnet.
+one, is refused on mainnet. The deployed mainnet network's config, its pruned `bitcoind`
+setup and its manual deploy are described in [the web app's deploy notes](../web/README.md#deploy).
 
 Every transaction of one publication (the annex transaction, or the commit and its
 reveal) pays one fee rate, each for its own signed virtual size, rounded up as Bitcoin

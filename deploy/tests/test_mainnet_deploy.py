@@ -1,0 +1,101 @@
+"""The Bitcoin mainnet network's deploy: manual only, its own identity, and a
+rendered config with the validator key and the required scan start height."""
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from deploy_test_support import ROOT
+
+WORKFLOW = ROOT / '.github/workflows/deploy-mainnet.yml'
+TEMPLATE = ROOT / 'deploy/glass_coins_mainnet.toml'
+PUBKEY = 'ab' * 32
+
+
+def top_level(text, key):
+    """The value of a top-level `key = "..."` line, before any section."""
+    head = text.split('\n[', 1)[0]
+    match = re.search(rf'(?m)^{key} = "([^"]*)"', head)
+    return match and match.group(1)
+
+
+def render(height, template=TEMPLATE):
+    with tempfile.TemporaryDirectory() as d:
+        output = Path(d) / 'out.toml'
+        env = dict(os.environ, L2_VALIDATOR_PUBKEY=PUBKEY, L2_SCAN_START_HEIGHT=height,
+                   DEPLOY_HOST='node.example')
+        result = subprocess.run(['bash', str(ROOT / 'deploy/render-l2-node-config.sh'),
+                                 str(template), str(output)],
+                                env=env, capture_output=True, text=True)
+        return result, output.read_text() if output.exists() else None
+
+
+class MainnetDeploy(unittest.TestCase):
+    def test_only_a_manual_dispatch_runs_it(self):
+        source = WORKFLOW.read_text()
+        events = re.search(r'(?ms)^on:\n(.*?)^\S', source).group(1)
+        self.assertEqual(re.findall(r'(?m)^  (\w+):', events), ['workflow_dispatch'])
+
+    def test_no_host_is_named_in_the_repository(self):
+        source = WORKFLOW.read_text()
+        self.assertIn('HostName $DEPLOY_HOST', source)
+        self.assertIn('DEPLOY_HOST: ${{ vars.MAINNET_DEPLOY_HOST }}', source)
+        self.assertNotRegex(source, r'\b\d{1,3}(?:\.\d{1,3}){3}\b')
+
+    def test_quoted_remote_commands_hold_no_apostrophe(self):
+        # A script passed to ssh as one single-quoted argument ends at its
+        # first apostrophe; the rest would run on the runner.
+        for line in WORKFLOW.read_text().splitlines():
+            for argument in re.findall(r"\bdeploy '([^\n]*)", line):
+                self.assertEqual(argument.count("'"), 1, line)
+
+    def test_its_identity_is_its_own(self):
+        mainnet = TEMPLATE.read_text()
+        self.assertEqual(top_level(mainnet, 'da'), 'bitcoin')
+        self.assertEqual(top_level(mainnet, 'da_publish'), 'witness')
+        self.assertEqual(top_level(mainnet, 'sequencing'), 'validator')
+        nonce = top_level(mainnet, 'nonce')
+        self.assertRegex(nonce, r'^[0-9a-f]{64}$')
+        for other in ['deploy/glass_coins.toml', 'deploy/staging/glass_coins.toml']:
+            text = (ROOT / other).read_text()
+            self.assertNotEqual(top_level(text, 'nonce'), nonce, other)
+            self.assertNotEqual(top_level(text, 'marker'), top_level(mainnet, 'marker'), other)
+        self.assertNotIn(top_level(mainnet, 'marker'), ['5c06', '5c07'])
+
+    def test_it_holds_no_secret(self):
+        mainnet = TEMPLATE.read_text()
+        self.assertNotRegex(mainnet, r'(?m)^\s*(?:secret|payout_secret|password)\s*=')
+        self.assertEqual(len(re.findall(r'[0-9a-fA-F]{64}', mainnet)), 1, 'the nonce alone')
+
+    def test_rendering_sets_the_key_and_the_required_height(self):
+        result, rendered = render('880000')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('scan_start_height = 880000\n', rendered)
+        self.assertIn(f'pubkey = "{PUBKEY}"', rendered)
+        self.assertNotIn('L2_VALIDATOR_PUBKEY', rendered)
+        self.assertEqual(top_level(rendered, 'nonce'), top_level(TEMPLATE.read_text(), 'nonce'))
+
+    def test_rendering_refuses_a_missing_height(self):
+        for height in ['', 'tip', '-1']:
+            result, rendered = render(height)
+            self.assertNotEqual(result.returncode, 0, height)
+            self.assertIsNone(rendered)
+
+    def test_the_unit_reads_the_cookie_group_and_the_rendered_config(self):
+        unit = (ROOT / 'deploy/glasscoins-node-mainnet.service').read_text()
+        self.assertIn('SupplementaryGroups=bitcoin', unit)
+        self.assertIn('--config /etc/glasscoins/glass_coins_mainnet.toml', unit)
+        self.assertIn('EnvironmentFile=/etc/glasscoins/node-mainnet.env', unit)
+        conf = (ROOT / 'deploy/mainnet-bitcoin.conf').read_text()
+        for line in ['rpcbind=127.0.0.1', 'rpccookieperms=group', 'server=1']:
+            self.assertIn(f'\n{line}\n', conf)
+        self.assertRegex(conf, r'(?m)^prune=\d{3,}$')
+        mainnet = TEMPLATE.read_text()
+        self.assertIn('cookie = "/var/lib/bitcoind/.cookie"', mainnet)
+        self.assertIn('url = "http://127.0.0.1:8332"', mainnet)
+
+
+if __name__ == '__main__':
+    unittest.main()

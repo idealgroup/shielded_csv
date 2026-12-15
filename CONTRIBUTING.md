@@ -241,6 +241,13 @@ it (the faucet's wallet is a keyfile; one that does, as
 nonce), and any change to `[genesis_deposit]`. None of these is in the
 identity.
 
+The Bitcoin mainnet network ([`deploy/glass_coins_mainnet.toml`](deploy/glass_coins_mainnet.toml))
+has a nonce and marker of its own and is deployed only by hand
+([`deploy-mainnet.yml`](.github/workflows/deploy-mainnet.yml)); its install
+refuses any change of identity, its nonce included, and resets nothing, so a
+change that needs a new network there needs an operator who retires the old
+one first.
+
 A new identity is a new network: wallets of the network before are refused as
 another network's and offered to save themselves or start anew, and their
 coins are gone with its ledger. Dispatch `Deploy` from `main` with

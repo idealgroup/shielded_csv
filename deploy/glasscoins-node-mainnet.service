@@ -1,0 +1,27 @@
+[Unit]
+Description=Glass Coins node, validator-sequenced network on Bitcoin mainnet (publisher, vRPC, archive, validator, explorer)
+# The DA layer is the pruned bitcoind on this host (deploy/mainnet-bitcoin.conf).
+After=network-online.target bitcoind.service
+Wants=network-online.target bitcoind.service
+
+[Service]
+User=glasscoins
+Group=glasscoins
+# Reads bitcoind's RPC cookie, which bitcoind makes readable by its group.
+SupplementaryGroups=bitcoin
+WorkingDirectory=/var/lib/glasscoins/node-mainnet
+EnvironmentFile=/etc/glasscoins/node-mainnet.env
+ExecStart=/usr/local/bin/glass-mainnet node --config /etc/glasscoins/glass_coins_mainnet.toml
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+Restart=always
+RestartSec=10
+# 65: the data directory cannot be resumed; 66: the signed publisher log is
+# of another consensus version; 78: a bridge claim log the verifier cannot
+# read. Restarting fixes none of them, and on this network no deploy job
+# resets anything: they are left to an operator.
+RestartPreventExitStatus=65 66 78
+
+[Install]
+WantedBy=multi-user.target
