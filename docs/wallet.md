@@ -1777,7 +1777,17 @@ contact's current key. The previous key may authenticate an exact replay of the
 last applied rotation, solely to get another acknowledgement. Other unopenable
 messages on contact mailboxes are kept for another pull, since a newer key may
 still be learned. Unsupported and unopenable entries on other mailboxes are
-discarded.
+discarded. A message carrying a request above `MAX_MONEY` does not read
+([payment requests](protocol.md#payment-requests)), so it is one of these: an
+introduction asking one is discarded, and a request from a contact is left in
+its mailbox, listed by no pull. Nor is one made: `new_request`,
+`new_noted_request` and `send_contact_request` refuse such an amount before
+they issue the fresh address it would ask at, so a refused request uses up no
+address and opts none in to note-derived coins. A keyfile or backup saved
+before that bound still opens: `Wallet::build` drops the requests received and
+sent above it (`Contacts::drop_unpayable_requests`), which no coin could pay,
+and the same received ones from an interrupted payment's saved list, so
+unmaking that payment does not bring them back.
 
 **Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
 fresh address naming the courier this wallet's cards for that contact name, and
@@ -4182,7 +4192,13 @@ withdrawal token ([API](../API.md#post-gate)), which its `/status` says
 bridge without one (`TokenRequired`) before any coin is made. It also asks
 the bridge whether it would take the token (`POST /tokens/check`) and stops
 with `TokenRefused` and the bridge's reason if not, again before any coin
-is made: a coin made with a spent token could not be claimed. The bridge's
+is made: a coin made with a spent token could not be claimed. Only the
+bridge's own refusal counts, a `403` naming it by its word
+([API](../API.md#refusals-for-the-token)), read by the bridge client as
+`bridge::ClientError::Token`: any other `403`, as a proxy or firewall in
+front of the bridge answers, is an ordinary bridge failure, with no coin
+made and no token used, and a claim answered so stays retryable with the
+token it has, not counted as refused for its token. The bridge's
 yes reserves nothing, so a token another coin takes between the asking and
 the claim is still refused at the claim, with the coin made; that case is
 the retryable one below. A failed save does not say what is in storage,

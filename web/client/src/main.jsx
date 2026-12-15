@@ -610,7 +610,13 @@ function clearProtocolPayload(keys = ["pay", "gift", "contact"]) {
   }
   for (const key of keys) url.searchParams.delete(key);
   // The entry keeps its state: a screen's marker (screen-history.js) stays.
-  history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  // The whole address, as a path alone that starts `//` (`//index.html`,
+  // which the server serves) would name another host. A browser that
+  // refuses the change (Safari can throw a SecurityError) leaves the payload
+  // in the address bar, which the page has read already.
+  try {
+    history.replaceState(history.state, "", url.href);
+  } catch {}
 }
 
 function registerProtocolHandler() {
@@ -8573,7 +8579,14 @@ export function App() {
     reportLinkListeners.add(open);
     return () => reportLinkListeners.delete(open);
   }, []);
-  const [loginError, setLoginError] = useState("");
+  const [loginError, setLoginError] = useState({ message: "", key: 0 });
+  // The tap on the prerendered login (`earlyTap`), which only the first
+  // login takes: one shown again (after a wallet failed to open) waits for
+  // a tap of its own, and keeps the error it shows.
+  const [loginTap, setLoginTap] = useState(earlyTap);
+  useEffect(() => {
+    if (screen !== "login") setLoginTap(null);
+  }, [screen]);
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
   // The view (wallet-view.js) the balance and history on screen were read
@@ -9972,7 +9985,7 @@ export function App() {
           });
           return;
         }
-        setLoginError(uiError(e, "Could not unlock wallet"));
+        setLoginError((current) => ({ message: uiError(e, "Could not unlock wallet"), key: current.key + 1 }));
         setScreen("login");
       },
     );
@@ -11109,6 +11122,7 @@ export function App() {
 
   // The challenge to solve when the wallet server asks for a captcha (Login).
   const create = async (solved) => {
+    setLoginError((current) => (current.message ? { ...current, message: "" } : current));
     if (GATED) {
       const challenge = await askCreate(solved);
       if (challenge) return challenge;
@@ -11724,9 +11738,10 @@ export function App() {
         ) : screen === "login" ? (
           <Fade key="login">
             <Login
-              error={loginError}
-              restoring={earlyTap === "I already have a wallet"}
-              createNow={earlyTap === "Create new wallet" && GATED}
+              error={loginError.message}
+              errorKey={loginError.key}
+              restoring={loginTap === "I already have a wallet"}
+              createNow={loginTap === "Create new wallet" && GATED}
               onCreate={create}
               onSolve={solve}
               onReport={reportsOn ? (from) => setReportOpen({ screen: from }) : undefined}

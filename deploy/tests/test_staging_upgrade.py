@@ -19,6 +19,11 @@ ADDRESS = 'cd' * 32
 OLD_MARKER = '8bf6'
 OLD_NONCE = 'ef' * 32
 UNIT_FILES = [path.name for path in STAGING.glob('*.service')] + ['glass-faucet-test-ip-intel.timer']
+# The installed app's build of the wallet module, in the directory its content
+# names (web/build.mjs), which is what keep-sdk-builds.sh keeps.
+OLD_GLUE, OLD_WASM = b'old glue', b'old wasm'
+OLD_SDK = hashlib.sha256(f'{hashlib.sha256(OLD_GLUE).hexdigest()}\n{hashlib.sha256(OLD_WASM).hexdigest()}\n'
+                         .encode()).hexdigest()[:16]
 
 
 class StagingUpgrade(unittest.TestCase):
@@ -39,8 +44,14 @@ class StagingUpgrade(unittest.TestCase):
         self.site.write_text('old site')
         (self.install / 'app/dist/index.html').write_text('old app')
         (self.install / 'app/dist/network.json').write_text('old network JSON')
-        (self.install / 'app/dist/sdk/aaaa').mkdir(parents=True)
+        (self.install / f'app/dist/sdk/{OLD_SDK}').mkdir(parents=True)
+        (self.install / f'app/dist/sdk/{OLD_SDK}/glass_wallet.js').write_bytes(OLD_GLUE)
+        (self.install / f'app/dist/sdk/{OLD_SDK}/glass_wallet_bg.wasm').write_bytes(OLD_WASM)
         shutil.copy(ROOT / 'deploy/keep-sdk-builds.sh', self.stage)
+        # The builds deploys published, which root keeps outside the app.
+        self.sdk_list = self.base / 'etc/sdk-builds'
+        self.sdk_list.parent.mkdir()
+        self.sdk_list.write_text(f'{OLD_SDK}\n')
         (self.install / 'x-standin.mjs').write_text('old stand-in')
         for unit in UNIT_FILES:
             (self.units / unit).write_text(f'old {unit}')
@@ -139,13 +150,15 @@ fi
         (dist / 'index.html').write_text('new app')
         (dist / 'network.json').write_text('new network JSON')
         (dist / 'sdk/cccc').mkdir(parents=True)
+        (dist / 'sdk/manifest.json').write_text('{"glue":"cccc/glass_wallet.js","wasm":"cccc/glass_wallet_bg.wasm","network":{}}')
         with tarfile.open(self.stage / 'app-staging.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
         env = {**os.environ, 'INSTALL': str(self.install), 'CALLS': str(self.calls), 'NETWORK': NETWORK,
                'DATA': str(self.data), 'SITE': str(self.site), 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
                **changes}
         result = subprocess.run(['bash', str(STAGING / 'upgrade.sh'), str(self.stage), str(self.install),
-                                 str(self.units), str(self.caddy), env['USER'], str(self.permit), str(self.bin / 'caddy')],
+                                 str(self.units), str(self.caddy), env['USER'], str(self.permit), str(self.bin / 'caddy'),
+                                 str(self.sdk_list)],
                                 text=True, capture_output=True, env=env, timeout=15)
         self.assertEqual({str(path.relative_to(self.data)): path.read_text()
                           for path in self.data.rglob('*') if path.is_file()}, self.durable)
@@ -165,7 +178,9 @@ fi
         self.assertEqual(self.site.read_text(), 'new site')
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
         # The wallet module's earlier build stays beside the new one.
-        self.assertEqual(sorted(path.name for path in (self.install / 'app/dist/sdk').iterdir()), ['aaaa', 'cccc'])
+        self.assertEqual(sorted(path.name for path in (self.install / 'app/dist/sdk').iterdir() if path.is_dir()),
+                         sorted([OLD_SDK, 'cccc']))
+        self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK, 'cccc'])
         calls = self.calls.read_text().splitlines()
         self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start glass-faucet-test-node'))
         self.assertIn('systemctl start glass-faucet-test-faucet', calls)
@@ -205,10 +220,11 @@ fi
         self.assertIn('campaign_repeat = true', candidate)
 
     def assert_installed_release(self):
+        self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK])
         self.assertIn('BUILD=old', (self.install / 'glass').read_text())
         self.assertIn('mailbox_cap = 64', self.installed.read_text())
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'old app')
-        self.assertEqual([path.name for path in (self.install / 'app/dist/sdk').iterdir()], ['aaaa'])
+        self.assertEqual([path.name for path in (self.install / 'app/dist/sdk').iterdir()], [OLD_SDK])
         self.assertEqual(self.site.read_text(), 'old site')
         self.assertTrue(all((self.units / unit).read_text() == f'old {unit}' for unit in UNIT_FILES))
 
@@ -226,6 +242,8 @@ fi
         self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
         self.assertEqual(self.calls.read_text().count('systemctl start glass-faucet-test-node\n'), 2)
         self.assert_installed_release()
+        # A rollback records nothing: the published builds are as they were.
+        self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK])
 
     def test_lnd_outage_keeps_the_new_release(self):
         result = self.upgrade(LND_OFFLINE='1')

@@ -278,11 +278,16 @@ jobs:
             install -d /opt/glass-faucet-test/app.new
             tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/glass-faucet-test/app.new
             # The wallet module's earlier builds stay beside the new one
-            # (dist/sdk/<hash>/), as on main.
-            sh "$stage/keep-sdk-builds.sh" save /opt/glass-faucet-test/app "$stage/sdk-builds"
-            sh "$stage/keep-sdk-builds.sh" restore /opt/glass-faucet-test/app.new "$stage/sdk-builds"
+            # (dist/sdk/<hash>/), as on main, with the published ones
+            # listed in /etc/glass-faucet-test/sdk-builds, which only root
+            # writes, and the new one read from the release in this stage
+            # and recorded once the app is in place (as upgrade.sh does).
+            sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-staging.tar.gz")
+            sh "$stage/keep-sdk-builds.sh" save /opt/glass-faucet-test/app "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glass-faucet-test/app.new "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds "$sdk_build"
             rm -rf /opt/glass-faucet-test/app
             mv /opt/glass-faucet-test/app.new /opt/glass-faucet-test/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/glass-faucet-test/sdk-builds "$sdk_build"
             systemctl enable --now glass-faucet-test-ip-intel.timer
             systemctl enable glass-faucet-test-app
             systemctl restart glass-faucet-test-app
