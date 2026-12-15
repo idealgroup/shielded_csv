@@ -436,7 +436,7 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store uses format 1 (`bridge-v1` on staging). Each claim carries
+The bridge store uses format 1. Each claim carries
 a coin with its window-bound prepare proof and an on-chain opening. When a
 pending coin settles, the bridge also keeps the completed coin. It logs when
 the withdrawal window's close was resolved and the deadline for each claim

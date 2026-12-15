@@ -228,8 +228,8 @@ keep the gap small. It needs the Nix setup above.
    in `crates/core/src/parameters.rs`. Keep private discussion out.
 
 Consensus, wallet keyfiles and backups, and the versioned node and service
-stores start at 1 for publication. This reset requires a fresh network and
-fresh wallets. It provides no migration from the preceding development
+stores start at 1 for the public launch on main. This reset requires a
+fresh network and fresh wallets. It provides no migration from the preceding development
 builds. Their keyfiles and backups carry a *higher* number than the new
 baseline, so a numeric check for a lower format will not recognise them as
 older. Keep the originals separate from the new network's data.

@@ -78,18 +78,18 @@ enable = true
 # No pubkey: under validator sequencing the validator is the publisher.
 addr = "127.0.0.1:9480"
 interval = 5
-data_dir = "/var/lib/glass-faucet-test/node-v1/publisher"
+data_dir = "/var/lib/glass-faucet-test/node-v12/publisher"
 
 [vrpc]
 enable = true
 addr = "127.0.0.1:9490"
 retention = 400
-data_dir = "/var/lib/glass-faucet-test/node-v1/vrpc"
+data_dir = "/var/lib/glass-faucet-test/node-v12/vrpc"
 
 [archive]
 enable = true
 addr = "127.0.0.1:9500"
-data_dir = "/var/lib/glass-faucet-test/node-v1/archive"
+data_dir = "/var/lib/glass-faucet-test/node-v12/archive"
 persist_snapshots = true
 
 [validator]
@@ -119,7 +119,7 @@ addr = "127.0.0.1:9510"
 # What wallets sign requests for: the courier's public URL, which Caddy
 # serves under /courier with the prefix stripped.
 url = "https://DEPLOY_HOST/courier"
-data_dir = "/var/lib/glass-faucet-test/node-v1/courier"
+data_dir = "/var/lib/glass-faucet-test/node-v12/courier"
 mailbox_cap = 64
 store_cap_mb = 1024
 ttl_hours = 168
@@ -149,10 +149,12 @@ scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # New withdrawals, Bitcoin and Lightning, are taken from the campaign's first
 # day (00:00 UTC) on, with no closing day.
 opens = "2026-12-07"
-# One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. The explicit staging reset sets
-# aside any contents of the selected directories before startup.
-data_dir = "/var/lib/glass-faucet-test/bridge-v1"
+# An explicit staging reset sets the bridge's store aside with the rest of
+# the network (deploy/staging/restart-node.sh). The directory name is
+# historical. bridge-v1 to bridge-v11 hold earlier development stores, and
+# bridge-v1's format number matches the current one, so data_dir must never
+# name any of them.
+data_dir = "/var/lib/glass-faucet-test/bridge-v12"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs

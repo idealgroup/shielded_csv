@@ -1,6 +1,7 @@
 """The staging deploy's inputs: the network.json it builds and the files it copies."""
 import getpass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -325,15 +326,16 @@ class StagingSite(unittest.TestCase):
         for body in re.findall(r"<<'REMOTE'\n(.*?)\n\s*REMOTE\n", workflow, re.S):
             self.assertNotIn('${{', body)
 
-    def test_the_bridge_uses_a_directory_of_its_current_store_format(self):
-        # The bridge refuses a store of another format even when it holds no
-        # claims, and the restart job rebuilds only the ledger, so a store
-        # format change needs a fresh directory.
+    def test_the_bridge_reads_no_earlier_development_store(self):
+        # bridge-v1 to bridge-v11 on the host hold development stores, and
+        # bridge-v1's format number matches the current one: the bridge
+        # would accept that store as its own.
         config = CONFIG
         bridge = re.search(r'(?ms)^\[bridge\]\n.*?^data_dir = "([^"]+)"', config).group(1)
-        source = (ROOT / 'crates/node/src/bridge.rs').read_text()
-        store_format = re.search(r'const STORE_FORMAT: u32 = (\d+);', source).group(1)
-        self.assertEqual(bridge, f'/var/lib/glass-faucet-test/bridge-v{store_format}')
+        bridge = os.path.normpath(bridge)
+        self.assertTrue(bridge.startswith('/var/lib/glass-faucet-test/'), bridge)
+        earlier = {f'/var/lib/glass-faucet-test/bridge-v{n}' for n in range(1, 12)}
+        self.assertNotIn(bridge, earlier)
 
     def test_units_run_as_the_staging_user_and_read_the_installed_config(self):
         for path in STAGING.glob('*.service'):
@@ -347,14 +349,14 @@ class StagingSite(unittest.TestCase):
     # What a network leaves on the host, by the section of the config whose
     # data_dir holds it.
     OLD = {
-        'node-v1/archive/state.bin': 'old ledger',
-        'node-v1/archive/bundles.jsonl': 'signed blocks',
-        'node-v1/archive/queue.bin': 'pending sigil',
-        'node-v1/archive/.hidden': 'old ledger',
-        'node-v1/courier/mailbox/1': 'old proof',
-        'node-v1/courier/backup/2': 'old backup',
-        'bridge-v1/withdrawals.jsonl': 'old claims',
-        'bridge-v1/gate.key': 'old gate',
+        'node-v12/archive/state.bin': 'old ledger',
+        'node-v12/archive/bundles.jsonl': 'signed blocks',
+        'node-v12/archive/queue.bin': 'pending sigil',
+        'node-v12/archive/.hidden': 'old ledger',
+        'node-v12/courier/mailbox/1': 'old proof',
+        'node-v12/courier/backup/2': 'old backup',
+        'bridge-v12/withdrawals.jsonl': 'old claims',
+        'bridge-v12/gate.key': 'old gate',
         f'names/{"ab" * 32}/names.json': 'old names',
         f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
         'faucet/wallet/wallet.bin': 'old faucet wallet',
@@ -369,8 +371,6 @@ class StagingSite(unittest.TestCase):
         'validator/subtree-0': 'bottom subtree cache',
         'lightning/lightning.lock': '',
         'bridge-v7/withdrawals.jsonl': 'an earlier store',
-        'bridge-v12/withdrawals.jsonl': 'a pre-release store',
-        'node-v12/archive/state.bin': 'a pre-release ledger',
         'validator/roots.leaves': 'used root leaves',
         'validator/blocks.leaves': 'used block leaves',
         'validator/receipts.leaves': 'used receipt leaves',
@@ -436,7 +436,7 @@ class StagingSite(unittest.TestCase):
             # Nothing of the old network is where a service would read it,
             # and each directory is still there for its service.
             self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
-            for directory in ['node-v1/archive', 'node-v1/courier', 'bridge-v1', 'names', 'faucet']:
+            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v12', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
             # The new network's genesis deposit pays the faucet's new wallet.
             config = (Path(temporary) / 'first/glass_coins.toml').read_text()
@@ -633,7 +633,7 @@ class StagingSite(unittest.TestCase):
     def test_only_the_last_network_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.restart(Path(temporary) / 'first')
-            later = {'node-v1/archive/state.bin': 'later ledger', 'bridge-v1/gate.key': 'later gate'}
+            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v12/gate.key': 'later gate'}
             host, data, result = self.restart(Path(temporary) / 'second', files=later)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.files(data / 'previous-network'), later)
@@ -667,14 +667,14 @@ class StagingSite(unittest.TestCase):
 
     def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
         outside = [
-            lambda config, data: config.replace(f'{data}/bridge-v1', '/var/lib/another-site/bridge'),
-            lambda config, data: config.replace(f'{data}/bridge-v1', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'{data}/bridge-v12', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v12', f'{data}/../another-site'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),
             lambda config, data: config.replace(f'{data}/faucet"', '/var/lib/another-site/faucet"'),
             # The validator's leaf stores where the reset would empty them.
-            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/node-v1/archive/validator"'),
+            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/node-v12/archive/validator"'),
             lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/faucet"'),
             lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/previous-network/validator"'),
         ]
