@@ -139,9 +139,10 @@ pub enum ClientError {
     /// the bridge requires, or an account that has had its tokens.
     Post(String),
     /// The bridge's post gate would not admit a coin with the token it was
-    /// given, or with none (`403`), with its reason: none sent, spent on
-    /// another coin, or not a token of its epoch. The status says so, not
-    /// the reason's words; the claim may be made again with another token.
+    /// given, or with none, with its reason: none sent, spent on another
+    /// coin, or not a token of its epoch. The word in the bridge's `403`
+    /// says so ([`refused_for_token`]), not the reason's words, nor the
+    /// status alone; the claim may be made again with another token.
     Token(String),
     /// The status of the bridge a withdrawal was made for names no key, or
     /// another key than the one kept with the withdrawal
@@ -191,15 +192,32 @@ fn body(response: Response) -> Result<Vec<u8>, ClientError> {
     }
 }
 
-/// A `403` is the bridge refusing for the withdrawal token.
-fn token_refusal(error: ClientError) -> ClientError {
-    match error {
-        ClientError::Rejected {
-            status: 403,
-            message,
-        } => ClientError::Token(message),
-        other => other,
+/// The words a bridge names its refusals for the withdrawal token by.
+const TOKEN_REFUSALS: [&str; 3] = ["token_required", "token_invalid", "token_spent"];
+
+#[derive(Deserialize)]
+struct WireRefusal {
+    error: String,
+    reason: String,
+}
+
+/// [`body`] of an answer to a claim or token check, with the bridge's own
+/// refusal for the withdrawal token as [`ClientError::Token`]: a `403`
+/// whose body is `{ error, reason }` with one of [`TOKEN_REFUSALS`]. A
+/// proxy or firewall in front of the bridge answers `403` too, with a page
+/// of its own that says nothing of the token, so the status alone is not
+/// taken for one: a token passed over as spent would be lost to the wallet
+/// though the bridge would still take it.
+fn refused_for_token(response: Response) -> Result<Vec<u8>, ClientError> {
+    if response.status == 403
+        && let Ok(refusal) = serde_json::from_slice::<WireRefusal>(&response.body)
+        && TOKEN_REFUSALS.contains(&refusal.error.as_str())
+    {
+        return Err(ClientError::Token(crate::rpc::service_text(
+            &refusal.reason,
+        )));
     }
+    body(response)
 }
 
 fn digest(s: &str) -> Result<Digest, ClientError> {
@@ -450,7 +468,7 @@ impl BridgeClient {
                 MAX_RESPONSE_BYTES,
             )
             .await?;
-        body(response).map(|_| ()).map_err(token_refusal)
+        refused_for_token(response).map(|_| ())
     }
 
     /// Submit `claim`. The bridge verifies it and answers with its
@@ -484,9 +502,8 @@ impl BridgeClient {
                 MAX_RESPONSE_BYTES,
             )
             .await?;
-        let acknowledged: WireAcknowledged =
-            serde_json::from_slice(&body(response).map_err(token_refusal)?)
-                .map_err(|_| ClientError::Malformed)?;
+        let acknowledged: WireAcknowledged = serde_json::from_slice(&refused_for_token(response)?)
+            .map_err(|_| ClientError::Malformed)?;
         Ok(Acknowledged {
             key: digest(&acknowledged.key)?,
             acknowledgement: signature(&acknowledged.acknowledgement)?,
@@ -538,6 +555,51 @@ mod tests {
         };
         assert!(reason.starts_with("no[2Jxxx"));
         assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+    }
+
+    /// Only the bridge's own refusal for the token is one: a `403` whose
+    /// body names it by its word, its reason read as a service's words. Any
+    /// other `403` (a proxy's or a firewall's page, an empty body, another
+    /// word) is an ordinary refusal, as is the word under another status.
+    #[test]
+    fn only_the_bridges_own_403_is_a_refusal_for_the_token() {
+        let answer = |status, body: &[u8]| {
+            refused_for_token(Response {
+                status,
+                body: body.to_vec(),
+                date: None,
+            })
+        };
+        let marked = |word: &str| {
+            serde_json::json!({ "error": word, "reason": "this withdrawal\u{1b}[2J token has been spent" })
+                .to_string()
+        };
+        for word in TOKEN_REFUSALS {
+            assert!(
+                matches!(
+                    answer(403, marked(word).as_bytes()),
+                    Err(ClientError::Token(reason)) if reason == "this withdrawal[2J token has been spent"
+                ),
+                "{word}"
+            );
+        }
+        for foreign in [
+            b"<html><body><h1>403 Forbidden</h1>Request blocked.</body></html>".as_slice(),
+            b"",
+            b"this withdrawal token has been spent",
+            marked("key").as_bytes(),
+            br#"{ "error": "token_spent" }"#,
+        ] {
+            assert!(matches!(
+                answer(403, foreign),
+                Err(ClientError::Rejected { status: 403, .. })
+            ));
+        }
+        assert!(matches!(
+            answer(422, marked("token_spent").as_bytes()),
+            Err(ClientError::Rejected { status: 422, .. })
+        ));
+        assert_eq!(answer(200, b"{}").unwrap(), b"{}");
     }
 
     /// The per-type fees are optional; a type name the wallet does not know

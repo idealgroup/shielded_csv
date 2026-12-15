@@ -4192,7 +4192,13 @@ withdrawal token ([API](../API.md#post-gate)), which its `/status` says
 bridge without one (`TokenRequired`) before any coin is made. It also asks
 the bridge whether it would take the token (`POST /tokens/check`) and stops
 with `TokenRefused` and the bridge's reason if not, again before any coin
-is made: a coin made with a spent token could not be claimed. The bridge's
+is made: a coin made with a spent token could not be claimed. Only the
+bridge's own refusal counts, a `403` naming it by its word
+([API](../API.md#refusals-for-the-token)), read by the bridge client as
+`bridge::ClientError::Token`: any other `403`, as a proxy or firewall in
+front of the bridge answers, is an ordinary bridge failure, with no coin
+made and no token used, and a claim answered so stays retryable with the
+token it has, not counted as refused for its token. The bridge's
 yes reserves nothing, so a token another coin takes between the asking and
 the claim is still refused at the claim, with the coin made; that case is
 the retryable one below. A failed save does not say what is in storage,
