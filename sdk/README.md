@@ -45,7 +45,8 @@ const { transfers } = await wallet.getTransfers(20, 0);
 await wallet.cleanup();
 ```
 
-[`examples/wallet.html`](examples/wallet.html) is a complete minimal wallet,
+[`examples/wallet.html`](examples/wallet.html) is a complete minimal wallet
+that also withdraws to Bitcoin and pays Lightning,
 [`examples/accept.html`](examples/accept.html) a page that takes payments and
 pays out.
 
@@ -68,9 +69,10 @@ local copy of the module (`WALLET_MODULE_DIR=<directory>`). Needs Node.js 22
 or newer.
 
 - **The directory is the wallet.** `dir` holds the keyfile, seed included,
-  of every wallet kept in it (see Several wallets), in
-  `storage.<generation>.json` files readable by their owner only: the
-  highest is the wallets as they are, and older ones are kept for a while.
+  and the withdrawal tokens a post earned, of every wallet kept in it (see
+  Several wallets), in `storage.<generation>.json` files readable by their
+  owner only: the highest is the wallets as they are, and older ones are
+  kept for a while.
   It must belong to the server's user and be writable by no one else, or
   it is refused. Keep it private, and back up the highest
   `storage.<generation>.json`; `claim.<generation>`, `lock` (with any
@@ -193,7 +195,12 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
 | `getTransfers(limit, offset)` | `getTransfers(limit, offset)` | `{ transfers, offset }`; `totalValue`, `createdTime`. |
 | `on(SparkWalletEvent.TransferClaimed, (id, balance) => …)` | `on(ShieldedWalletEvent.TransferClaimed, (id, balance) => …)` | |
 | `cleanup()` | `cleanup()` | |
-| `payLightningInvoice`, `withdraw`, deposits, tokens | not in this API | Lightning payouts and on-chain withdrawals exist in the wallet module; deposits, Lightning receive and tokens do not exist in the protocol. |
+| `withdraw({ onchainAddress, amountSats, exitSpeed })` | `withdraw({ onchainAddress, amountSats })` | Returns the `Withdrawal`. `exitSpeed` is taken and changes nothing: there is one speed. The fee comes out of the amount. The bridge may ask for a public post first; see [Withdrawing](#withdrawing-to-bitcoin). |
+| `getWithdrawalFeeQuote({ amountSats, withdrawalAddress })` | the same | `{ addressType, feeSats, receivedSats }`: an estimate to show, not handed back to `withdraw`. |
+| `payLightningInvoice({ invoice, maxFeeSats })` | the same, with `amountSatsToSend` and `intent` | Resolves once the transfer to the payout service is published; `lightning:updated` says when it is paid. See [Paying Lightning](#paying-lightning). |
+| `getLightningSendFeeEstimate(...)` | `getLightningSendFeeEstimate({ encodedInvoice, amountSats? })` | A plain number of sats. |
+| `getLightningSendRequest(id)`, `getCoopExitRequest(id)` | `getLightningSendRequest(id)`, `withdrawals.get(id)` | |
+| `createLightningInvoice` for Lightning, deposits, tokens | not in this API | Receiving over Lightning, deposits and tokens do not exist in the protocol. |
 
 What is different, and stays different:
 
@@ -210,9 +217,10 @@ What is different, and stays different:
   toward the receiver (`NONE`, `ANNOUNCED`, `DELIVERED`, `FAILED`): the
   receiver's courier usually hears of it before the block, so
   `transfer:delivered` can come first and says nothing of settlement. The
-  account makes one transaction per block, so transfers and gifts take
-  turns, and `batchTransfer` puts several in one. The background sync that
-  confirms, delivers and receives runs by itself while the wallet is open.
+  account makes one transaction per block, so transfers, gifts,
+  withdrawals and Lightning payments take turns, and `batchTransfer` puts
+  several in one. The background sync that confirms, delivers and receives
+  runs by itself while the wallet is open.
 - **Retries are safe with an `intent`.** As in Spark, a `transfer` repeated
   blindly pays twice. Pass `intent` (your own id, at most 128 bytes) and a
   second transfer with it is refused. A failed transfer throws with
@@ -227,6 +235,11 @@ What is different, and stays different:
 
   `paymentInterrupted` says an earlier payment was cut short after it was
   signed and still stands (`interruptedIds`); this call made nothing.
+- **Leaving the network goes through its operator's services.** A withdrawal
+  to a Bitcoin address is paid by the network's bridge, a Lightning invoice
+  by its payout service, which holds the coins until it has paid or sent
+  them back. Both are followed by the background sync; neither is instant,
+  and what the wallet reports of a Bitcoin payout is the bridge's word.
 - **Know a payment by its invoice.** A transfer does not say who sent it.
   Make one invoice per payment you expect: `getInvoiceStatus(invoice)` and
   `waitForInvoice(invoice)` go by it, and an incoming transfer's `address`
@@ -260,14 +273,166 @@ in a call made while the first is still loading the module.
 | `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already. For an invoice without an amount, it ends at the next payment. With `minSats`, earlier payments count toward the total. `timeoutMs` accepts any finite, nonnegative number of milliseconds. The deadline runs from the initial status check and applies even if a payment event runs before a delayed timer. Omit `timeoutMs` to wait indefinitely. |
 | `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice, or the one a pay link carries (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
 | `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s): `id`, `transferDirection`, `totalValue`, `status`, `delivery`, `address`, `coin`, `createdTime`. `receiverAddress` is an address, an invoice or a pay link. A batch is made whole or not at all. |
-| `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. |
-| `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed` (received and in the balance), `TransferIncoming` (seen, its block not landed; not every transfer is seen that early), `TransferConfirmed` (an outgoing one is settled), `TransferDelivered` (handed to the receiver's courier, usually before it is settled), `BalanceUpdated`, `MailArrived` (contacts and requests, not payments), `SyncError`. |
+| `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. The transfer that paid a withdrawal or a Lightning payment carries it as `withdrawal` or `lightning`. |
+| `withdraw({ onchainAddress, amountSats, reuseAddress? })`, `getWithdrawalFeeQuote({ amountSats, withdrawalAddress })` | Withdraw to a Bitcoin address; what the bridge takes as its fee. |
+| `payLightningInvoice({ invoice, maxFeeSats, amountSatsToSend?, intent? })`, `getLightningSendFeeEstimate({ encodedInvoice, amountSats? })`, `getLightningSendRequest(id)` | Pay a BOLT11 invoice; the routing fee to expect; a payment by its id. |
+| `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed` (received and in the balance), `TransferIncoming` (seen, its block not landed; not every transfer is seen that early), `TransferConfirmed` (an outgoing one is settled), `TransferDelivered` (handed to the receiver's courier, usually before it is settled), `BalanceUpdated`, `WithdrawalUpdated`, `LightningPaymentUpdated`, `MailArrived` (contacts and requests, not payments), `SyncError`. |
 | `getTransferProof(id)`, `claimProof(proof)` | Hand a confirmed transfer over by hand, for an address that names no courier; taking the proof records it as handed over. The claim returns `{ claimed, rejected, deferred }`. |
 | `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
 | `mint(amountSats)` | Unbacked demo coins, in the balance and spendable at once. Returns `{ balance }`. |
 | `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
 | `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished; calls made after it are refused. |
-| `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
+| `withdrawals`, `lightning`, `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
+
+### Withdrawing to Bitcoin
+
+```js
+const terms = await wallet.withdrawals.getStatus(); // undefined: this network has no bridge
+if (terms.gate && !terms.gate.tokensLeft) {
+  // The bridge asks for a public post on X first. Show terms.gate.postText,
+  // let the owner post it, and take the link to their post:
+  await wallet.withdrawals.unlock(linkToThePost);
+}
+const quote = await wallet.getWithdrawalFeeQuote({ amountSats: 5000, withdrawalAddress });
+show(quote.feeSats, quote.receivedSats); // about what the bridge takes, and what arrives
+const withdrawal = await wallet.withdraw({ onchainAddress: withdrawalAddress, amountSats: 5000 });
+wallet.on(ShieldedWalletEvent.WithdrawalUpdated, (w) => render(w)); // ... PAYOUT_RECORDED
+```
+
+A withdrawal is a transfer to the network's bridge and a claim the bridge
+must hold to pay it. `withdraw` resolves once the transfer is published; the
+background sync then sends the claim until the bridge has it and asks where
+it stands: `UNCLAIMED` → `ACKNOWLEDGED` → `PAYOUT_RECORDED`, or `EXPIRED` or
+`REJECTED`, which the sync claims again. Each claim goes to the bridge the
+withdrawal was made for, so the sync follows a withdrawal also after the
+network stops naming that bridge. `PAYOUT_RECORDED` is the bridge
+saying it recorded the payout, checked against the withdrawal's address and
+amount; the wallet does not look at Bitcoin, and the owner sees the coins
+arrive in their Bitcoin wallet. The bridge's limits, fees and gate come
+from its own unsigned status.
+
+| `wallet.withdrawals.` | |
+| --- | --- |
+| `getStatus()` | `{ minSats, maxSats, addressTypes, feesSats, confirmations, gate }`; undefined where the network names no bridge. |
+| `isAddress(text)`, `addressUsed(address)` | Whether it is a Bitcoin address of the network's chain; whether this wallet withdrew to it before. |
+| `unlock(post, { withdrawalId? })`, `getGate(withdrawalId)` | Earn the gate's tokens with a post; the gate of the bridge a waiting withdrawal was made for. |
+| `list()`, `get(id)` | The withdrawals as last recorded. |
+| `check()` | Ask the bridge and send the claims it lacks now; the sync does it by itself. |
+
+**The post gate.** A bridge can be set to take a new withdrawal only with a
+token, and to give a batch of tokens (`gate.tokensPerPost`) for one public
+post on X that contains the wallet's `gate.postCode` and its
+`gate.requiredWords`. The bridge enforces it, so no wallet can skip it. It
+covers withdrawals to Bitcoin only: the payout service takes no token, so a
+Lightning payment needs no post. Its
+operator runs it for publicity: it protects nothing, and a token has no
+value, it only lets a coin the wallet already holds be claimed. One account
+on X earns one batch per campaign, for one wallet.
+
+- The post is public and says its account uses the network. The bridge is
+  shown the post and a secret only the wallet's seed gives, not where a
+  withdrawal will go, and tokens are issued blind, so a token does not say
+  which post earned it. Timing still can, when few others withdraw. Do not
+  put an amount in the post: it could be matched to a payout of that size.
+- `unlock` throws with `unlockCode`: `not_a_post` (the link is not a post's
+  address), `no_gate`, or `not_issued`, where `message` is the bridge's
+  reason to show: no such post, the code or a required word missing, the
+  account's tokens gone to another wallet, too many lookups, X out of reach.
+  The wallet module passes those reasons on as text only, so this SDK cannot
+  tell them apart for you.
+- The tokens are kept in the wallet's storage beside the keyfile, each
+  wallet of a storage keeping its own, and whoever reads one can use it up:
+  treat that storage as you treat the keyfile. The same post gives the same
+  tokens again (as after a restore), and the wallet's own record says which
+  of them its withdrawals used. A record there that cannot be read is not
+  written over: what needs it (a gated withdrawal, a Lightning payment)
+  throws, naming its storage key, until it is repaired or removed. Another
+  wallet's record, as after a restore with `replace`, is replaced.
+- A token is counted as used, in storage, before its withdrawal is made, so
+  two calls never go out with one token and a page closed halfway does not
+  reuse one. One whose withdrawal ended with an `unknown` outcome stays
+  reserved while the wallet does not record it, for ten minutes at most.
+- The bridge names its refusal of a token (spent, or not of its gate), and
+  the wallet takes only that for one, not a 403 from a proxy in front of
+  the bridge. `withdraw` counts a refused token as spent and passes over it
+  for the next before anything is spent, which is how a restored wallet
+  finds its unspent tokens; with none left it throws with `noTokens`. A
+  wallet's tokens come from its seed and the gate's epoch, so another post
+  gives the same ones: once used up they come back only with a new epoch.
+- A withdrawal whose claim the bridge refuses for its token is given one
+  kept token by each round of the sync. With none left, or the one offered
+  refused too, it waits, costing nothing, with `needsUnlock` set:
+  `unlock(post, { withdrawalId })` makes that withdrawal's claim at once
+  with a token the post gave (others waiting get theirs with the next
+  round), and the flag clears once the bridge says it holds the claim;
+  `tokensLeft` counts what is left after it. The bridges are asked
+  once when the wallet is opened, with the sync off too, so `needsUnlock`
+  holds from the first read; a round that gets no answer from a
+  withdrawal's bridge leaves it as it was.
+
+**Not twice.** A failed `withdraw` says whether the money moved
+(`paymentOutcome`), and one that failed after it did names its transfer
+(`withdrawalId`): the sync finishes that one, and it must not be made again.
+The wallet refuses an address it already withdrew to (`scriptReused`), which
+also stops a blind retry; `reuseAddress: true` turns that off, for an owner
+with a single address who accepts that the payouts are linked on Bitcoin.
+
+### Paying Lightning
+
+```js
+const fee = await wallet.getLightningSendFeeEstimate({ encodedInvoice }); // show it first
+const payment = await wallet.payLightningInvoice({ invoice: encodedInvoice, maxFeeSats: fee });
+wallet.on(ShieldedWalletEvent.LightningPaymentUpdated, (p) => render(p)); // PAID, or REFUNDED
+```
+
+A Lightning payment is a transfer to the network's payout service with the
+invoice sealed in it. The payee receives the invoice's amount; the wallet
+is debited that plus `maxFeeSats`, and the part of the fee the route did
+not take comes back as an incoming transfer. The service pays within
+seconds of holding the transfer. If Lightning keeps failing for
+`lightning.getTerms().retrySecs`, all of it comes back: `REFUNDING`, then
+`REFUNDED`. The service holds the coins in between, so its operator is
+trusted with them, and `paymentPreimage` on a `PAID` payment is the
+evidence that it paid.
+
+| `wallet.lightning.` | |
+| --- | --- |
+| `getTerms()` | `{ network, minSats, maxSats, feeLimitSats, retrySecs, paused }`. |
+| `parseInvoice(invoice)` | `{ encodedInvoice, paymentHash, expiresAt, amountSats }`; throws for one that is invalid or about to expire. |
+| `lookupAddress(address)`, `payAddress({ address, amountSats, maxFeeSats, metadata?, intent? })` | A Lightning address (`name@domain`): what it takes, and paying it. |
+| `list()`, `get(id)` | The payments as last recorded. |
+| `check()` | Ask the service about the open ones now; the sync does it by itself. A check already in flight is joined, not asked twice. |
+| `forgetAttempt(intent)` | Give up an earlier attempt (`earlierIntent` on the error): one that paid nothing is cancelled, one made is only forgotten, so the same payment can be asked anew. |
+
+**Not twice.** An invoice can be paid once: a second payment of one comes
+back. A Lightning address makes a new invoice every time, so paying it
+again pays again. Pass an `intent`, as with `transfer`: asked again with
+it, the payment is answered with the one already made (`recovered: true`)
+and pays nothing, also after a restart. Without one, a payment is
+remembered in the wallet's storage (an invoice by itself, an address with
+its amount) until the sync finds it `PAID` or `REFUNDED` and its result
+was returned to you; one whose result was never returned (it failed as
+`unknown`, or the page closed before the result arrived) is remembered
+until a day after it is paid or refunded. A result counts as returned in
+storage only once the call has resolved and your code has had a turn with
+it, so a page that closes in between leaves it to answer the next retry;
+`close()` called after the call resolved counts it as returned. While it is, asking for it again
+is answered with the latest such payment (`recovered: true`), whatever fee
+cap is asked now, unless its result was already returned: then paying the
+same address and amount again pays again. So a payment whose outcome was
+never heard is not paid twice by a retry within that day, also after a
+restart. Asking for it with another amount or other details, or under an
+`intent` of your own, is refused with `earlierIntent` until then. To pay the same address and amount again on
+purpose before the first settles (after a restart, or while it is `LOST`
+or `KEPT`, which may still pay), call `lightning.forgetAttempt(intent)`
+with the earlier payment's intent (`earlierIntent`, or `intent` in
+`lightning.list()`): a payment made is left as it is and only forgotten.
+One that failed as `made` stands: the sync finishes it, and it must not be
+asked again. A failure with `paymentInterrupted` means an earlier
+payment was cut short after it was signed and still stands: look at
+`lightning.list()` and the transfers before paying again, because the
+wallet does not refuse a second time. `LOST` and `KEPT` are not final
+either, and no reason to pay again.
 
 ### `wallet.contacts`
 
@@ -350,7 +515,11 @@ lands → `deliver` each transfer. Also `ratchetPending`, `holdsReceipt`,
 The module refuses a step out of order, so a mistake stalls a transfer rather
 than losing money: while a published transaction awaits its block no new coin
 can be made, and nothing confirms or is delivered until you call `ratchet` and
-`deliver`. `wallet.sync()` is these same steps in the right order.
+`deliver`. `wallet.sync()` is these same steps in the right order, followed by
+what `withdrawals.check()` and `lightning.check()` do when they are due.
+`sync()` starts the Lightning check without waiting for it, since a batch of
+slow lookups can take minutes; its failure comes as `sync:error
+(lightning)`.
 
 ## Rules that matter
 
@@ -442,7 +611,8 @@ another network description, and `options.walletUrl` points `getPayLink` at
 another wallet app (by default the site `source` belongs to).
 
 `initialize` checks that the module has every call this SDK makes and fails
-with "this SDK is out of date" if the hosted module has moved on.
+with "lacks calls this SDK makes" if not: the module is an older build than
+this SDK, or one this SDK is too old for.
 
 ### Pinning the module
 
@@ -487,9 +657,10 @@ const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
 
 ## Not covered
 
-Withdrawals to Bitcoin and Lightning, tips and faucet claims are in the wallet
-module but not in this API. Attaching app data to a payment (a note) is not
-in the module yet.
+Tips and faucet claims are in the wallet module but not in this API.
+Attaching app data to a payment (a note) is not in the module yet. A
+withdrawal's Bitcoin transaction is not looked up: the wallet has no view
+of Bitcoin, and reports what the bridge says.
 
 ## Build
 

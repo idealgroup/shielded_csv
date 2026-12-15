@@ -31,7 +31,7 @@ test("a page without Web Locks is refused; Node without them is not", async () =
   }
   await assert.rejects(page, /needs Web Locks, which this browser does not have/);
   // Past that check, to the module's.
-  await assert.rejects(node, /this SDK is out of date/);
+  await assert.rejects(node, /lacks calls this SDK makes/);
 });
 
 test("a name the module would refuse is refused before anything is loaded", async () => {
@@ -73,7 +73,7 @@ test("the unnamed wallet of localStorage is refused where it is the wallet app's
   // The page's localStorage named as the storage is the same store.
   await assert.rejects(page("https://wallet.example", () => ShieldedWallet.exists({ module: older, network, source, storage: globalThis.localStorage })), app);
   // Elsewhere, until the app kept a wallet there.
-  await assert.rejects(page("https://shop.example", () => ShieldedWallet.exists({ module: older, network, source })), /this SDK is out of date/);
+  await assert.rejects(page("https://shop.example", () => ShieldedWallet.exists({ module: older, network, source })), /lacks calls this SDK makes/);
   values.set("glass_keyfile_seq", "3");
   await assert.rejects(page("https://shop.example", () => ShieldedWallet.exists({ module: older, network, source })), app);
   // A named wallet, or one in a storage of the page's own, is the SDK's.

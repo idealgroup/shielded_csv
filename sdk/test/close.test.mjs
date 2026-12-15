@@ -81,3 +81,84 @@ test("a sync interval or wait the timers or the module cannot hold is refused", 
     await wallet.close();
   }
 });
+
+test("a wallet closed as its sync round reaches the withdrawals and Lightning payments reports no error", async () => {
+  const sdk = await connect({ module, network, storage, name: "round-follow" });
+  const { wallet } = await sdk.createWallet();
+  const raw = wallet.raw;
+  const errors = [];
+  wallet.on("sync_error", (event) => errors.push(event.step));
+  // The round reads the contacts before it receives and after: closed in
+  // that second turn, it goes on to follow the withdrawals and payments.
+  // A call asked before the close and still under way holds the close
+  // open meanwhile.
+  const contacts = raw.contacts.bind(raw);
+  let reads = 0;
+  let closed, minted, finish;
+  raw.mint = () => new Promise((resolve) => (finish = resolve));
+  raw.contacts = () => {
+    if (++reads === 2) {
+      errors.length = 0;
+      minted = wallet.mint(1);
+      closed = wallet.close();
+    }
+    return contacts();
+  };
+  await wallet.sync();
+  assert.equal(reads, 2);
+  assert.deepEqual(errors, []);
+  finish(1n);
+  assert.equal(await minted, 1);
+  await closed;
+  assert.deepEqual(errors, []);
+});
+
+test("a Lightning lookup asked once close is called is refused, and one under way does not hold the close", async () => {
+  const sdk = await connect({ module, network, storage, name: "lookup" });
+  const { wallet } = await sdk.createWallet();
+  const raw = wallet.raw;
+  const errors = [];
+  wallet.on("sync_error", (event) => errors.push(event.step));
+  // Lookups that answer only when told to.
+  let answerTerms, answerStatuses;
+  const asked = { terms: 0, address: 0, statuses: 0 };
+  raw.lightning_terms = () => (asked.terms++, new Promise((resolve) => (answerTerms = resolve)));
+  raw.lightning_address = () => (asked.address++, Promise.reject(new Error("not asked")));
+  raw.lightning_statuses = () => (asked.statuses++, new Promise((resolve) => (answerStatuses = resolve)));
+  const terms = wallet.lightning.getTerms();
+  const check = wallet.lightning.check();
+  while (!answerStatuses) await new Promise((resolve) => setImmediate(resolve));
+  const closed = wallet.close();
+  const after = [wallet.lightning.getTerms(), wallet.lightning.lookupAddress("pay@example.com"), wallet.lightning.check()];
+  for (const call of after) await assert.rejects(call, /the wallet is closed/);
+  assert.deepEqual(asked, { terms: 1, address: 0, statuses: 1 });
+  // The module's lookups own what they need of the wallet: it is freed while they are out.
+  await closed;
+  assert.equal(raw.__wbg_ptr, 0);
+  answerTerms({ network: "local", min_sats: 1, max_sats: 2, fee_limit_sats: 3, retry_secs: 4 });
+  assert.equal((await terms).maxSats, 2);
+  answerStatuses([]);
+  // What it found is not kept: the turn that keeps it is refused.
+  await assert.rejects(check, /the wallet is closed/);
+  assert.deepEqual(errors, []);
+});
+
+test("a Lightning fee estimate asked once close is called is refused before it asks anyone", async (t) => {
+  const sdk = await connect({ module, network: { ...network, withdraw: "http://bridge.invalid" }, storage, name: "fee-quote" });
+  const { wallet } = await sdk.createWallet();
+  const raw = wallet.raw;
+  const asked = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    asked.push(String(url));
+    throw new Error("not asked");
+  });
+  raw.parse_lightning_invoice = () => {
+    asked.push("invoice");
+    throw new Error("not asked");
+  };
+  const closed = wallet.close();
+  for (const to of ["pay@example.com", "lnbcrt1invoice"]) await assert.rejects(wallet.lightningFeeQuote(to, 10), /the wallet is closed/);
+  await closed;
+  for (const to of ["pay@example.com", "lnbcrt1invoice"]) await assert.rejects(wallet.lightningFeeQuote(to, 10), /the wallet is closed/);
+  assert.deepEqual(asked, []);
+});

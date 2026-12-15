@@ -1,7 +1,8 @@
 /**
  * The engine behind `ShieldedWallet` (`./index.ts`): loading the wallet
- * module, and the queue, lock, background sync, contacts, couriers, gifts
- * and single steps over it. Not the package's public face.
+ * module, and the queue, lock, background sync, contacts, couriers, gifts,
+ * withdrawals, Lightning payments and single steps over it. Not the
+ * package's public face.
  *
  * The wallet itself is a WebAssembly module served from
  * {@link DEFAULT_SOURCE}. Every call into it is queued (the module refuses
@@ -27,6 +28,15 @@ const lockName = (name: string | undefined, local: boolean) =>
  * character a wallet name cannot, so no wallet's lock is called the same.
  */
 const STORE_LOCK = "shielded-csv-wallet-sdk:storage!";
+
+/**
+ * Where the SDK keeps, in the wallet's storage beside the keyfile, what a
+ * reload must not lose: the withdrawal tokens a post earned, and the intents
+ * of Lightning payments the payout service has not settled ({@link Kept}). One
+ * key for each wallet of the storage, by its name: a record written by one
+ * wallet replaces what its key held.
+ */
+const keptKey = (name: string | undefined) => (name === undefined ? "shielded_csv_wallet_sdk" : `shielded_csv_wallet_sdk_${name}`);
 
 // What the wallet app writes in `localStorage` beside its wallet, and the
 // SDK never does: the count of its saves, and the mark of the wallet it makes
@@ -77,6 +87,10 @@ export interface NetworkConfig {
   marker?: string;
   nonce?: string;
   explorer?: string;
+  /**
+   * The network's bridge: where withdrawals to Bitcoin are claimed, and what
+   * names the Lightning payout service. Without it neither is offered.
+   */
   withdraw?: string;
   names?: string;
   [key: string]: unknown;
@@ -171,7 +185,213 @@ export interface Transfer {
    * {@link Contacts.add} to add the payer as a contact.
    */
   payer_card: string | null;
+  /** For the payment of a withdrawal: the Bitcoin address paid and where its claim stands, as last recorded. */
+  withdrawal: { address: string | null; reason: string | null; state: keyof typeof WITHDRAWAL_STATUS } | null;
+  /** For a payment to the Lightning payout service: the Lightning payment it is. */
+  lightning: LightningView | null;
   [key: string]: unknown;
+}
+
+const WITHDRAWAL_STATUS = {
+  unclaimed: "UNCLAIMED",
+  acknowledged: "ACKNOWLEDGED",
+  payout_recorded: "PAYOUT_RECORDED",
+  expired: "EXPIRED",
+  rejected: "REJECTED",
+} as const;
+
+/** A withdrawal to a Bitcoin address, as the wallet last recorded it. */
+export interface Withdrawal {
+  /** The id of the transfer that paid it. */
+  id: string;
+  /** The Bitcoin address paid, where its script has one. */
+  onchainAddress: string | undefined;
+  /** What left the wallet, in sats. The address receives it less the bridge's network fee. */
+  amountSats: number;
+  /**
+   * `UNCLAIMED`: the coin is spent and the bridge does not hold its claim;
+   * the sync sends it until it does. `ACKNOWLEDGED`: the bridge holds the
+   * claim and pays once the withdrawal's block has its confirmations.
+   * `PAYOUT_RECORDED`: the bridge says it recorded the payout. That is the
+   * bridge's word, checked against this withdrawal's address and amount: the
+   * wallet does not look at Bitcoin. `EXPIRED`, `REJECTED`: the bridge gave
+   * the claim up; the sync makes it again, every five minutes.
+   */
+  status: (typeof WITHDRAWAL_STATUS)[keyof typeof WITHDRAWAL_STATUS];
+  /** Why the bridge rejected the claim. */
+  reason: string | undefined;
+  /**
+   * The bridge refused the claim for its token, and a
+   * {@link Withdrawals.check} found no kept token to offer instead, or the
+   * one it offered was refused too: {@link Withdrawals.unlock} with this
+   * withdrawal's id claims it at once with a token the post gave, and this
+   * clears once its bridge says it holds the claim. A check runs when the wallet is opened,
+   * so this holds from the first read; one that cannot read the
+   * withdrawal's gate, or gets no answer from its bridge, leaves it as it
+   * was.
+   */
+  needsUnlock: boolean;
+  createdTime: Date | undefined;
+}
+
+/** What the network's bridge pays to Bitcoin addresses. Its own, unsigned word. */
+export interface WithdrawalStatus {
+  /** The least and, where the bridge has one, the most one withdrawal pays, in sats. */
+  minSats: number;
+  maxSats: number | undefined;
+  /** The address types paid, as {@link WithdrawalFeeQuote.addressType} names them: `p2wpkh`, `p2tr`, ... */
+  addressTypes: string[];
+  /**
+   * By address type, the network fee in sats the bridge takes from the
+   * amount when one input covers the payout (one needing more pays more).
+   * Empty when the bridge does not say.
+   */
+  feesSats: Record<string, number>;
+  /** The confirmations a withdrawal's block needs before the bridge pays. */
+  confirmations: number;
+  /** The bridge's post gate, when a new withdrawal needs a token. */
+  gate: WithdrawalGate | undefined;
+}
+
+/**
+ * A bridge's post gate: it takes a new withdrawal only with a token, and a
+ * public post on X earns a batch of them ({@link Withdrawals.unlock}). The
+ * bridge enforces it, so no wallet can skip it. It is there for the
+ * operator's publicity and protects nothing: a token has no value, it lets a
+ * coin the wallet already holds be claimed.
+ */
+export interface WithdrawalGate {
+  /** The word this wallet's post must contain: derived from its seed, the same after a restore. */
+  postCode: string;
+  /** What the post must contain besides, compared without case. */
+  requiredWords: string[];
+  /**
+   * A post with both, as the wallet app writes it. It can say anything else,
+   * but should name no amount: a public post that does can be matched to a
+   * payout of that size.
+   */
+  postText: string;
+  /** The withdrawals one post earns. One account earns one batch. */
+  tokensPerPost: number;
+  /** The withdrawals the tokens kept here still allow; with 0 a post comes first. */
+  tokensLeft: number;
+  /** The post already claimed here for this gate: its tokens can be had again from it. */
+  post: string | undefined;
+}
+
+export interface WithdrawalFeeQuote {
+  /** The address's type: `p2wpkh`, `p2tr`, ... */
+  addressType: string;
+  /**
+   * About what the bridge takes from the amount as the network fee, in sats:
+   * its figure for a payout one input covers, so the real one can be higher.
+   * Undefined when the bridge names none for this type of address.
+   */
+  feeSats: number | undefined;
+  /** About what the address receives: the amount less `feeSats`. */
+  receivedSats: number | undefined;
+}
+
+/**
+ * What a failed {@link Withdrawals.unlock} throws. `unlockCode` says what
+ * this SDK can tell without reading words: `not_a_post`, the link is not the
+ * address of a post on X (nothing was asked); `no_gate`, the bridge asks for
+ * no post; `not_issued`, the bridge gave no tokens, `message` being its
+ * reason to show: no such post, a post without the code or the required
+ * words, an account whose tokens went to another wallet, too many lookups,
+ * or X or the bridge out of reach. The wallet module passes those on as
+ * text alone, so they cannot be told apart here.
+ */
+export interface UnlockError extends Error {
+  unlockCode: "not_a_post" | "no_gate" | "not_issued";
+}
+
+// A Lightning payment as the module lists it.
+interface LightningView {
+  payout: string;
+  intent: string | null;
+  to: string;
+  kind: "address" | "invoice";
+  amount: number;
+  payment: number | null;
+  state: "recorded" | "sending" | "paid" | "refunding" | "refunded" | "lost" | "kept";
+  reason: string | null;
+  invoice: string | null;
+  preimage: string | null;
+  fee_msat: number | null;
+}
+
+/** A Lightning payment made through the network's payout service. */
+export interface LightningPayment {
+  /** Its id at the payout service. */
+  id: string;
+  /** The invoice or the Lightning address paid. */
+  destination: string;
+  kind: "INVOICE" | "ADDRESS";
+  /** What the payee receives, in sats. */
+  amountSats: number;
+  /**
+   * `RECORDED`: noted in the wallet; its transfer to the service is not
+   * made, or was cut short while it was made (`transferId` then names it)
+   * and is finished by the sync. `SENDING`: transferred to the service,
+   * which is paying it. `PAID`: paid; `paymentPreimage` is the evidence.
+   * `REFUNDING`: Lightning failed and the coins are coming back. `REFUNDED`:
+   * they were sent back, and arrive as an incoming transfer. `LOST`: the
+   * service says the transfer never landed, so nothing is paid so far;
+   * should it land after all, the service pays it or sends it back. `KEPT`:
+   * the service holds the coins and cannot return them (`reason`); its
+   * operator may settle it. Neither of the last two is final, and neither
+   * is a reason to pay again.
+   */
+  status: "RECORDED" | "SENDING" | "PAID" | "REFUNDING" | "REFUNDED" | "LOST" | "KEPT";
+  /** Why the last attempt failed, the coins come back, or are kept. */
+  reason: string | undefined;
+  /** The transfer to the payout service that pays for it, once made. */
+  transferId: string | undefined;
+  /** Once paid: the invoice paid, its preimage (hex) and the routing fee in millisats. */
+  encodedInvoice: string | undefined;
+  paymentPreimage: string | undefined;
+  feeMsat: number | undefined;
+  /** The intent it was made under. */
+  intent: string | undefined;
+}
+
+/** What the network's Lightning payout service pays. */
+export interface LightningTerms {
+  /** The Bitcoin network it pays Lightning on: `bitcoin`, `signet` or `regtest`. */
+  network: string;
+  /** The least and the most one payment's payee receives, in sats. */
+  minSats: number;
+  maxSats: number;
+  /** The largest routing fee cap (`maxFeeSats`) it takes. */
+  feeLimitSats: number;
+  /** How long a failing payment is retried before the coins come back. */
+  retrySecs: number;
+  /** Why it pays nothing out now, when it is paused. */
+  paused: string | undefined;
+}
+
+/** A BOLT11 invoice as it reads. */
+export interface LightningInvoice {
+  /** The invoice in its canonical spelling. */
+  encodedInvoice: string;
+  paymentHash: string;
+  expiresAt: Date;
+  /** The amount it names, if it names one. */
+  amountSats: number | undefined;
+}
+
+/** What a Lightning address takes, as its service told the payout service. */
+export interface LightningAddress {
+  /** The address as asked, lower case. */
+  address: string;
+  /** The least and the most it takes, in whole sats; `minSats > maxSats` when it takes none. */
+  minSats: number;
+  maxSats: number;
+  /** Its description of itself, to show the payer. */
+  description: string;
+  /** Its payment details: pass them to {@link Lightning.payAddress}, which pays only under them. */
+  metadata: string;
 }
 
 /** A coin handed to this wallet whose block has not landed yet: not in the balance. */
@@ -268,12 +488,31 @@ export interface Payment {
 }
 
 /**
- * What a failed `pay` throws. `paymentOutcome` says what happened to the
- * money: `not-made` may be tried again; `made` and `unknown` must not be
- * paid again under a new intent.
+ * What a failed `pay`, withdrawal or Lightning payment throws.
+ * `paymentOutcome` says what happened to the money: `not-made` may be tried
+ * again; `made` and `unknown` must not be paid again under a new intent.
  */
 export interface PaymentError extends Error {
   paymentOutcome: "made" | "not-made" | "unknown";
+  /** A withdrawal that failed with its coin made names its transfer: the sync finishes it, and it must not be made again. */
+  withdrawalId?: number;
+  /** The address was withdrawn to before, and `reuseAddress` was not given. Nothing was spent. */
+  scriptReused?: boolean;
+  /**
+   * The bridge's post gate needs a token and no unspent one is kept: none
+   * was, or the bridge refused every one left as spent or not its own.
+   * {@link Withdrawals.unlock} first. Nothing was spent.
+   */
+  noTokens?: boolean;
+  /**
+   * A Lightning payment to this destination (of this amount, for an
+   * address) was asked before without an intent and its outcome never
+   * heard, under another amount than now, or, where it made nothing, another
+   * fee or other address details, or this call names an intent of its own. Nothing was made: look at {@link Lightning.list} first; then
+   * asking under this intent answers or makes that payment, and
+   * {@link Lightning.forgetAttempt} with it starts a separate one.
+   */
+  earlierIntent?: string;
   /** The transfers a failed payment left in the wallet; `sync` finishes them. */
   paymentIds?: number[];
   /** Intents of this call that were paid earlier, and by which transfers. */
@@ -652,8 +891,96 @@ export interface Gifts {
   claim(secret: string, options?: PayOptions): Promise<GiftClaim>;
 }
 
+/**
+ * Withdrawals to Bitcoin addresses through the network's bridge, besides
+ * {@link Wallet.withdraw}. A withdrawal is a coin spent to the bridge and a
+ * claim the bridge must hold to pay it: the background sync sends the claim
+ * until the bridge has it and asks where it stands, as {@link check} does.
+ */
+export interface Withdrawals {
+  /** What the bridge pays and whether it has a post gate; undefined where the network names no bridge. */
+  getStatus(): Promise<WithdrawalStatus | undefined>;
+  /** Whether `text` is a Bitcoin address of the network's chain. */
+  isAddress(text: string): Promise<boolean>;
+  /** Whether this wallet already withdrew to `address`: say so before asking for the reuse ({@link Wallet.withdraw}). */
+  addressUsed(address: string): Promise<boolean>;
+  /**
+   * Earn the gate's tokens with the link to a post on X that carries
+   * {@link WithdrawalGate.postCode} and its required words. The bridge is
+   * shown the post and a secret only this wallet's seed gives, not where a
+   * withdrawal will go, and the tokens are kept in the wallet's storage. The
+   * same post gives the same tokens again, as after a restore. With
+   * `withdrawalId`, a withdrawal that {@link Withdrawal.needsUnlock}, the
+   * post is claimed at the bridge that one was made for, and the call
+   * resolves after that withdrawal's claim was made again with one of the
+   * tokens, if it still waits for one; `tokensLeft` counts what is left
+   * after it. Other withdrawals waiting are given theirs by the next round
+   * of the sync ({@link check}), and a bridge that cannot be asked leaves
+   * the named one to it too. Throws an {@link UnlockError}.
+   */
+  unlock(post: string, options?: { withdrawalId?: string }): Promise<{ tokensLeft: number }>;
+  /** The gate of the bridge a withdrawal was made for, whose tokens finish it when it {@link Withdrawal.needsUnlock}. */
+  getGate(withdrawalId: string): Promise<WithdrawalGate | undefined>;
+  /** Every withdrawal as last recorded, newest first, without asking the bridge. */
+  list(): Promise<Withdrawal[]>;
+  get(id: string): Promise<Withdrawal | undefined>;
+  /**
+   * Ask the bridge where every withdrawal stands and send it the claims it
+   * does not hold, one refused for its token with the next kept token: one
+   * token a check for each withdrawal, so a bridge that refuses whatever it
+   * is offered does not use them all up at once. The background sync does
+   * so by itself: every 20 s while a withdrawal is unclaimed or
+   * acknowledged, every 5 minutes for an expired or rejected one. Returns
+   * every withdrawal.
+   */
+  check(): Promise<Withdrawal[]>;
+}
+
+/**
+ * Lightning payments through the network's payout service, besides
+ * {@link Wallet.payLightning}. A payment is a transfer to the service with
+ * the payout's instructions sealed in it; the service pays Lightning within
+ * seconds of holding it, or sends the coins back once Lightning has kept
+ * failing. The service holds the coins in between and is trusted with them.
+ */
+export interface Lightning {
+  getTerms(): Promise<LightningTerms>;
+  /**
+   * Read a BOLT11 invoice: its signature is checked, and that it has two
+   * minutes left. Whether it is of the network the service pays on is
+   * checked when it is paid, before anything is spent.
+   */
+  parseInvoice(invoice: string): Promise<LightningInvoice>;
+  /** What a Lightning address (`name@domain`) takes, asked through the payout service. */
+  lookupAddress(address: string): Promise<LightningAddress>;
+  /** Every Lightning payment as last recorded, newest first, without asking the service. */
+  list(): Promise<LightningPayment[]>;
+  get(id: string): Promise<LightningPayment | undefined>;
+  /**
+   * Ask the payout service where the open payments stand. The background
+   * sync does so by itself every 15 s while one is open, without waiting
+   * for the answers. One check is asked at a time: a call while one is in
+   * flight is answered with it. Returns every payment.
+   */
+  check(): Promise<LightningPayment[]>;
+  /**
+   * Give up an earlier attempt ({@link PaymentError.earlierIntent}), so
+   * that the same payment is asked anew. One that made no payment is
+   * cancelled. One made and not yet paid or refunded (lost or kept, say)
+   * is not touched and may still pay: only the wallet's memory of it goes,
+   * which is how a caller pays the same address and amount again on
+   * purpose. Refused for a payment that cannot be told made or not (an
+   * interrupted one): look at the transfers first.
+   */
+  forgetAttempt(intent: string): Promise<void>;
+}
+
 export type WalletEvent =
   | { type: "balance_update"; balance: number }
+  /** A withdrawal's status, or whether it needs a post, changed. */
+  | { type: "withdrawal_updated"; withdrawal: Withdrawal }
+  /** A Lightning payment's status or reason changed. */
+  | { type: "lightning_updated"; payment: LightningPayment }
   | { type: "payment_confirmed"; transfer: Transfer }
   | { type: "payment_delivered"; transfer: Transfer }
   /**
@@ -701,6 +1028,7 @@ type Raw = any;
 const STATIC_CALLS = [
   "create", "open", "restore", "exists", "stored_mnemonic", "clear_keyfile", "import_keyfile", "parse_request",
   "gift_secret", "gift_address", "gift_status", "prepare_gift_sweep", "sweep_gift", "clear_gift",
+  "usable_bridge_status",
 ];
 const WALLET_CALLS = [
   "subscribe", "address", "mnemonic", "balance", "history", "incoming", "request_status", "explorer_url",
@@ -714,7 +1042,191 @@ const WALLET_CALLS = [
   "dismiss_introduction", "dismiss_settled_introduction", "send_contact_request", "cancel_contact_request",
   "requests", "sent_requests", "received_requests", "dismiss_request", "payee", "attribution",
   "can_attach_card", "share_card", "set_share_card",
+  "bridge_status", "withdrawal_tokens", "withdraw", "withdrawals", "withdrawal_states", "withdrawal_address_used",
+  "withdrawal_token_used", "retry_withdrawal_claim", "is_l1_address", "l1_address_type",
+  "parse_lightning_invoice", "lightning_terms", "lightning_address", "pay_lightning", "cancel_unpaid_lightning",
+  "lightning_payments", "lightning_statuses", "apply_lightning_statuses",
 ];
+
+// A bridge's post gate as its status describes it: what the module's token calls take.
+interface Gate {
+  issuer: string;
+  epoch: string;
+  key: string;
+  tokens: number;
+  require: string[];
+}
+
+/**
+ * What {@link keptKey} holds, for the wallet `owner` (its identity) alone:
+ * a record of another wallet reads as none, and is written over.
+ *
+ * `gates`: the tokens a post earned at each bridge's gate, in hex. `spent`
+ * are those used; `reserved`, those of them taken for a withdrawal whose
+ * outcome was not written back here (the page or process ended meanwhile),
+ * which the wallet's own record of the tokens its withdrawals were given
+ * then settles. A token the bridge refused is spent too: the wallet reads
+ * only the bridge's own refusal of a token as one. They are kept here and not in the keyfile because the post gives the
+ * same tokens again: the wallet app does the same. A gate's record whose
+ * tokens are all spent is cut down, when another gate is unlocked, to those
+ * the bridge refused, which the wallet's own record cannot show spent.
+ *
+ * `pending`: for each Lightning payment asked without an intent, digests of
+ * what it pays (`key`) and under which fee and details (`details`), and
+ * the intent it was asked under, so that asking again before its outcome
+ * reached the caller is answered with that payment and pays nothing twice.
+ * `heard` marks one whose outcome reached the caller, written once the
+ * caller has had a turn with it (`#heard`), `at` when it was
+ * asked, `settled` when the sync first found its payment settled. It goes
+ * once the service has settled the payment and its outcome was heard, or
+ * a day after it settled if it never was, or a day after it was asked if
+ * no payment was made under it (`#retireSettled`), or at once if the
+ * attempt is known to have made nothing. A newer entry of the same terms is
+ * made only once the older one's outcome reached the caller, so the older
+ * one is then marked `superseded` and answers nothing again, even once the
+ * newer one is gone (settled, or let go with `forgetAttempt`); it stays
+ * only until it is retired as any entry is. Entries kept before the mark are
+ * marked when read: all but the newest of each key are superseded.
+ */
+interface Kept {
+  owner: string;
+  gates: {
+    issuer: string;
+    epoch: string;
+    key: string;
+    post: string;
+    tokens: string[];
+    spent: string[];
+    reserved: string[];
+  }[];
+  pending: { key: string; details: string; intent: string; superseded?: true; heard?: true; at?: number; settled?: number }[];
+}
+
+const OUTCOMES = ["made", "not-made", "unknown"];
+
+// The address of a post on X, as the bridge reads one.
+const POST_ADDRESS = /^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[A-Za-z0-9_]{1,15}\/status\/\d{1,20}(?:[/?#].*)?$/;
+
+// A Lightning address (LUD-16), with or without `lightning:`.
+const LIGHTNING_ADDRESS = /^(?:lightning:)?([a-z0-9\-_.+]+)@((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})$/i;
+
+// Lightning payments the payout service may still say something new of.
+const OPEN_LIGHTNING = ["recorded", "sending", "refunding", "lost", "kept"];
+// The final states of a payment made: those a payment asked without an
+// intent is forgotten in (`#retireSettled`). Lost and kept are not: a lost
+// coin may land after all, and a kept one still holds the debit.
+const SETTLED_LIGHTNING = ["paid", "refunded"];
+
+// How long a Lightning payment whose outcome the caller never heard stays
+// remembered once settled, for a retry to be answered with it; and one
+// under which no payment was made, from when it was asked.
+const UNHEARD_MS = 24 * 3600_000;
+
+// The most of a bridge's status the module reads; a longer one it refuses.
+const MAX_BRIDGE_STATUS_BYTES = 64 * 1024;
+
+// The most of a fee quote, or of the payout service's reason for refusing one, that is read.
+const MAX_FEE_QUOTE_BYTES = 4 * 1024;
+
+// How long a token whose withdrawal ended without an outcome stays reserved
+// while the wallet does not record it: the module had finished with it when
+// the call returned, so this is only a margin.
+const IN_DOUBT_MS = 10 * 60_000;
+
+function keptGate(kept: Kept, gate: Pick<Gate, "issuer" | "epoch" | "key">) {
+  return kept.gates.find((g) => g.issuer === gate.issuer && g.epoch === gate.epoch && g.key === gate.key);
+}
+
+// A withdrawal's id, which is its transfer's, as the module takes it.
+function paymentId(id: string): bigint {
+  if (!/^(0|[1-9]\d*)$/.test(id)) throw new TypeError(`"${id}" is not a withdrawal's id`);
+  return BigInt(id);
+}
+
+function lightningAddress(text: string): string | null {
+  const match = LIGHTNING_ADDRESS.exec(text.trim());
+  return match ? `${match[1]}@${match[2]}`.toLowerCase() : null;
+}
+
+function toLightningPayment(p: LightningView): LightningPayment {
+  return {
+    id: p.payout,
+    destination: p.to,
+    kind: p.kind === "address" ? "ADDRESS" : "INVOICE",
+    amountSats: p.amount,
+    status: p.state.toUpperCase() as LightningPayment["status"],
+    reason: p.reason ?? undefined,
+    transferId: p.payment == null ? undefined : String(p.payment),
+    encodedInvoice: p.invoice ?? undefined,
+    paymentPreimage: p.preimage ?? undefined,
+    feeMsat: p.fee_msat ?? undefined,
+    intent: p.intent ?? undefined,
+  };
+}
+
+/** The Lightning payment a transfer to the payout service pays for. */
+export function lightningOf(t: Transfer): LightningPayment | undefined {
+  return t.lightning ? toLightningPayment(t.lightning) : undefined;
+}
+
+async function digest(value: unknown): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function sentIds(raw: Raw): Set<number> | null {
+  try {
+    return new Set((raw.history() as Transfer[]).filter((t) => t.direction === "sent").map((t) => t.id));
+  } catch {
+    return null;
+  }
+}
+
+// What a failed Lightning payment made. The module's own word stands where
+// it gives one. Otherwise it names the coins a payment left behind
+// (`paymentIds`); it cannot be told when the module asks for a review (an
+// earlier payment was interrupted, or storage could not confirm this one);
+// else a sent transfer new to the history, read in the same turn, says it
+// was made, and an unchanged history that it was not.
+function lightningOutcome(error: any, before: Set<number> | null, after: Set<number> | null): PaymentError["paymentOutcome"] {
+  if (OUTCOMES.includes(error?.paymentOutcome)) return error.paymentOutcome;
+  if (Array.isArray(error?.paymentIds) && error.paymentIds.length) return "made";
+  if (error?.reviewPayment || !before || !after) return "unknown";
+  if ([...after].some((id) => !before.has(id))) return "made";
+  return before.size === after.size ? "not-made" : "unknown";
+}
+
+function withOutcome(e: any, outcome: PaymentError["paymentOutcome"]): any {
+  const error = e !== null && typeof e === "object" ? e : new Error(String(e));
+  if (!error.paymentOutcome) error.paymentOutcome = outcome;
+  return error;
+}
+
+// A response's body as text, or null if it is longer than `limit` bytes:
+// read from its stream, so a long one is never held whole.
+async function boundedText(response: Response, limit: number): Promise<string | null> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("the response's body cannot be read within a bound");
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 // The wallets this Node process holds, by lock name, where it has no Web Locks.
 const heldHere = new Set<string>();
@@ -1093,7 +1605,9 @@ async function checked(module: Raw, network: NetworkConfig | undefined, source: 
     ...WALLET_CALLS.filter((name) => typeof GlassWallet?.prototype?.[name] !== "function"),
   ];
   if (missing.length) {
-    throw new Error(`this SDK is out of date for the wallet module at ${source.href} (missing: ${missing.join(", ")})`);
+    throw new Error(
+      `the wallet module at ${source.href} lacks calls this SDK makes (${missing.join(", ")}): it is a build older than this SDK, or one this SDK is too old for`,
+    );
   }
   // Asked again: a reservation of a call that failed meanwhile may have gone.
   if (chosenStorage && chosenStorage.storage !== options.storage) {
@@ -1105,7 +1619,8 @@ async function checked(module: Raw, network: NetworkConfig | undefined, source: 
   storageInUse = true;
   network ??= (await readManifest(source)).network;
   const walletUrl = options.walletUrl ?? new URL("..", source).href;
-  return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, options.name, local(options));
+  const storage = options.storage ?? globalThis.localStorage;
+  return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, storage, options.name, local(options));
 }
 
 /** The loaded wallet module: make, open or restore one wallet of the storage, the one `name` names. */
@@ -1117,12 +1632,15 @@ export class Sdk {
   readonly name: string | undefined;
 
   readonly #walletUrl: string;
+  /** @internal The storage the wallet's keyfile is in. */
+  readonly storage: WalletStorage;
 
   /** @internal Use {@link connect}. */
-  constructor(module: unknown, network: NetworkConfig, walletUrl: string, name?: string, local = false) {
+  constructor(module: unknown, network: NetworkConfig, walletUrl: string, storage: WalletStorage, name?: string, local = false) {
     this.#module = module;
     this.network = network;
     this.#walletUrl = walletUrl;
+    this.storage = storage;
     this.name = name;
     this.#local = local;
   }
@@ -1302,7 +1820,10 @@ export class Sdk {
   async deleteWallet(): Promise<void> {
     const release = await this.#lock();
     try {
-      await storeLocked(async () => this.#module.clear_keyfile(this.name));
+      await storeLocked(() => {
+        this.#module.clear_keyfile(this.name);
+        this.storage.removeItem(keptKey(this.name));
+      });
     } finally {
       await release();
     }
@@ -1346,6 +1867,24 @@ export class Wallet {
   #collect: string[] = [];
   #addresses = new Set<string>();
   #claims = new Map<string, Promise<GiftClaim>>();
+  // The withdrawals whose claim a check found refused for its token, with no
+  // kept token left to try, until a check or an unlock says otherwise.
+  #needTokens = new Set<string>();
+  // Tokens taken here whose withdrawal ended without the wallet saying what it made, and since when (ms).
+  #inDoubt = new Map<string, number>();
+  // When the bridges, and the payout service, were last asked (ms); 0: ask with the next sync round.
+  #withdrawalsChecked = 0;
+  #lightningChecked = 0;
+  // The Lightning status batch in flight (`#checkLightning`).
+  #lightningRun: Promise<LightningPayment[]> | null = null;
+  // The intents of Lightning payments whose outcome was given to the caller
+  // in this session, as their entries' `heard` says in storage: this set
+  // stands in for a mark that could not be written.
+  #answered = new Set<string>();
+  // Of those, the ones whose outcome is still on its way to the caller: the
+  // call that gives it has returned, but not yet its caller's turn. Their
+  // entries are neither marked heard nor retired until it is (`#heard`).
+  #undelivered = new Set<string>();
   #syncing: Promise<void> | null = null;
   // The pending transaction its publisher refused for want of durable storage.
   #paused: string | null = null;
@@ -1517,6 +2056,573 @@ export class Wallet {
     },
   };
 
+  /** Withdrawals to Bitcoin addresses; see {@link Withdrawals}. */
+  readonly withdrawals: Withdrawals = {
+    getStatus: async () => {
+      if (!this.#sdk.network.withdraw) return undefined;
+      return this.#call(async (raw) => {
+        const status = await raw.bridge_status(undefined);
+        return {
+          minSats: status.min_value,
+          maxSats: status.max_value ?? undefined,
+          addressTypes: status.scripts,
+          feesSats: status.fees,
+          confirmations: status.depth,
+          gate: this.#gate(raw, status),
+        };
+      });
+    },
+    isAddress: (text) => this.#call((raw) => raw.is_l1_address(text)),
+    addressUsed: (address) => this.#call((raw) => raw.withdrawal_address_used(address)),
+    unlock: async (post, options = {}) => {
+      // Read once, as the call is made: the post is redeemed at this
+      // withdrawal's bridge and its token given to this withdrawal, whatever
+      // the caller does with `options` meanwhile.
+      const withdrawalId = options.withdrawalId;
+      const unlocked = await this.#call(async (raw) => {
+        const refused = (unlockCode: UnlockError["unlockCode"], error: any) =>
+          Object.assign(error !== null && typeof error === "object" ? error : new Error(String(error)), { unlockCode });
+        const link = post.trim();
+        if (!POST_ADDRESS.test(link)) throw refused("not_a_post", new TypeError("this is not the link to a post on X"));
+        const payment = withdrawalId === undefined ? undefined : paymentId(withdrawalId);
+        // Read first: a record that cannot be read is not written over, and the post is not looked up for nothing.
+        const kept = this.#kept(raw);
+        let gate: Gate | null;
+        let tokens: string[] = [];
+        try {
+          gate = (await raw.bridge_status(payment)).gate;
+          if (gate) tokens = await raw.withdrawal_tokens(gate, link, payment);
+        } catch (e) {
+          throw refused("not_issued", e);
+        }
+        if (!gate) throw refused("no_gate", new Error("this bridge asks for no post"));
+        const had = keptGate(kept, gate);
+        // The same post gives the same tokens, so what is known of them stays,
+        // and a token the wallet used is found spent by its record. A gate may issue another batch size within
+        // its epoch. Another gate's record stays while it has a token to give
+        // or one in doubt: a withdrawal waiting at an earlier bridge is
+        // finished with those. Once it has neither, it is cut down to the
+        // spent tokens the wallet's own record does not show used, those the
+        // bridge refused: claiming that gate's post again gives them back,
+        // and only this keeps them spent, so they are not offered to the
+        // bridge again. It goes once there are none; at most one such record
+        // of at most a post's tokens is kept for each gate.
+        kept.gates = kept.gates.flatMap((g) => {
+          if (g === had) return [];
+          if (g.reserved.length || g.tokens.some((t) => !g.spent.includes(t))) return [g];
+          const refused = g.spent.filter((t) => !raw.withdrawal_token_used(t));
+          return refused.length ? [{ ...g, tokens: refused, spent: refused, reserved: [] }] : [];
+        });
+        kept.gates.push({
+          issuer: gate.issuer,
+          epoch: gate.epoch,
+          key: gate.key,
+          post: link,
+          tokens: [...new Set([...tokens, ...(had?.tokens ?? [])])],
+          spent: had?.spent ?? [],
+          reserved: had?.reserved ?? [],
+        });
+        this.#keep(kept);
+        // For the withdrawal named, if it waits for a token, its claim is
+        // made now with one, and `needsUnlock` changes on the bridge's answer
+        // to it, as in a round: the token goes to it, not to another waiting
+        // at the same gate. This is done in the turn that stored the tokens,
+        // so a check or sync round queued meanwhile cannot give the token
+        // away first, nor offer this withdrawal another. A bridge that cannot
+        // be asked leaves it to the next round. The count is read after, as
+        // that claim may have taken a token.
+        let changed: Withdrawal | undefined;
+        if (withdrawalId !== undefined) changed = await this.#claimWithToken(raw, withdrawalId, gate).catch(() => undefined);
+        // A claim that waits for a token is made with the next sync round,
+        // due at once.
+        this.#withdrawalsChecked = 0;
+        return { changed, tokensLeft: this.#settleTokens(raw, gate) };
+      });
+      if (unlocked.changed) this.#emit({ type: "withdrawal_updated", withdrawal: unlocked.changed });
+      return { tokensLeft: unlocked.tokensLeft };
+    },
+    getGate: (withdrawalId) => this.#call(async (raw) => this.#gate(raw, await raw.bridge_status(paymentId(withdrawalId)))),
+    list: () => this.#call((raw) => this.#withdrawalsOf(raw)),
+    get: async (id) => (await this.withdrawals.list()).find((w) => w.id === id),
+    check: () => this.#checkWithdrawals(),
+  };
+
+  /** Lightning payments through the payout service; see {@link Lightning}. */
+  readonly lightning: Lightning = {
+    getTerms: async () => {
+      const terms = await this.#lookup((raw) => raw.lightning_terms());
+      return {
+        network: terms.network,
+        minSats: terms.min_sats,
+        maxSats: terms.max_sats,
+        feeLimitSats: terms.fee_limit_sats,
+        retrySecs: terms.retry_secs,
+        paused: terms.paused ?? undefined,
+      };
+    },
+    parseInvoice: (invoice) => this.#call((raw) => this.#invoice(raw, invoice)),
+    lookupAddress: async (address) => {
+      const asked = lightningAddress(address);
+      if (!asked) throw new TypeError(`"${address}" is not a Lightning address`);
+      const payee = await this.#lookup((raw) => raw.lightning_address(asked));
+      // The address shown and paid is the one asked for, never one an answer names.
+      if (String(payee?.address ?? "").toLowerCase() !== asked) {
+        throw new Error("the Lightning payout service answered for another address");
+      }
+      // The limits are decimal strings of millisats, exact beyond what a number holds.
+      const whole = (msat: string, up: boolean) => {
+        const sats = (BigInt(msat) + (up ? 999n : 0n)) / 1000n;
+        return sats > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(sats);
+      };
+      let description = "";
+      try {
+        description = String(JSON.parse(payee.metadata).find((entry: any) => entry?.[0] === "text/plain")?.[1] ?? "");
+      } catch {}
+      return {
+        address: asked,
+        minSats: whole(payee.min_msat, true),
+        maxSats: whole(payee.max_msat, false),
+        description,
+        metadata: payee.metadata,
+      };
+    },
+    list: () =>
+      this.#call(async (raw) => ((await raw.lightning_payments(false)) as LightningView[]).map(toLightningPayment).reverse()),
+    get: async (id) => (await this.lightning.list()).find((p) => p.id === id),
+    check: () => this.#checkLightning(),
+    forgetAttempt: (intent) =>
+      this.#call(async (raw) => {
+        // A payment made stands, and the module refuses to cancel it: only
+        // the intent kept here goes. One not made is cancelled first.
+        const record = ((await raw.lightning_payments(false)) as LightningView[]).find((p) => p.intent === intent);
+        if (record?.payment == null) await raw.cancel_unpaid_lightning(intent);
+        const kept = this.#kept(raw);
+        kept.pending = kept.pending.filter((p) => p.intent !== intent);
+        this.#keep(kept);
+        this.#answered.delete(intent);
+      }),
+  };
+
+  // What the SDK keeps for this wallet beside its keyfile. Read and written
+  // in the wallet's turn alone. A record that cannot be read is refused, not
+  // read as none: the next write would replace it, and with it the tokens
+  // and the Lightning payments it keeps from being paid twice.
+  #kept(raw: Raw): Kept {
+    const owner: string = raw.identity();
+    const key = keptKey(this.#sdk.name);
+    const stored = this.#sdk.storage.getItem(key);
+    if (stored == null) return { owner, gates: [], pending: [] };
+    let kept: any;
+    try {
+      kept = JSON.parse(stored);
+    } catch {}
+    // Another wallet's, as after a restore or an import under this name with `replace`: it went with that wallet.
+    if (typeof kept?.owner === "string" && kept.owner !== owner) return { owner, gates: [], pending: [] };
+    const lists = (g: any) => Array.isArray(g?.tokens) && Array.isArray(g.spent) && Array.isArray(g.reserved);
+    if (kept?.owner !== owner || !Array.isArray(kept.gates) || !kept.gates.every(lists) || !Array.isArray(kept.pending)) {
+      throw new Error(
+        `the withdrawal tokens and Lightning payments kept for this wallet (storage key "${key}") cannot be read, and are left as they are: repair that entry, or remove it to go on without them`,
+      );
+    }
+    // Kept when a refused token was set apart, since a refusal then could
+    // have another cause: it is offered again, and is spent if refused now.
+    for (const g of kept.gates) delete g.refused;
+    // Kept before older entries were marked superseded: only the newest of each key answers.
+    const newest = new Set<string>();
+    for (let i = kept.pending.length - 1; i >= 0; i--) {
+      const p = kept.pending[i];
+      if (newest.has(p.key)) p.superseded = true;
+      else newest.add(p.key);
+    }
+    return kept;
+  }
+
+  #keep(kept: Kept): void {
+    this.#sdk.storage.setItem(keptKey(this.#sdk.name), JSON.stringify(kept));
+  }
+
+  // Bring the tokens kept for `gate` in line with the wallet's own record of
+  // the tokens its withdrawals were given, which a restore brings back. One
+  // the wallet used is used here. One still reserved that the
+  // wallet knows nothing of was taken for a withdrawal that made no coin, and
+  // is unused again: this runs in the wallet's turn, where no withdrawal of
+  // this page is under way, and no other page or process has the wallet
+  // open. One whose withdrawal ended here without an outcome stays reserved
+  // while the wallet does not record it, for IN_DOUBT_MS, and is then unused
+  // again too. Returns how many are left to offer.
+  #settleTokens(raw: Raw, gate: Pick<Gate, "issuer" | "epoch" | "key">): number {
+    const kept = this.#kept(raw);
+    const record = keptGate(kept, gate);
+    if (!record) return 0;
+    const used = record.tokens.filter((token) => raw.withdrawal_token_used(token));
+    for (const [token, since] of this.#inDoubt) {
+      if (used.includes(token) || Date.now() - since >= IN_DOUBT_MS) this.#inDoubt.delete(token);
+    }
+    const reserved = record.reserved.filter((token) => this.#inDoubt.has(token));
+    const spent = record.tokens.filter(
+      (token) => used.includes(token) || reserved.includes(token) || (record.spent.includes(token) && !record.reserved.includes(token)),
+    );
+    if (reserved.length !== record.reserved.length || spent.length !== record.spent.length) {
+      record.spent = spent;
+      record.reserved = reserved;
+      this.#keep(kept);
+    }
+    return record.tokens.length - spent.length;
+  }
+
+  // Settle every gate's tokens while one taken here is in doubt, so that it
+  // is not held back for longer than the wallet's record leaves it in doubt.
+  #settleInDoubt(raw: Raw): void {
+    if (!this.#inDoubt.size) return;
+    for (const gate of this.#kept(raw).gates) this.#settleTokens(raw, gate);
+  }
+
+  // Hand out the next unused token kept for `gate`, or null. It counts as
+  // used from this moment, in storage, and is reserved until `#returnToken`
+  // says what became of it: a page closed while its coin is being made does
+  // not find the token unused on its next load and send a second coin out
+  // with it.
+  #takeToken(raw: Raw, gate: Gate): string | null {
+    const kept = this.#kept(raw);
+    const record = keptGate(kept, gate);
+    const token = record?.tokens.find((t) => !record.spent.includes(t));
+    if (!record || !token) return null;
+    record.spent.push(token);
+    record.reserved.push(token);
+    this.#keep(kept);
+    return token;
+  }
+
+  // What became of a token taken: `used`, it went with a withdrawal or the
+  // bridge refused it; not `used`, it went nowhere and is unused again;
+  // null, that cannot be said, and it stays reserved. The record is
+  // bookkeeping, so a write that fails is passed over: the token then stays
+  // reserved too, for `#settleTokens` to settle from the wallet's record.
+  #returnToken(raw: Raw, gate: Gate, token: string, used: boolean | null): void {
+    if (used === null) {
+      this.#inDoubt.set(token, Date.now());
+      return;
+    }
+    try {
+      const kept = this.#kept(raw);
+      const record = keptGate(kept, gate);
+      if (!record) return;
+      record.reserved = record.reserved.filter((t) => t !== token);
+      if (!used) record.spent = record.spent.filter((t) => t !== token);
+      this.#keep(kept);
+    } catch {}
+  }
+
+  // A bridge's gate as `bridge_status` gave it, with what is kept here for it.
+  #gate(raw: Raw, status: { gate: Gate | null; post_code: string | null }): WithdrawalGate | undefined {
+    const gate = status.gate;
+    if (!gate) return undefined;
+    const tokensLeft = this.#settleTokens(raw, gate);
+    // A test network is not called mainnet in a public post.
+    const chain = this.#sdk.network.chain === "main" ? "mainnet" : "testnet";
+    return {
+      postCode: status.post_code ?? "",
+      requiredWords: gate.require,
+      postText: [`Unshielding to ${chain} from ${status.post_code}`, ...gate.require].join(" "),
+      tokensPerPost: gate.tokens,
+      tokensLeft,
+      post: keptGate(this.#kept(raw), gate)?.post,
+    };
+  }
+
+  /** The withdrawal a transfer paid for, if it paid one. */
+  withdrawalOf(t: Transfer): Withdrawal | undefined {
+    if (!t.withdrawal) return undefined;
+    return {
+      id: String(t.id),
+      onchainAddress: t.withdrawal.address ?? undefined,
+      amountSats: t.amount,
+      status: WITHDRAWAL_STATUS[t.withdrawal.state],
+      reason: t.withdrawal.reason ?? undefined,
+      needsUnlock: this.#needTokens.has(String(t.id)),
+      createdTime: t.timestamp == null ? undefined : new Date(t.timestamp * 1000),
+    };
+  }
+
+  #withdrawalsOf(raw: Raw): Withdrawal[] {
+    return (raw.history() as Transfer[]).flatMap((t) => this.withdrawalOf(t) ?? []);
+  }
+
+  // Ask the bridges about every withdrawal and make the claims they do not
+  // hold, once, then hand a kept token to each claim its bridge refused for
+  // its own, claiming that withdrawal alone again with it, so a round asks
+  // the bridges after each withdrawal once however many wait. A token is of one bridge's gate, and a withdrawal's claim goes to
+  // the bridge it was made for, so each is offered only tokens kept for that
+  // bridge's gate, to that withdrawal alone; a bridge that cannot be asked
+  // is passed over. The wallet keeps a token it gives a withdrawal with that
+  // withdrawal whatever the bridge answers, so the token is taken before it
+  // is offered and given back only if the wallet did not give it. A
+  // withdrawal is offered one token a round: one the bridge refused is
+  // passed over for the next in the next round, which is how a restored
+  // wallet, its post claimed again, finds an unspent one.
+  //
+  // `needsUnlock` changes only on what a bridge said this round: set where
+  // the claim was refused for its token and no kept token was left to
+  // offer, or the token offered was refused too; cleared where the bridge
+  // said it holds the claim (`held`: it acknowledged it, or found it held
+  // when asked), asks for no token, or recorded the payout. A withdrawal
+  // whose gate could not be read, or whose claim or poll got no answer,
+  // keeps what the last round said: an acknowledgement kept from before is
+  // no answer, since the module claims again one its bridge no longer
+  // holds, and that claim can be refused for its token.
+  //
+  // `atOpen`: the round made when the wallet is opened, where a withdrawal
+  // is still open, for `needsUnlock` to be known before anything reads it.
+  async #checkWithdrawals(atOpen = false): Promise<Withdrawal[]> {
+    const changed: Withdrawal[] = [];
+    const all = await this.#call(async (raw) => {
+      if (atOpen && !(raw.withdrawal_states() as { state: string }[]).some((w) => w.state !== "payout_recorded")) return [];
+      const before = this.#withdrawalsOf(raw);
+      this.#withdrawalsChecked = Date.now();
+      this.#settleInDoubt(raw);
+      const views: { id: number; needs_token: boolean; held: boolean }[] = await raw.withdrawals(undefined, undefined);
+      // The withdrawals whose bridge said this round that it holds the claim.
+      const held = new Set(views.filter((w) => w.held).map((w) => w.id));
+      const says = new Map<number, boolean>();
+      for (const { id } of views.filter((w) => w.needs_token)) {
+        let gate: Gate | null;
+        try {
+          gate = (await raw.bridge_status(BigInt(id))).gate;
+        } catch {
+          continue;
+        }
+        if (!gate) {
+          says.set(id, false);
+          continue;
+        }
+        this.#settleTokens(raw, gate);
+        const token = this.#takeToken(raw, gate);
+        if (!token) {
+          says.set(id, true);
+          continue;
+        }
+        // Whether the wallet gave the token to the withdrawal; not known if the call fails.
+        let given: boolean | null = null;
+        let retried: { needs_token: boolean; token_tried: boolean; held: boolean } | undefined;
+        try {
+          retried = await raw.retry_withdrawal_claim(BigInt(id), token);
+          given = retried!.token_tried === true;
+        } finally {
+          this.#returnToken(raw, gate, token, given);
+        }
+        if (retried?.held) held.add(id);
+        // The token given was refused too: it waits for a post until a round finds another taken.
+        else if (given && retried?.needs_token) says.set(id, true);
+      }
+      for (const w of raw.withdrawal_states() as { id: number; state: string }[]) {
+        let needs = says.get(w.id);
+        // A refusal this round (no token left, or the one offered refused)
+        // stands over an earlier `held`: a record held is no promise to pay.
+        if (w.state === "payout_recorded" || (held.has(w.id) && needs !== true)) needs = false;
+        if (needs === true) this.#needTokens.add(String(w.id));
+        else if (needs === false) this.#needTokens.delete(String(w.id));
+      }
+      const after = this.#withdrawalsOf(raw);
+      for (const w of after) {
+        const was = before.find((b) => b.id === w.id);
+        if (was?.status !== w.status || was.needsUnlock !== w.needsUnlock) changed.push(w);
+      }
+      // Due again from its end: a round slowed by a bridge that does not
+      // answer would otherwise hold the wallet's turn round after round.
+      this.#withdrawalsChecked = Date.now();
+      return after;
+    });
+    for (const withdrawal of changed) this.#emit({ type: "withdrawal_updated", withdrawal });
+    return all;
+  }
+
+  // Make the claim of withdrawal `id`, which waits for a token
+  // (`needsUnlock`), again with a token kept for `gate`, its bridge's, as a
+  // round does for each such withdrawal (`#checkWithdrawals`), and by the
+  // same rules: the token is taken before it is offered and given back if
+  // the wallet did not give it (the bridge held the claim without), and
+  // `needsUnlock` changes on the bridge's answer. One that does not wait
+  // for a token is left as it is, and spends none. Runs in the caller's
+  // wallet turn; returns the withdrawal if what it shows changed, for the
+  // caller to announce once that turn is over.
+  async #claimWithToken(raw: Raw, id: string, gate: Gate): Promise<Withdrawal | undefined> {
+    if (!this.#needTokens.has(id)) return undefined;
+    const before = this.#withdrawalsOf(raw).find((w) => w.id === id);
+    this.#settleTokens(raw, gate);
+    const token = this.#takeToken(raw, gate);
+    // None left: it waits on.
+    if (!token) return undefined;
+    let given: boolean | null = null;
+    let retried: { state: string; needs_token: boolean; token_tried: boolean; held: boolean };
+    try {
+      retried = await raw.retry_withdrawal_claim(paymentId(id), token);
+      given = retried.token_tried === true;
+    } finally {
+      this.#returnToken(raw, gate, token, given);
+    }
+    // The token given was refused too: it waits for a post until a round finds another taken.
+    const needs = given && retried.needs_token ? true : undefined;
+    if (retried.state === "payout_recorded" || (retried.held && needs !== true)) this.#needTokens.delete(id);
+    const after = this.#withdrawalsOf(raw).find((w) => w.id === id);
+    return after && (before?.status !== after.status || before.needsUnlock !== after.needsUnlock) ? after : undefined;
+  }
+
+  // Whether the bridges are to be asked now: unsettled withdrawals are
+  // followed closely; expired and rejected ones are claimed again too, less
+  // often, so one that failed while the bridge was away is not left for good.
+  #withdrawalsDue(raw: Raw): boolean {
+    const states: { state: string }[] = raw.withdrawal_states();
+    const since = Date.now() - this.#withdrawalsChecked;
+    if (states.some((w) => w.state === "unclaimed" || w.state === "acknowledged")) return since >= 20_000;
+    return states.some((w) => w.state === "expired" || w.state === "rejected") && since >= 300_000;
+  }
+
+  // Ask the payout service where the open Lightning payments stand and keep
+  // what it says. The asking holds nothing of the wallet, so a slow service
+  // holds up no other call; its answers are kept in one short turn. It is
+  // not raced against `#lookup`'s timer: the module bounds each lookup by
+  // itself and answers one that failed or timed out with its error, so one
+  // slow payout does not throw away the answers of the others. Such a
+  // batch can take minutes (each lookup bounded, a few at once), so one at
+  // most is asked at a time: a check asked meanwhile is answered with the
+  // batch in flight, and the sync round does not wait for it. After the
+  // wallet is closed nothing it found is kept: the turn that keeps it is
+  // refused.
+  #checkLightning(): Promise<LightningPayment[]> {
+    // Refused at once, not answered with a batch in flight that will be.
+    if (this.#closed) return Promise.reject(closedError());
+    this.#lightningRun ??= this.#askLightning().finally(() => {
+      this.#lightningRun = null;
+    });
+    return this.#lightningRun;
+  }
+
+  async #askLightning(): Promise<LightningPayment[]> {
+    const before: LightningView[] = await this.#call((raw) => raw.lightning_payments(false));
+    this.#lightningChecked = Date.now();
+    if (this.#closed) throw closedError();
+    const statuses = await this.#raw.lightning_statuses();
+    const after: LightningView[] = await this.#call(async (raw) => {
+      const after: LightningView[] = await raw.apply_lightning_statuses(statuses);
+      this.#retireSettled(raw, after);
+      return after;
+    });
+    for (const p of after) {
+      const was = before.find((b) => b.payout === p.payout);
+      if (was?.state !== p.state || was.reason !== p.reason) this.#emit({ type: "lightning_updated", payment: toLightningPayment(p) });
+    }
+    return after.map(toLightningPayment).reverse();
+  }
+
+  // Remove the intent of a payment asked without one, which made nothing,
+  // from storage. A write that fails leaves it there, passed over while
+  // `#answered` holds it, and removed by a later call or the sync.
+  #forgetPending(raw: Raw, intent: string): void {
+    try {
+      const kept = this.#kept(raw);
+      kept.pending = kept.pending.filter((p) => p.intent !== intent);
+      this.#keep(kept);
+      this.#answered.delete(intent);
+    } catch {}
+  }
+
+  // The outcome of the payment asked under `intent` was given to the
+  // caller: once the caller has had its turn with it, a later task, its
+  // entry is marked heard. Marked before, a restart from what was stored
+  // in between, with the outcome lost, would read as heard, and a retry
+  // would pay again. A wallet closed by then marks it in its last turn if
+  // the outcome was already given when `close` was called (see there);
+  // closed before, it marks nothing: the entry, left unheard, answers a
+  // retry in the next session with this payment.
+  #heard(intent: string): void {
+    this.#undelivered.add(intent);
+    setTimeout(() => {
+      this.#undelivered.delete(intent);
+      if (this.#closed) return;
+      this.#call((raw) => this.#hear(raw, intent)).catch(() => {});
+    }, 0);
+  }
+
+  // Mark a payment's entry as heard: its outcome reached the caller. A
+  // write that fails leaves `#answered` to say so in this session, and the
+  // sync to write it (`#retireSettled`).
+  #hear(raw: Raw, intent: string): void {
+    try {
+      const kept = this.#kept(raw);
+      const entry = kept.pending.find((p) => p.intent === intent);
+      if (!entry || entry.heard) return;
+      entry.heard = true;
+      this.#keep(kept);
+    } catch {}
+  }
+
+  // Forget the payments asked without an intent whose record is final
+  // (SETTLED_LIGHTNING): paid, or refunded, which pays nothing more, once
+  // their outcome was heard, so the record does not grow with every
+  // payment. One never heard (the call failed as `unknown`, or the page or
+  // process ended) stays for a retry to be answered with, for a day after
+  // the sync first found it settled. One under which no payment was made
+  // (a call refused for an earlier payment cut short) has nothing to answer
+  // with, and goes a day after it was asked. One lost or kept may still pay
+  // or return the debit, and stays; `forgetAttempt` lets it go. `payments`
+  // is every Lightning payment of the wallet.
+  #retireSettled(raw: Raw, payments: LightningView[]): void {
+    const kept = this.#kept(raw);
+    const records = new Map(payments.map((p) => [p.intent, p]));
+    const now = Date.now();
+    let marked = false;
+    const retired = kept.pending.filter((p) => {
+      const record = records.get(p.intent);
+      if (!record) return now - (p.at ?? 0) >= UNHEARD_MS;
+      // Heard in this session, and its caller had it: as `#hear` would have written.
+      const heard = p.heard || (this.#answered.has(p.intent) && !this.#undelivered.has(p.intent));
+      if (heard && !p.heard && !SETTLED_LIGHTNING.includes(record.state)) {
+        p.heard = true;
+        marked = true;
+      }
+      if (!SETTLED_LIGHTNING.includes(record.state)) return false;
+      if (heard) return true;
+      if (p.settled === undefined) {
+        p.settled = now;
+        marked = true;
+      }
+      return now - p.settled >= UNHEARD_MS;
+    });
+    if (!retired.length && !marked) return;
+    kept.pending = kept.pending.filter((p) => !retired.includes(p));
+    this.#keep(kept);
+    for (const p of retired) this.#answered.delete(p.intent);
+  }
+
+  // A lookup the module makes with nothing of the wallet held: it is not
+  // queued, and given up after 30 s, a later answer being ignored. Refused
+  // once `close` is called, as a queued call is. `close` does not wait for
+  // one under way: the module's lookups (and `lightning_statuses`) own what
+  // they need of the wallet, so it can be freed while one is out, and they
+  // write nothing to storage.
+  #lookup(ask: (raw: Raw) => Promise<any>): Promise<any> {
+    if (this.#closed) return Promise.reject(closedError());
+    let timer: ReturnType<typeof setTimeout>;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the Lightning payout service did not answer")), 30_000);
+    });
+    return Promise.race([ask(this.#raw), late]).finally(() => clearTimeout(timer));
+  }
+
+  #invoice(raw: Raw, invoice: string): LightningInvoice {
+    const read = raw.parse_lightning_invoice(invoice.trim().replace(/^lightning:/i, ""), undefined);
+    // The payout service pays whole sats.
+    if (read.amount_msat != null && read.amount_msat % 1000) {
+      throw new Error("the invoice names a fraction of a sat: use one for whole sats, or one without an amount");
+    }
+    return {
+      encodedInvoice: read.invoice,
+      paymentHash: read.payment_hash,
+      expiresAt: new Date(read.expires_at * 1000),
+      amountSats: read.amount_msat == null ? undefined : read.amount_msat / 1000,
+    };
+  }
+
   async #claim(secret: string, options: PayOptions): Promise<GiftClaim> {
     const network = this.#sdk.network;
     const courier = network.courier;
@@ -1603,6 +2709,14 @@ export class Wallet {
     this.#raw.subscribe((event: any) => {
       if (this.#inCall) this.#raised.push(event);
       else this.#pass(event);
+    });
+    // Whether a withdrawal waits for a post is known only by asking its
+    // bridge: asked in the wallet's first turn, so that every later call,
+    // with the sync off too, reads what the bridge said. Each withdrawal
+    // names its own bridge, so it is asked whether or not the network names
+    // one now; a wallet with none open asks nothing.
+    this.#checkWithdrawals(true).catch((error) => {
+      if (!this.#closed) this.#emit({ type: "sync_error", step: "withdrawals", error });
     });
   }
 
@@ -1775,6 +2889,346 @@ export class Wallet {
   }
 
   /**
+   * Withdraw `amount` sats to a Bitcoin address through the network's
+   * bridge, which pays the address the amount less its network fee.
+   * Resolves once the withdrawal's coin is published; {@link start} then
+   * sends its claim until the bridge holds it, and follows it. At a bridge
+   * with a post gate it goes out with the next token kept
+   * ({@link Withdrawals.unlock}): one the bridge will not take, which the
+   * module asks before it makes any coin, is spent and passed over for the
+   * next, and with none left the call ends (`noTokens`).
+   *
+   * An address this wallet already withdrew to is refused (`scriptReused`)
+   * unless `reuseAddress` is given: payouts are public on Bitcoin, and two
+   * to one address are linked there. Throws a {@link PaymentError}.
+   */
+  async withdraw(to: string, amount: number | bigint, options: { reuseAddress?: boolean } = {}): Promise<Withdrawal> {
+    let outcome: PaymentError["paymentOutcome"] = "not-made";
+    try {
+      const value = payable(amount, "amountSats");
+      return await this.#call(async (raw) => {
+        const make = (token?: string): Promise<{ id: number }> => {
+          outcome = "unknown";
+          return raw.withdraw(to.trim(), value, token, 0, options.reuseAddress === true);
+        };
+        // With the next kept token the bridge will take, at a bridge with a
+        // post gate. The wallet takes only the bridge's own refusal of a token
+        // (spent, or not of its gate) as one, so a refused token is spent and
+        // the next is tried: a restored wallet finds its unspent ones that way.
+        const withToken = async (gate: Gate): Promise<{ id: number }> => {
+          this.#settleTokens(raw, gate);
+          let refused = 0;
+          for (;;) {
+            outcome = "not-made";
+            const token = this.#takeToken(raw, gate);
+            if (!token) {
+              // The tokens derive from the wallet's seed and the gate's epoch,
+              // so any post gives a wallet the same batch again: one used up
+              // stays so until the bridge starts a new epoch.
+              throw Object.assign(
+                new Error(
+                  refused || keptGate(this.#kept(raw), gate)
+                    ? `this wallet's withdrawal tokens for the bridge's epoch are used up${refused ? ` (the bridge refused the ${refused} left as spent or not its own)` : ""}: another post gives the same ones, and new ones come only with the bridge's next epoch`
+                    : "no withdrawal token is kept for this bridge: unlock withdrawals with a post first",
+                ),
+                { noTokens: true },
+              );
+            }
+            // What became of the token, as `#returnToken` takes it; null while that cannot be said, which leaves it reserved.
+            let used: boolean | null = true;
+            try {
+              return await make(token);
+            } catch (e: any) {
+              const did = OUTCOMES.includes(e?.paymentOutcome) ? e.paymentOutcome : "unknown";
+              const passedOver = did === "not-made" && e.tokenRefused === true;
+              if (did === "unknown") {
+                used = null;
+              } else if (did === "not-made" && !passedOver) {
+                // Nothing was made: the token is given back when the wallet knows of no withdrawal with it.
+                try {
+                  used = raw.withdrawal_token_used(token);
+                } catch {
+                  used = null;
+                }
+              }
+              if (!passedOver) throw e;
+              refused += 1;
+            } finally {
+              this.#returnToken(raw, gate, token, used);
+            }
+          }
+        };
+        const gate: Gate | null = (await raw.bridge_status(undefined)).gate;
+        const made = gate ? await withToken(gate) : await make();
+        // The money moved: what follows must not read as a failed withdrawal.
+        outcome = "made";
+        // A claim the bridge does not hold yet is made with the next sync round.
+        this.#withdrawalsChecked = 0;
+        let withdrawal: Withdrawal | undefined;
+        try {
+          withdrawal = this.#withdrawalsOf(raw).find((w) => w.id === String(made.id));
+        } catch {}
+        if (!withdrawal) {
+          throw Object.assign(new Error("the withdrawal was made, but could not be read back from the history"), {
+            withdrawalId: made.id,
+          });
+        }
+        return withdrawal;
+      });
+    } catch (e: any) {
+      if (e && typeof e === "object" && !e.paymentOutcome) e.paymentOutcome = outcome;
+      throw e;
+    }
+  }
+
+  /** What the bridge would take from a withdrawal of `amount` sats to `address`, before anything is spent. */
+  withdrawalFeeQuote(address: string, amountSats: number | bigint): Promise<WithdrawalFeeQuote> {
+    return this.#call(async (raw) => {
+      const amount = Number(payable(amountSats, "amountSats"));
+      const type: string | undefined = raw.l1_address_type(address);
+      if (!type) throw new TypeError("this is not a Bitcoin address this network withdraws to");
+      const status = await raw.bridge_status(undefined);
+      if (!status.scripts.includes(type)) throw new Error(`the bridge does not pay ${type} addresses`);
+      if (amount < status.min_value) throw new Error(`the bridge pays out at least ${status.min_value} sats`);
+      if (status.max_value != null && amount > status.max_value) {
+        throw new Error(`the bridge pays out at most ${status.max_value} sats at a time`);
+      }
+      const fee: number | undefined = status.fees[type];
+      return { addressType: type, feeSats: fee, receivedSats: fee === undefined ? undefined : amount - fee };
+    });
+  }
+
+  /**
+   * Pay a BOLT11 invoice or a Lightning address through the network's
+   * payout service: the payee receives the amount (the invoice's, else
+   * `amountSats`), and the wallet transfers it plus `maxFeeSats`, the routing
+   * fee cap, to the service, which sends back what it did not use of the
+   * cap, and all of it if Lightning fails. Resolves once that transfer is
+   * published; {@link start} follows the payment. For an address, `metadata`
+   * is its payment details as the payer saw them
+   * ({@link Lightning.lookupAddress}): it is paid only under those.
+   *
+   * Asked again under an `intent`, the same payment is answered with the
+   * first and pays nothing (`recovered`); another payment under it is
+   * refused. Without one, a payment is remembered in the wallet's storage,
+   * an invoice by itself and an address with its amount, until the sync
+   * finds it paid or refunded and its result was returned, or for a day
+   * after that if its result never was, and asking it again
+   * meanwhile for the same amount is answered with the latest such payment,
+   * whatever fee cap is asked now, unless its result was returned: so one
+   * whose outcome was never heard (the page or process ended, or it failed
+   * as `unknown`) is answered, after a restart too (an outcome is stored as
+   * heard only once the caller has had a turn with it), and a payment repeated
+   * after its result was returned pays again. That matters most for a
+   * Lightning address, which gives a new invoice every time. A call for
+   * another amount, or with an `intent` of its own, for a payment so
+   * remembered and never heard is refused (`earlierIntent`), and it stays remembered;
+   * {@link Lightning.forgetAttempt} lets it go, to pay again on purpose. Throws a
+   * {@link PaymentError}.
+   */
+  async payLightning(
+    payment: ({ invoice: string } | { address: string; metadata?: string }) & {
+      amountSats?: number | bigint;
+      maxFeeSats: number | bigint;
+      intent?: string;
+    },
+  ): Promise<LightningPayment & { recovered: boolean }> {
+    // The intent of a payment whose outcome this call gives, marked heard after (`#heard`).
+    let heard: string | undefined;
+    try {
+      return await this.#call(async (raw) => {
+        let to: string;
+        let amount: bigint;
+        let cap: bigint;
+        let intent = payment.intent;
+        let pending: Kept["pending"][number] | undefined;
+        let earlier: LightningView | undefined;
+        let before: Set<number> | null;
+        let amountSats: number | undefined;
+        const metadata = "address" in payment ? payment.metadata : undefined;
+        // The payment's outcome goes to the caller. One made, or answered
+        // with a payment made, keeps its entry in storage until the sync
+        // finds it settled, marked heard once the caller has it (`#heard`):
+        // it answers no later call, in this session from now on.
+        const answered = () => {
+          if (!pending) return;
+          this.#answered.add(pending.intent);
+          heard = pending.intent;
+        };
+        // One that made nothing has nothing to be answered with: its entry
+        // goes now, before its caller has the outcome too, as a retry after
+        // a restart in between pays for the first time.
+        const madeNothing = () => {
+          if (!pending) return;
+          this.#answered.add(pending.intent);
+          this.#forgetPending(raw, pending.intent);
+        };
+        // Nothing is spent before `pay_lightning` is asked: a failure until then made nothing.
+        try {
+          cap = sats(payment.maxFeeSats, "maxFeeSats");
+          amountSats = payment.amountSats === undefined ? undefined : Number(payable(payment.amountSats, "amountSats"));
+          // An earlier payment is looked for by what is paid as it is spelt,
+          // before the invoice is read: an invoice about to expire is
+          // refused there, and the payment it already got must still answer.
+          const asked = ("address" in payment ? payment.address : payment.invoice).trim().replace(/^lightning:/i, "").toLowerCase();
+          const kept = this.#kept(raw);
+          // An invoice is one payment whatever is asked of it; an address is
+          // paid anew every time, so the amount tells its payments apart.
+          const key = await digest([kept.owner, asked, "address" in payment ? String(amountSats) : ""]);
+          const details = await digest([metadata ?? null, String(cap), String(amountSats ?? "")]);
+          // The latest payment of the same terms, unless its outcome was
+          // given (`heard`, or in this session): then this call is a new payment. An older one of the
+          // same terms never answers in its place: it was superseded when the
+          // newer one was asked, and stays only until settled.
+          pending = [...kept.pending].reverse().find((p) => p.key === key && !p.superseded);
+          if (pending && (pending.heard || this.#answered.has(pending.intent))) pending = undefined;
+          if (intent === undefined) {
+            intent = pending?.intent;
+          } else if (pending && pending.intent !== intent) {
+            // The same payment asked without an intent was never heard of: under
+            // a new one it would be paid again, as an address is, settled or
+            // not. Asked under that intent it is answered; forgotten first
+            // (`forgetAttempt`), it is the caller's to repeat.
+            throw Object.assign(
+              new Error(
+                "this payment was asked before without an intent, and its outcome never reached the caller: check the Lightning payments, then ask it under that intent or forget that attempt",
+              ),
+              { earlierIntent: pending.intent },
+            );
+          }
+          if (intent !== undefined) {
+            earlier = ((await raw.lightning_payments(false)) as LightningView[]).find((p) => p.intent === intent && p.payment != null);
+          }
+          // A payment remembered unheard is answered only for the same
+          // destination and amount: an invoice without an amount is
+          // remembered by itself, so another amount asks for a payment that
+          // one is not. The fee cap changes nothing the payee gets, so a
+          // payment made is answered whatever cap is asked now. Refused, and
+          // the entry stays, for the caller to look at the payments first.
+          const mismatch = () =>
+            Object.assign(
+              new Error(
+                "this payment was asked before, under another amount, fee or other details, and never heard of: check the Lightning payments before starting another",
+              ),
+              { earlierIntent: pending!.intent },
+            );
+          if (earlier) {
+            // A caller's own intent may have been given to something else: that is said, not answered as this payment.
+            const same = earlier.to.toLowerCase() === asked && (amountSats === undefined || amountSats === earlier.amount);
+            if (!same) {
+              if (pending) throw mismatch();
+              throw Object.assign(new Error(`the intent "${intent}" was given to another Lightning payment, which was made`), {
+                paidIntents: [intent],
+                paymentIdsPaid: [earlier.payment],
+              });
+            }
+            answered();
+            return { ...toLightningPayment(earlier), recovered: true };
+          }
+          // Nothing was made under it: asked under another fee cap or other details, it is not this request's to make.
+          if (pending && payment.intent === undefined && pending.details !== details) throw mismatch();
+          const address = "address" in payment ? lightningAddress(payment.address) : null;
+          if ("address" in payment && !address) throw new TypeError(`"${payment.address}" is not a Lightning address`);
+          const invoice = "invoice" in payment ? this.#invoice(raw, payment.invoice) : undefined;
+          if (invoice?.amountSats !== undefined && amountSats !== undefined && amountSats !== invoice.amountSats) {
+            throw new TypeError(`the invoice is for ${invoice.amountSats} sats`);
+          }
+          to = address ?? invoice!.encodedInvoice;
+          amount = payable((invoice?.amountSats ?? amountSats) as number, "amountSats");
+          if (intent === undefined) {
+            intent = `lightning-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+            pending = { key, details, intent, at: Date.now() };
+            for (const p of kept.pending) if (p.key === key) p.superseded = true;
+            kept.pending.push(pending);
+            this.#keep(kept);
+          }
+          before = sentIds(raw);
+        } catch (e) {
+          throw withOutcome(e, "not-made");
+        }
+        let made: LightningView;
+        try {
+          made = await raw.pay_lightning(to, amount, metadata, intent, 0, cap);
+        } catch (e) {
+          const outcome = lightningOutcome(e, before, sentIds(raw));
+          // An attempt whose outcome is unknown stays unanswered, for the
+          // next one to be answered with it, and so does a refusal for an
+          // earlier payment cut short, which reads as unknown to the caller.
+          // One made is told so, as a success is, and finished by the sync.
+          if (outcome !== "unknown" && !(e as any)?.paymentInterrupted) {
+            if (outcome === "made") answered();
+            else madeNothing();
+          }
+          throw withOutcome(e, outcome);
+        }
+        answered();
+        this.#lightningChecked = 0;
+        // Answered with a payment made before, if the history gained no transfer in this call.
+        const after = sentIds(raw);
+        return { ...toLightningPayment(made), recovered: before && after ? [...after].every((id) => before.has(id)) : false };
+      });
+    } catch (e) {
+      // What never reached the wallet, as when it is closed, made nothing.
+      throw withOutcome(e, "not-made");
+    } finally {
+      if (heard !== undefined) this.#heard(heard);
+    }
+  }
+
+  /**
+   * The routing fee cap the payout service quotes for paying `to`, an
+   * invoice or a Lightning address, in sats: what to give {@link payLightning}
+   * as `maxFeeSats`. `amountSats` is what the payee is to receive, for an
+   * invoice that names no amount and for an address; the service reads it
+   * as a total the fee comes out of, and so refuses one within a fee of its
+   * minimum. An estimate from the service's view of the Lightning graph;
+   * nothing is sent or reserved.
+   */
+  async lightningFeeQuote(to: string, amountSats?: number | bigint): Promise<number> {
+    // Refused once close is called, before each request: nothing of the payee or amount leaves after.
+    if (this.#closed) throw closedError();
+    const address = lightningAddress(to);
+    const invoice = address ? undefined : await this.#call((raw) => this.#invoice(raw, to));
+    const amount = Number(payable((invoice?.amountSats ?? amountSats) as number | bigint, "amountSats"));
+    if (this.#closed) throw closedError();
+    // The service is the one the bridge's status names now, as a payment reads it there.
+    const bridge = this.#sdk.network.withdraw;
+    if (!bridge) throw new Error("this network names no bridge to withdraw through");
+    const status = await fetch(`${bridge.replace(/\/+$/, "")}/status`, {
+      signal: AbortSignal.timeout(10_000),
+      credentials: "omit",
+      redirect: "error",
+    });
+    const body = status.ok ? await boundedText(status, MAX_BRIDGE_STATUS_BYTES) : null;
+    if (body == null || !this.#module.usable_bridge_status(body)) {
+      throw new Error("the bridge names no usable Lightning payout service");
+    }
+    const service: string = JSON.parse(body).lightning;
+    if (this.#closed) throw closedError();
+    const response = await fetch(`${service.replace(/\/+$/, "")}/fee-quote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: address ?? invoice!.encodedInvoice, sats: amount }),
+      signal: AbortSignal.timeout(30_000),
+      credentials: "omit",
+      redirect: "error",
+    });
+    // A quote is a few bytes: what is longer is not read on.
+    const text = await boundedText(response, MAX_FEE_QUOTE_BYTES).catch(() => null);
+    if (!response.ok) {
+      // The service's own reason when it refuses the amount or the payee: one short line.
+      const reason = response.status === 422 ? (text ?? "").trim() : "";
+      throw new Error(reason && reason.length <= 200 && !/[\r\n<]/.test(reason) ? reason : "no routing fee quote is available");
+    }
+    let cap: any;
+    try {
+      cap = JSON.parse(text ?? "")?.fee_cap_sats;
+    } catch {}
+    if (!Number.isSafeInteger(cap) || cap < 0) throw new Error("the payout service gave no usable routing fee quote");
+    return cap;
+  }
+
+  /**
    * A confirmed payment's proof as text, to hand to its recipient, who
    * passes it to {@link receive}. A payment whose request named no courier
    * is recorded as handed over; one that goes through a courier is left to
@@ -1824,9 +3278,9 @@ export class Wallet {
 
   /**
    * One round of the wallet's background work: publish and confirm this
-   * wallet's payments, deliver their proofs, receive coins and update the
-   * backup. A failed step is reported as a `sync_error` event and tried
-   * again by the next round.
+   * wallet's payments, deliver their proofs, receive coins, follow
+   * withdrawals and Lightning payments and update the backup. A failed step
+   * is reported as a `sync_error` event and tried again by the next round.
    */
   sync(): Promise<void> {
     if (this.#closed) return Promise.reject(closedError());
@@ -1934,6 +3388,36 @@ export class Wallet {
     for (const coin of await incoming()) if (!seen.has(coin.coin)) this.#emit({ type: "coin_incoming", coin });
     const after = await mail();
     if (before !== null && after !== null && after !== before) this.#emit({ type: "mail_arrived" });
+    // Withdrawals and Lightning payments are followed as often as the wallet
+    // app follows them: a withdrawal already spent is claimed at the bridge
+    // it was made for, whether or not the network names one now, and a
+    // Lightning payment is asked about at the service it was made through.
+    const follow = async (name: string, check: () => Promise<unknown>) => {
+      try {
+        await check();
+      } catch (error) {
+        // Closed: the round stops quietly, as its steps do.
+        if (!this.#closed) this.#emit({ type: "sync_error", step: name, error });
+      }
+    };
+    await follow("withdrawals", async () => {
+      if (await this.#call((raw) => this.#withdrawalsDue(raw))) await this.#checkWithdrawals();
+    });
+    // Payments settled since are forgotten here too, whether or not one is still open.
+    const open = async (raw: Raw) => {
+      const payments: LightningView[] = await raw.lightning_payments(false);
+      this.#retireSettled(raw, payments);
+      return payments.some((p) => OPEN_LIGHTNING.includes(p.state));
+    };
+    // Started, not waited for: a batch of slow lookups holds up neither the
+    // backup nor the next round, and the round starts none while one is in
+    // flight. Its failure is said as the round's are.
+    await follow("lightning", async () => {
+      if (this.#lightningRun || Date.now() - this.#lightningChecked < 15_000 || !(await this.#call(open))) return;
+      this.#checkLightning().catch((error) => {
+        if (!this.#closed) this.#emit({ type: "sync_error", step: "lightning", error });
+      });
+    });
     await step("backup", (raw) => raw.back_up());
   }
 
@@ -2005,9 +3489,27 @@ export class Wallet {
    * be used after.
    */
   close(): Promise<void> {
+    // The Lightning payments whose outcome was given before this call, not
+    // yet marked heard in storage (`#heard`). `#heard` runs in the
+    // `finally` of `payLightning`, synchronously before its promise is
+    // fulfilled, so the caller's reactions are queued with nothing able to
+    // run in between; `close` is a call of its own, made in a later job. So
+    // an intent `#undelivered` holds now is one whose result is already in
+    // its caller's hands, as when `close` is called from the caller's own
+    // continuation after `await payLightning(...)`: it is marked heard in
+    // the last queued turn, before the wallet is freed, or paying the same
+    // terms again in the next session would be answered with it. One whose
+    // call is still in the queue now is given its outcome only after: its
+    // entry stays unheard, for a retry to be answered with it.
+    const delivered = this.#closing ? [] : [...this.#undelivered];
     this.#closed = true;
     this.#closing ??= (async () => {
       this.stop();
+      if (delivered.length) {
+        this.#call((raw) => {
+          for (const intent of delivered) this.#hear(raw, intent);
+        }, true).catch(() => {});
+      }
       // A claim publishes and saves the gift's keyfile outside the queue:
       // let go of before it ends, it would go on and report a failure.
       await Promise.allSettled([...this.#claims.values(), ...this.#outside]);

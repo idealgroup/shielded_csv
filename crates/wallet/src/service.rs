@@ -5584,8 +5584,23 @@ impl<P: AccountProver> WalletService<P> {
     /// bridge has lost the claim, so only handing it over again
     /// ([`Self::claim_withdrawal`]) gets it paid. A claimed, unsettled
     /// withdrawal not named there either was confirmed held, under its
-    /// saved key, or failed to be asked after.
+    /// saved key, or failed to be asked after
+    /// ([`Self::poll_withdrawals_held`] tells which).
     pub async fn poll_withdrawals(&mut self) -> Result<(Vec<u64>, Result<(), Error>), Error> {
+        let (unheld, _, polled) = self.poll_withdrawals_held().await?;
+        Ok((unheld, polled))
+    }
+
+    /// [`Self::poll_withdrawals`], naming also the claimed withdrawals whose
+    /// bridge answered that it holds the claim, under its saved key, in a
+    /// record that verified: `(unheld, held, first error)`. One in neither
+    /// list failed to be asked after. Held means the bridge holds a record
+    /// of the claim, not that it will pay it: a record whose outcome the poll
+    /// finds expired or rejected is held too, and is to be claimed again
+    /// ([`Self::withdrawals_to_claim`]).
+    pub async fn poll_withdrawals_held(
+        &mut self,
+    ) -> Result<(Vec<u64>, Vec<u64>, Result<(), Error>), Error> {
         self.settle().await?;
         let open: Vec<u64> = self
             .wallet
@@ -5597,6 +5612,7 @@ impl<P: AccountProver> WalletService<P> {
         let mut changed = false;
         let mut first_error = None;
         let mut unheld = Vec::new();
+        let mut held = Vec::new();
         for payment in open {
             // A failed request or invalid reply affects only this withdrawal.
             // `Ok(Err(()))`: the bridge holds no claim of it; `Ok(Ok(_))`:
@@ -5620,6 +5636,7 @@ impl<P: AccountProver> WalletService<P> {
             match result {
                 Ok(Err(())) => unheld.push(payment),
                 Ok(Ok(Some(outcome))) => {
+                    held.push(payment);
                     if self
                         .wallet
                         .withdrawal(payment)
@@ -5630,7 +5647,7 @@ impl<P: AccountProver> WalletService<P> {
                         changed = true;
                     }
                 }
-                Ok(Ok(None)) => {}
+                Ok(Ok(None)) => held.push(payment),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -5641,7 +5658,7 @@ impl<P: AccountProver> WalletService<P> {
         if changed {
             self.persist().await?;
         }
-        Ok((unheld, first_error.map_or(Ok(()), Err)))
+        Ok((unheld, held, first_error.map_or(Ok(()), Err)))
     }
 
     /// The withdrawals whose claim is to be handed to their bridge

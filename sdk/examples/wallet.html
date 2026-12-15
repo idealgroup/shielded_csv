@@ -40,6 +40,18 @@
   <input id="amount" type="number" min="1" placeholder="amount (if the invoice names none)">
   <button id="pay">Pay</button>
 
+  <h2>Withdraw</h2>
+  <div id="gate" hidden>
+    <p>Withdrawals to Bitcoin open with one public post on X. Post this, then paste the link to your post:</p>
+    <p><code id="postText"></code></p>
+    <p><a id="postOnX" target="_blank" rel="noopener">Post on X</a></p>
+    <input id="post" type="text" placeholder="link to your post" autocomplete="off" spellcheck="false">
+    <button id="unlock">Unlock withdrawals</button>
+  </div>
+  <input id="out" type="text" placeholder="Bitcoin address or Lightning invoice" autocomplete="off" spellcheck="false">
+  <input id="outAmount" type="number" min="1" placeholder="amount (if the invoice names none)">
+  <button id="withdraw">Withdraw</button>
+
   <h2>History</h2>
   <ul id="history"></ul>
 
@@ -67,7 +79,9 @@ async function render() {
   const { transfers } = await wallet.getTransfers(50);
   $("history").replaceChildren(...transfers.map((t) => {
     const li = document.createElement("li");
-    li.textContent = `${t.transferDirection === "INCOMING" ? "received" : "sent"} ${t.totalValue} sats, ${t.status.toLowerCase()}`;
+    li.textContent = t.withdrawal ? `withdrew ${t.totalValue} sats to Bitcoin, ${t.withdrawal.status.toLowerCase().replace("_", " ")}`
+      : t.lightning ? `paid ${t.lightning.amountSats} sats over Lightning, ${t.lightning.status.toLowerCase()}`
+      : `${t.transferDirection === "INCOMING" ? "received" : "sent"} ${t.totalValue} sats, ${t.status.toLowerCase()}`;
     return li;
   }));
 }
@@ -77,7 +91,7 @@ function show(opened) {
   window.wallet = wallet; // for the console
   $("setup").hidden = true;
   $("main").hidden = false;
-  for (const event of [ShieldedWalletEvent.BalanceUpdated, ShieldedWalletEvent.TransferClaimed, ShieldedWalletEvent.TransferConfirmed, ShieldedWalletEvent.TransferDelivered]) wallet.on(event, render);
+  for (const event of [ShieldedWalletEvent.BalanceUpdated, ShieldedWalletEvent.TransferClaimed, ShieldedWalletEvent.TransferConfirmed, ShieldedWalletEvent.TransferDelivered, ShieldedWalletEvent.WithdrawalUpdated, ShieldedWalletEvent.LightningPaymentUpdated]) wallet.on(event, render);
   wallet.on(ShieldedWalletEvent.SyncError, (step, error) => console.warn("sync", step, error));
   say(`Connected to the ${wallet.network.chain} network.`);
   return render();
@@ -112,6 +126,42 @@ action("pay", async () => {
   await wallet.transfer({ receiverAddress: $("to").value, amountSats });
   say("Paid. It confirms with the next block.");
   await render();
+});
+action("withdraw", async () => {
+  const to = $("out").value.trim();
+  const amountSats = $("outAmount").value === "" ? undefined : Number($("outAmount").value);
+  if (await wallet.withdrawals.isAddress(to)) {
+    // A bridge with a post gate takes a withdrawal only with a token, and one
+    // public post on X earns a batch of them. Lightning needs none.
+    const gate = (await wallet.withdrawals.getStatus())?.gate;
+    if (gate && !gate.tokensLeft) {
+      $("postText").textContent = gate.postText;
+      $("postOnX").href = `https://x.com/intent/post?text=${encodeURIComponent(gate.postText)}`;
+      $("gate").hidden = false;
+      return say("Post on X and unlock withdrawals first.");
+    }
+    const quote = await wallet.getWithdrawalFeeQuote({ amountSats, withdrawalAddress: to });
+    if (!confirm(`Withdraw ${amountSats} sats? About ${quote.feeSats} go to the Bitcoin network fee and ${quote.receivedSats} arrive.`)) return;
+    await wallet.withdraw({ onchainAddress: to, amountSats });
+    say("Withdrawn. The bridge pays it out once its block is confirmed.");
+  } else {
+    // Read the invoice first: the payee gets its amount, or the one entered
+    // for an invoice that names none, and the wallet is debited that plus
+    // the fee cap, what the route does not use coming back.
+    const invoice = await wallet.lightning.parseInvoice(to);
+    if (invoice.amountSats === undefined && amountSats === undefined) return say("This invoice names no amount: enter one.");
+    const paid = invoice.amountSats ?? amountSats;
+    const maxFeeSats = await wallet.getLightningSendFeeEstimate({ encodedInvoice: to, amountSats });
+    if (!confirm(`Pay ${paid} sats over Lightning? The routing fee is at most ${maxFeeSats} sats, so at most ${paid + maxFeeSats} sats leave this wallet.`)) return;
+    await wallet.payLightningInvoice({ invoice: to, maxFeeSats, amountSatsToSend: amountSats });
+    say("Sent to the payout service. It pays within seconds, or the coins come back.");
+  }
+  await render();
+});
+action("unlock", async () => {
+  const { tokensLeft } = await wallet.withdrawals.unlock($("post").value.trim());
+  $("gate").hidden = tokensLeft > 0;
+  say(tokensLeft ? `Unlocked ${tokensLeft} withdrawals. Press Withdraw again.` : "This post's withdrawals are used up.");
 });
 action("showWords", async () => { $("mnemonic").textContent = await wallet.getMnemonic(); });
 
