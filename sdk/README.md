@@ -128,7 +128,10 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
   or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes a lock
   over the whole storage for as long as it runs, whatever name it gives, so
   two tabs importing one wallet under two names take turns and the second
-  is refused. An open wallet holds only its own name's lock.
+  is refused. `initialize` looks at what is stored and opens, makes or
+  restores the wallet under that one hold, so a wallet another tab put in
+  place meanwhile is never opened as the one asked for. An open wallet
+  holds only its own name's lock.
 - Each wallet makes one transaction per block and syncs by itself; more
   wallets do not make one of them faster.
 - In Node all of a directory's wallets are in one file, written whole at

@@ -555,6 +555,11 @@ export class ShieldedWallet {
    *   Whatever is stored here, another wallet or a keyfile this version
    *   cannot read, is replaced only with `replace`.
    *
+   * What is stored is looked at, and the wallet opened, made or restored,
+   * under that wallet's lock and the storage's, held through both: another
+   * tab cannot replace the wallet in between and have it opened in place of
+   * the one these words name.
+   *
    * Throws `WalletInUseError` if that wallet (`options.name`) is open
    * already, here or in another tab. In a page it needs a secure context
    * (https or localhost).
@@ -567,34 +572,9 @@ export class ShieldedWallet {
     }
     const sdk = await connect(options);
     const words = params.mnemonicOrSeed?.trim().split(/\s+/).join(" ");
-    let wallet: Wallet;
-    let mnemonic: string | undefined;
-    if (words === undefined) {
-      if (sdk.hasWallet()) {
-        wallet = await sdk.openWallet();
-      } else if (params.create === false) {
-        throw new WalletNotFoundError(options.name);
-      } else {
-        const created = await sdk.createWallet();
-        wallet = created.wallet;
-        mnemonic = created.mnemonic;
-      }
-    } else {
-      const replace = params.replace === true;
-      const stored = sdk.hasWallet() ? storedWords(sdk) : null;
-      if (stored === words) {
-        // The same words, but perhaps a wallet of another network: that one opens only if replaced.
-        wallet = await sdk.openWallet().catch((e) => {
-          if (!replace) throw e;
-          return sdk.restoreWallet(words, { replace });
-        });
-      } else if (stored === undefined && !replace) {
-        // The module would let a keyfile it cannot read go; a newer wallet's may be just that.
-        throw new Error("a keyfile this version cannot read is stored here: pass replace to put the restored wallet in its place");
-      } else {
-        wallet = await sdk.restoreWallet(words, { replace });
-      }
-    }
+    // Read and decided under the wallet's lock and the storage's, so another
+    // tab cannot replace the wallet between the look and the open.
+    const { wallet, mnemonic } = await sdk.initializeWallet(words, { replace: params.replace === true, create: params.create });
     const syncs = options.sync !== false;
     const made = new ShieldedWallet(sdk, wallet, syncs);
     if (syncs) wallet.start({ intervalMs: options.syncIntervalMs });
@@ -1107,14 +1087,5 @@ export class ShieldedWallet {
     await this.#transfers;
     await this.#wallet.close();
     this.#open = false;
-  }
-}
-
-// The stored wallet's words; undefined when the stored keyfile cannot be read.
-function storedWords(sdk: Sdk): string | null | undefined {
-  try {
-    return sdk.storedMnemonic();
-  } catch {
-    return undefined;
   }
 }
