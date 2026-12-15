@@ -6975,6 +6975,19 @@ test("real App: Create tapped on the prerendered login is taken once, so the log
   } finally { await app.close(); }
 });
 
+test("real App: Create in a browser that refuses the wasm returns to the login with what to do", async () => {
+  const message = "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser.";
+  const blocked = () => Object.assign(new Error(message, { cause: new EvalError("Refused to create a WebAssembly object") }), { name: "WalletWasmBlocked" });
+  // The wallet made ahead fails the same way, and Create tries again.
+  const app = await harness({ newWallet: true, createWallet: () => Promise.reject(blocked()) });
+  try {
+    await app.click("Create new wallet");
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "back at the login");
+    assert.equal(app.host.querySelector('[role="alert"]')?.textContent, message);
+  } finally { await app.close(); }
+});
+
 test("real App: a stored wallet still marked unused shows the login, and Create takes it", async () => {
   const app = await harness({ unusedStored: true });
   try {

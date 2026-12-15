@@ -916,11 +916,41 @@ function activateMetadata(instance) {
   metadata.activate(instance.identity(), [network.chain, GlassWallet.network_id(network)]);
 }
 
+// A browser whose policy refuses to compile the wasm still has
+// `WebAssembly`, so index.html offers Create. WebKit tells that refusal by
+// naming the policy: a CompileError (or, in some builds, an EvalError)
+// "Refused to create a WebAssembly object because 'unsafe-eval' or
+// 'wasm-unsafe-eval' is not an allowed source of script in the following
+// Content Security Policy directive". That is told as `WalletWasmBlocked`,
+// with what to do, whatever the error's name. Any other module that does
+// not compile or link (a CompileError or LinkError: a damaged or stale
+// download, as often as anything) is told as `WalletWasmFailed`, offering a
+// reload, as nothing says the browser blocks it. Known by name, since the
+// error can come from another realm. A fetch failure (a TypeError) stays as
+// it is.
+const WASM_POLICY_REFUSAL = /Content Security Policy|wasm-unsafe-eval|Refused to (create|compile)/i;
+const WASM_BLOCKED_MESSAGE =
+  "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser.";
+const WASM_FAILED_MESSAGE =
+  "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.";
+
+function wasmLoadError(err) {
+  const unbuilt = err?.name === "CompileError" || err?.name === "LinkError";
+  // The policy check comes first: its refusal is a CompileError too.
+  if (err?.name === "EvalError" || (unbuilt && WASM_POLICY_REFUSAL.test(String(err.message)))) {
+    return Object.assign(new Error(WASM_BLOCKED_MESSAGE, { cause: err }), { name: "WalletWasmBlocked" });
+  }
+  if (unbuilt) {
+    return Object.assign(new Error(WASM_FAILED_MESSAGE, { cause: err }), { name: "WalletWasmFailed" });
+  }
+  return err;
+}
+
 async function ensureReady() {
   if (!ready) {
     ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
-      throw err;
+      throw wasmLoadError(err);
     });
   }
   await ready;

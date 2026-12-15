@@ -32,7 +32,7 @@ const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "
 // `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
 // where the test has one, `sharedDb` (the keyfile store shared between
 // tabs; none: the browser has no IndexedDB).
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false, initError = null } = {}) {
   const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
@@ -376,7 +376,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return pending;
     } } : undefined,
     require(name) {
-      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { wasmIn = true; }, GlassWallet };
+      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
@@ -3628,6 +3628,31 @@ test("client-wallet fails to load with a blocked-storage error where the browser
     () => harness({ sharedDb: new Map(), stored: false, blockLocalStorage: true }),
     (error) => error.name === "WalletStorageBlocked" && error.cause?.name === "SecurityError",
   );
+});
+
+test("a browser whose policy refuses the wasm (an EvalError, or a CompileError naming the policy) fails Create with what to do; a module that does not compile offers a reload; a failed fetch stays as it is", async () => {
+  // `initError`: what loading the wasm rejects with, every time.
+  const cases = [
+    [() => new EvalError("Refused to create a WebAssembly object"), "WalletWasmBlocked", "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser."],
+    // WebKit refusing a valid module under the page's policy names the policy.
+    [() => new WebAssembly.CompileError("Refused to create a WebAssembly object because 'unsafe-eval' or 'wasm-unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\""), "WalletWasmBlocked", "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser."],
+    // A damaged download: nothing says the browser blocks it.
+    [() => new WebAssembly.CompileError("WebAssembly.Module doesn't parse"), "WalletWasmFailed", "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing."],
+    [() => new WebAssembly.LinkError("import object field is not a Function"), "WalletWasmFailed", "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing."],
+  ];
+  for (const [initError, name, message] of cases) {
+    const app = harness({ sharedDb: new Map(), stored: false, initError });
+    let caught;
+    await assert.rejects(app.adapter.createWallet({ mint: false }), (error) => (caught = error, true));
+    assert.equal(caught.name, name);
+    assert.equal(caught.message, message);
+    assert.equal(caught.cause?.name, initError().name);
+    // Restoring by words or from a file waits on the same wasm.
+    await assert.rejects(app.adapter.initialize("abandon ".repeat(12).trim()), { name });
+    await assert.rejects(app.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(0) }), { name });
+  }
+  const offline = harness({ sharedDb: new Map(), stored: false, initError: () => new TypeError("Failed to fetch") });
+  await assert.rejects(offline.adapter.createWallet({ mint: false }), (error) => error.name === "TypeError" && error.message === "Failed to fetch");
 });
 
 test("a SecurityError thrown inside a wallet call keeps its original error shape", async () => {

@@ -635,9 +635,18 @@ app's script finds `localStorage` blocked as it loads (`client-wallet.js` marks
 that failure `WalletStorageBlocked`), or when IndexedDB access or Web Locks
 acquisition fails with a `SecurityError`.
 If WebAssembly is turned off (such as in Safari’s Lockdown Mode), the page
-explains how to re-enable it before offering Create. If the app bundle fails to
-load for another reason (a `SecurityError` thrown elsewhere included), the page
-offers to reload, or another browser if it keeps failing. If Create returns to login
+explains how to re-enable it before offering Create. Where `WebAssembly` is
+there but a browser policy refuses to compile the wallet's module (WebKit's
+`EvalError`, or a `CompileError` whose message names the Content Security
+Policy), `client-wallet.js` marks the failure `WalletWasmBlocked`, and
+Create or a restore returns to the login with a message naming Lockdown Mode or
+a browser policy and another browser as the way out. Any other module that
+does not compile or link (a `CompileError` or `LinkError`, as a damaged
+download gives) is marked `WalletWasmFailed` and offers a reload instead; a
+wasm fetch that fails stays as it is. If the app
+bundle fails to load for another reason (a `SecurityError` thrown elsewhere
+included), the page offers to reload, or another browser if it keeps failing.
+If Create returns to login
 after a failed open, the login shows the error even when the failure arrives
 during the screen transition or repeats the same message. A tap on the
 prerendered login is taken once: a login shown again after a failed open
