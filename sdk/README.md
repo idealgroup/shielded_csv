@@ -306,7 +306,9 @@ on X earns one batch per campaign, for one wallet.
   the wallet takes only that for one, not a 403 from a proxy in front of
   the bridge. `withdraw` counts a refused token as spent and passes over it
   for the next before anything is spent, which is how a restored wallet
-  finds its unspent tokens; with none left it throws with `noTokens`.
+  finds its unspent tokens; with none left it throws with `noTokens`. A
+  wallet's tokens come from its seed and the gate's epoch, so another post
+  gives the same ones: once used up they come back only with a new epoch.
 - A withdrawal whose claim the bridge refuses for its token is given one
   kept token by each round of the sync. With none left, or the one offered
   refused too, it waits, costing nothing, with `needsUnlock` set:

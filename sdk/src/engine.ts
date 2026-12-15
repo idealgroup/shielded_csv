@@ -2508,10 +2508,13 @@ export class Wallet {
             outcome = "not-made";
             const token = this.#takeToken(raw, gate);
             if (!token) {
+              // The tokens derive from the wallet's seed and the gate's epoch,
+              // so any post gives a wallet the same batch again: one used up
+              // stays so until the bridge starts a new epoch.
               throw Object.assign(
                 new Error(
-                  refused
-                    ? `the bridge refused the ${refused} withdrawal token${refused === 1 ? "" : "s"} left as spent or not its own: unlock withdrawals with a post first`
+                  refused || keptGate(this.#kept(raw), gate)
+                    ? `this wallet's withdrawal tokens for the bridge's epoch are used up${refused ? ` (the bridge refused the ${refused} left as spent or not its own)` : ""}: another post gives the same ones, and new ones come only with the bridge's next epoch`
                     : "no withdrawal token is kept for this bridge: unlock withdrawals with a post first",
                 ),
                 { noTokens: true },
