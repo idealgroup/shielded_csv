@@ -1065,7 +1065,9 @@ interface Gate {
  * which the wallet's own record of the tokens its withdrawals were given
  * then settles. A token the bridge refused is spent too: the wallet reads
  * only the bridge's own refusal of a token as one. They are kept here and not in the keyfile because the post gives the
- * same tokens again: the wallet app does the same.
+ * same tokens again: the wallet app does the same. A gate's record whose
+ * tokens are all spent is cut down, when another gate is unlocked, to those
+ * the bridge refused, which the wallet's own record cannot show spent.
  *
  * `pending`: for each Lightning payment asked without an intent, digests of
  * what it pays (`key`) and under which fee and details (`details`), and
@@ -2088,8 +2090,18 @@ export class Wallet {
         // and a token the wallet used is found spent by its record. A gate may issue another batch size within
         // its epoch. Another gate's record stays while it has a token to give
         // or one in doubt: a withdrawal waiting at an earlier bridge is
-        // finished with those.
-        kept.gates = kept.gates.filter((g) => g !== had && (g.reserved.length || g.tokens.some((t) => !g.spent.includes(t))));
+        // finished with those. Once it has neither, it is cut down to the
+        // spent tokens the wallet's own record does not show used, those the
+        // bridge refused: claiming that gate's post again gives them back,
+        // and only this keeps them spent, so they are not offered to the
+        // bridge again. It goes once there are none; at most one such record
+        // of at most a post's tokens is kept for each gate.
+        kept.gates = kept.gates.flatMap((g) => {
+          if (g === had) return [];
+          if (g.reserved.length || g.tokens.some((t) => !g.spent.includes(t))) return [g];
+          const refused = g.spent.filter((t) => !raw.withdrawal_token_used(t));
+          return refused.length ? [{ ...g, tokens: refused, spent: refused, reserved: [] }] : [];
+        });
         kept.gates.push({
           issuer: gate.issuer,
           epoch: gate.epoch,
