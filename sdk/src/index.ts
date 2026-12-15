@@ -1064,7 +1064,7 @@ export class ShieldedWallet {
    * the bridge's when it pays.
    */
   getWithdrawalFeeQuote(params: { amountSats: number | bigint; withdrawalAddress: string }): Promise<WithdrawalFeeQuote> {
-    return this.#wallet.withdrawalFeeQuote(params.withdrawalAddress, params.amountSats);
+    return this.#use(() => this.#wallet.withdrawalFeeQuote(params.withdrawalAddress, params.amountSats));
   }
 
   /**
@@ -1113,12 +1113,12 @@ export class ShieldedWallet {
    * has no route or does not pay the amount.
    */
   getLightningSendFeeEstimate(params: { encodedInvoice: string; amountSats?: number | bigint }): Promise<number> {
-    return this.#wallet.lightningFeeQuote(params.encodedInvoice, params.amountSats);
+    return this.#use(() => this.#wallet.lightningFeeQuote(params.encodedInvoice, params.amountSats));
   }
 
   /** A Lightning payment by its id, as last recorded. */
   getLightningSendRequest(id: string): Promise<LightningPayment | undefined> {
-    return this.#wallet.lightning.get(id);
+    return this.#use(() => this.#wallet.lightning.get(id));
   }
 
   /** The wallet's transfers, newest first. `offset` in the result is where the next page starts. */

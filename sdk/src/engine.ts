@@ -2428,6 +2428,8 @@ export class Wallet {
   // wallet is closed nothing it found is kept: the turn that keeps it is
   // refused.
   #checkLightning(): Promise<LightningPayment[]> {
+    // Refused at once, not answered with a batch in flight that will be.
+    if (this.#closed) return Promise.reject(closedError());
     this.#lightningRun ??= this.#askLightning().finally(() => {
       this.#lightningRun = null;
     });
@@ -2437,7 +2439,7 @@ export class Wallet {
   async #askLightning(): Promise<LightningPayment[]> {
     const before: LightningView[] = await this.#call((raw) => raw.lightning_payments(false));
     this.#lightningChecked = Date.now();
-    if (!this.#release) throw new Error("the wallet is closed");
+    if (this.#closed) throw closedError();
     const statuses = await this.#raw.lightning_statuses();
     const after: LightningView[] = await this.#call(async (raw) => {
       const after: LightningView[] = await raw.apply_lightning_statuses(statuses);
@@ -2508,9 +2510,13 @@ export class Wallet {
   }
 
   // A lookup the module makes with nothing of the wallet held: it is not
-  // queued, and given up after 30 s, a later answer being ignored.
+  // queued, and given up after 30 s, a later answer being ignored. Refused
+  // once `close` is called, as a queued call is. `close` does not wait for
+  // one under way: the module's lookups (and `lightning_statuses`) own what
+  // they need of the wallet, so it can be freed while one is out, and they
+  // write nothing to storage.
   #lookup(ask: (raw: Raw) => Promise<any>): Promise<any> {
-    if (!this.#release) return Promise.reject(new Error("the wallet is closed"));
+    if (this.#closed) return Promise.reject(closedError());
     let timer: ReturnType<typeof setTimeout>;
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("the Lightning payout service did not answer")), 30_000);
@@ -2625,7 +2631,7 @@ export class Wallet {
     // names its own bridge, so it is asked whether or not the network names
     // one now; a wallet with none open asks nothing.
     this.#checkWithdrawals(true).catch((error) => {
-      if (this.#release) this.#emit({ type: "sync_error", step: "withdrawals", error });
+      if (!this.#closed) this.#emit({ type: "sync_error", step: "withdrawals", error });
     });
   }
 
@@ -3087,9 +3093,12 @@ export class Wallet {
    * nothing is sent or reserved.
    */
   async lightningFeeQuote(to: string, amountSats?: number | bigint): Promise<number> {
+    // Refused once close is called, before each request: nothing of the payee or amount leaves after.
+    if (this.#closed) throw closedError();
     const address = lightningAddress(to);
     const invoice = address ? undefined : await this.#call((raw) => this.#invoice(raw, to));
     const amount = Number(payable((invoice?.amountSats ?? amountSats) as number | bigint, "amountSats"));
+    if (this.#closed) throw closedError();
     // The service is the one the bridge's status names now, as a payment reads it there.
     const bridge = this.#sdk.network.withdraw;
     if (!bridge) throw new Error("this network names no bridge to withdraw through");
@@ -3103,6 +3112,7 @@ export class Wallet {
       throw new Error("the bridge names no usable Lightning payout service");
     }
     const service: string = JSON.parse(body).lightning;
+    if (this.#closed) throw closedError();
     const response = await fetch(`${service.replace(/\/+$/, "")}/fee-quote`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3294,7 +3304,8 @@ export class Wallet {
       try {
         await check();
       } catch (error) {
-        if (this.#release) this.#emit({ type: "sync_error", step: name, error });
+        // Closed: the round stops quietly, as its steps do.
+        if (!this.#closed) this.#emit({ type: "sync_error", step: name, error });
       }
     };
     await follow("withdrawals", async () => {
@@ -3312,7 +3323,7 @@ export class Wallet {
     await follow("lightning", async () => {
       if (this.#lightningRun || Date.now() - this.#lightningChecked < 15_000 || !(await this.#call(open))) return;
       this.#checkLightning().catch((error) => {
-        if (this.#release) this.#emit({ type: "sync_error", step: "lightning", error });
+        if (!this.#closed) this.#emit({ type: "sync_error", step: "lightning", error });
       });
     });
     await step("backup", (raw) => raw.back_up());

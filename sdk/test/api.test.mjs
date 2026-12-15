@@ -184,7 +184,17 @@ test("a call made once cleanup is called is refused at once, and spends nothing"
     wallet.gifts.give(wallet.gifts.newSecret(), 1),
     wallet.claimProof("no proof"),
   ].map(refused);
-  const reads = [wallet.getBalance(), wallet.getTransfers(), wallet.contacts.list(), wallet.steps.ratchetPending(), wallet.sync()].map(refused);
+  const reads = [
+    wallet.getBalance(),
+    wallet.getTransfers(),
+    wallet.contacts.list(),
+    wallet.steps.ratchetPending(),
+    wallet.sync(),
+    wallet.getLightningSendFeeEstimate({ encodedInvoice: "pay@example.com", amountSats: 10 }),
+    wallet.getLightningSendFeeEstimate({ encodedInvoice: "lnbcrt1invoice", amountSats: 10 }),
+    wallet.getWithdrawalFeeQuote({ withdrawalAddress: "bcrt1qaddress", amountSats: 1000 }),
+    wallet.getLightningSendRequest("1"),
+  ].map(refused);
   assert.equal((await before).paymentOutcome, "made");
   for (const error of await Promise.all(after)) {
     assert.match(error.message, /the wallet is closed/);
