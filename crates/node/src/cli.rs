@@ -489,7 +489,8 @@ fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Re
 
 /// The fee policy `[publisher]` sets (see [`crate::da::fees`]): a floor of
 /// at least 1 sat/vB, a cap of at least the floor (default 10 sat/vB, or
-/// the floor if higher), and a confirmation target of 1 to 1008 blocks.
+/// the floor if higher), a confirmation target of 1 to 1008 blocks, and the
+/// blocks a publication waits before its fee is raised (default 0, never).
 fn publisher_fees(
     section: &crate::config::PublisherSection,
 ) -> anyhow::Result<crate::da::fees::FeePolicy> {
@@ -523,6 +524,7 @@ fn publisher_fees(
         floor,
         cap,
         target_blocks,
+        bump_after: section.fee_bump_blocks.unwrap_or(0),
     })
 }
 
@@ -538,12 +540,13 @@ fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<Stri
             "fee_target_blocks",
             file.publisher.fee_target_blocks.is_some(),
         ),
+        ("fee_bump_blocks", file.publisher.fee_bump_blocks.is_some()),
     ] {
         if set && !estimates {
             ignored.push(format!(
                 "[publisher] {name} is not used on da = \"{da}\": only a bitcoind backend \
-                 (regtest or bitcoin) is asked for a fee estimate, and publications here pay \
-                 fee_floor"
+                 (regtest or bitcoin) is asked for a fee estimate or has its publications' fees \
+                 raised, and publications here pay fee_floor"
             ));
         }
     }
@@ -3277,13 +3280,22 @@ where
     D: NullifierDa,
     S: glass_core::ledger::SigilStore,
 {
-    let watched: Vec<_> = {
+    let (watched, scope) = {
         let publisher = publisher.lock().await;
         publisher.acknowledge_scanned();
-        (publisher.watched().into_iter())
+        let watched: Vec<_> = (publisher.watched().into_iter())
             .map(|(bid, bytes, handles)| (bid, publisher.generation(bid), bytes, handles))
-            .collect()
+            .collect();
+        let scope =
+            publisher.fee_scope(watched.iter().map(|(bid, _, bytes, _)| (*bid, &bytes[..])));
+        (watched, scope)
     };
+    // Before the watched payloads are looked for, so that one whose fee was
+    // raised is answered for by its new carrier in the same round. Only a
+    // watched bundle the ledger can still accept something from gets a new
+    // fee; a dead one's retry below signs nothing new: what was signed is
+    // sent again.
+    da.bump_fees(&scope).await;
     for (bid, generation, bytes, handles) in watched {
         let republished = match crate::publisher::known(da, &bytes, &handles).await {
             Ok(true) => continue,
@@ -3308,7 +3320,9 @@ where
                 continue;
             }
         };
-        println!("republished a payload the DA layer lost: {handle:?}");
+        // Also how a payload whose carrier a fee bump replaced gets the new
+        // handle: nothing is built then (see `AnnexDa::advance`).
+        println!("republished a payload the DA layer lost, or whose fee it raised: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
     }
     let mut remaining = publisher.lock().await.ready_items();
@@ -3901,15 +3915,17 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             Ok(FeePolicy {
                 floor: rate(1_000),
                 cap: rate(10_000),
-                target_blocks: 6
+                target_blocks: 6,
+                bump_after: 0,
             })
         );
         assert_eq!(
-            fees("fee_floor = 2.5\nfee_cap = 50\nfee_target_blocks = 3\n"),
+            fees("fee_floor = 2.5\nfee_cap = 50\nfee_target_blocks = 3\nfee_bump_blocks = 3\n"),
             Ok(FeePolicy {
                 floor: rate(2_500),
                 cap: rate(50_000),
-                target_blocks: 3
+                target_blocks: 3,
+                bump_after: 3,
             })
         );
         assert_eq!(fees("fee_floor = 20\n").unwrap().cap, rate(20_000));
@@ -4217,6 +4233,8 @@ payout_secret = "{}"
         cap: Arc<std::sync::atomic::AtomicUsize>,
         /// Whether `known` fails, as a backend that cannot be reached.
         deaf: Arc<std::sync::atomic::AtomicBool>,
+        /// Every scope a fee pass was given, in order.
+        scopes: Arc<std::sync::Mutex<Vec<crate::da::FeeScope>>>,
     }
     struct CappedScanner(crate::da::memory::MemoryScanner);
     impl crate::da::NullifierScanner for CappedScanner {
@@ -4259,6 +4277,86 @@ payout_secret = "{}"
         fn scanner(&self, from: u32) -> Self::Scanner {
             CappedScanner(self.inner.scanner(from))
         }
+        async fn bump_fees(&self, scope: &crate::da::FeeScope) {
+            self.scopes.lock().unwrap().push(scope.clone());
+        }
+    }
+
+    /// A fee pass may spend only on bundles the round found live: with more
+    /// expired bundles in flight than a round looks at, the one past the
+    /// page is in neither list, so it gets no new fee either. A live bundle
+    /// is named with the generation it is published for. Both flush paths
+    /// behave the same.
+    #[tokio::test]
+    async fn a_fee_pass_spends_only_on_bundles_found_live() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        const BUNDLES: u32 = 33;
+        for through_node_loop in [true, false] {
+            let da = CappedDa {
+                inner: MemoryDa::default(),
+                cap: Arc::new(usize::MAX.into()),
+                deaf: Arc::new(false.into()),
+                scopes: Arc::default(),
+            };
+            let mut publisher = Publisher::new(
+                da.clone(),
+                PublisherConfig {
+                    max_bundle_size: 1,
+                    max_queue: 64,
+                    uniqueness_window: 64,
+                    max_anchor_age: 40,
+                },
+                test_publisher(),
+            );
+            for i in 1..=u128::from(BUNDLES) {
+                publisher.submit(sigil(i)).unwrap();
+            }
+            assert_eq!(publisher.flush().await.unwrap().len(), BUNDLES as usize);
+            let sent: Vec<Vec<u8>> = (0..BUNDLES)
+                .flat_map(|height| da.inner.payloads(height).unwrap())
+                .collect();
+            assert_eq!(sent.len(), BUNDLES as usize);
+            let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+            let flush = async |publisher: &SharedPublisher<CappedDa, Pruned>| {
+                if through_node_loop {
+                    flush_round(publisher, &da).await
+                } else {
+                    publisher.lock().await.flush().await.map(|_| ())
+                }
+            };
+
+            // Live: those the round looks at are named, each with its
+            // generation; the one past the page is not.
+            flush(&publisher).await.unwrap();
+            let scope = da.scopes.lock().unwrap().pop().unwrap();
+            assert!(scope.dead.is_empty());
+            assert!(scope.live.len() < sent.len(), "one is past the page");
+            let held = publisher.lock().await;
+            for (bytes, generation) in &scope.live {
+                assert!(sent.contains(bytes));
+                let bid = glass_core::hash::hash(glass_core::hash::Untagged, &[bytes]);
+                assert_eq!(*generation, held.generation(bid));
+            }
+            drop(held);
+
+            // Expired: none is live, and the one past the page is not
+            // named dead either, nor spent on.
+            {
+                let mut held = publisher.lock().await;
+                for height in 1..=41 {
+                    let root = held.validator().lock().unwrap().root();
+                    let filler = sigil_anchored(1_000 + height, root);
+                    held.ingest_block(height as u32, [bundle(&[filler])]);
+                }
+                assert_eq!(held.in_flight_bundles().len(), BUNDLES as usize);
+                assert!(sent.iter().all(|bytes| held.is_dead_payload(bytes)));
+            }
+            flush(&publisher).await.unwrap();
+            let scope = da.scopes.lock().unwrap().pop().unwrap();
+            assert!(scope.live.is_empty(), "{} live", scope.live.len());
+            assert!(scope.dead.len() < sent.len(), "one is past the page");
+            assert!(scope.dead.iter().all(|bytes| sent.contains(bytes)));
+        }
     }
 
     /// A bundle whose sigils have all expired is still retried, but a DA
@@ -4274,6 +4372,7 @@ payout_secret = "{}"
                 inner: MemoryDa::default(),
                 cap: Arc::new(usize::MAX.into()),
                 deaf: Arc::new(false.into()),
+                scopes: Arc::default(),
             };
             let mut publisher = Publisher::new(
                 da.clone(),
@@ -4397,6 +4496,7 @@ payout_secret = "{}"
             inner: MemoryDa::default(),
             cap: Arc::new(usize::MAX.into()),
             deaf: Arc::new(false.into()),
+            scopes: Arc::default(),
         };
         da.inner.mine(vec![]);
         let mut publisher = Publisher::new(
@@ -4578,15 +4678,17 @@ payout_secret = "{}"
 
         // Only a bitcoind backend estimates fees; the floor is paid on
         // Mutinynet too, and nothing on the in-memory DA.
-        let fees = "[publisher]\nfee_floor = 2\nfee_cap = 50\nfee_target_blocks = 3\n";
+        let fees = "[publisher]\nfee_floor = 2\nfee_cap = 50\nfee_target_blocks = 3\n\
+                    fee_bump_blocks = 3\n";
         assert!(ignored(fees, Sequencing::L1).is_empty());
         let on = |da| ignored_settings(&toml::from_str(fees).unwrap(), Sequencing::L1, da);
         assert!(on(MAINNET_DA).is_empty());
         let reported = on("mutinynet");
-        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert_eq!(reported.len(), 3, "{reported:?}");
         assert!(reported[0].contains("[publisher] fee_cap is not used on da = \"mutinynet\""));
         assert!(reported[1].contains("[publisher] fee_target_blocks"));
-        assert_eq!(on("memory").len(), 3);
+        assert!(reported[2].contains("[publisher] fee_bump_blocks"));
+        assert_eq!(on("memory").len(), 4);
     }
 
     #[test]

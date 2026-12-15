@@ -176,6 +176,16 @@ pub struct PublisherSection {
     /// On an RPC backend, the confirmation target in blocks that Bitcoin
     /// Core's `estimatesmartfee` is asked for; default 6, at most 1008.
     pub fee_target_blocks: Option<u16>,
+    /// On an RPC backend, how many blocks a publication may wait in the
+    /// node's mempool before the publisher raises its fee with a
+    /// replacement reveal of the same commit, which adds one funding input,
+    /// and again each time the replacement has waited as long, up to
+    /// `fee_cap`. Default 0: never. A reveal the node's mempool refuses for
+    /// its fee is signed again at the current rate whatever this says.
+    /// Either is signed only for a bundle the publisher found, that flush,
+    /// the ledger can still accept something from: not one whose sigils
+    /// have all expired.
+    pub fee_bump_blocks: Option<u32>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
 }
@@ -981,6 +991,7 @@ mod tests {
         assert!(full.publisher.fee_floor.is_some());
         assert!(full.publisher.fee_cap.is_some());
         assert!(full.publisher.fee_target_blocks.is_some());
+        assert!(full.publisher.fee_bump_blocks.is_some());
         assert!(full.publisher.data_dir.is_some());
         assert!(full.vrpc.addr.is_some());
         assert!(full.vrpc.retention.is_some());

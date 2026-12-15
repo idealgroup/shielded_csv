@@ -277,3 +277,17 @@ nothing at or below the cap the publisher signs nothing (`DaError::FeeAboveCap`)
 retries every flush. On `mutinynet` esplora is not asked for an estimate: publications pay the
 floor, as they always have. The rate also prices inputs: an output worth no more than
 an input costs at that rate is never spent.
+
+With `[publisher] fee_bump_blocks` set (default 0, off), a `bitcoind` backend also
+raises the fee of a commit-reveal publication whose reveal has waited that many blocks
+in the node's mempool: before each flush, it signs a replacement reveal of the same
+commit with one more funding input and a higher fee, which lifts the commit and the
+unconfirmed commits it chains on (`AnnexDa::bump`, `fees::bump`). Whatever
+`fee_bump_blocks` says, a reveal the node's mempool refuses for paying less than it takes,
+as once its minimum has risen, is signed again the same way at the current rate
+(`AnnexDa::reissue`, `fees::reissue`). Both sign only for a bundle the flush found
+the ledger can still accept something from (`Publisher::fee_scope`, `FeeScope::live`);
+a dead one's retry in that flush (`Publisher::is_dead_payload`) only sends what was
+signed before; a commit refused so, on an anchor still confirmed
+and unspent, gets a new attempt on that anchor at the current rate (`AnnexDa::advance`). The batch bytes do not change; [Consensus](consensus.md) describes how the replacement interacts with the
+publication records, retries and pruning.

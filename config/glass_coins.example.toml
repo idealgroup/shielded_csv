@@ -161,6 +161,13 @@ interval = 2
 #fee_cap = 10
 # Confirmation target, in blocks (default 6, at most 1008)
 #fee_target_blocks = 6
+# On a bitcoind backend, the blocks a commit-reveal publication's reveal may
+# wait in the node's mempool before a replacement reveal raises its fee, and
+# that of the commits it depends on, up to fee_cap (default 0: never). A reveal
+# the mempool refuses for its fee is signed again at the current rate whatever
+# this says. Only a bundle the ledger can still accept something from gets a
+# new fee: not one whose sigils have all expired.
+#fee_bump_blocks = 0
 # State directory. Leave unset with da = "memory": the in-memory chain is gone
 # on restart, so a persisted ledger would no longer match it.
 #data_dir = ".data/publisher"

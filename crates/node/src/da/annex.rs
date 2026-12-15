@@ -36,9 +36,9 @@
 //! [`envelope`]: super::envelope
 
 use super::envelope;
-use super::fees::{FeePolicy, FeeRate, MempoolFees};
+use super::fees::{self, FeePolicy, FeeRate, MempoolFees, Package};
 use super::network::{BitcoinNetwork, Spend};
-use super::{NullifierDa, NullifierScanner, ScannedBlock};
+use super::{FeeScope, NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
     Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
     Transaction, TxIn, TxOut, Txid, Weight, Witness,
@@ -260,6 +260,15 @@ pub struct AnnexDa {
     /// What the last choice of a fee rate had to say, if anything: said
     /// again only when it changes, not at every publication.
     fee_note: std::sync::Mutex<Option<String>>,
+    /// What the last check of each record's pending reveal for a fee bump
+    /// had to say, by anchor, if anything: said again only when it changes.
+    bump_notes: std::sync::Mutex<HashMap<OutPoint, String>>,
+    /// Hashes of the payloads the last [`bump_fees`](NullifierDa::bump_fees)
+    /// call named dead: the caller's ledger would accept nothing they carry,
+    /// so no new transaction is signed for them, by a fee bump or by a
+    /// publication or its retry, until a later call no longer names them.
+    /// Transactions already signed for them are still sent.
+    dead: std::sync::Mutex<HashSet<sha256::Hash>>,
 }
 
 impl AnnexDa {
@@ -293,6 +302,8 @@ impl AnnexDa {
             ingest_attempts: INGEST_MAX_ATTEMPTS,
             fees: FeePolicy::FIXED_MIN_RELAY,
             fee_note: std::sync::Mutex::new(None),
+            bump_notes: std::sync::Mutex::new(HashMap::new()),
+            dead: std::sync::Mutex::new(HashSet::new()),
         })
     }
 
@@ -312,15 +323,22 @@ impl AnnexDa {
     /// no estimate, and a failed estimate still meet it. Esplora is not
     /// asked: its publications pay the floor, and nothing is said.
     async fn fee_rate(&self) -> Result<FeeRate, DaError> {
+        Ok(self.fee_rates().await?.0)
+    }
+
+    /// [`fee_rate`](Self::fee_rate), and the incremental relay rate the
+    /// node reported beside it, if it did.
+    async fn fee_rates(&self) -> Result<(FeeRate, Option<FeeRate>), DaError> {
         if matches!(self.backend, BitcoinNetwork::MutinynetEsplora(_)) {
-            return Ok(self.fees.floor);
+            return Ok((self.fees.floor, None));
         }
         let pool = self.backend.mempool_fees().await;
         let estimate = match self.fees.fixed() {
             true => Ok(None),
             false => self.backend.fee_estimate(self.fees.target_blocks).await,
         };
-        self.rate_from(estimate, pool)
+        let incremental = pool.as_ref().ok().and_then(|pool| pool.incremental);
+        Ok((self.rate_from(estimate, pool)?, incremental))
     }
 
     /// The fee rate [`fee_rate`](Self::fee_rate) chooses from what the
@@ -483,7 +501,12 @@ impl AnnexDa {
     /// Every output an attempt of a record spends is left out, whatever the
     /// backend lists, except for attempts of the record anchored on
     /// `except`: another publication spending one would at best make that
-    /// attempt fail and at worst give it a txid of its own.
+    /// attempt fail and at worst give it a txid of its own. Those of that
+    /// record's are offered even when the backend's listing leaves them out,
+    /// if its node has them confirmed, unspent and at the funding address
+    /// ([`BitcoinNetwork::unspent_output`]), confirmed or, a commit's
+    /// change, pending with its commit: a watch-only wallet keeps an
+    /// output spent by an attempt the mempool evicted.
     async fn fetch_utxo_outpoints(
         &self,
         except: Option<OutPoint>,
@@ -493,6 +516,32 @@ impl AnnexDa {
             .spendable_utxos(&self.address(), &self.descriptor)
             .await?;
         let mut utxos = confirmed_or_own(utxos, &self.own_txids.lock().unwrap());
+        // A record signing again may use what its own attempts spent: they
+        // all spend its anchor, so only one can confirm. An RPC backend's
+        // wallet can count such an output spent by an attempt the mempool
+        // evicted, and leave it out; its node, asked output by output, still
+        // has it, confirmed and at the funding address.
+        let own = (self.records.lock().unwrap().iter())
+            .find(|record| Some(record.anchor.0) == except)
+            .map(Record::recoverable);
+        let funding = self.address().script_pubkey();
+        let mut asked = HashSet::new();
+        for (outpoint, change) in own.into_iter().flatten() {
+            if Some(outpoint) == except
+                || !asked.insert(outpoint)
+                || utxos.iter().any(|(listed, _, _)| *listed == outpoint)
+            {
+                continue;
+            }
+            // A commit's change may be pending with its commit: a reveal of
+            // that commit depends on it already.
+            if let Some((out, confirmed)) = self.backend.unspent_output(outpoint).await?
+                && out.script_pubkey == funding
+                && (confirmed || change)
+            {
+                utxos.push((outpoint, out.value.to_sat(), confirmed));
+            }
+        }
         let reserved: HashSet<OutPoint> = (self.records.lock().unwrap().iter())
             .filter(|record| Some(record.anchor.0) != except)
             .flat_map(Record::inputs)
@@ -513,8 +562,10 @@ impl AnnexDa {
             )
             .await?;
         Ok(match spend {
+            // Attempts that share the spender differ only in their reveal
+            // (see `AnnexDa::bump`): the newest is the one sent last.
             Spend::Ours(txid) => {
-                let attempt = spenders.iter().position(|ours| *ours == txid);
+                let attempt = spenders.iter().rposition(|ours| *ours == txid);
                 AnchorState::Spent(attempt.expect("one of ours"))
             }
             Spend::Unspent => AnchorState::Open,
@@ -566,10 +617,14 @@ impl AnnexDa {
                 let AnchorState::Spent(attempt) = self.anchor_state(record).await? else {
                     return Ok(());
                 };
-                let tx = record.attempts[attempt].last().expect("the publication");
-                if tx.compute_txid() != recorded {
+                // The winning spender's publication: any of the reveals a
+                // fee bump signed for it.
+                let Some(tx) = (record.siblings(attempt))
+                    .map(|attempt| attempt.last().expect("the publication"))
+                    .find(|tx| tx.compute_txid() == recorded)
+                else {
                     return Ok(());
-                }
+                };
                 let key = (record.anchor.0, recorded, scanned);
                 if let Some(esplora) = esplora {
                     // The scan found the carrier in a block at `scanned`, so
@@ -964,7 +1019,7 @@ impl TxBuilder {
         }
         taproot_script_spend_sign(
             &mut reveal,
-            &envelope_out,
+            std::slice::from_ref(&envelope_out),
             &script,
             &control_block,
             &keypair,
@@ -1101,7 +1156,8 @@ impl AnnexDa {
     /// if one does, is sent again (for a commit that won, its own reveal); if
     /// none does, or the backend cannot say which does, the newest attempt
     /// is sent again; and if the backend refuses that one once an input
-    /// beside the anchor is gone, a new attempt is signed on the same anchor
+    /// beside the anchor is gone, or for paying less than its mempool takes
+    /// now, a new attempt is signed on the same anchor, at the current rate,
     /// and sent. Every attempt spends the anchor, so
     /// however stale the backend's answers, at most one can confirm. An
     /// anchor another transaction spent on the best chain is lost: the
@@ -1128,10 +1184,21 @@ impl AnnexDa {
             AnchorState::Spent(attempt) => {
                 // The backend did not show its publication above, so it is
                 // out only once this send is through: for a commit that won,
-                // its reveal.
-                let txs = &record.attempts[attempt];
-                self.send_attempt(txs, true).await?;
-                Ok(self.accepted(txs).await)
+                // its reveal, the newest a fee bump signed first. One the
+                // backend refuses, as when what a bump added to it is gone,
+                // gives way to the one before it.
+                let mut refused = None;
+                for txs in record.siblings(attempt) {
+                    match self.send_attempt(txs, true).await {
+                        Ok(()) => return Ok(self.accepted(txs).await),
+                        Err(error) if error.refused() => {
+                            eprintln!("publication {} was refused: {error}", publication_id(txs));
+                            refused = Some(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(refused.expect("a spender's own attempt"))
             }
             AnchorState::Lost => Err(DaError::AnchorLost(record.anchor.0)),
             // A spender the backend cannot settle, as one of ours it names
@@ -1143,14 +1210,18 @@ impl AnnexDa {
                 Ok(()) => Ok(self.accepted(latest).await),
                 Err(error) if error.refused() => {
                     // Another attempt has the same anchor and fee, so it
-                    // helps only once an input beside the anchor is gone;
-                    // a refusal for anything else keeps the slot.
+                    // helps only once an input beside the anchor is gone,
+                    // or once the newest pays less than the mempool takes
+                    // now (as after its minimum rose and evicted it), when
+                    // another signed at the current rate does; a refusal
+                    // for anything else keeps the slot.
+                    let underpaid = error.underpaid();
                     let beside = |attempt: &[Transaction]| -> Vec<OutPoint> {
                         (attempt[0].input.iter().skip(1))
                             .map(|input| input.previous_output)
                             .collect()
                     };
-                    if self.backend.spent_among(&beside(latest)).await?.is_empty() {
+                    if !underpaid && self.backend.spent_among(&beside(latest)).await?.is_empty() {
                         return Err(error);
                     }
                     // An anchor the backend cannot settle may be gone with
@@ -1161,7 +1232,10 @@ impl AnnexDa {
                     }
                     // The same reorganisation can have given an older
                     // attempt its inputs back: one with all of them there
-                    // is sent before another is signed.
+                    // is sent before another is signed. So is one when the
+                    // newest is underpaid: rates can fall between attempts,
+                    // so an older one may pay what the mempool takes now,
+                    // and sending it costs nothing more.
                     let older = record.attempts.iter().rev().skip(1);
                     for attempt in older {
                         if !self.backend.spent_among(&beside(attempt)).await?.is_empty() {
@@ -1191,6 +1265,14 @@ impl AnnexDa {
                         );
                         return Err(error);
                     }
+                    if self.is_dead(&record.payload) {
+                        eprintln!(
+                            "publication {} was refused ({error}); it carries nothing the ledger \
+                             would accept, so no other attempt is signed",
+                            publication_id(latest)
+                        );
+                        return Err(DaError::DeadPayload);
+                    }
                     eprintln!(
                         "publication {} was refused ({error}); signing another on its anchor {}",
                         publication_id(latest),
@@ -1208,6 +1290,454 @@ impl AnnexDa {
                 Err(error) => Err(error),
             },
         }
+    }
+
+    /// Raise the fee of every record's reveal still pending
+    /// [`FeePolicy::bump_after`] blocks after it entered the mempool (see
+    /// [`bump`](Self::bump)), and sign again at the rate a new publication
+    /// pays the reveal of a record whose commit won its anchor and whose
+    /// reveal the mempool refuses for its fee (see
+    /// [`reissue`](Self::reissue)), under the publish lock: either adds an
+    /// attempt and reserves what it spends, as a publication does. Only on
+    /// an RPC backend, which says how long a transaction has waited and what
+    /// it depends on, and only for commit-reveal publications. The second
+    /// runs whatever `bump_after` says, 0 included: a reveal no mempool
+    /// takes stalls the publisher, and sending it again does not help. A
+    /// record whose landing the caller has recorded is not asked about: its
+    /// carrier is in a block, and the record waits only to be pruned. What
+    /// stands in the way is said once for each record, and again when it
+    /// changes.
+    ///
+    /// Only a record in `scope.live`, a payload and generation the caller
+    /// found its ledger can still accept something from this round, has
+    /// anything new signed for it here; every other one, as a bundle whose
+    /// sigils have all expired or one the caller did not look at, has its
+    /// saved transactions sent again, which costs nothing more, and nothing
+    /// signed. `scope.dead` is kept until the next call, so the round's
+    /// publications and retries sign nothing for those payloads either: no
+    /// new record, and no other attempt on an anchor
+    /// ([`DaError::DeadPayload`]). A publication of a payload in neither, as
+    /// a new bundle, is not held back.
+    async fn bump_fees(&self, scope: &FeeScope) {
+        // Kept for the publications and retries of the same round too, on
+        // every backend and carrier.
+        *self.dead.lock().unwrap() = (scope.dead.iter())
+            .map(|data| sha256::Hash::hash(data))
+            .collect();
+        let live: HashSet<(sha256::Hash, u64)> = (scope.live.iter())
+            .map(|(data, generation)| (sha256::Hash::hash(data), *generation))
+            .collect();
+        let rpc = !matches!(self.backend, BitcoinNetwork::MutinynetEsplora(_));
+        if self.carrier != Carrier::Witness || !rpc {
+            return;
+        }
+        let _guard = self.publish_lock.lock().await;
+        let tip = match self.backend.tip_height().await {
+            Ok(tip) => tip,
+            Err(error) => {
+                eprintln!("pending publications could not be checked for a fee bump: {error}");
+                return;
+            }
+        };
+        let records = self.records.lock().unwrap().clone();
+        let mut notes = HashMap::new();
+        for record in records
+            .iter()
+            .rev()
+            .filter(|record| record.recorded.is_none())
+        {
+            let spend = live.contains(&(record.payload, record.generation));
+            let note = match self.bump(record, tip, spend).await {
+                Ok(note) => note,
+                Err(error) => Some(format!(
+                    "the fee of the publication anchored on {} could not be raised: {error}",
+                    record.anchor.0
+                )),
+            };
+            if let Some(note) = note {
+                notes.insert(record.anchor.0, note);
+            }
+        }
+        let mut said = self.bump_notes.lock().unwrap();
+        for (anchor, note) in &notes {
+            if said.get(anchor) != Some(note) {
+                eprintln!("{note}");
+            }
+        }
+        *said = notes;
+    }
+
+    /// Raise the fee of `record`'s pending reveal if it has waited
+    /// [`FeePolicy::bump_after`] blocks at `tip`: sign another reveal of the
+    /// same commit output, carrying the same payload under the same marker,
+    /// with one more input, an output of the funding address, to pay a
+    /// higher fee (see [`fees::bump`]). It replaces the pending reveal in
+    /// the mempool, and lifts the commit and the commits whose change that
+    /// one spends with it. A record none of whose reveals the mempool has
+    /// is [`reissue`](Self::reissue)d instead.
+    ///
+    /// The replacement is another attempt of the record, sharing the
+    /// commit, saved before it is broadcast: the anchor and what spends it
+    /// stay as they are, so the record's guarantee that at most one attempt
+    /// confirms holds, and a retry finds whichever reveal the backend has
+    /// (see [`advance`](Self::advance)). A replacement an earlier bump saved
+    /// and the backend does not have, as when the node stopped before its
+    /// broadcast went through, is sent again before another is signed: it
+    /// pays more than the pending reveal, and its input is reserved for it.
+    /// The input a new one adds is, in order, the one an earlier bump of
+    /// the reveal added, the commit's own change, or the smallest confirmed
+    /// output that pays for it, one that another reveal of the same commit
+    /// spends included: none of them adds an unconfirmed transaction the
+    /// reveal did not already depend on. A reveal that has descendants is
+    /// not replaced, which would evict them: a later commit that spends its
+    /// output lifts it when that one's reveal is raised. Nor is a reveal of
+    /// a record saved under another funding key, whose envelope this key
+    /// cannot open.
+    ///
+    /// `Some` when a reveal that waited long enough is not raised, saying
+    /// why.
+    ///
+    /// Without `spend`, saved replacements are sent again but nothing new
+    /// is signed.
+    async fn bump(
+        &self,
+        record: &Record,
+        tip: u32,
+        spend: bool,
+    ) -> Result<Option<String>, DaError> {
+        let address = self.address();
+        if record.funding_script() != Some(address.script_pubkey().as_script()) {
+            return Ok(None);
+        }
+        let mut pending = None;
+        for (index, attempt) in record.attempts.iter().enumerate().rev() {
+            let [_, reveal] = &attempt[..] else {
+                return Ok(None);
+            };
+            if let Some(entry) = self.backend.mempool_entry(reveal.compute_txid()).await? {
+                pending = Some((index, entry));
+                break;
+            }
+        }
+        let Some((index, entry)) = pending else {
+            return self.reissue(record, spend).await;
+        };
+        let waited = tip.saturating_sub(entry.height);
+        if self.fees.bump_after == 0 || waited < self.fees.bump_after || entry.descendant_count > 1
+        {
+            return Ok(None);
+        }
+        let [commit, reveal] = &record.attempts[index][..] else {
+            unreachable!("a pending reveal's attempt");
+        };
+        let id = reveal.compute_txid();
+        let first = commit.compute_txid();
+        let saved = (record.attempts[index + 1..].iter().rev())
+            .filter(|attempt| attempt[0].compute_txid() == first);
+        for attempt in saved {
+            let replacement = attempt.last().expect("an attempt has a transaction");
+            match self.broadcast(replacement).await {
+                Ok(()) => {
+                    println!(
+                        "sent again {}, the replacement an earlier fee bump of publication {id} \
+                         saved",
+                        replacement.compute_txid()
+                    );
+                    return Ok(None);
+                }
+                Err(error) if error.refused() => eprintln!(
+                    "the saved replacement {} of publication {id} was refused: {error}",
+                    replacement.compute_txid()
+                ),
+                Err(error) => return Err(error),
+            }
+        }
+        if !spend {
+            return Ok(Some(format!(
+                "publication {id} has waited {waited} blocks; its fee is raised only while \
+                 the ledger is known to wait on it"
+            )));
+        }
+        // One attempt is left for a record to sign on its anchor again.
+        if record.attempts.len() + 1 >= MAX_ATTEMPTS {
+            return Ok(Some(format!(
+                "publication {id} has waited {waited} blocks; its record has no room for \
+                 another attempt to raise its fee"
+            )));
+        }
+        let Some(data) = extract_payload(reveal) else {
+            return Ok(None);
+        };
+        // The rate a new publication would pay now, and the incremental
+        // relay rate the node reported beside it.
+        let (target, incremental) = self.fee_rates().await?;
+        let incremental = incremental.unwrap_or(FeeRate::MIN_RELAY);
+        let ancestors = Package {
+            fees: entry.ancestor_fees.saturating_sub(entry.fee),
+            vsize: entry.ancestor_vsize.saturating_sub(entry.vsize),
+        };
+        let replaced = Package {
+            fees: entry.fee,
+            vsize: entry.vsize,
+        };
+        // What the input it added holds is what it pays beyond the envelope
+        // output.
+        let envelope_sats = commit.output[0].value.to_sat();
+        let added = (reveal.input.get(1)).map(|input| {
+            let sats = (reveal.output[0].value.to_sat() + entry.fee).saturating_sub(envelope_sats);
+            (input.previous_output, sats)
+        });
+        let plan = |vsize| fees::bump(&self.fees, target, incremental, ancestors, replaced, vsize);
+        Ok(
+            match self
+                .resign_reveal(record, commit, &data, added, plan)
+                .await?
+            {
+                Resigned::Sent(bumped, rate) => {
+                    println!(
+                        "raised the fee of publication {id}, pending {waited} blocks, to {rate} \
+                         with what it depends on: its replacement is {bumped}"
+                    );
+                    None
+                }
+                Resigned::Stale => None,
+                Resigned::Capped => Some(format!(
+                    "publication {id} has waited {waited} blocks; the fee cap, {}, leaves no \
+                     room to raise its fee",
+                    self.fees.cap
+                )),
+                Resigned::Unfunded(needed, rate) => Some(format!(
+                    "publication {id} has waited {waited} blocks; no output of the funding \
+                     address holds the {needed} sats that raising its fee to {rate} takes"
+                )),
+            },
+        )
+    }
+
+    /// Sign again the reveal of `record` when no mempool has any reveal of
+    /// it and the node refuses the newest for its fee, as once the mempool
+    /// minimum has risen past what it pays and evicted it: sending it again,
+    /// as [`advance`](Self::advance) does, would fail every time. Only once
+    /// the record's commit has won its anchor and is pending, or confirmed
+    /// with the envelope output unspent: the new reveal spends the same
+    /// output, so at most one reveal of the commit confirms, as for a
+    /// replacement (see [`bump`](Self::bump)), with one more input to pay
+    /// for it. It pays the rate a new publication pays now over its own
+    /// size, and lifts a pending commit and what that chains on to it too
+    /// (see [`fees::reissue`]). The reveals of the commit are sent again
+    /// first, newest first, and one the node takes is left to land; only
+    /// when none is taken and one is refused for its fee is another signed,
+    /// funded by any output there is (not one a reorganisation took out
+    /// from under a reveal). Refused for anything else, they are left to
+    /// `advance`.
+    ///
+    /// Without `spend`, the saved reveals are sent again but nothing new is
+    /// signed.
+    async fn reissue(&self, record: &Record, spend: bool) -> Result<Option<String>, DaError> {
+        let AnchorState::Spent(at) = self.anchor_state(record).await? else {
+            return Ok(None);
+        };
+        let newest = record.siblings(at).next().expect("a spender's own attempt");
+        let [commit, reveal] = &newest[..] else {
+            return Ok(None);
+        };
+        let first = commit.compute_txid();
+        let ancestors = match self.backend.mempool_entry(first).await? {
+            Some(entry) => Package {
+                fees: entry.ancestor_fees,
+                vsize: entry.ancestor_vsize,
+            },
+            None if self
+                .backend
+                .confirmed_unspent(OutPoint::new(first, 0))
+                .await? =>
+            {
+                Package { fees: 0, vsize: 0 }
+            }
+            // A reveal confirmed, or the commit is gone with a
+            // reorganisation: nothing to sign again.
+            None => return Ok(None),
+        };
+        let id = reveal.compute_txid();
+        // Newest first: one whose added input a reorganisation took out is
+        // refused for that, and an older one can still relay, or be
+        // refused for its fee.
+        let mut underpaid = false;
+        for sibling in record.siblings(at) {
+            let Some(sent) = sibling.get(1) else {
+                continue;
+            };
+            match self.broadcast(sent).await {
+                Ok(()) => return Ok(None),
+                Err(error) if error.underpaid() => underpaid = true,
+                Err(error) if error.refused() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !underpaid {
+            return Ok(None);
+        }
+        if !spend {
+            return Ok(Some(format!(
+                "publication {id} pays less than the mempool takes; it is signed again only \
+                 while the ledger is known to wait on it"
+            )));
+        }
+        if record.attempts.len() + 1 >= MAX_ATTEMPTS {
+            return Ok(Some(format!(
+                "publication {id} pays less than the mempool takes, and its record has no room \
+                 for another attempt to sign it again"
+            )));
+        }
+        let Some(data) = extract_payload(reveal) else {
+            return Ok(None);
+        };
+        let (target, _) = self.fee_rates().await?;
+        let plan = |vsize| Some(fees::reissue(target, ancestors, vsize));
+        Ok(
+            match self
+                .resign_reveal(record, commit, &data, None, plan)
+                .await?
+            {
+                Resigned::Sent(reissued, rate) => {
+                    println!(
+                        "publication {id} paid less than the mempool takes; signed it again at \
+                         {rate} with what it depends on as {reissued}"
+                    );
+                    None
+                }
+                Resigned::Stale => None,
+                Resigned::Capped => Some(format!(
+                    "publication {id} pays less than the mempool takes, and the fee cap, {}, \
+                     leaves no room to sign it again",
+                    self.fees.cap
+                )),
+                Resigned::Unfunded(needed, rate) => Some(format!(
+                    "publication {id} pays less than the mempool takes; no output of the \
+                     funding address holds the {needed} sats that signing it again at {rate} \
+                     takes"
+                )),
+            },
+        )
+    }
+
+    /// Sign another reveal of `commit`, `record`'s, carrying `data`, with one
+    /// more input from the funding address paying the fee `plan` sets for
+    /// its virtual size; save it as an attempt of the record, then broadcast
+    /// it. `added` is the input the reveal it stands in for added, and what
+    /// it holds, tried first. A refused one this call added is dropped from
+    /// the record again: it is in no mempool, and what it would spend is
+    /// freed; any other failure may have reached the backend. The same
+    /// reveal saved before, signed again from the same inputs and rate, is
+    /// kept whatever the answer: an earlier broadcast of it may have
+    /// reached peers.
+    async fn resign_reveal(
+        &self,
+        record: &Record,
+        commit: &Transaction,
+        data: &[u8],
+        added: Option<(OutPoint, u64)>,
+        plan: impl FnOnce(u64) -> Option<fees::Bump>,
+    ) -> Result<Resigned, DaError> {
+        let spk = self.address().script_pubkey();
+        let envelope = self.builder().envelope(data);
+        let envelope_out = commit.output[0].clone();
+        if envelope.out.script_pubkey != envelope_out.script_pubkey {
+            return Ok(Resigned::Stale);
+        }
+        let first = commit.compute_txid();
+        let mut tx = envelope.reveal;
+        tx.input[0].previous_output = OutPoint::new(first, 0);
+        tx.input.push(TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        });
+        let vsize = reveal_weight(&tx, &envelope.script, &envelope.control_block).div_ceil(4);
+        let Some(raised) = plan(vsize) else {
+            return Ok(Resigned::Capped);
+        };
+
+        let envelope_sats = envelope_out.value.to_sat();
+        let dust = spk.minimal_non_dust().to_sat();
+        let needed = (raised.fee + dust).saturating_sub(envelope_sats);
+        let mut funding: Vec<(OutPoint, u64)> = added.into_iter().collect();
+        let change = OutPoint::new(first, 1);
+        // What another reveal of this commit spends is free for this one:
+        // they conflict on the envelope output, so only one can confirm.
+        let shared: HashSet<OutPoint> = (record.attempts.iter())
+            .filter(|attempt| attempt[0].compute_txid() == first)
+            .flat_map(|attempt| attempt[1..].iter())
+            .flat_map(|reveal| reveal.input.iter().skip(1))
+            .map(|input| input.previous_output)
+            .collect();
+        let reserved: HashSet<OutPoint> = record.inputs().into_iter().collect();
+        let mut listed: Vec<(OutPoint, u64)> = (self.fetch_utxo_outpoints(Some(record.anchor.0)))
+            .await?
+            .into_iter()
+            .filter(|(outpoint, _, confirmed)| {
+                *outpoint == change
+                    || (*confirmed && (!reserved.contains(outpoint) || shared.contains(outpoint)))
+            })
+            .map(|(outpoint, sats, _)| (outpoint, sats))
+            .collect();
+        listed.sort_by_key(|(outpoint, sats)| (*outpoint != change, *sats, *outpoint));
+        funding.extend(listed);
+        let Some(&(input, sats)) = funding.iter().find(|(_, sats)| *sats >= needed) else {
+            return Ok(Resigned::Unfunded(needed, raised.rate));
+        };
+        // A listing can be behind the mempool; the next round asks again.
+        let known = added.map(|(outpoint, _)| outpoint);
+        if Some(input) != known && !self.backend.spent_among(&[input]).await?.is_empty() {
+            return Ok(Resigned::Stale);
+        }
+        tx.input[1].previous_output = input;
+        tx.output[0].value = Amount::from_sat(envelope_sats + sats - raised.fee);
+        let prev_outs = vec![
+            envelope_out,
+            TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: spk,
+            },
+        ];
+        let marker = self.marker_prefix.clone();
+        let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
+        let (script, control_block) = (envelope.script, envelope.control_block);
+        let tx = tokio::task::spawn_blocking(move || {
+            if !mine_nsequence(&mut tx, &marker, MAX_MINING_ATTEMPTS) {
+                return Err(DaError::MarkerNotFound);
+            }
+            taproot_script_spend_sign(&mut tx, &prev_outs, &script, &control_block, &keypair);
+            taproot_key_spend_sign(&mut tx, 1, &prev_outs, None, &keypair);
+            Ok(tx)
+        })
+        .await
+        .expect("signing a reveal panicked")?;
+        debug_assert_eq!(tx.weight().to_vbytes_ceil(), vsize);
+        let signed = AnnexId(tx.compute_txid());
+        // The same reveal signed again, as after a broadcast whose answer
+        // was lost, is the same transaction: it is sent, not added twice.
+        let new_attempt = !record.holds(&signed);
+        if new_attempt {
+            self.add_attempt(record.anchor.0, Arc::new(vec![commit.clone(), tx.clone()]))?;
+        }
+        if let Err(error) = self.broadcast(&tx).await {
+            // Only an attempt this call added: one saved before may have
+            // reached peers before a lost answer, and can still confirm.
+            if new_attempt && error.refused() {
+                let anchor = record.anchor.0;
+                self.update(|records| {
+                    if let Some(record) =
+                        (records.iter_mut()).find(|record| record.anchor.0 == anchor)
+                    {
+                        (record.attempts).retain(|attempt| publication_id(attempt) != signed);
+                    }
+                })?;
+            }
+            return Err(error);
+        }
+        Ok(Resigned::Sent(signed, raised.rate))
     }
 
     /// Publish `data` for landing `generation`, under the publish lock.
@@ -1228,6 +1758,9 @@ impl AnnexDa {
         let payload = sha256::Hash::hash(data);
         if let Some(record) = self.record(&payload, generation) {
             return self.advance(data, &record).await;
+        }
+        if self.is_dead(&payload) {
+            return Err(DaError::DeadPayload);
         }
         self.prune().await;
         let lock_base = (self.records.lock().unwrap().iter())
@@ -1251,6 +1784,12 @@ impl AnnexDa {
         // needs no package relay.
         self.send_attempt(&txs, false).await?;
         Ok(self.accepted(&txs).await)
+    }
+
+    /// Whether the last [`bump_fees`](NullifierDa::bump_fees) call named this
+    /// payload dead (see [`AnnexDa::dead`]).
+    fn is_dead(&self, payload: &sha256::Hash) -> bool {
+        self.dead.lock().unwrap().contains(payload)
     }
 
     /// Gather the publisher's UTXOs and build the signed publication
@@ -1538,6 +2077,13 @@ impl NullifierDa for AnnexDa {
         self.send(data, generation).await
     }
 
+    /// See [`AnnexDa::bump_fees`]: a reveal that is replaced is no longer
+    /// known by its old handle, and the retry that follows answers with
+    /// the replacement's (see [`AnnexDa::advance`]).
+    async fn bump_fees(&self, scope: &FeeScope) {
+        AnnexDa::bump_fees(self, scope).await
+    }
+
     /// Known while a record of `data` holds the handle (see
     /// [`AnnexDa::prune`]): a txid does not commit to the witness, so a
     /// carrier of other bytes under it is not that record's.
@@ -1742,6 +2288,11 @@ pub enum DaError {
         minimum: FeeRate,
         cap: FeeRate,
     },
+    /// The caller named this payload dead (see
+    /// [`NullifierDa::bump_fees`]): its ledger would accept nothing it
+    /// carries, so no new transaction is signed for it. One already signed
+    /// is still sent.
+    DeadPayload,
     /// Payload exceeds the annex size cap.
     DataTooLarge {
         len: usize,
@@ -1819,6 +2370,11 @@ impl core::fmt::Display for DaError {
                 f,
                 "marker prefix is {len} bytes; a txid has {DA_MARKER_MAX_BYTES}"
             ),
+            Self::DeadPayload => write!(
+                f,
+                "the ledger would accept nothing this payload carries, so no new transaction is \
+                 signed for it"
+            ),
             Self::FeeAboveCap { minimum, cap } => write!(
                 f,
                 "the backend's mempool takes nothing below {minimum}, above the fee cap of {cap}"
@@ -1865,6 +2421,10 @@ impl std::error::Error for DaError {}
 /// block already.
 const RPC_ALREADY_IN_CHAIN: i32 = -27;
 
+/// `RPC_VERIFY_REJECTED`: Bitcoin Core's mempool did not take the
+/// transaction.
+const RPC_VERIFY_REJECTED: i32 = -26;
+
 impl DaError {
     /// Whether the backend answered a broadcast and did not take the
     /// transaction, as opposed to not being reached. Not that the
@@ -1884,6 +2444,22 @@ impl DaError {
 }
 
 impl DaError {
+    /// Whether Bitcoin Core refused a broadcast for paying less than its
+    /// mempool takes now: below its minimum relay or mempool minimum fee
+    /// rate (`RPC_VERIFY_REJECTED`, said in words).
+    fn underpaid(&self) -> bool {
+        match self {
+            Self::Rpc(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(
+                error,
+            ))) => {
+                error.code == RPC_VERIFY_REJECTED
+                    && (error.message.contains("min relay fee not met")
+                        || error.message.contains("mempool min fee not met"))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this answer to a broadcast says the transaction is already in
     /// a block.
     fn already_confirmed(&self) -> bool {
@@ -1984,6 +2560,34 @@ impl Record {
             .collect()
     }
 
+    /// The attempts whose first transaction is attempt `attempt`'s, newest
+    /// first: a commit and the reveals a fee bump signed for it (see
+    /// [`AnnexDa::bump`]), or the one attempt otherwise.
+    fn siblings(&self, attempt: usize) -> impl Iterator<Item = &Arc<Vec<Transaction>>> {
+        let first = self.attempts[attempt][0].compute_txid();
+        (self.attempts.iter().rev()).filter(move |attempt| attempt[0].compute_txid() == first)
+    }
+
+    /// What its attempts spent that it may spend again, and whether each is
+    /// a commit's change: every input but those an attempt's own commit
+    /// envelope makes, so the commit change a fee bump's reveal spent (see
+    /// [`AnnexDa::bump`]) is one, and the envelope outputs are not.
+    fn recoverable(&self) -> Vec<(OutPoint, bool)> {
+        let commits: HashSet<Txid> = (self.attempts.iter())
+            .filter(|attempt| attempt.len() > 1)
+            .map(|attempt| attempt[0].compute_txid())
+            .collect();
+        let made: HashSet<Txid> = (self.attempts.iter())
+            .flat_map(|attempt| attempt.iter().map(Transaction::compute_txid))
+            .collect();
+        (self.inputs().into_iter())
+            .filter_map(|outpoint| {
+                let change = commits.contains(&outpoint.txid) && outpoint.vout == 1;
+                (change || !made.contains(&outpoint.txid)).then_some((outpoint, change))
+            })
+            .collect()
+    }
+
     /// Every output an attempt spends.
     fn inputs(&self) -> Vec<OutPoint> {
         (self.attempts.iter())
@@ -2011,6 +2615,22 @@ impl Record {
         let attempt = self.attempts.first()?;
         extract_payload(attempt.last()?)
     }
+}
+
+/// What became of a reveal [`AnnexDa::resign_reveal`] was to sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Resigned {
+    /// Signed, saved and sent, under this handle, lifting what it depends
+    /// on to this rate.
+    Sent(AnnexId, FeeRate),
+    /// What it was to spend has changed, or is not this key's: the next
+    /// round looks again.
+    Stale,
+    /// The fee cap leaves no room for it.
+    Capped,
+    /// No output of the funding address holds these sats, which paying
+    /// this rate takes.
+    Unfunded(u64, FeeRate),
 }
 
 /// Where a record's anchor stands (see [`AnnexDa::advance`]).
@@ -2531,12 +3151,13 @@ pub(crate) fn taproot_key_spend_sign(
     }
 }
 
-/// Sign input 0 of `tx` as a script-path spend of `prev_out` through the
-/// envelope leaf `script`, populating its witness with the Schnorr signature,
-/// the script and its control block. The leaf checks the untweaked key.
+/// Sign input 0 of `tx` as a script-path spend through the envelope leaf
+/// `script`, populating its witness with the Schnorr signature, the script
+/// and its control block. The leaf checks the untweaked key. `prev_outs` are
+/// what every input of `tx` spends, input 0's first.
 fn taproot_script_spend_sign(
     tx: &mut Transaction,
-    prev_out: &TxOut,
+    prev_outs: &[TxOut],
     script: &ScriptBuf,
     control_block: &ControlBlock,
     keypair: &secp256k1::Keypair,
@@ -2546,7 +3167,7 @@ fn taproot_script_spend_sign(
     let sighash = cache
         .taproot_script_spend_signature_hash(
             0,
-            &Prevouts::All(std::slice::from_ref(prev_out)),
+            &Prevouts::All(prev_outs),
             leaf_hash,
             TapSighashType::Default,
         )
@@ -2613,8 +3234,9 @@ fn commit_weight(tx: &Transaction) -> u64 {
         + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64
 }
 
-/// Weight of the reveal transaction once signed, passed with an empty
-/// witness: its single input spends the envelope leaf `script` by script path.
+/// Weight of the reveal transaction once signed, passed with empty
+/// witnesses: input 0 spends the envelope leaf `script` by script path, and
+/// any other input, which a fee bump adds, is a plain key-path spend.
 fn reveal_weight(tx: &Transaction, script: &ScriptBuf, control_block: &ControlBlock) -> u64 {
     let script_len = script.len() as u64;
     let control_len = control_block.size() as u64;
@@ -2626,6 +3248,7 @@ fn reveal_weight(tx: &Transaction, script: &ScriptBuf, control_block: &ControlBl
     weight += 1 + 1 + 64;
     weight += compact_size_len(script_len) + script_len;
     weight += compact_size_len(control_len) + control_len;
+    weight += KEY_SPEND_WITNESS_WEIGHT.to_wu() * (tx.input.len() as u64).saturating_sub(1);
     weight
 }
 
@@ -2714,6 +3337,7 @@ mod tests {
         let pool = |min: u64| {
             Ok(MempoolFees {
                 mempool_min: Some(rate(min)),
+                incremental: Some(FeeRate::MIN_RELAY),
             })
         };
         fn failed<T>() -> Result<T, DaError> {
@@ -2997,6 +3621,104 @@ mod tests {
         own.accepted(ambiguous.txid);
         assert!(!own.attempted.contains(&ambiguous.txid));
         assert!(own.broadcast.contains(&ambiguous.txid));
+    }
+
+    /// Attempts that share a commit, as a fee bump's do, are one spender of
+    /// the anchor: the newest answers for it, then the older ones, and an
+    /// attempt on another commit is not among them.
+    #[test]
+    fn a_fee_bump_shares_its_commit_with_the_attempt_it_raises() {
+        let tx = |lock: u32, spends: OutPoint| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::Blocks(Height::from_consensus(lock).unwrap()),
+            input: vec![TxIn {
+                previous_output: spends,
+                ..TxIn::default()
+            }],
+            output: vec![],
+        };
+        let anchor = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let (first, other) = (tx(0, anchor), tx(1, anchor));
+        let reveal =
+            |commit: &Transaction, lock: u32| tx(lock, OutPoint::new(commit.compute_txid(), 0));
+        let attempts = vec![
+            Arc::new(vec![first.clone(), reveal(&first, 0)]),
+            Arc::new(vec![other.clone(), reveal(&other, 0)]),
+            Arc::new(vec![first.clone(), reveal(&first, 1)]),
+        ];
+        let record = Record {
+            payload: sha256::Hash::hash(b"batch"),
+            anchor: (anchor, 1_000),
+            generation: 0,
+            lock_base: 0,
+            attempts: attempts.clone(),
+            recorded: None,
+            scanned: None,
+        };
+        let spenders = record.spenders();
+        let newest = spenders
+            .iter()
+            .rposition(|txid| *txid == first.compute_txid());
+        assert_eq!(newest, Some(2));
+        let siblings: Vec<_> = record.siblings(2).cloned().collect();
+        assert_eq!(siblings, vec![attempts[2].clone(), attempts[0].clone()]);
+        assert_eq!(record.siblings(0).count(), 2);
+        let alone: Vec<_> = record.siblings(1).cloned().collect();
+        assert_eq!(alone, vec![attempts[1].clone()]);
+        for attempt in &attempts {
+            assert_eq!(malformed(attempt, anchor), None);
+        }
+    }
+
+    /// What a record's attempts spent and it may offer again once a
+    /// wallet stops listing it: the inputs beside its anchors, and the
+    /// commit change a fee bump's reveal spent, which may be pending with
+    /// its commit; never a commit's envelope output.
+    #[test]
+    fn the_change_a_bump_spent_is_recoverable() {
+        let tx = |lock: u32, spends: &[OutPoint]| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::Blocks(Height::from_consensus(lock).unwrap()),
+            input: (spends.iter())
+                .map(|spends| TxIn {
+                    previous_output: *spends,
+                    ..TxIn::default()
+                })
+                .collect(),
+            output: vec![],
+        };
+        let outpoint = |n: u8| OutPoint::new(Txid::from_byte_array([n; 32]), 0);
+        let (anchor, beside, other) = (outpoint(7), outpoint(8), outpoint(9));
+        let commit = tx(0, &[anchor, beside]);
+        let envelope = OutPoint::new(commit.compute_txid(), 0);
+        let change = OutPoint::new(commit.compute_txid(), 1);
+        let again = tx(1, &[anchor, other]);
+        let record = Record {
+            payload: sha256::Hash::hash(b"batch"),
+            anchor: (anchor, 1_000),
+            generation: 0,
+            lock_base: 0,
+            attempts: vec![
+                Arc::new(vec![commit.clone(), tx(0, &[envelope])]),
+                Arc::new(vec![commit.clone(), tx(1, &[envelope, change])]),
+                Arc::new(vec![
+                    again.clone(),
+                    tx(0, &[OutPoint::new(again.compute_txid(), 0)]),
+                ]),
+            ],
+            recorded: None,
+            scanned: None,
+        };
+        let recoverable: HashSet<_> = record.recoverable().into_iter().collect();
+        let expected: HashSet<_> = [
+            (anchor, false),
+            (beside, false),
+            (change, true),
+            (other, false),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(recoverable, expected);
     }
 
     #[test]
@@ -4307,6 +5029,58 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].attempts.len(), 2);
         assert_eq!(records[0].anchor, (funds, 400));
+        server.abort();
+    }
+
+    /// A payload the caller names dead gets no new transaction: no record
+    /// on a first publication, and, once its newest attempt is refused with
+    /// an input beside the anchor gone, only that attempt sent again rather
+    /// than another signed. A later call that no longer names it lifts that.
+    fn dead(data: &[u8]) -> FeeScope {
+        FeeScope {
+            live: Vec::new(),
+            dead: vec![data.to_vec()],
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_new_is_signed_for_a_dead_payload() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let posted = || chain.lock().unwrap().posted.clone();
+
+        da.bump_fees(&dead(b"payload")).await;
+        let first = da.publish(b"payload", 0).await;
+        assert!(matches!(first, Err(DaError::DeadPayload)), "{first:?}");
+        assert!(posted().is_empty());
+        assert!(da.records.lock().unwrap().is_empty());
+
+        da.bump_fees(&FeeScope::default()).await;
+        da.publish(b"payload", 0).await.unwrap();
+        assert_eq!(posted().len(), 1);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        da.bump_fees(&dead(b"payload")).await;
+        let retry = da.publish(b"payload", 0).await;
+        assert!(matches!(retry, Err(DaError::DeadPayload)), "{retry:?}");
+        assert_eq!(posted().len(), 2, "only the resend");
+        assert_eq!(posted()[1].0, posted()[0].0);
+        assert_eq!(da.records.lock().unwrap()[0].attempts.len(), 1);
+
+        chain.lock().unwrap().post_statuses = VecDeque::from([400]);
+        da.bump_fees(&FeeScope::default()).await;
+        let second = da.publish(b"payload", 0).await.unwrap();
+        assert_eq!(posted().len(), 4);
+        assert_eq!(posted()[3].0.compute_txid(), second.0);
+        assert_eq!(posted()[3].0.input[1].previous_output, more);
+        assert_eq!(da.records.lock().unwrap()[0].attempts.len(), 2);
         server.abort();
     }
 
@@ -5949,6 +6723,7 @@ mod tests {
                 floor,
                 cap: FeeRate::from_sat_per_kvb(10_000),
                 target_blocks: 2,
+                bump_after: 0,
             });
         let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
         miner
@@ -5968,6 +6743,160 @@ mod tests {
         miner
             .generate_to_address(1, &da.address())
             .expect("confirm");
+    }
+
+    /// A reveal pending on a local `bitcoind -regtest` for the policy's
+    /// blocks is replaced by one paying more, from the commit's change, and
+    /// again from the same input; the old handle is no longer known, a
+    /// retry answers with the newest, and the block that confirms the
+    /// commit carries that reveal alone, with the same payload. A reveal
+    /// that has not waited long enough is left alone.
+    ///
+    /// `#[ignore]`: needs the node [`regtest_rpc_round_trip`] describes, and
+    /// `--test-threads=1`: another test mining meanwhile would age the
+    /// reveal.
+    #[tokio::test]
+    #[ignore]
+    async fn regtest_bumps_a_stuck_reveal() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use bitcoincore_rpc::RpcApi;
+
+        const RPC_URL: &str = "http://127.0.0.1:18443";
+        let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
+        let config = RpcConfig::new(RPC_URL)
+            .with_auth(auth())
+            .with_wallet("glass-coins-fee-bump-test")
+            .with_rescan(ImportRescan::Full);
+        let key = SecretKey::from_str(&"6b".repeat(32)).unwrap();
+        let policy = FeePolicy {
+            floor: FeeRate::MIN_RELAY,
+            cap: FeeRate::from_sat_per_kvb(50_000),
+            target_blocks: 2,
+            bump_after: 2,
+        };
+        let da = AnnexDa::new(key, BitcoinNetwork::regtest(config), "5c", Carrier::Witness)
+            .expect("config validates")
+            .with_fees(policy);
+        let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
+        let address = da.address();
+        miner
+            .generate_to_address(101, &address)
+            .expect("mine funding blocks (is bitcoind -regtest running?)");
+        // Blocks that confirm nothing: the reveal waits through them.
+        let empty_blocks = |n: usize| {
+            for _ in 0..n {
+                let _: serde_json::Value = miner
+                    .call(
+                        "generateblock",
+                        &[
+                            serde_json::json!(address.to_string()),
+                            serde_json::json!([]),
+                        ],
+                    )
+                    .expect("mine an empty block");
+            }
+        };
+        let entry = |txid: Txid| miner.get_mempool_entry(&txid).ok();
+
+        let data = vec![0x6b; 3_000];
+        let live = FeeScope {
+            live: vec![(data.clone(), 0)],
+            dead: Vec::new(),
+        };
+        let first = da.publish(&data, 0).await.expect("publish");
+        let reveal = da
+            .backend()
+            .transaction(first.0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let commit = reveal.input[0].previous_output.txid;
+        let rate = |txid: Txid| {
+            let entry = entry(txid).expect("pending");
+            FeeRate::of(entry.fees.ancestor.to_sat(), entry.ancestor_size)
+        };
+        let before = rate(first.0);
+
+        // Not yet waited long enough.
+        empty_blocks(1);
+        da.bump_fees(&live).await;
+        assert!(da.known(&first, &data).await.unwrap());
+
+        empty_blocks(1);
+        // Waited long enough, but the caller's ledger would accept nothing
+        // from the payload: no new fee is signed.
+        da.bump_fees(&dead(&data)).await;
+        assert!(entry(first.0).is_some(), "a dead payload is not replaced");
+        // Nor is one the caller did not find live this round.
+        da.bump_fees(&FeeScope::default()).await;
+        assert!(
+            entry(first.0).is_some(),
+            "an unlooked-at payload is not replaced"
+        );
+        assert!(da.known(&first, &data).await.unwrap());
+        da.bump_fees(&live).await;
+        assert!(entry(first.0).is_none(), "the reveal was replaced");
+        assert!(!da.known(&first, &data).await.unwrap());
+        let second = da
+            .publish(&data, 0)
+            .await
+            .expect("the retry finds the replacement");
+        assert_ne!(second, first);
+        assert!(da.known(&second, &data).await.unwrap());
+        let bumped = da
+            .backend()
+            .transaction(second.0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(txid_matches_marker(&second.0, &[0x5c]));
+        assert_eq!(bumped.input[0].previous_output, OutPoint::new(commit, 0));
+        assert_eq!(bumped.input[1].previous_output, OutPoint::new(commit, 1));
+        assert_eq!(extract_payload(&bumped), Some(data.clone()));
+        let after = rate(second.0);
+        assert!(
+            after.sat_per_kvb() * 2 >= before.sat_per_kvb() * 3,
+            "{before} to {after}"
+        );
+        let paid = entry(second.0).unwrap();
+        assert_eq!(paid.vsize, bumped.weight().to_vbytes_ceil());
+
+        // Again, from the same input.
+        empty_blocks(2);
+        da.bump_fees(&live).await;
+        let third = da
+            .publish(&data, 0)
+            .await
+            .expect("the retry finds the replacement");
+        assert_ne!(third, second);
+        let again = da
+            .backend()
+            .transaction(third.0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            again.input[1].previous_output,
+            bumped.input[1].previous_output
+        );
+        assert!(rate(third.0) > after);
+
+        // The commit and the newest reveal confirm together.
+        let start = miner.get_block_count().unwrap() as u32 + 1;
+        miner.generate_to_address(1, &address).expect("confirm");
+        let block = da.scanner(start).next_block().await.expect("scan");
+        let found: Vec<_> = (block.publications.iter())
+            .map(|publication| (publication.handle.clone(), publication.data.clone()))
+            .collect();
+        assert_eq!(found, vec![(third.clone(), data.clone())]);
+        assert!(!da.known(&first, &data).await.unwrap());
+        assert!(!da.known(&second, &data).await.unwrap());
+        assert!(da.known(&third, &data).await.unwrap());
+        assert_eq!(da.publish(&data, 0).await.unwrap(), third);
+        // Nothing pending: nothing to raise.
+        empty_blocks(2);
+        da.bump_fees(&live).await;
+        assert!(da.known(&third, &data).await.unwrap());
     }
 
     /// A dusted publisher address on a local `bitcoind -regtest`: the

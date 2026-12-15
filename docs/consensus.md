@@ -372,7 +372,12 @@ config:
   flush sends those batches in ordinal order while earlier batches can still
   be awaiting confirmation. A lost batch is posted again byte for byte.
   Staging uses `da_publish = "witness"`. A commit transaction and a reveal
-  transaction carry each batch in the reveal's witness. Under validator
+  transaction carry each batch in the reveal's witness. On a Bitcoin Core
+  (RPC) backend a batch whose reveal waits too long can have its fee raised
+  (`[publisher] fee_bump_blocks`, below): the new reveal carries the same
+  batch bytes, so ingestion sees the same batch whichever reveal lands, and
+  only one of them can. Staging runs on Mutinynet through esplora, which
+  neither estimates fees nor raises them. Under validator
   sequencing `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
   batch holds one BIP 458 aggregate response over every sigil of every block
   it carries, and ingest verifies it first: if it fails, the whole batch is
@@ -1396,11 +1401,21 @@ A retry carries the record of the bundle's current generation on:
   refuses it and an input beside the anchor is gone, another attempt is
   signed on the same anchor with other inputs beside it, and the next
   block-height lock time so that it is another transaction even on the
-  same outputs, and sent. Another attempt has the same anchor and feerate,
-  so a refusal for anything else, or a rate limit, signs nothing and keeps
-  the slot: a replacement that mempool policy wants paid more is refused,
-  and the earlier attempt stays the one that can land. A record signs at
-  most eight attempts.
+  same outputs, and sent. So is one, at the rate a new publication pays
+  now, when Bitcoin Core refuses it for paying less than its mempool takes
+  (below its minimum relay or mempool minimum fee rate, as once the minimum
+  rose and evicted it) and the anchor is there: confirmed on the best chain
+  and unspent; an older attempt with all its inputs there is sent first,
+  as rates can fall between attempts and it may pay enough. The inputs
+  beside the anchor may include ones earlier attempts of the record spent:
+  Bitcoin Core's watch-only wallet keeps counting an output spent by a
+  transaction the mempool evicted and leaves it out of its listing, so
+  those are asked of the node itself (`gettxout`) and taken when it has
+  them confirmed, unspent and at the funding address. Another attempt has the same anchor and otherwise the same
+  feerate, so a refusal for anything else, or a rate limit, signs nothing
+  and keeps the slot: a replacement that mempool policy wants paid more is
+  refused, and the earlier attempt stays the one that can land. A record
+  signs at most eight attempts.
 - An anchor that the backend cannot settle, such as one whose cached spender
   is an attempt of ours a reorganisation took out, is handled as unspent:
   the newest attempt is sent again. Once the backend refuses it and an
@@ -1429,6 +1444,84 @@ A retry carries the record of the bundle's current generation on:
   the node spending its funds. With Bitcoin Core, a mempool spend that
   appears between the spender and UTXO queries can also cause a transient
   `anchor lost` result. The next retry checks the anchor again.
+
+On a `bitcoind` backend a commit-reveal publication's fee can be raised
+(`[publisher] fee_bump_blocks`, 0 and off by default). Before each flush, a
+reveal that Bitcoin Core's mempool has held for that many blocks, with no
+transaction of the mempool spending its output, is replaced: another reveal
+of the same commit output, with the same payload under the same marker, and
+one more input, an output of the publisher address, which pays the higher
+fee. The commit is never replaced. Through the reveal, the higher fee pays
+for the commit too, and for every unconfirmed commit whose change that one
+spends (child pays for parent), so the newest reveal of a chain of flushed
+batches lifts the commits before it without evicting anything; a reveal
+whose output a later commit spends is lifted that way, never replaced. Each
+stuck reveal is raised by itself, so commits that two of them depend on can
+be paid for twice, up to the cap.
+
+The replacement aims for the rate a new publication would pay, and for at
+least half again what the reveal and its unconfirmed ancestors pay now
+(and at least the incremental relay rate more), at most `fee_cap` over
+the package, and follows BIP 125 as Bitcoin Core applies it: it pays more
+than the reveal it replaces by at least the incremental relay rate over its
+own size, at a higher rate of its own. Every reveal signals replaceability
+(its mined `nSequence` is below `0xfffffffe`), and Bitcoin Core 28 and
+later replace without it. A reveal already paying the cap, or one whose
+replacement BIP 125 would take past it, is left, and the node says so
+once. The input it adds is, in order: the one an earlier bump of that
+reveal added, the commit's own change, or the smallest confirmed output
+that pays for it, one another reveal of the same commit spends included
+(they conflict on the commit output). One the wallet no longer lists
+because an evicted reveal of the commit spent it, the commit's own change
+included, is asked of the node (`gettxout`) and taken if it is there, at
+the funding address and spent by no other record; the change may be
+pending with its commit. So it adds no unconfirmed transaction the reveal
+did not already depend on. A replacement saved by an earlier
+bump whose broadcast did not go through, as when the node stopped, is sent
+again before another is signed. A replaced reveal waits the same number of blocks again
+before the next bump, counted from its own entry into the mempool. A
+restart of the node keeps that count, as Bitcoin Core still holds the
+entry; a restart of `bitcoind` starts it again, because Bitcoin Core
+reloads its mempool at the tip it restarts at.
+
+The replacement is another attempt of the record, sharing the commit, saved
+before it is broadcast. The anchor and its spender are unchanged, so the
+record's guarantee stands: at most one attempt confirms, and a lost anchor
+is detected as before. The old reveal's handle is no longer known once it
+is replaced, so the flush that follows retries the batch, and the retry
+answers with the reveal the backend has, the newest first, without
+building anything (see above); the log records it as one more handle of the
+batch. The scan attributes a landing of any of the record's reveals to the
+batch, and a record is forgotten once the reveal that landed is recorded
+and deep enough. When none of a commit's reveals is pending, the newest is
+sent again, and an older one if the backend refuses it. One Bitcoin Core
+refuses for paying less than its mempool takes, as once the mempool
+minimum has risen and evicted it, would be refused every time; so before
+each flush, whatever `fee_bump_blocks` says, a record whose commit won its
+anchor, pending or confirmed with its envelope output unspent, none of
+whose reveals the node takes back, newest first, and one of which it
+refuses so (another may be refused for an input a reorganisation took out)
+gets another reveal of that commit signed the same way, with one more
+input from any output there is: it pays the rate a new publication would pay
+now over its own size, and lifts a pending commit to that rate with it. It
+conflicts with every other reveal of the commit, so the guarantee stands.
+A record keeps one of its eight attempts for signing on its anchor again,
+so a reveal is raised or signed again at most six times. A replacement
+the backend refuses is dropped from the record again only by the call
+that signed it; one saved earlier, which an earlier broadcast may have
+sent to peers, is kept. Before each flush the publisher sorts the
+bundles that flush looks at (at most 32: the newest and a page of the older ones) into those the ledger
+can still accept something from, each with the generation it is
+published for, and those it can accept nothing from, every sigil dead
+(see above). Only the first get a new fee from either path; every other
+record, a dead bundle's or one the flush did not look at, has its saved
+reveals sent again and nothing signed. Until the next flush, the
+retries of the dead ones sign nothing either: no new record and no other
+attempt on an anchor. Attempts already signed are still sent, and the
+retry's error is logged and skipped like any other of a dead bundle. A
+new bundle, in neither list, is published as usual.
+Neither the payload nor the state file's format
+changes.
 
 An anchor is a confirmed output so that nothing a later publication does
 can make it vanish. A record's other inputs may be unconfirmed change of

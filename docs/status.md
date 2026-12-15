@@ -114,7 +114,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   a local bitcoind. A local test pass does not prove a live-chain publication.
   Every transaction for one requested landing spends one anchor output, so at
   most one confirms; replacements are re-signed at the publication's fee
-  rate, with no fee bumping, and a record whose anchor is lost stalls for the operator.
+  rate. A pending reveal can have its fee raised on a bitcoind backend
+  (`fee_bump_blocks`), by a replacement reveal of the same commit; its
+  regtest test (`regtest_bumps_a_stuck_reveal`) is ignored by default, and
+  no bump has run on a live chain, and a record whose anchor is lost stalls for the operator.
 
 ## Missing security and functionality
 

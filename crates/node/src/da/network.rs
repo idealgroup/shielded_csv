@@ -45,8 +45,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ::bitcoin::{
-    Address, BlockHash, CompactTarget, Network, OutPoint, Transaction, TxMerkleNode, Txid, Wtxid,
-    block, hashes::Hash,
+    Address, Amount, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction,
+    TxMerkleNode, TxOut, Txid, Wtxid, block, hashes::Hash,
 };
 pub use bitcoincore_rpc::Auth as RpcAuth;
 use bitcoincore_rpc::{
@@ -304,7 +304,54 @@ impl BitcoinNetwork {
             let pool: serde_json::Value = node.call("getmempoolinfo", &[])?;
             Ok(MempoolFees {
                 mempool_min: btc_per_kvb(&pool["mempoolminfee"]),
+                incremental: btc_per_kvb(&pool["incrementalrelayfee"]),
             })
+        })
+        .await
+    }
+
+    /// What an RPC backend's mempool has of `txid` (`getmempoolentry`, read
+    /// as JSON): `None` when it does not have it, and always on esplora,
+    /// whose publications are not fee-bumped.
+    pub async fn mempool_entry(&self, txid: Txid) -> Result<Option<MempoolEntry>, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let entry: serde_json::Value =
+                match node.call("getmempoolentry", &[serde_json::json!(txid)]) {
+                    Ok(entry) => entry,
+                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            let bad = || DaError::WalletSetup(format!("a malformed mempool entry for {txid}"));
+            let number = |value: &serde_json::Value| value.as_u64().ok_or_else(bad);
+            let sats = |value: &serde_json::Value| {
+                (value.as_f64())
+                    .and_then(|btc| Amount::from_btc(btc).ok())
+                    .map(Amount::to_sat)
+                    .ok_or_else(bad)
+            };
+            let spent_by = (entry["spentby"].as_array().ok_or_else(bad)?.iter())
+                .map(|txid| {
+                    txid.as_str()
+                        .and_then(|txid| txid.parse().ok())
+                        .ok_or_else(bad)
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Some(MempoolEntry {
+                vsize: number(&entry["vsize"])?,
+                height: u32::try_from(number(&entry["height"])?).map_err(|_| bad())?,
+                fee: sats(&entry["fees"]["base"])?,
+                ancestor_vsize: number(&entry["ancestorsize"])?,
+                ancestor_fees: sats(&entry["fees"]["ancestor"])?,
+                descendant_count: number(&entry["descendantcount"])?,
+                spent_by,
+            }))
         })
         .await
     }
@@ -555,6 +602,39 @@ impl BitcoinNetwork {
                 blocking(move || {
                     let out = node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?;
                     Ok(out.is_some_and(|out| out.confirmations > 0))
+                })
+                .await
+            }
+        }
+    }
+
+    /// What `outpoint` holds, and whether it is confirmed on the best chain,
+    /// if it is there, spendable (a coinbase output mature), and spent by
+    /// nothing pending or confirmed, as an RPC backend's node itself answers
+    /// (`gettxout` with its mempool): an output of a pending transaction is
+    /// answered unconfirmed. Its watch-only wallet can keep counting an
+    /// output spent by a transaction of ours the mempool evicted, and leave
+    /// it out of [`spendable_utxos`](Self::spendable_utxos), where this
+    /// still finds it. Esplora answers `None`: its listing is no wallet's.
+    pub async fn unspent_output(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<(TxOut, bool)>, DaError> {
+        match self {
+            Self::MutinynetEsplora(_) => Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
+                let node = rpc.node().await?;
+                blocking(move || {
+                    let out = node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?;
+                    Ok(out
+                        .filter(|out| !out.coinbase || out.confirmations >= COINBASE_MATURITY)
+                        .map(|out| {
+                            let txout = TxOut {
+                                value: out.value,
+                                script_pubkey: ScriptBuf::from_bytes(out.script_pub_key.hex),
+                            };
+                            (txout, out.confirmations > 0)
+                        }))
                 })
                 .await
             }
@@ -968,6 +1048,29 @@ impl BitcoinNetwork {
     }
 }
 
+/// What a node's mempool has of one transaction (see
+/// [`BitcoinNetwork::mempool_entry`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MempoolEntry {
+    /// Its virtual size.
+    pub vsize: u64,
+    /// The chain's height when it entered the mempool: it has waited the
+    /// blocks since. A restart of `bitcoind` reloads its mempool at the
+    /// tip, so the count starts again there.
+    pub height: u32,
+    /// Its own fee, in sats.
+    pub fee: u64,
+    /// The virtual size of it and every unconfirmed transaction it depends
+    /// on.
+    pub ancestor_vsize: u64,
+    /// The fees of it and every unconfirmed transaction it depends on.
+    pub ancestor_fees: u64,
+    /// It and every pending transaction that depends on it.
+    pub descendant_count: u64,
+    /// The pending transactions that spend its outputs.
+    pub spent_by: Vec<Txid>,
+}
+
 /// A transaction as the backend has it, and whether its witnesses are
 /// there as mined: a block checked against its witness commitment, or a
 /// node's full serialization, has them; an esplora address page, which may
@@ -1281,6 +1384,9 @@ impl std::fmt::Debug for RpcBackend {
 }
 
 /// `RPC_WALLET_NOT_FOUND`: `loadwallet` on a wallet that does not exist.
+/// Confirmations a coinbase output needs before it may be spent.
+const COINBASE_MATURITY: u32 = 100;
+
 const RPC_WALLET_NOT_FOUND: i32 = -18;
 /// `RPC_WALLET_ALREADY_LOADED` (and `-4` on some versions): `loadwallet` on
 /// an already-loaded wallet.

@@ -12,6 +12,21 @@ pub mod network;
 use std::fmt::Debug;
 use std::future::Future;
 
+/// What a caller has established this round about the payloads it waits on,
+/// for [`NullifierDa::bump_fees`]: which a backend may spend more on, and
+/// which it should sign nothing new for. A payload in neither, as one beyond
+/// the page of bundles a round looks at, is not spent on either.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeeScope {
+    /// The payloads, each with the generation it is published for, that the
+    /// caller's ledger can still accept something from: the only
+    /// publications whose fee may be raised.
+    pub live: Vec<(Vec<u8>, u64)>,
+    /// The payloads it can accept nothing from, as an L1 bundle whose sigils
+    /// have all expired.
+    pub dead: Vec<Vec<u8>>,
+}
+
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Publish nullifier data on a backend and read it back.
@@ -68,6 +83,22 @@ pub trait NullifierDa {
         data: &[u8],
         generation: u64,
     ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send;
+
+    /// Raise the fee of publications that have waited too long to confirm,
+    /// or that its mempool refuses for their fee, where this backend does:
+    /// one it raises is then carried by another
+    /// transaction, and no longer [`known`](Self::known) by its old handle,
+    /// so the caller's retry ([`publish`](Self::publish) of the same
+    /// generation) answers with the new one. The payload is the same.
+    /// Only the publications of `scope.live` get a new fee; a backend may
+    /// also keep `scope.dead` until the next call and sign no new
+    /// transaction for those payloads when they are published, sending only
+    /// what it signed before, so a caller passes the current scope before
+    /// each round of retries. Nothing by default.
+    fn bump_fees(&self, scope: &FeeScope) -> impl Future<Output = ()> + Send {
+        let _ = scope;
+        async {}
+    }
 
     /// The generation `handle`, as a scanned block names it (see
     /// [`ScannedBlock::publications`]), carrying `data`, was published for,
@@ -193,6 +224,10 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
 
     fn generation(&self, handle: &str, data: &[u8]) -> Option<u64> {
         (**self).generation(handle, data)
+    }
+
+    fn bump_fees(&self, scope: &FeeScope) -> impl Future<Output = ()> + Send {
+        (**self).bump_fees(scope)
     }
 
     fn revoked(&self, handle: &str, data: &[u8]) {

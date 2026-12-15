@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::da::NullifierDa;
+use crate::da::{FeeScope, NullifierDa};
 use glass_core::claim::sigil::{
     Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
@@ -1345,8 +1345,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// [`Self::next_bundle`] itself, releasing the publisher between them.
     pub async fn flush(&mut self) -> Result<Vec<D::Handle>, D::Error> {
         self.acknowledge_scanned();
+        let watched = self.watched();
+        // Only a watched bundle the ledger can still accept something from
+        // gets a new fee; a dead one's retry below signs nothing new: what
+        // was signed is sent again.
+        let scope = self.fee_scope(watched.iter().map(|(bid, bytes, _)| (*bid, &bytes[..])));
+        self.da.bump_fees(&scope).await;
         let mut sent = Vec::new();
-        for (bid, bytes, handles) in self.watched() {
+        for (bid, bytes, handles) in watched {
             let republished = match known(&self.da, &bytes, &handles).await {
                 Ok(true) => continue,
                 Ok(false) => self.da.publish(&bytes, self.generation(bid)).await,
@@ -1400,6 +1406,24 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// [`NullifierDa::publish`] takes it: the same for every retry of it,
     /// across restarts, and a new one each time the log records the bytes
     /// published again.
+    /// What this round establishes about `watched`, the bundles it looks
+    /// at, for [`NullifierDa::bump_fees`]: which the ledger can still
+    /// accept something from, under the generation each is published for,
+    /// and which it can accept nothing from ([`Self::is_dead_payload`]). A
+    /// bundle not among them, as one past the page [`Self::watched`] lists,
+    /// is in neither, and gets no new fee.
+    pub fn fee_scope<'a>(&self, watched: impl IntoIterator<Item = (Digest, &'a [u8])>) -> FeeScope {
+        let mut scope = FeeScope::default();
+        for (bid, bytes) in watched {
+            if self.is_dead_payload(bytes) {
+                scope.dead.push(bytes.to_vec());
+            } else {
+                scope.live.push((bytes.to_vec(), self.generation(bid)));
+            }
+        }
+        scope
+    }
+
     pub fn generation(&self, bid: Digest) -> u64 {
         self.index.generation(bid).expect("a logged payload")
     }
