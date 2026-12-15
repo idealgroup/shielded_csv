@@ -57,3 +57,38 @@ test("a wallet the directory keeps is not stored under a second name", async () 
     await moved.cleanup();
   }
 });
+
+test("what stores, opens or removes a wallet holds one lock over the storage, whatever its name", async (t) => {
+  const locks = globalThis.navigator?.locks;
+  if (!locks) return t.skip("no Web Locks in this Node");
+  const store = "shielded-csv-wallet-sdk:storage!";
+  const taken = [];
+  const request = locks.request.bind(locks);
+  t.mock.method(locks, "request", (name, ...rest) => {
+    taken.push(name);
+    return request(name, ...rest);
+  });
+  const storeHeld = async () => (await locks.query()).held.some((lock) => lock.name === store);
+
+  const first = await open("first");
+  // Taken to open it, and let go of once it is open: an open wallet holds its own name's lock only.
+  assert.ok(taken.includes(store));
+  assert.equal(await storeHeld(), false);
+  const file = await first.exportKeyfile();
+  await first.cleanup();
+  await ShieldedWallet.remove({ ...options, name: "first" });
+
+  // Two imports of one wallet under two names at once take turns: one is stored, the other refused.
+  taken.length = 0;
+  const imports = await Promise.allSettled([
+    ShieldedWallet.importKeyfile(file, { ...options, name: "one" }),
+    ShieldedWallet.importKeyfile(file, { ...options, name: "two" }),
+  ]);
+  assert.deepEqual(imports.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+  assert.match(String(imports.find((result) => result.status === "rejected").reason), /already kept here/);
+  assert.equal(taken.filter((name) => name === store).length, 2);
+  for (const name of ["one", "two"]) {
+    if (await ShieldedWallet.exists({ ...options, name })) await ShieldedWallet.remove({ ...options, name });
+  }
+  assert.equal(await storeHeld(), false);
+});
