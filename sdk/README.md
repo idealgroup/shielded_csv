@@ -312,8 +312,9 @@ on X earns one batch per campaign, for one wallet.
 - A withdrawal whose claim the bridge refuses for its token is given one
   kept token by each round of the sync. With none left, or the one offered
   refused too, it waits, costing nothing, with `needsUnlock` set:
-  `unlock(post, { withdrawalId })` clears it and finishes the withdrawal,
-  and so does a bridge that says it holds the claim. The bridges are asked
+  `unlock(post, { withdrawalId })` makes the claim at once with a token
+  the post gave, and the flag clears once the bridge says it holds the
+  claim. The bridges are asked
   once when the wallet is opened, with the sync off too, so `needsUnlock`
   holds from the first read; a round that gets no answer from a
   withdrawal's bridge leaves it as it was.
@@ -358,15 +359,16 @@ again pays again. Pass an `intent`, as with `transfer`: asked again with
 it, the payment is answered with the one already made (`recovered: true`)
 and pays nothing, also after a restart. Without one, a payment is
 remembered in the wallet's storage (an invoice by itself, an address with
-its amount) until the sync finds it `PAID` or `REFUNDED`. While it is,
-asking for it again is answered with the latest such payment
-(`recovered: true`), whatever fee cap is asked now, unless its result was
-already returned in this page or process: there, paying the same address
-and amount again pays again. So a payment whose outcome was never heard
-(it failed as `unknown`, or the page closed before the result arrived) is
-not paid twice by a retry, also after a restart. Asking for it with
-another amount, or under an `intent` of your own, is refused with
-`earlierIntent` until then. To pay the same address and amount again on
+its amount) until the sync finds it `PAID` or `REFUNDED` and its result
+was returned to you; one whose result was never returned (it failed as
+`unknown`, or the page closed before the result arrived) is remembered for
+a day after it was asked, settled or not. While it is, asking for it again
+is answered with the latest such payment (`recovered: true`), whatever fee
+cap is asked now, unless its result was already returned: then paying the
+same address and amount again pays again. So a payment whose outcome was
+never heard is not paid twice by a retry within that day, also after a
+restart. Asking for it with another amount or other details, or under an
+`intent` of your own, is refused with `earlierIntent` until then. To pay the same address and amount again on
 purpose before the first settles (after a restart, or while it is `LOST`
 or `KEPT`, which may still pay), call `lightning.forgetAttempt(intent)`
 with the earlier payment's intent (`earlierIntent`, or `intent` in
