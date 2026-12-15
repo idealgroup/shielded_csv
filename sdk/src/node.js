@@ -194,6 +194,10 @@ function storage(file) {
         }
         fs.renameSync(tmp, file);
         renamed = true;
+        // The file is this save's from here, whatever follows: a later save
+        // checks against it, not against the one it replaced.
+        generation += 1;
+        data = next;
       } finally {
         unlock();
       }
@@ -207,8 +211,6 @@ function storage(file) {
     } finally {
       fs.closeSync(dir);
     }
-    generation += 1;
-    data = next;
   };
   return {
     getItem: (key) => (Object.hasOwn(data, key) ? data[key] : null),
