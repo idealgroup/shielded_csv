@@ -361,8 +361,8 @@ and pays nothing, also after a restart. Without one, a payment is
 remembered in the wallet's storage (an invoice by itself, an address with
 its amount) until the sync finds it `PAID` or `REFUNDED` and its result
 was returned to you; one whose result was never returned (it failed as
-`unknown`, or the page closed before the result arrived) is remembered for
-a day after it was asked, settled or not. While it is, asking for it again
+`unknown`, or the page closed before the result arrived) is remembered
+until a day after it is paid or refunded. While it is, asking for it again
 is answered with the latest such payment (`recovered: true`), whatever fee
 cap is asked now, unless its result was already returned: then paying the
 same address and amount again pays again. So a payment whose outcome was

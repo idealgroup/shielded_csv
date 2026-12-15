@@ -872,7 +872,9 @@ export interface Withdrawals {
    * withdrawal will go, and the tokens are kept in the wallet's storage. The
    * same post gives the same tokens again, as after a restore. With
    * `withdrawalId`, a withdrawal that {@link Withdrawal.needsUnlock}, the
-   * post is claimed at the bridge that one was made for. Throws an
+   * post is claimed at the bridge that one was made for, and the call
+   * resolves after a check of the withdrawals has offered it a token
+   * ({@link check}); a check that fails is left to the sync. Throws an
    * {@link UnlockError}.
    */
   unlock(post: string, options?: { withdrawalId?: string }): Promise<{ tokensLeft: number }>;
@@ -1031,13 +1033,15 @@ interface Gate {
  * the intent it was asked under, so that asking again before its outcome
  * reached the caller is answered with that payment and pays nothing twice.
  * `heard` marks one whose outcome reached the caller, `at` when it was
- * asked. It goes once the service has settled the payment and its outcome
- * was heard, or a day after it was asked if it never was
- * (`#retireSettled`), or at once if the attempt made nothing. A newer entry of the same terms is
+ * asked, `settled` when the sync first found its payment settled. It goes
+ * once the service has settled the payment and its outcome was heard, or
+ * a day after it settled if it never was, or a day after it was asked if
+ * no payment was made under it (`#retireSettled`), or at once if the
+ * attempt is known to have made nothing. A newer entry of the same terms is
  * made only once the older one's outcome reached the caller, so the older
  * one is then marked `superseded` and answers nothing again, even once the
  * newer one is gone (settled, or let go with `forgetAttempt`); it stays
- * only until its own payment settles. Entries kept before the mark are
+ * only until it is retired as any entry is. Entries kept before the mark are
  * marked when read: all but the newest of each key are superseded.
  */
 interface Kept {
@@ -1051,7 +1055,7 @@ interface Kept {
     spent: string[];
     reserved: string[];
   }[];
-  pending: { key: string; details: string; intent: string; superseded?: true; heard?: true; at?: number }[];
+  pending: { key: string; details: string; intent: string; superseded?: true; heard?: true; at?: number; settled?: number }[];
 }
 
 const OUTCOMES = ["made", "not-made", "unknown"];
@@ -1069,8 +1073,9 @@ const OPEN_LIGHTNING = ["recorded", "sending", "refunding", "lost", "kept"];
 // coin may land after all, and a kept one still holds the debit.
 const SETTLED_LIGHTNING = ["paid", "refunded"];
 
-// How long a settled Lightning payment whose outcome the caller never heard
-// stays remembered, for a retry to be answered with it.
+// How long a Lightning payment whose outcome the caller never heard stays
+// remembered once settled, for a retry to be answered with it; and one
+// under which no payment was made, from when it was asked.
 const UNHEARD_MS = 24 * 3600_000;
 
 // The most of a bridge's status the module reads; a longer one it refuses.
@@ -1843,8 +1848,9 @@ export class Wallet {
           reserved: had?.reserved ?? [],
         });
         this.#keep(kept);
-        // A claim that waits for a token is made with the next sync round.
-        this.#withdrawalsChecked = 0;
+        // A claim that waits for a token is made with the next sync round,
+        // or below for the withdrawal named.
+        if (options.withdrawalId === undefined) this.#withdrawalsChecked = 0;
         return { tokensLeft: this.#settleTokens(raw, gate) };
       });
       // For a withdrawal waiting for a token, its claim is made now, and
@@ -2221,16 +2227,29 @@ export class Wallet {
   // (SETTLED_LIGHTNING): paid, or refunded, which pays nothing more, once
   // their outcome was heard, so the record does not grow with every
   // payment. One never heard (the call failed as `unknown`, or the page or
-  // process ended) stays for a retry to be answered with, for a day; one
-  // lost or kept for good goes with `forgetAttempt`.
+  // process ended) stays for a retry to be answered with, for a day after
+  // the sync first found it settled. One under which no payment was made
+  // (a call refused for an earlier payment cut short) has nothing to answer
+  // with, and goes a day after it was asked. One lost or kept may still pay
+  // or return the debit, and stays; `forgetAttempt` lets it go. `payments`
+  // is every Lightning payment of the wallet.
   #retireSettled(raw: Raw, payments: LightningView[]): void {
     const kept = this.#kept(raw);
-    const settled = new Set(payments.filter((p) => SETTLED_LIGHTNING.includes(p.state)).map((p) => p.intent));
+    const records = new Map(payments.map((p) => [p.intent, p]));
     const now = Date.now();
-    const retired = kept.pending.filter(
-      (p) => settled.has(p.intent) && (p.heard || this.#answered.has(p.intent) || now - (p.at ?? 0) >= UNHEARD_MS),
-    );
-    if (!retired.length) return;
+    let marked = false;
+    const retired = kept.pending.filter((p) => {
+      const record = records.get(p.intent);
+      if (!record) return now - (p.at ?? 0) >= UNHEARD_MS;
+      if (!SETTLED_LIGHTNING.includes(record.state)) return false;
+      if (p.heard || this.#answered.has(p.intent)) return true;
+      if (p.settled === undefined) {
+        p.settled = now;
+        marked = true;
+      }
+      return now - p.settled >= UNHEARD_MS;
+    });
+    if (!retired.length && !marked) return;
     kept.pending = kept.pending.filter((p) => !retired.includes(p));
     this.#keep(kept);
     for (const p of retired) this.#answered.delete(p.intent);
@@ -2629,7 +2648,7 @@ export class Wallet {
    * refused. Without one, a payment is remembered in the wallet's storage,
    * an invoice by itself and an address with its amount, until the sync
    * finds it paid or refunded and its result was returned, or for a day
-   * after it was asked if its result never was, and asking it again
+   * after that if its result never was, and asking it again
    * meanwhile for the same amount is answered with the latest such payment,
    * whatever fee cap is asked now, unless its result was returned: so one
    * whose outcome was never heard (the page or process ended, or it failed
@@ -2687,8 +2706,8 @@ export class Wallet {
           // paid anew every time, so the amount tells its payments apart.
           const key = await digest([kept.owner, asked, "address" in payment ? String(amountSats) : ""]);
           const details = await digest([metadata ?? null, String(cap), String(amountSats ?? "")]);
-          // The latest payment of the same terms, unless this session gave its
-          // outcome: then this call is a new payment. An older one of the
+          // The latest payment of the same terms, unless its outcome was
+          // given (`heard`, or in this session): then this call is a new payment. An older one of the
           // same terms never answers in its place: it was superseded when the
           // newer one was asked, and stays only until settled.
           pending = [...kept.pending].reverse().find((p) => p.key === key && !p.superseded);

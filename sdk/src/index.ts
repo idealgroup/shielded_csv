@@ -967,8 +967,9 @@ export class ShieldedWallet {
    * or the same `intent`, is answered with the payment this one made, if it
    * made one (`recovered`); for one asked without an intent, a call under
    * a new `intent`, or for another amount, is refused (`earlierIntent`)
-   * until that payment is paid or refunded, or `lightning.forgetAttempt`
-   * lets it go.
+   * while that payment is remembered unheard (until a day after it is paid
+   * or refunded), unless asked under its `earlierIntent`, which answers
+   * with it, or `lightning.forgetAttempt` lets it go.
    * `paymentInterrupted` says that nothing was made now and
    * that an earlier payment, cut short after it was signed, still stands:
    * look at `lightning.list()` before paying again, since the wallet
