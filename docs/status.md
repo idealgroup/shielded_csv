@@ -113,8 +113,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   (`regtest_publishes_from_a_dusted_address`), both ignored by default, need
   a local bitcoind. A local test pass does not prove a live-chain publication.
   Every transaction for one requested landing spends one anchor output, so at
-  most one confirms; replacements are re-signed at the same 1 sat/vB, with no
-  fee bumping, and a record whose anchor is lost stalls for the operator.
+  most one confirms; replacements are re-signed at the publication's fee
+  rate, with no fee bumping, and a record whose anchor is lost stalls for the operator.
 
 ## Missing security and functionality
 

@@ -148,6 +148,19 @@ addr = "127.0.0.1:8080"
 #max_queue = 10000
 # Seconds between publish attempts; at least 1
 interval = 2
+# Fee rates on a Bitcoin DA, in sat/vB. A publication pays one rate on every
+# transaction it signs. On a bitcoind backend (regtest, bitcoin) it is
+# `estimatesmartfee` for fee_target_blocks, at least fee_floor and the node's
+# mempool minimum, at most fee_cap; without an estimate it is fee_floor or the
+# mempool minimum. While the mempool takes nothing at or below fee_cap, nothing
+# is published, even when fee_floor = fee_cap. On
+# mutinynet (esplora) it is always fee_floor.
+# Least rate (default and minimum 1)
+#fee_floor = 1
+# Most rate (default 10, or fee_floor if higher)
+#fee_cap = 10
+# Confirmation target, in blocks (default 6, at most 1008)
+#fee_target_blocks = 6
 # State directory. Leave unset with da = "memory": the in-memory chain is gone
 # on restart, so a persisted ledger would no longer match it.
 #data_dir = ".data/publisher"

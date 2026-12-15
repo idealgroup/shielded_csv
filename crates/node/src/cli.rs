@@ -197,6 +197,8 @@ struct PublisherSettings {
     bundle: usize,
     max_queue: usize,
     interval: u64,
+    /// What its publications pay on a Bitcoin DA.
+    fees: crate::da::fees::FeePolicy,
     data_dir: Option<std::path::PathBuf>,
     /// Under L1 sequencing, the identity this publisher signs its DA
     /// bundles and receipts with; `None` under validator sequencing, where
@@ -485,11 +487,71 @@ fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// The fee policy `[publisher]` sets (see [`crate::da::fees`]): a floor of
+/// at least 1 sat/vB, a cap of at least the floor (default 10 sat/vB, or
+/// the floor if higher), and a confirmation target of 1 to 1008 blocks.
+fn publisher_fees(
+    section: &crate::config::PublisherSection,
+) -> anyhow::Result<crate::da::fees::FeePolicy> {
+    use crate::da::fees::{DEFAULT_TARGET_BLOCKS, FeePolicy, FeeRate};
+    let rate = |name: &str, sat_per_vb: f64| {
+        FeeRate::from_sat_per_vb(sat_per_vb)
+            .with_context(|| format!("[publisher] {name} must be a positive rate in sat/vB"))
+    };
+    let floor = match section.fee_floor {
+        Some(floor) => rate("fee_floor", floor)?,
+        None => FeeRate::MIN_RELAY,
+    };
+    anyhow::ensure!(
+        floor >= FeeRate::MIN_RELAY,
+        "[publisher] fee_floor must be at least 1 sat/vB, the least every Bitcoin node relays"
+    );
+    let cap = match section.fee_cap {
+        Some(cap) => rate("fee_cap", cap)?,
+        None => floor.max(FeeRate::from_sat_per_kvb(10_000)),
+    };
+    anyhow::ensure!(
+        cap >= floor,
+        "[publisher] fee_cap must be at least fee_floor"
+    );
+    let target_blocks = section.fee_target_blocks.unwrap_or(DEFAULT_TARGET_BLOCKS);
+    anyhow::ensure!(
+        (1..=1008).contains(&target_blocks),
+        "[publisher] fee_target_blocks must be between 1 and 1008, the targets bitcoind estimates"
+    );
+    Ok(FeePolicy {
+        floor,
+        cap,
+        target_blocks,
+    })
+}
+
 /// Settings the config file sets that this node, as configured, never
 /// reads: each is reported at startup, so an operator does not tune a value
 /// that changes nothing.
-fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
+fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<String> {
     let mut ignored = Vec::new();
+    let estimates = matches!(da, "regtest" | MAINNET_DA);
+    for (name, set) in [
+        ("fee_cap", file.publisher.fee_cap.is_some()),
+        (
+            "fee_target_blocks",
+            file.publisher.fee_target_blocks.is_some(),
+        ),
+    ] {
+        if set && !estimates {
+            ignored.push(format!(
+                "[publisher] {name} is not used on da = \"{da}\": only a bitcoind backend \
+                 (regtest or bitcoin) is asked for a fee estimate, and publications here pay \
+                 fee_floor"
+            ));
+        }
+    }
+    if file.publisher.fee_floor.is_some() && da == "memory" {
+        ignored.push(
+            "[publisher] fee_floor is not used on da = \"memory\", which pays no fees".to_string(),
+        );
+    }
     if let Some(ms) = file.validator.block_time_ms
         && sequencing == Sequencing::L1
     {
@@ -529,7 +591,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .map(|name| name.parse().map_err(anyhow::Error::msg))
         .transpose()?
         .unwrap_or_default();
-    for ignored in ignored_settings(&file, sequencing) {
+    let da = opts
+        .da
+        .or(file.da.clone())
+        .unwrap_or_else(|| "memory".into());
+    for ignored in ignored_settings(&file, sequencing, &da) {
         eprintln!("warning: {ignored}");
     }
 
@@ -630,6 +696,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // busy loop against the DA backend.
     let interval = file.publisher.interval.unwrap_or(2);
     anyhow::ensure!(interval > 0, "[publisher] interval must be positive");
+    let fees = publisher_fees(&file.publisher)?;
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -841,7 +908,6 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
-    let da = opts.da.or(file.da).unwrap_or_else(|| "memory".into());
     let bitcoind = {
         use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
         let section = file.bitcoind;
@@ -897,6 +963,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 bundle,
                 max_queue,
                 interval,
+                fees,
                 data_dir: file.publisher.data_dir,
                 key: publisher_signer,
                 sequencing: (sequencing == Sequencing::Validator)
@@ -3416,6 +3483,9 @@ async fn run_bitcoin(
     {
         annex = annex.with_state(&dir)?;
     }
+    if let Some(publisher) = &settings.publisher {
+        annex = annex.with_fees(publisher.fees);
+    }
     let da: &'static AnnexDa = Box::leak(Box::new(annex));
     if settings.publisher.is_some() {
         // On mainnet the watch-only wallet is set up before the address is
@@ -3813,6 +3883,50 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             reached.starts_with("asking bitcoind which chain it follows"),
             "{reached}"
         );
+    }
+
+    /// The fee settings default to 1 sat/vB up to 10, estimated for six
+    /// blocks; a floor below 1 sat/vB, a cap below the floor and a target
+    /// bitcoind does not estimate are refused.
+    #[test]
+    fn publisher_fee_settings() {
+        use crate::da::fees::{FeePolicy, FeeRate};
+        let fees = |config: &str| {
+            let file: Config = toml::from_str(&format!("[publisher]\n{config}")).unwrap();
+            publisher_fees(&file.publisher).map_err(|e| e.to_string())
+        };
+        let rate = FeeRate::from_sat_per_kvb;
+        assert_eq!(
+            fees(""),
+            Ok(FeePolicy {
+                floor: rate(1_000),
+                cap: rate(10_000),
+                target_blocks: 6
+            })
+        );
+        assert_eq!(
+            fees("fee_floor = 2.5\nfee_cap = 50\nfee_target_blocks = 3\n"),
+            Ok(FeePolicy {
+                floor: rate(2_500),
+                cap: rate(50_000),
+                target_blocks: 3
+            })
+        );
+        assert_eq!(fees("fee_floor = 20\n").unwrap().cap, rate(20_000));
+        for (bad, refusal) in [
+            ("fee_floor = 0.5", "fee_floor must be at least 1 sat/vB"),
+            ("fee_floor = -1", "fee_floor must be a positive rate"),
+            ("fee_cap = 0.5", "fee_cap must be at least fee_floor"),
+            (
+                "fee_floor = 5\nfee_cap = 4",
+                "fee_cap must be at least fee_floor",
+            ),
+            ("fee_target_blocks = 0", "between 1 and 1008"),
+            ("fee_target_blocks = 1009", "between 1 and 1008"),
+        ] {
+            let refused = fees(bad).unwrap_err();
+            assert!(refused.contains(refusal), "{bad}: {refused}");
+        }
     }
 
     #[tokio::test]
@@ -4429,7 +4543,7 @@ payout_secret = "{}"
     #[test]
     fn settings_the_configuration_ignores_are_reported() {
         let ignored = |config: &str, sequencing| {
-            ignored_settings(&toml::from_str(config).unwrap(), sequencing)
+            ignored_settings(&toml::from_str(config).unwrap(), sequencing, "regtest")
         };
         let both = "[vrpc]\nenable = true\nretention = 400\n[archive]\nenable = true\n\
                     [validator]\nenable = true\nblock_time_ms = 500\n";
@@ -4461,6 +4575,18 @@ payout_secret = "{}"
         ] {
             assert!(ignored(used, Sequencing::L1).is_empty(), "{used}");
         }
+
+        // Only a bitcoind backend estimates fees; the floor is paid on
+        // Mutinynet too, and nothing on the in-memory DA.
+        let fees = "[publisher]\nfee_floor = 2\nfee_cap = 50\nfee_target_blocks = 3\n";
+        assert!(ignored(fees, Sequencing::L1).is_empty());
+        let on = |da| ignored_settings(&toml::from_str(fees).unwrap(), Sequencing::L1, da);
+        assert!(on(MAINNET_DA).is_empty());
+        let reported = on("mutinynet");
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported[0].contains("[publisher] fee_cap is not used on da = \"mutinynet\""));
+        assert!(reported[1].contains("[publisher] fee_target_blocks"));
+        assert_eq!(on("memory").len(), 3);
     }
 
     #[test]
@@ -4494,6 +4620,7 @@ payout_secret = "{}"
                 bundle: 8,
                 max_queue: 8,
                 interval: 1,
+                fees: crate::da::fees::FeePolicy::FIXED_MIN_RELAY,
                 data_dir: dir("publisher"),
                 key: Some(test_publisher()),
                 sequencing: None,

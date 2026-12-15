@@ -36,6 +36,7 @@
 //! [`envelope`]: super::envelope
 
 use super::envelope;
+use super::fees::{FeePolicy, FeeRate, MempoolFees};
 use super::network::{BitcoinNetwork, Spend};
 use super::{NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
@@ -88,10 +89,11 @@ pub(crate) const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 /// bytes (outpoint, empty scriptSig, sequence) and its witness.
 const INPUT_WEIGHT: u64 = 41 * 4 + KEY_SPEND_WITNESS_WEIGHT.to_wu();
 
-/// What spending an output costs at the 1 sat/vB every publication pays. An
-/// output worth no more than this would take from the transaction's funds,
-/// so it is never spent.
-const INPUT_SPEND_COST: u64 = INPUT_WEIGHT.div_ceil(4);
+/// The virtual bytes one more key-path input adds, rounded up: what
+/// spending an output costs at a publication's fee rate is that rate's fee
+/// for these (see [`TxBuilder::input_cost`]). An output worth no more than
+/// that would take from the transaction's funds, so it is never spent.
+const INPUT_VSIZE: u64 = INPUT_WEIGHT.div_ceil(4);
 
 /// Most outputs one publication spends. The publisher address is public and
 /// anyone can pay it any number of small outputs, so the inputs are bounded
@@ -253,6 +255,11 @@ pub struct AnnexDa {
     /// Ingestion checks [`publish`](NullifierDa::publish) makes before it
     /// stops waiting for a broadcast transaction to show.
     ingest_attempts: u32,
+    /// What a publication pays (see [`AnnexDa::with_fees`]).
+    fees: FeePolicy,
+    /// What the last choice of a fee rate had to say, if anything: said
+    /// again only when it changes, not at every publication.
+    fee_note: std::sync::Mutex<Option<String>>,
 }
 
 impl AnnexDa {
@@ -284,7 +291,85 @@ impl AnnexDa {
             state: None,
             stale: std::sync::Mutex::new(HashSet::new()),
             ingest_attempts: INGEST_MAX_ATTEMPTS,
+            fees: FeePolicy::FIXED_MIN_RELAY,
+            fee_note: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Pay fees as `fees` says rather than 1 sat/vB always: an estimate
+    /// from an RPC backend, between the policy's floor and cap (see
+    /// [`FeePolicy::choose`]).
+    pub fn with_fees(mut self, fees: FeePolicy) -> Self {
+        self.fees = fees;
+        self
+    }
+
+    /// The fee rate the next publication pays (see [`FeePolicy::choose`]).
+    /// A backend that cannot be asked leaves the floor, which is said; a
+    /// mempool that takes nothing the cap allows is the error, and nothing
+    /// is published until it does. An RPC backend's mempool minimum is
+    /// asked for apart from its estimate, so a fixed policy, which asks for
+    /// no estimate, and a failed estimate still meet it. Esplora is not
+    /// asked: its publications pay the floor, and nothing is said.
+    async fn fee_rate(&self) -> Result<FeeRate, DaError> {
+        if matches!(self.backend, BitcoinNetwork::MutinynetEsplora(_)) {
+            return Ok(self.fees.floor);
+        }
+        let pool = self.backend.mempool_fees().await;
+        let estimate = match self.fees.fixed() {
+            true => Ok(None),
+            false => self.backend.fee_estimate(self.fees.target_blocks).await,
+        };
+        self.rate_from(estimate, pool)
+    }
+
+    /// The fee rate [`fee_rate`](Self::fee_rate) chooses from what the
+    /// backend answered when asked for an estimate (`Ok(None)` when it has
+    /// none, or a fixed policy did not ask) and for its mempool's fees,
+    /// saying what it says.
+    fn rate_from(
+        &self,
+        estimate: Result<Option<FeeRate>, DaError>,
+        pool: Result<MempoolFees, DaError>,
+    ) -> Result<FeeRate, DaError> {
+        let mempool_min = pool.as_ref().ok().and_then(|pool| pool.mempool_min);
+        let asked = estimate.as_ref().ok().copied().flatten();
+        let rate = match self.fees.choose(asked, mempool_min) {
+            Ok(rate) => Ok(rate),
+            Err(minimum) => Err(DaError::FeeAboveCap {
+                minimum,
+                cap: self.fees.cap,
+            }),
+        };
+        let note = match (&rate, &estimate, &pool) {
+            (Err(_), _, _) => None,
+            (Ok(rate), _, Err(error)) => Some(format!(
+                "the mempool minimum could not be read ({error}); publishing at {rate}"
+            )),
+            (Ok(rate), Err(error), Ok(_)) => Some(format!(
+                "fee estimation failed ({error}); publishing at the floor or the mempool \
+                 minimum, {rate}"
+            )),
+            (Ok(_), Ok(None), Ok(_)) if self.fees.fixed() => None,
+            (Ok(rate), Ok(None), Ok(_)) => Some(format!(
+                "the backend has no fee estimate; publishing at the floor or the mempool \
+                 minimum, {rate}"
+            )),
+            (Ok(rate), Ok(Some(asked)), Ok(_)) if *asked > self.fees.cap => Some(format!(
+                "the fee estimate, {asked}, is above the cap; publishing at {rate}"
+            )),
+            (Ok(_), Ok(Some(_)), Ok(_)) => None,
+        };
+        let mut last = self.fee_note.lock().unwrap();
+        if *last != note {
+            match &note {
+                Some(note) => eprintln!("{note}"),
+                None if last.is_some() => eprintln!("publishing at the fee estimate again"),
+                None => {}
+            }
+            *last = note;
+        }
+        rate
     }
 
     /// Keep the publication records in `dir` (the publisher's data
@@ -606,6 +691,7 @@ impl AnnexDa {
             marker_prefix: self.marker_prefix.clone(),
             carrier: self.carrier,
             lock_time: 0,
+            fee_rate: self.fees.floor,
         }
     }
 }
@@ -623,6 +709,8 @@ struct TxBuilder {
     /// the chain's height, so it counts attempts and repeats of one payload,
     /// which stay few.
     lock_time: u32,
+    /// The rate every transaction of the publication pays.
+    fee_rate: FeeRate,
 }
 
 /// The envelope a commit pays to and its reveal opens, for one payload.
@@ -644,6 +732,11 @@ impl TxBuilder {
         LockTime::Blocks(Height::from_consensus(self.lock_time).expect("a small block height"))
     }
 
+    /// What one more key-path input costs at the publication's fee rate.
+    fn input_cost(&self) -> u64 {
+        self.fee_rate.fee(INPUT_VSIZE)
+    }
+
     /// The outputs among `candidates` that a publication of `data` spends:
     /// [`select_inputs`] for the transaction that spends them, the annex
     /// transaction or the commit.
@@ -660,14 +753,14 @@ impl TxBuilder {
             script_pubkey: publisher_spk,
         };
         match self.carrier {
-            Carrier::Annex => select_inputs(candidates, required, dust, |inputs| {
+            Carrier::Annex => select_inputs(candidates, required, dust, self.fee_rate, |inputs| {
                 let tx = key_spend(Version(1), inputs, vec![change.clone()]);
                 annex_weight(&tx, 2 + data.len())
             }),
             Carrier::Witness => {
                 let envelope = self.envelope(data);
                 let outputs = envelope.out.value.to_sat() + dust;
-                select_inputs(candidates, required, outputs, |inputs| {
+                select_inputs(candidates, required, outputs, self.fee_rate, |inputs| {
                     let outputs = vec![envelope.out.clone(), change.clone()];
                     commit_weight(&key_spend(Version::TWO, inputs, outputs))
                 })
@@ -724,7 +817,9 @@ impl TxBuilder {
         annex_bytes.extend_from_slice(data);
 
         // The change must itself relay, so it is at least the dust limit.
-        let fee = annex_min_fee(&tx, annex_bytes.len());
+        let fee = self
+            .fee_rate
+            .fee_for_weight(annex_weight(&tx, annex_bytes.len()));
         let dust = tx.output[0].script_pubkey.minimal_non_dust().to_sat();
         let output_value = total_sats
             .checked_sub(fee)
@@ -789,7 +884,11 @@ impl TxBuilder {
         };
         let out = TxOut {
             value: reveal.output[0].value
-                + Amount::from_sat(reveal_min_fee(&reveal, &script, &control_block)),
+                + Amount::from_sat(self.fee_rate.fee_for_weight(reveal_weight(
+                    &reveal,
+                    &script,
+                    &control_block,
+                ))),
             script_pubkey: envelope_spk,
         };
         Envelope {
@@ -806,7 +905,9 @@ impl TxBuilder {
     /// output, and returns the rest to the publisher address as change. The
     /// reveal spends the envelope output by script path back to the publisher
     /// address; if `marker_prefix` is set, its `nSequence` is mined until its
-    /// txid starts with that prefix. Both pay 1 sat/vB. A reveal that never
+    /// txid starts with that prefix. Both pay the builder's fee rate, each
+    /// for its own size, so the reveal, which carries the payload and is
+    /// most of the pair's weight, pays most of the fee. A reveal that never
     /// relays therefore strands only the envelope output, and the next
     /// publish spends the commit's change.
     fn build_commit_reveal(
@@ -837,7 +938,8 @@ impl TxBuilder {
         );
         commit.lock_time = self.height_lock();
         // The change must itself relay, so it is at least the dust limit.
-        let spent = commit_min_fee(&commit) + envelope_out.value.to_sat();
+        let spent =
+            self.fee_rate.fee_for_weight(commit_weight(&commit)) + envelope_out.value.to_sat();
         let dust = publisher_spk.minimal_non_dust().to_sat();
         let change = total_sats
             .checked_sub(spent)
@@ -1185,11 +1287,13 @@ impl AnnexDa {
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
+        let fee_rate = self.fee_rate().await?;
         let mut candidates = self
             .fetch_utxo_outpoints(anchor.map(|anchor| anchor.0))
             .await?;
         let builder = TxBuilder {
             lock_time,
+            fee_rate,
             ..self.builder()
         };
         // The listing can offer an output a pending transaction spends (see
@@ -1205,7 +1309,7 @@ impl AnnexDa {
                 Some(anchor) => anchor,
                 None => {
                     let confirmed = (candidates.iter())
-                        .filter(|(_, sats, confirmed)| *confirmed && *sats > INPUT_SPEND_COST)
+                        .filter(|(_, sats, confirmed)| *confirmed && *sats > builder.input_cost())
                         .map(|(outpoint, sats, _)| (*outpoint, *sats))
                         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
                     let Some(confirmed) = confirmed else {
@@ -1631,6 +1735,13 @@ pub enum DaError {
     MarkerNotFound,
     /// Esplora URL is not `https://`.
     InsecureEsploraUrl,
+    /// The backend's mempool takes nothing below `minimum`, above the
+    /// policy's `cap`: no publication the policy allows would enter it, so
+    /// none is signed until it falls.
+    FeeAboveCap {
+        minimum: FeeRate,
+        cap: FeeRate,
+    },
     /// Payload exceeds the annex size cap.
     DataTooLarge {
         len: usize,
@@ -1672,7 +1783,7 @@ impl core::fmt::Display for DaError {
                 f,
                 "insufficient funds: the publication needs {needed} sats and the {inputs} largest \
                  spendable outputs at the publisher address hold {available}; {left_out} more are \
-                 not spent (worth no more than the {INPUT_SPEND_COST} sats an input costs, or \
+                 not spent (worth no more than an input costs at the publication's fee rate, or \
                  beyond the {MAX_INPUTS} inputs a publication takes)"
             ),
             Self::StaleUtxos => write!(
@@ -1707,6 +1818,10 @@ impl core::fmt::Display for DaError {
             Self::MarkerPrefixTooLong(len) => write!(
                 f,
                 "marker prefix is {len} bytes; a txid has {DA_MARKER_MAX_BYTES}"
+            ),
+            Self::FeeAboveCap { minimum, cap } => write!(
+                f,
+                "the backend's mempool takes nothing below {minimum}, above the fee cap of {cap}"
             ),
             Self::MarkerNotFound => write!(
                 f,
@@ -2142,11 +2257,11 @@ fn publication_id(txs: &[Transaction]) -> AnnexId {
 
 /// Choose the outputs a publication spends from `candidates`, each
 /// `(outpoint, sats)`: `required`, if given, first whatever its value, then
-/// the largest of those worth more than [`INPUT_SPEND_COST`], as few as fund
-/// the transaction, at most [`MAX_INPUTS`] and fewer if the transaction
-/// would pass [`MAX_STANDARD_TX_WEIGHT`]. `weight` is the signed
-/// transaction's weight with the given inputs, and `outputs` what its
-/// outputs other than the fee must hold.
+/// the largest of those worth more than an input costs at `fee_rate`, as
+/// few as fund the transaction at that rate, at most [`MAX_INPUTS`] and
+/// fewer if the transaction would pass [`MAX_STANDARD_TX_WEIGHT`]. `weight`
+/// is the signed transaction's weight with the given inputs, and `outputs`
+/// what its outputs other than the fee must hold.
 ///
 /// Taking only what it needs leaves the other confirmed outputs to the
 /// publications after it: each new record needs a confirmed anchor of its
@@ -2171,17 +2286,19 @@ fn select_inputs(
     mut candidates: Vec<(OutPoint, u64)>,
     required: Option<(OutPoint, u64)>,
     outputs: u64,
+    fee_rate: FeeRate,
     weight: impl Fn(&[(OutPoint, u64)]) -> u64,
 ) -> Result<Vec<(OutPoint, u64)>, DaError> {
     let listed = candidates.len() + usize::from(required.is_some());
+    let input_cost = fee_rate.fee(INPUT_VSIZE);
     candidates.retain(|(outpoint, sats)| {
-        *sats > INPUT_SPEND_COST && required.is_none_or(|required| required.0 != *outpoint)
+        *sats > input_cost && required.is_none_or(|required| required.0 != *outpoint)
     });
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     // A required input (an anchor) comes first and is never dropped.
     let mut inputs: Vec<(OutPoint, u64)> = required.into_iter().collect();
     let mut rest = candidates.into_iter();
-    let needed = |inputs: &[(OutPoint, u64)]| weight(inputs).div_ceil(4) + outputs;
+    let needed = |inputs: &[(OutPoint, u64)]| fee_rate.fee_for_weight(weight(inputs)) + outputs;
     loop {
         if !inputs.is_empty() && total_sats(&inputs) >= needed(&inputs) {
             return Ok(inputs);
@@ -2195,7 +2312,7 @@ fn select_inputs(
     }
     // With nothing to spend, report what one input would have to hold.
     let needed = match inputs.is_empty() {
-        true => (weight(&inputs) + INPUT_WEIGHT).div_ceil(4) + outputs,
+        true => fee_rate.fee_for_weight(weight(&inputs) + INPUT_WEIGHT) + outputs,
         false => needed(&inputs),
     };
     Err(DaError::InsufficientFunds {
@@ -2488,12 +2605,6 @@ fn annex_weight(tx: &Transaction, annex_len: usize) -> u64 {
     weight
 }
 
-/// Minimum fee (at 1 sat/vB) for the publication transaction, passed with
-/// empty witnesses: see [`annex_weight`].
-fn annex_min_fee(tx: &Transaction, annex_len: usize) -> u64 {
-    annex_weight(tx, annex_len).div_ceil(4)
-}
-
 /// Weight of the commit transaction once signed, passed with empty witnesses
 /// like [`annex_weight`]: every input a plain key-path spend.
 fn commit_weight(tx: &Transaction) -> u64 {
@@ -2502,15 +2613,9 @@ fn commit_weight(tx: &Transaction) -> u64 {
         + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64
 }
 
-/// Minimum fee (at 1 sat/vB) for the commit transaction: see
-/// [`commit_weight`].
-fn commit_min_fee(tx: &Transaction) -> u64 {
-    commit_weight(tx).div_ceil(4)
-}
-
-/// Minimum fee (at 1 sat/vB) for the reveal transaction, passed with an empty
+/// Weight of the reveal transaction once signed, passed with an empty
 /// witness: its single input spends the envelope leaf `script` by script path.
-fn reveal_min_fee(tx: &Transaction, script: &ScriptBuf, control_block: &ControlBlock) -> u64 {
+fn reveal_weight(tx: &Transaction, script: &ScriptBuf, control_block: &ControlBlock) -> u64 {
     let script_len = script.len() as u64;
     let control_len = control_block.size() as u64;
     let mut weight = tx.weight().to_wu();
@@ -2521,7 +2626,7 @@ fn reveal_min_fee(tx: &Transaction, script: &ScriptBuf, control_block: &ControlB
     weight += 1 + 1 + 64;
     weight += compact_size_len(script_len) + script_len;
     weight += compact_size_len(control_len) + control_len;
-    weight.div_ceil(4)
+    weight
 }
 
 /// Byte length of a Bitcoin compact-size (varint) encoding of `n`.
@@ -2576,6 +2681,67 @@ mod tests {
     use super::test_support::shared_da;
     use super::*;
     use std::str::FromStr;
+
+    /// On esplora a publication pays the floor, whatever the cap, and the
+    /// backend, which has no estimate, is neither asked nor said to lack
+    /// one.
+    #[tokio::test]
+    async fn esplora_pays_the_floor_silently() {
+        let policy = FeePolicy {
+            floor: FeeRate::from_sat_per_kvb(2_000),
+            cap: FeeRate::from_sat_per_kvb(10_000),
+            ..FeePolicy::FIXED_MIN_RELAY
+        };
+        assert!(!policy.fixed());
+        let da = AnnexDa::new(
+            test_key(),
+            BitcoinNetwork::mutinynet_esplora_at("https://127.0.0.1:1").unwrap(),
+            "",
+            Carrier::Annex,
+        )
+        .unwrap()
+        .with_fees(policy);
+        assert_eq!(da.fee_rate().await.unwrap(), policy.floor);
+        assert_eq!(*da.fee_note.lock().unwrap(), None);
+    }
+
+    /// The mempool minimum is met, and one above the cap refused, whether
+    /// or not an estimate was asked for or answered: a fixed policy asks for
+    /// none, and a failed estimate leaves the floor or the minimum.
+    #[test]
+    fn the_mempool_minimum_binds_without_an_estimate() {
+        let rate = |sat_per_vb: u64| FeeRate::from_sat_per_kvb(sat_per_vb * 1000);
+        let pool = |min: u64| {
+            Ok(MempoolFees {
+                mempool_min: Some(rate(min)),
+            })
+        };
+        fn failed<T>() -> Result<T, DaError> {
+            Err(DaError::WalletSetup("unanswered".to_string()))
+        }
+        let fixed = offline_da("").with_fees(FeePolicy::FIXED_MIN_RELAY);
+        assert_eq!(fixed.rate_from(Ok(None), pool(1)).unwrap(), rate(1));
+        assert!(matches!(
+            fixed.rate_from(Ok(None), pool(5)),
+            Err(DaError::FeeAboveCap { minimum, cap })
+                if minimum == rate(5) && cap == FeeRate::MIN_RELAY
+        ));
+        let ranged = offline_da("").with_fees(FeePolicy {
+            floor: rate(1),
+            cap: rate(10),
+            ..FeePolicy::FIXED_MIN_RELAY
+        });
+        assert_eq!(ranged.rate_from(failed(), pool(5)).unwrap(), rate(5));
+        assert!(matches!(
+            ranged.rate_from(failed(), pool(11)),
+            Err(DaError::FeeAboveCap { .. })
+        ));
+        assert_eq!(
+            ranged.rate_from(Ok(Some(rate(3))), failed()).unwrap(),
+            rate(3)
+        );
+        assert_eq!(ranged.rate_from(failed(), failed()).unwrap(), rate(1));
+    }
 
     fn test_key() -> SecretKey {
         SecretKey::from_str("1111111111111111111111111111111111111111111111111111111111111111")
@@ -2970,7 +3136,7 @@ mod tests {
             assert!(text.contains(&needed.to_string()) && text.contains("5280"));
 
             // Outputs worth what an input costs, or less, fund nothing.
-            let worthless = outputs_of(2, 100, INPUT_SPEND_COST);
+            let worthless = outputs_of(2, 100, builder.input_cost());
             assert!(matches!(
                 builder.select(b"x", worthless, None),
                 Err(DaError::InsufficientFunds {
@@ -5259,6 +5425,59 @@ mod tests {
         }
     }
 
+    /// At any fee rate each transaction pays exactly that rate's fee for its
+    /// signed virtual size, rounded up as Bitcoin Core rounds what it
+    /// requires; an output worth no more than an input costs at the rate is
+    /// not spent; and the reveal of a payload of any size pays most.
+    #[test]
+    fn every_transaction_pays_the_rate_for_its_signed_size() {
+        for sat_per_kvb in [1_000, 2_500, 7_777, 50_000] {
+            let fee_rate = FeeRate::from_sat_per_kvb(sat_per_kvb);
+            for carrier in [Carrier::Annex, Carrier::Witness] {
+                let builder = TxBuilder {
+                    fee_rate,
+                    carrier,
+                    ..offline_da("").builder()
+                };
+                for size in [0usize, 253, 5_000] {
+                    let data = vec![0x42; size];
+                    let utxos = fake_utxos(2);
+                    let txs = builder.build(&data, utxos.clone()).expect("build");
+                    let mut value_in: HashMap<OutPoint, u64> = utxos.into_iter().collect();
+                    for tx in &txs {
+                        for (vout, out) in tx.output.iter().enumerate() {
+                            let outpoint = OutPoint::new(tx.compute_txid(), vout as u32);
+                            value_in.insert(outpoint, out.value.to_sat());
+                        }
+                    }
+                    let fees: Vec<u64> = (txs.iter())
+                        .map(|tx| {
+                            let spent: u64 = (tx.input.iter())
+                                .map(|input| value_in[&input.previous_output])
+                                .sum();
+                            let paid =
+                                spent - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+                            let vsize = tx.weight().to_vbytes_ceil();
+                            assert_eq!(paid, fee_rate.fee(vsize), "{carrier:?} {size} B");
+                            paid
+                        })
+                        .collect();
+                    if let [commit, reveal] = fees[..]
+                        && size >= 1_000
+                    {
+                        assert!(reveal > commit, "{commit} {reveal}");
+                    }
+                }
+                let worthless = outputs_of(2, 10, builder.input_cost());
+                assert!(matches!(
+                    builder.select(b"x", worthless, None),
+                    Err(DaError::InsufficientFunds { inputs: 0, .. })
+                ));
+                assert_eq!(builder.input_cost(), fee_rate.fee(58));
+            }
+        }
+    }
+
     /// Validator sequencing and the witness carrier compose: a batch of
     /// complete L2 blocks survives the commit-reveal envelope unchanged and
     /// replays to the validator's signed root.
@@ -5703,6 +5922,52 @@ mod tests {
         new.publish(b"published under the new key", 0)
             .await
             .expect("funded by the new key");
+    }
+
+    /// A publication on a local `bitcoind -regtest` pays its policy's rate:
+    /// with no estimate above the floor, the floor, on both the commit and
+    /// the reveal, each for its own size, which the node's mempool takes.
+    ///
+    /// `#[ignore]`: needs the node [`regtest_rpc_round_trip`] describes.
+    #[tokio::test]
+    #[ignore]
+    async fn regtest_publishes_at_its_fee_rate() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use bitcoincore_rpc::RpcApi;
+
+        const RPC_URL: &str = "http://127.0.0.1:18443";
+        let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
+        let config = RpcConfig::new(RPC_URL)
+            .with_auth(auth())
+            .with_wallet("glass-coins-fee-rate-test")
+            .with_rescan(ImportRescan::Full);
+        let floor = FeeRate::from_sat_per_kvb(3_000);
+        let key = SecretKey::from_str(&"5e".repeat(32)).unwrap();
+        let da = AnnexDa::new(key, BitcoinNetwork::regtest(config), "", Carrier::Witness)
+            .expect("config validates")
+            .with_fees(FeePolicy {
+                floor,
+                cap: FeeRate::from_sat_per_kvb(10_000),
+                target_blocks: 2,
+            });
+        let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
+        miner
+            .generate_to_address(101, &da.address())
+            .expect("mine funding blocks (is bitcoind -regtest running?)");
+        // A young regtest chain has no estimate, or one below the floor.
+        let estimate = da.backend().fee_estimate(2).await.expect("estimate");
+        assert!(estimate.is_none_or(|rate| rate <= floor));
+
+        let id = da.publish(&[0x5c; 2_000], 0).await.expect("publish");
+        let reveal = da.backend().transaction(id.0, None).await.unwrap().unwrap();
+        let commit = reveal.input[0].previous_output.txid;
+        for txid in [commit, id.0] {
+            let entry = miner.get_mempool_entry(&txid).expect("in the mempool");
+            assert_eq!(entry.fees.base.to_sat(), floor.fee(entry.vsize), "{txid}");
+        }
+        miner
+            .generate_to_address(1, &da.address())
+            .expect("confirm");
     }
 
     /// A dusted publisher address on a local `bitcoind -regtest`: the

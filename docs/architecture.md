@@ -262,3 +262,18 @@ do across the blocks it dropped: the node imports it when it starts, before it p
 it after that line, or set `[bitcoind] rescan_since` to a Unix time before the funding,
 whose blocks the node still holds. A full rescan, or `rescan_since = 0`, which asks for
 one, is refused on mainnet.
+
+Every transaction of one publication (the annex transaction, or the commit and its
+reveal) pays one fee rate, each for its own signed virtual size, rounded up as Bitcoin
+Core rounds what it requires (`crates/node/src/da/fees.rs`). On a `bitcoind` backend
+(`regtest`, `bitcoin`) the rate is `estimatesmartfee` for `[publisher]
+fee_target_blocks` (default 6), raised to `fee_floor` (default and minimum 1 sat/vB) and
+to the node's `mempoolminfee`, and lowered to `fee_cap` (default 10 sat/vB). Without an
+estimate, as on a young regtest chain, or when the node cannot be asked, the
+publication pays the floor, or the mempool minimum if that is higher, and the node says
+so once. The mempool minimum is read apart from the estimate, so it binds also when
+`fee_floor` equals `fee_cap`, which asks for no estimate. While the mempool takes
+nothing at or below the cap the publisher signs nothing (`DaError::FeeAboveCap`) and
+retries every flush. On `mutinynet` esplora is not asked for an estimate: publications pay the
+floor, as they always have. The rate also prices inputs: an output worth no more than
+an input costs at that rate is never spent.

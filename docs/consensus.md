@@ -1282,12 +1282,15 @@ record is forgotten only if its word still stands once the backend has
 answered. A carrier neither knows counts by its payload.
 
 On a Bitcoin DA the publisher pays for each publication from its own address,
-at 1 sat/vB, and returns the rest to that address. The address is public, so
+at the fee rate [the architecture notes](architecture.md) describe (on Mutinynet the
+configured floor, 1 sat/vB by default; on a `bitcoind` backend an estimate
+between that floor and a cap), and
+returns the rest to that address. The address is public, so
 what a publication spends is chosen and bounded, not everything the address
 holds: after the anchor (below), the largest outputs among the confirmed
 ones and the unconfirmed ones of the publisher's own transactions, as few as
-fund it and at most 16 in all, leaving out any output worth no more than the
-58 sats its input costs. Any number of small outputs sent to the address
+fund it and at most 16 in all, leaving out any output worth no more than its
+input costs at that rate (58 sats at 1 sat/vB). Any number of small outputs sent to the address
 therefore cannot push the transaction past the standard 400 000 weight units
 or displace the publisher's funds. Taking only what it needs leaves the other
 confirmed outputs for the publications after it, each of which needs a

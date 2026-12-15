@@ -5,6 +5,7 @@
 
 pub mod annex;
 pub mod envelope;
+pub mod fees;
 pub mod memory;
 pub mod network;
 

@@ -57,6 +57,7 @@ use esplora_client::{AsyncClient, Builder as EsploraBuilder, api, r#async::Defau
 use tokio::sync::OnceCell;
 
 use super::annex::DaError;
+use super::fees::{FeeRate, MempoolFees};
 
 /// The hosted Mutinynet esplora endpoint.
 pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
@@ -266,6 +267,44 @@ impl BitcoinNetwork {
                 chain: chain.to_string(),
                 prune_height,
             }))
+        })
+        .await
+    }
+
+    /// `estimatesmartfee`'s rate for `target_blocks`, read as JSON: `None`
+    /// when it has none (as on a chain with too little history, such as a
+    /// fresh regtest). Esplora is not asked and says nothing: its
+    /// publications pay the floor (see [`super::fees`]).
+    pub async fn fee_estimate(&self, target_blocks: u16) -> Result<Option<FeeRate>, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let smart: serde_json::Value =
+                node.call("estimatesmartfee", &[serde_json::json!(target_blocks)])?;
+            // Without data Core answers with `errors` and no `feerate`.
+            Ok(btc_per_kvb(&smart["feerate"]).filter(|rate| rate.sat_per_kvb() > 0))
+        })
+        .await
+    }
+
+    /// What the node's mempool takes now (`getmempoolinfo`, read as JSON),
+    /// asked apart from [`fee_estimate`](Self::fee_estimate) so that a
+    /// policy that asks for no estimate, or an estimate that fails, still
+    /// learns it. Esplora is not asked and says nothing.
+    pub async fn mempool_fees(&self) -> Result<MempoolFees, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(MempoolFees::default()),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let pool: serde_json::Value = node.call("getmempoolinfo", &[])?;
+            Ok(MempoolFees {
+                mempool_min: btc_per_kvb(&pool["mempoolminfee"]),
+            })
         })
         .await
     }
@@ -1246,6 +1285,7 @@ const RPC_WALLET_NOT_FOUND: i32 = -18;
 /// `RPC_WALLET_ALREADY_LOADED` (and `-4` on some versions): `loadwallet` on
 /// an already-loaded wallet.
 const RPC_WALLET_ALREADY_LOADED: i32 = -35;
+
 /// `RPC_INVALID_ADDRESS_OR_KEY`: also "no such mempool or blockchain tx".
 const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
 
@@ -1494,6 +1534,11 @@ pub(super) fn test_header_page(headers: &[block::Header], start: u32) -> Vec<ser
             })
         })
         .collect()
+}
+
+/// A rate Bitcoin Core reports in BTC/kvB, as JSON.
+fn btc_per_kvb(value: &serde_json::Value) -> Option<FeeRate> {
+    value.as_f64().and_then(FeeRate::from_btc_per_kvb)
 }
 
 /// Run a blocking bitcoincore-rpc call on tokio's blocking pool.

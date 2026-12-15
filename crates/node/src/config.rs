@@ -163,6 +163,19 @@ pub struct PublisherSection {
     pub max_queue: Option<usize>,
     /// Seconds between publish (flush) attempts; at least 1.
     pub interval: Option<u64>,
+    /// On a Bitcoin DA, the least fee rate a publication pays, in sat/vB:
+    /// what it pays when the backend has no estimate, and all it ever pays
+    /// on `mutinynet`, whose esplora is not asked. Default and minimum 1.
+    pub fee_floor: Option<f64>,
+    /// On an RPC backend (`regtest`, `bitcoin`), the most fee rate a
+    /// publication pays, in sat/vB: a higher estimate is lowered to it, and
+    /// while the node's mempool takes nothing at or below it nothing is
+    /// published. Default 10, or `fee_floor` if that is higher; at least
+    /// `fee_floor`.
+    pub fee_cap: Option<f64>,
+    /// On an RPC backend, the confirmation target in blocks that Bitcoin
+    /// Core's `estimatesmartfee` is asked for; default 6, at most 1008.
+    pub fee_target_blocks: Option<u16>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
 }
@@ -965,6 +978,9 @@ mod tests {
         assert!(full.publisher.bundle.is_some());
         assert!(full.publisher.max_queue.is_some());
         assert!(full.publisher.interval.is_some());
+        assert!(full.publisher.fee_floor.is_some());
+        assert!(full.publisher.fee_cap.is_some());
+        assert!(full.publisher.fee_target_blocks.is_some());
         assert!(full.publisher.data_dir.is_some());
         assert!(full.vrpc.addr.is_some());
         assert!(full.vrpc.retention.is_some());
