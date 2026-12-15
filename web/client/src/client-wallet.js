@@ -49,12 +49,23 @@ const network = JSON.parse(document.getElementById("network").textContent);
 // (`namesOrigin`): what a code or secret kept for later is bound to, and
 // sent only while it is this.
 const NAMES_ORIGIN = namesOrigin(network.names);
+// This page's localStorage. A browser that blocks website storage throws as
+// the page first reaches for it, and loading the app then fails with a
+// `WalletStorageBlocked` error: what index.html tells apart from any other
+// failure to load, a SecurityError from elsewhere included.
+const pageStorage = (() => {
+  try {
+    return localStorage;
+  } catch (error) {
+    throw Object.assign(new Error("Browser storage is blocked", { cause: error }), { name: "WalletStorageBlocked" });
+  }
+})();
 // Browser-only UI metadata belongs to the public wallet identity and the
 // protocol network identity (`activateMetadata`), so it survives a rotated
 // L1 validator key and never crosses to another network. Keyfiles and signed
 // payment state remain in their existing stores.
 const metadata = createWalletMetadata({
-  storage: localStorage,
+  storage: pageStorage,
   formerScopes: formerNetworkScopes(network),
   // A change for a wallet view (`view`) runs only in that wallet's turn,
   // after the lock has reconciled the keyfile (`bound`): another installed
@@ -76,7 +87,7 @@ const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
 const appData = createAppData({
-  metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage),
+  metadata, storage: pageStorage, gifts: createGivenGiftStore(pageStorage),
   addressOf: (secret) => GlassWallet.gift_address(network, secret),
   courierOf: (request) => GlassWallet.parse_request(network, request).courier,
 });
@@ -175,7 +186,7 @@ const KEYFILE_KEY = "glass_wallet_keyfile";
 // Per tab (sessionStorage): two tabs taking from one shared list could hand
 // out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
-localStorage.removeItem(NEXT_REQUEST_KEY);
+try { localStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
 // When a tab last ran the background cycle, which an older version kept so
 // that a hidden tab ran it when none shown had.
 try { localStorage.removeItem("glass_cycled_at"); } catch {}
@@ -194,7 +205,7 @@ let backups = false;
 // Why the last backup failed, until one succeeds; null when it did not.
 let backupFailure = null;
 const publicationRetries = createPublicationRetries({
-  storage: localStorage, network,
+  storage: pageStorage, network,
   changed: () => emitWalletEvent({ type: "publication_changed" }),
 });
 // The wallet's Web Lock (wallet-lock.js), shared by every tab.
@@ -211,7 +222,7 @@ const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay,
   giftSecret: () => GlassWallet.gift_secret(), viewOf,
 });
 const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
-  storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
+  storage: pageStorage, network, defaultCourier: DEFAULT_COURIER,
   // A claim's crediting turn runs while it holds the gift's lock, which a
   // tab opening the same link waits for: it is urgent (wallet-lock.js).
   walletDriver: { bound: (view, fn) => bound(view, fn, { urgent: true }) }, ensureReady, glassWallet: GlassWallet,
@@ -437,6 +448,17 @@ function sharedIsNewer(latest, stored, seq) {
   return Boolean(latest) && latest.hex !== stored && (stored === null || latest.seq > seq);
 }
 
+const STORAGE_BLOCKED_MESSAGE =
+  "Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.";
+
+function isStorageBlockedError(error) {
+  return error?.name === "SecurityError";
+}
+
+function storageBlockedError() {
+  return Object.assign(new Error(STORAGE_BLOCKED_MESSAGE), { code: "WalletUnreconciled" });
+}
+
 // The keyfile shared between tabs, as every wallet call and every check of
 // the stored wallet starts by reading it; `undefined` when none is shared,
 // as in a browser without IndexedDB. A store that does not open or read is
@@ -449,8 +471,9 @@ async function readShared(key = "latest") {
   for (let attempt = 1; ; attempt++) {
     try {
       return await sharedRecord(key);
-    } catch {
+    } catch (error) {
       if (attempt >= SHARED_READS) {
+        if (isStorageBlockedError(error)) throw storageBlockedError();
         throw Object.assign(new Error("Could not read the saved wallet. Try again."), { code: "WalletUnreconciled" });
       }
     }
@@ -588,8 +611,9 @@ async function readSharedState() {
         tx.onabort = () => reject(tx.error ?? new Error("The transaction was aborted"));
       });
       return { latest, removals: removals && typeof removals === "object" ? removals : {}, unused: Boolean(unused) };
-    } catch {
+    } catch (error) {
       if (attempt >= SHARED_READS) {
+        if (isStorageBlockedError(error)) throw storageBlockedError();
         throw Object.assign(new Error("Could not read the saved wallet. Try again."), { code: "WalletUnreconciled" });
       }
     }
@@ -684,7 +708,9 @@ function unverified() {
 function locked(fn, options) {
   const urgent = options?.urgent === true;
   const standAside = options?.standAside;
+  let entered = false;
   const body = async () => {
+    entered = true;
     // A restore staged by a call that did not get to commit it (its lock
     // was lost, or its cleanup threw) is not this call's to commit.
     restoring = null;
@@ -868,7 +894,10 @@ function locked(fn, options) {
       }
     }
   };
-  return walletLock.request(body, { urgent, standAside });
+  return walletLock.request(body, { urgent, standAside }).catch((error) => {
+    if (!entered && isStorageBlockedError(error)) throw storageBlockedError();
+    throw error;
+  });
 }
 
 // Another tab saved the wallet: show what it did.
@@ -887,11 +916,41 @@ function activateMetadata(instance) {
   metadata.activate(instance.identity(), [network.chain, GlassWallet.network_id(network)]);
 }
 
+// A browser whose policy refuses to compile the wasm still has
+// `WebAssembly`, so index.html offers Create. WebKit tells that refusal by
+// naming the policy: a CompileError (or, in some builds, an EvalError)
+// "Refused to create a WebAssembly object because 'unsafe-eval' or
+// 'wasm-unsafe-eval' is not an allowed source of script in the following
+// Content Security Policy directive". That is told as `WalletWasmBlocked`,
+// with what to do, whatever the error's name. Any other module that does
+// not compile or link (a CompileError or LinkError: a damaged or stale
+// download, as often as anything) is told as `WalletWasmFailed`, offering a
+// reload, as nothing says the browser blocks it. Known by name, since the
+// error can come from another realm. A fetch failure (a TypeError) stays as
+// it is.
+const WASM_POLICY_REFUSAL = /Content Security Policy|wasm-unsafe-eval|Refused to (create|compile)/i;
+const WASM_BLOCKED_MESSAGE =
+  "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser.";
+const WASM_FAILED_MESSAGE =
+  "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.";
+
+function wasmLoadError(err) {
+  const unbuilt = err?.name === "CompileError" || err?.name === "LinkError";
+  // The policy check comes first: its refusal is a CompileError too.
+  if (err?.name === "EvalError" || (unbuilt && WASM_POLICY_REFUSAL.test(String(err.message)))) {
+    return Object.assign(new Error(WASM_BLOCKED_MESSAGE, { cause: err }), { name: "WalletWasmBlocked" });
+  }
+  if (unbuilt) {
+    return Object.assign(new Error(WASM_FAILED_MESSAGE, { cause: err }), { name: "WalletWasmFailed" });
+  }
+  return err;
+}
+
 async function ensureReady() {
   if (!ready) {
     ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
-      throw err;
+      throw wasmLoadError(err);
     });
   }
   await ready;
@@ -1122,7 +1181,8 @@ async function clearUnused() {
     // Failed as an unread store is, so that what waits on the wallet's
     // opening tries the take again (`WalletUnreconciled`).
     const seq = turn && hex !== turn.before ? turn.seq + 1 : (turn?.seq ?? 0);
-    await takeShared(hex, seq).catch(() => {
+    await takeShared(hex, seq).catch((error) => {
+      if (isStorageBlockedError(error)) throw storageBlockedError();
       throw Object.assign(new Error("Could not save the wallet. Try again."), { code: "WalletUnreconciled" });
     });
   }
@@ -1254,7 +1314,7 @@ async function createFresh(ahead, mint) {
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
@@ -1568,7 +1628,7 @@ async function discardPreviousNetworkWallet() {
     } else {
       GlassWallet.clear_keyfile();
     }
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
   });
   storedOtherNetwork = false;
 }
