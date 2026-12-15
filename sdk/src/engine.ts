@@ -1073,7 +1073,8 @@ interface Gate {
  * what it pays (`key`) and under which fee and details (`details`), and
  * the intent it was asked under, so that asking again before its outcome
  * reached the caller is answered with that payment and pays nothing twice.
- * `heard` marks one whose outcome reached the caller, `at` when it was
+ * `heard` marks one whose outcome reached the caller, written once the
+ * caller has had a turn with it (`#heard`), `at` when it was
  * asked, `settled` when the sync first found its payment settled. It goes
  * once the service has settled the payment and its outcome was heard, or
  * a day after it settled if it never was, or a day after it was asked if
@@ -1878,6 +1879,10 @@ export class Wallet {
   // in this session, as their entries' `heard` says in storage: this set
   // stands in for a mark that could not be written.
   #answered = new Set<string>();
+  // Of those, the ones whose outcome is still on its way to the caller: the
+  // call that gives it has returned, but not yet its caller's turn. Their
+  // entries are neither marked heard nor retired until it is (`#heard`).
+  #undelivered = new Set<string>();
   #syncing: Promise<void> | null = null;
   // The pending transaction its publisher refused for want of durable storage.
   #paused: string | null = null;
@@ -2479,8 +2484,26 @@ export class Wallet {
     } catch {}
   }
 
+  // The outcome of the payment asked under `intent` was given to the
+  // caller: once the caller has had its turn with it, a later task, its
+  // entry is marked heard. Marked before, a restart from what was stored
+  // in between, with the outcome lost, would read as heard, and a retry
+  // would pay again. A wallet closed by then marks it in its last turn if
+  // the outcome was already given when `close` was called (see there);
+  // closed before, it marks nothing: the entry, left unheard, answers a
+  // retry in the next session with this payment.
+  #heard(intent: string): void {
+    this.#undelivered.add(intent);
+    setTimeout(() => {
+      this.#undelivered.delete(intent);
+      if (this.#closed) return;
+      this.#call((raw) => this.#hear(raw, intent)).catch(() => {});
+    }, 0);
+  }
+
   // Mark a payment's entry as heard: its outcome reached the caller. A
-  // write that fails leaves `#answered` to say so in this session.
+  // write that fails leaves `#answered` to say so in this session, and the
+  // sync to write it (`#retireSettled`).
   #hear(raw: Raw, intent: string): void {
     try {
       const kept = this.#kept(raw);
@@ -2509,8 +2532,14 @@ export class Wallet {
     const retired = kept.pending.filter((p) => {
       const record = records.get(p.intent);
       if (!record) return now - (p.at ?? 0) >= UNHEARD_MS;
+      // Heard in this session, and its caller had it: as `#hear` would have written.
+      const heard = p.heard || (this.#answered.has(p.intent) && !this.#undelivered.has(p.intent));
+      if (heard && !p.heard && !SETTLED_LIGHTNING.includes(record.state)) {
+        p.heard = true;
+        marked = true;
+      }
       if (!SETTLED_LIGHTNING.includes(record.state)) return false;
-      if (p.heard || this.#answered.has(p.intent)) return true;
+      if (heard) return true;
       if (p.settled === undefined) {
         p.settled = now;
         marked = true;
@@ -2946,7 +2975,8 @@ export class Wallet {
    * meanwhile for the same amount is answered with the latest such payment,
    * whatever fee cap is asked now, unless its result was returned: so one
    * whose outcome was never heard (the page or process ended, or it failed
-   * as `unknown`) is answered, after a restart too, and a payment repeated
+   * as `unknown`) is answered, after a restart too (an outcome is stored as
+   * heard only once the caller has had a turn with it), and a payment repeated
    * after its result was returned pays again. That matters most for a
    * Lightning address, which gives a new invoice every time. A call for
    * another amount, or with an `intent` of its own, for a payment so
@@ -2961,6 +2991,8 @@ export class Wallet {
       intent?: string;
     },
   ): Promise<LightningPayment & { recovered: boolean }> {
+    // The intent of a payment whose outcome this call gives, marked heard after (`#heard`).
+    let heard: string | undefined;
     try {
       return await this.#call(async (raw) => {
         let to: string;
@@ -2973,15 +3005,17 @@ export class Wallet {
         let amountSats: number | undefined;
         const metadata = "address" in payment ? payment.metadata : undefined;
         // The payment's outcome goes to the caller. One made, or answered
-        // with a payment made, keeps its entry in storage, marked heard,
-        // until the sync finds it settled: it answers no later call.
+        // with a payment made, keeps its entry in storage until the sync
+        // finds it settled, marked heard once the caller has it (`#heard`):
+        // it answers no later call, in this session from now on.
         const answered = () => {
           if (!pending) return;
           this.#answered.add(pending.intent);
-          this.#hear(raw, pending.intent);
+          heard = pending.intent;
         };
         // One that made nothing has nothing to be answered with: its entry
-        // goes now.
+        // goes now, before its caller has the outcome too, as a retry after
+        // a restart in between pays for the first time.
         const madeNothing = () => {
           if (!pending) return;
           this.#answered.add(pending.intent);
@@ -3094,6 +3128,8 @@ export class Wallet {
     } catch (e) {
       // What never reached the wallet, as when it is closed, made nothing.
       throw withOutcome(e, "not-made");
+    } finally {
+      if (heard !== undefined) this.#heard(heard);
     }
   }
 
@@ -3411,9 +3447,27 @@ export class Wallet {
    * be used after.
    */
   close(): Promise<void> {
+    // The Lightning payments whose outcome was given before this call, not
+    // yet marked heard in storage (`#heard`). `#heard` runs in the
+    // `finally` of `payLightning`, synchronously before its promise is
+    // fulfilled, so the caller's reactions are queued with nothing able to
+    // run in between; `close` is a call of its own, made in a later job. So
+    // an intent `#undelivered` holds now is one whose result is already in
+    // its caller's hands, as when `close` is called from the caller's own
+    // continuation after `await payLightning(...)`: it is marked heard in
+    // the last queued turn, before the wallet is freed, or paying the same
+    // terms again in the next session would be answered with it. One whose
+    // call is still in the queue now is given its outcome only after: its
+    // entry stays unheard, for a retry to be answered with it.
+    const delivered = this.#closing ? [] : [...this.#undelivered];
     this.#closed = true;
     this.#closing ??= (async () => {
       this.stop();
+      if (delivered.length) {
+        this.#call((raw) => {
+          for (const intent of delivered) this.#hear(raw, intent);
+        }, true).catch(() => {});
+      }
       // A claim publishes and saves the gift's keyfile outside the queue:
       // let go of before it ends, it would go on and report a failure.
       await Promise.allSettled([...this.#claims.values(), ...this.#outside]);
