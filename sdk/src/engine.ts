@@ -953,6 +953,75 @@ export class Sdk {
     return this.#module.stored_mnemonic(this.name) ?? null;
   }
 
+  /**
+   * Open the wallet this name keeps, make one, or bring one back from its
+   * words, deciding which with nothing else able to change the storage in
+   * between: what is stored is read holding the wallet's lock and then the
+   * storage's lock ({@link storeLocked}), and the open, create or restore
+   * runs under the same hold. Read before the locks, another tab could
+   * replace the wallet before it is opened, and a call given one wallet's
+   * words would open the other.
+   *
+   * - No `words`: the stored wallet is opened; with none, a new one is made
+   *   (its words are `mnemonic`), or with `create: false` this throws
+   *   {@link WalletNotFoundError}.
+   * - `words`: the stored wallet is opened if it is that one (and, failing
+   *   that, restored over it with `replace`). A keyfile that cannot be read
+   *   is replaced only with `replace`; another wallet is left to `restore`,
+   *   which replaces it only with `replace`.
+   *
+   * The storage's lock is let go of before this returns, the wallet's lock
+   * stays with the open wallet.
+   */
+  async initializeWallet(
+    words: string | undefined,
+    options: { replace?: boolean; create?: boolean } = {},
+  ): Promise<{ wallet: Wallet; mnemonic?: string }> {
+    const release = await takeLock(this.name);
+    try {
+      const module = this.#module;
+      const replace = options.replace === true;
+      const decided: { raw: Raw; mnemonic?: string } = await storeLocked(async () => {
+        const open = async () => ({ raw: await module.open(this.network, this.name) });
+        const restore = async () => {
+          await module.restore(this.network, words, replace, this.name);
+          return open();
+        };
+        if (words === undefined) {
+          if (this.hasWallet()) return open();
+          if (options.create === false) throw new WalletNotFoundError(this.name);
+          const created = await module.create(this.network, this.name);
+          return { raw: created.wallet, mnemonic: created.mnemonic };
+        }
+        let stored: string | null | undefined;
+        if (!this.hasWallet()) stored = null;
+        else {
+          try {
+            stored = this.storedMnemonic();
+          } catch {
+            stored = undefined;
+          }
+        }
+        if (stored === words) {
+          // The same words, but perhaps a wallet of another network: that one opens only if replaced.
+          return open().catch((e) => {
+            if (!replace) throw e;
+            return restore();
+          });
+        }
+        if (stored === undefined && !replace) {
+          // The module would let a keyfile it cannot read go; a newer wallet's may be just that.
+          throw new Error("a keyfile this version cannot read is stored here: pass replace to put the restored wallet in its place");
+        }
+        return restore();
+      });
+      return { wallet: new Wallet(decided.raw, this, module, release), mnemonic: decided.mnemonic };
+    } catch (e) {
+      await release();
+      throw e;
+    }
+  }
+
   /** Make a new wallet. Refused while one is stored: `deleteWallet` first. */
   async createWallet(): Promise<CreatedWallet> {
     const release = await takeLock(this.name);
