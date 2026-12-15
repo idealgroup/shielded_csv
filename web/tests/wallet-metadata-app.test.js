@@ -70,7 +70,9 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), takenBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false, walletBusy = null, report = false } = {}) {
+async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), takenBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false, walletBusy = null, report = false, earlyTap = null, createWallet = null } = {}) {
+  // `earlyTap`: the button tapped on the prerendered login before the app
+  // took over (index.html). `createWallet`: how making a new wallet goes.
   // `report`: network.json names the server's `report`, and its `GET /report`
   // says reports are taken ("off": named, but it says they are not, or could
   // not be read). The report page stands in here; tests/report-page.test.js
@@ -170,7 +172,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
     hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => !markGone, settleUnusedHint: async () => markStands, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
-    createWallet: async () => { await opening; return true; },
+    createWallet: createWallet ?? (async () => { await opening; return true; }),
     takeWallet: async () => { storedWallet = true; return true; },
     // The wallet's side of the claim tokens, as plain strings.
     faucetTokens: {
@@ -429,8 +431,9 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   const screens = createScreenHistory(browser ? window : null, {
     back: () => [...host.querySelectorAll("button[data-esc-close]:not(:disabled)")].filter((button) => !button.closest("[inert]")).at(-1)?.click(),
   });
+  const logins = [];
   const context = {
-    module: { exports: {} }, h: React.createElement, React,
+    module: { exports: {} }, h: React.createElement, React, ...(earlyTap ? { __earlyTap: earlyTap } : {}),
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
     navigator: { share, mediaDevices: { getUserMedia }, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
@@ -487,9 +490,19 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         welcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
         retryWelcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
       };
-      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate, onReport }) => React.createElement(React.Fragment, null,
-        React.createElement("button", { onClick: () => onCreate() }, "Create new wallet"),
-        onReport && React.createElement("button", { onClick: () => onReport("login") }, "Report an issue")) };
+      // Each login shown is recorded (`logins`) with the tap it was handed;
+      // one handed Create (`createNow`) makes the wallet as it mounts, as the
+      // real login does.
+      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate, onReport, error, createNow, restoring }) => {
+        React.useEffect(() => {
+          logins.push({ createNow, restoring });
+          if (createNow) onCreate().catch(() => {});
+        }, []);
+        return React.createElement(React.Fragment, null,
+          React.createElement("button", { onClick: () => onCreate() }, "Create new wallet"),
+          error && React.createElement("p", { role: "alert" }, error),
+          onReport && React.createElement("button", { onClick: () => onReport("login") }, "Report an issue"));
+      } };
       if (name === "./report.jsx") return report ? reportModule : {};
       if (name === "./faucet.jsx") return {
         // One object, as the real hook's state is: the faucet hook's
@@ -604,7 +617,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   let commits = 0;
   await act(async () => { root.render(React.createElement(React.Profiler, { id: "wallet", onRender: () => { commits++; } }, React.createElement(context.module.exports.App))); await tick(); });
   const app = {
-    host, metadata, stored, wallet, book, commits: () => commits, contactCalls, issued: () => issued, copied, handedOut, boundCalls,
+    host, metadata, stored, wallet, book, logins, commits: () => commits, contactCalls, issued: () => issued, copied, handedOut, boundCalls,
     // Another copy of the same wallet takes this one's place (another tab
     // restored its words or imported its file): the identity stays, every
     // view read before names a wallet no longer open.
@@ -4337,6 +4350,15 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
   } finally { await app.close(); }
 });
 
+test("real App: a link's payload leaves the address bar on a path that starts with two slashes", async () => {
+  window.history.replaceState({ kept: true }, "", "https://wallet.test//index.html?contact=tscsv1bobscard");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  try {
+    assert.equal(window.location.href, "https://wallet.test//index.html", "the payload is gone and the page stays where it was");
+    assert.equal(window.history.state?.kept, true, "the entry keeps its state");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
 test("real App: a contact card's link opens Contacts with its card in Add contact", async () => {
   window.history.replaceState(null, "", "/#contact=tscsv1bobscard");
   const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
@@ -7211,6 +7233,39 @@ test("real App: Create shows no receiving address unless the wallet is taken as 
       }
     } finally { await app.close(); }
   }
+});
+
+test("real App: Create tapped on the prerendered login is taken once, so the login shown after the wallet fails to open keeps its error", async () => {
+  let made = 0;
+  const app = await harness({
+    newWallet: true, earlyTap: "Create new wallet",
+    // Past a second attempt, one never finishes: a login that took the tap
+    // again would otherwise go on making wallets.
+    createWallet: () => (++made > 2 ? new Promise(() => {}) : Promise.reject(new Error("Could not read the saved wallet. Try again."))),
+  });
+  try {
+    await app.settle(() => {});
+    assert.equal(made, 1, "the early tap made the wallet once");
+    assert.deepEqual(app.logins.map(login => login.createNow), [true, false], "the login shown again was not handed the tap");
+    assert.equal(app.host.querySelector('[role="alert"]')?.textContent, "Could not read the saved wallet. Try again.");
+    assert.ok(app.button("Create new wallet"));
+    await app.click("Create new wallet");
+    await app.settle(() => {});
+    assert.equal(made, 2, "a new tap makes it again");
+  } finally { await app.close(); }
+});
+
+test("real App: Create in a browser that refuses the wasm returns to the login with what to do", async () => {
+  const message = "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser.";
+  const blocked = () => Object.assign(new Error(message, { cause: new EvalError("Refused to create a WebAssembly object") }), { name: "WalletWasmBlocked" });
+  // The wallet made ahead fails the same way, and Create tries again.
+  const app = await harness({ newWallet: true, createWallet: () => Promise.reject(blocked()) });
+  try {
+    await app.click("Create new wallet");
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "back at the login");
+    assert.equal(app.host.querySelector('[role="alert"]')?.textContent, message);
+  } finally { await app.close(); }
 });
 
 test("real App: a stored wallet still marked unused shows the login, and Create takes it", async () => {
