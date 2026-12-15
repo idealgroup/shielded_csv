@@ -102,16 +102,36 @@ export function get(url, name, params = {}, codes = [200]) {
 }
 
 // What the chain holds, from the explorer: blocks' roots, the nullifiers they
-// accepted and the transactions that carried them. Seed the node first
-// (`k6 run load/seed.js`).
+// accepted and the transactions that carried them, up to 100 blocks, paged
+// with `before` (the validator's listing can answer short pages). Seed the
+// node first (`k6 run load/seed.js`).
 export function chain() {
-  const res = get(`${U.explorer}/blocks?limit=100`, 'setup');
-  const blocks = res.status === 200 ? res.json() : [];
-  if (blocks.length < 2) fail('the node has no blocks: run `k6 run load/seed.js` first');
-  const txs = blocks.flatMap((b) => b.txs);
-  return {
+  const blocks = [];
+  let page = '';
+  while (blocks.length < 100) {
+    const res = get(`${U.explorer}/blocks?limit=100${page}`, 'setup');
+    const got = res.status === 200 ? res.json() : [];
+    if (got.length === 0) break;
+    blocks.push(...got);
+    const oldest = got[got.length - 1].number;
+    if (oldest <= 1) break;
+    page = `&before=${oldest}`;
+  }
+  if (blocks.length < 1) fail('the node has no blocks: run `k6 run load/seed.js` first');
+  // Under validator sequencing a block lists its nullifiers itself, and has
+  // no DA transactions until its batch is posted; the explorer indexes its
+  // publications once the batch has landed (`l1_confirmed`). Only landed
+  // blocks' nullifiers and transactions are asked about.
+  const landed = blocks.filter((b) => b.state === undefined || b.state === 'l1_confirmed');
+  const txs = landed.flatMap((b) => b.txs);
+  const nullifiers = landed.flatMap((b) => b.nullifiers || []);
+  const c = {
     roots: blocks.map((b) => b.root).reverse(), // oldest first
     txids: txs.map((t) => t.txid),
-    nullifiers: txs.flatMap((t) => t.nullifiers),
+    nullifiers: nullifiers.length ? nullifiers : txs.flatMap((t) => t.nullifiers),
   };
+  if (c.txids.length < 1 || c.nullifiers.length < 1) {
+    fail('no block has landed with its publications indexed: seed the node (`k6 run load/seed.js` waits for that)');
+  }
+  return c;
 }

@@ -18,9 +18,13 @@ load/table.sh load/runs/vrpc-*/summary.json
 (every service on loopback `18080`-`18130`, `B=200`, `A=100`, fd limit 1024 as
 systemd gives a service, the courier in `./courier` of the run directory),
 seeds a chain for the read services (`seed.js`, 3,000 sigils), runs the script
-with `--summary-export`, and prints the node's RSS and fd peaks. Results land
-in `load/runs/<script>-<time>/` (`summary.json`, `k6.log`, `samples.csv`:
-`t,rss_kb,hwm_kb,fds,threads,courier_kb` every second, `node.log`). The
+with `--summary-export`, and prints the host, then the node's RSS, fd and
+CPU peaks and its mean CPU. Results land
+in `load/runs/<script>-<time>/`, or `<script>-<time>-02/` and on for runs
+started in the same second (`summary.json`, `k6.log`, `samples.csv`:
+`t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct` every second, `cpu_pct`
+the node's CPU time over the second's wall time, 100 per busy core;
+`node.log`). The
 request data is made once by `load_data` into `load/runs/data` from a fixed
 seed. The generator signs against the genesis root derived from the rendered node config. The profiler reuses complete fixture files when the genesis root, sigil count, CAS key and step counts, fill key count, and seed all match. It regenerates missing files and datasets with an older genesis-only stamp. The backup uploads are signed for the config's
 `[courier] url`, which their signatures cover. The courier's reads, which
@@ -59,11 +63,36 @@ k6's measured overall request rate across the whole run, including gaps.
 
 `restart.sh` kills the node (SIGKILL) under courier load, restarts it, and
 checks that every file the courier held is still there and unchanged, none is
-half written, and the courier serves again.
+half written, and the courier serves again. Its results land in
+`load/runs/restart-<time>/`, with the same `-02` and on suffix as
+`profile.sh`'s for runs started in the same second, and `attacks.sh`'s in
+`load/runs/attack-<scenario>-<time>/`, so runs beside each other on moved
+ports never share a node's config, courier files or snapshots.
+
+`SEQUENCING=validator` runs `load/node-validator.toml` in place of
+`load/node.toml`: validator sequencing as the L2 launch runs it, a ledger
+block every `block_time_ms` (2 s), batches to the memory DA, 64-byte
+receipts, under the public demo validator key. `PORT_OFFSET` (default 0)
+moves every port, Caddy's `18400` too, and the URLs the runners give k6 and
+`flood`, so a run can sit beside a node that holds `18080`-`18130`
+(`PORT_OFFSET=1000`: `19080`-`19130`). On moved ports the default dataset
+is `load/runs/data-port<offset>`: its uploads and signed reads name the
+courier's origin, and each run rewrites `signed.json`, so runs beside each
+other keep their own. Before it makes any data, a run reserves its offset
+until it exits (`load/runs/.reserved-port<offset>`, naming its pid and run
+directory), so a second `profile.sh` or `restart.sh` on the same offset
+refuses to start rather than rewrite the first's fixtures while it reads
+them; a reservation whose pid is gone is taken over. It then refuses while
+anything answers on a port it would bind. A `DATA` set by hand is not
+reserved: runs on different offsets given the same one share it.
+`profile.sh` and `restart.sh` run on
+Linux and macOS: on Linux the sampler reads `/proc`; on macOS `ps` and
+`lsof`, and `hwm_kb` is the running maximum of the RSS.
 
 Other settings: `SEED` (the scripts' PRNG), `LOAD_BUNDLE`/`LOAD_INTERVAL`
 (sigils per block, seconds between flushes; the node publishes one block per
-scan poll, about 5 s), `LOAD_STORE_MB`/`LOAD_BACKUP_MB` (courier caps),
+scan poll, about 5 s; under validator sequencing there is no bundle and
+`LOAD_INTERVAL` is the seconds between batch checks, default 5), `LOAD_STORE_MB`/`LOAD_BACKUP_MB` (courier caps),
 `NOFILE` (the node's fd limit), `NOSEED=1`, `RUN_DIR`, `DATA`; to load a node
 that is already running set `COURIER`, `VRPC`, `ARCHIVE`, `VALIDATOR`,
 `EXPLORER`, `PUBLISHER` (URLs) and run `k6 run load/<script>.js` directly.
@@ -82,6 +111,10 @@ failed content checks; courier/backup corruption counters must stay zero.
 Mixed runs also require no dropped iterations. GET requests require 200
 unless the route explicitly exercises a missing resource. Seeding waits for
 both the queue and the in-flight bundle to clear before read workloads start.
+Under validator sequencing it also waits for the last block holding seeded
+sigils to land (`l1_confirmed`), since the explorer indexes a block's
+transactions and publications only then, and the scripts ask only about
+landed blocks.
 Each write request has its own expected status codes, so composing scripts in
 the mixed workload does not change which responses count as successful.
 
