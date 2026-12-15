@@ -32,12 +32,24 @@ test("WASM reads an answer whose Response has no URL, and its call settles", asy
       publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local",
       publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100,
     };
-    const settled = await Promise.race([
-      GlassWallet.gift_status(network, GlassWallet.gift_secret()).then(() => "resolved", () => "rejected"),
+    const settle = () => Promise.race([
+      GlassWallet.gift_status(network, GlassWallet.gift_secret()).then(() => "resolved", (error) => `rejected: ${error}`),
       new Promise((resolve) => nativeTimeout(() => resolve("unsettled"), 5000)),
     ]);
-    assert.notEqual(settled, "unsettled");
+    assert.notEqual(await settle(), "unsettled");
     assert.ok(asked.length > 0, "the call asked a service");
+    // Other odd answers of a host's fetch settle the call too: none, a
+    // Response another call has read, a throw, and a rejection, whose
+    // message is the transport's own rather than the error's stack.
+    const shared = new Response("unavailable", { status: 503 });
+    const odd = [async () => undefined, async () => shared, async () => shared, () => { throw new Error("offline"); }, async () => { throw new TypeError("fetch failed"); }];
+    for (const answer of odd) {
+      globalThis.fetch = answer;
+      const settled = await settle();
+      assert.notEqual(settled, "unsettled");
+      assert.doesNotMatch(settled, /\n|    at /);
+    }
+    assert.match(await settle(), /error sending request/);
     await new Promise((resolve) => nativeTimeout(resolve, 50));
     assert.deepEqual(uncaught, []);
   } finally {

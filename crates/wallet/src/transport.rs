@@ -410,29 +410,29 @@ fn same_origin_bodies(attempt: reqwest::redirect::Attempt) -> reqwest::redirect:
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::{Response, TransportError};
-    use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
+    use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
-    #[wasm_bindgen]
-    extern "C" {
-        #[wasm_bindgen(js_name = fetch)]
-        fn fetch_with_request(input: &web_sys::Request) -> js_sys::Promise;
+    /// `this[name](...args)`, with what it throws as an `Err`: a host's
+    /// `fetch` or a stream it built may throw rather than reject.
+    fn call(this: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue, JsValue> {
+        let function = js_sys::Reflect::get(this, &name.into())?;
+        let args: js_sys::Array = args.iter().copied().collect();
+        js_sys::Reflect::apply(
+            function
+                .dyn_ref::<js_sys::Function>()
+                .ok_or(function.clone())?,
+            this,
+            &args,
+        )
     }
 
-    /// The global `fetch`, or the service worker's, as reqwest picks it.
-    fn fetch(request: &web_sys::Request) -> js_sys::Promise {
-        let global = js_sys::global();
-        if let Ok(true) = js_sys::Reflect::has(&global, &"ServiceWorkerGlobalScope".into()) {
-            global
-                .unchecked_into::<web_sys::ServiceWorkerGlobalScope>()
-                .fetch_with_request(request)
-        } else {
-            fetch_with_request(request)
-        }
-    }
-
+    /// An error's message, without the stack its debug text carries.
     fn error(value: JsValue) -> TransportError {
-        format!("{value:?}").into()
+        match value.dyn_ref::<js_sys::Error>() {
+            Some(error) => String::from(error.message()).into(),
+            None => format!("{value:?}").into(),
+        }
     }
 
     pub(super) async fn send(
@@ -457,10 +457,17 @@ mod browser {
             init.set_redirect(web_sys::RequestRedirect::Error);
         }
         let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(error)?;
-        let response: web_sys::Response = JsFuture::from(fetch(&request))
-            .await
-            .map_err(error)?
-            .unchecked_into();
+        // The global `fetch`, which in a service worker is the worker's own;
+        // a host's may answer with something other than a promise.
+        let answer = call(&js_sys::global(), "fetch", &[&request])
+            .map(|answer| js_sys::Promise::resolve(&answer));
+        let response = match answer {
+            Ok(answer) => JsFuture::from(answer).await,
+            Err(thrown) => Err(thrown),
+        }
+        .map_err(|_| "error sending request")?
+        .dyn_into::<web_sys::Response>()
+        .map_err(|_| "fetch answered with something other than a Response")?;
         let status = response.status();
         // `Date`, as the native transport reads it: absent where the
         // browser does not expose it to the page.
@@ -479,7 +486,10 @@ mod browser {
                 date,
             });
         };
-        let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+        // A body another reader holds, or has read, throws here.
+        let reader: web_sys::ReadableStreamDefaultReader = call(&stream, "getReader", &[])
+            .map_err(error)?
+            .unchecked_into();
         loop {
             let read = JsFuture::from(reader.read()).await.map_err(error)?;
             if js_sys::Reflect::get(&read, &"done".into())
@@ -497,7 +507,11 @@ mod browser {
             );
             let len = chunk.length() as usize;
             if len > max_body - out.len() {
-                let _ = reader.cancel();
+                // Awaited apart, so a cancel that rejects is not unhandled.
+                let cancelled = JsFuture::from(reader.cancel());
+                wasm_bindgen_futures::spawn_local(async {
+                    let _ = cancelled.await;
+                });
                 return Err("response body too large".into());
             }
             let start = out.len();
