@@ -3436,14 +3436,12 @@ impl GlassWallet {
                     sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
                 })
                 .await;
-            match &swept {
-                Err(
-                    glass_wallet::service::Error::NothingToSweep
-                    | glass_wallet::service::Error::AlreadySwept,
-                ) => {
-                    let _ = storage.clear();
-                }
-                _ => {}
+            if let Err(
+                glass_wallet::service::Error::NothingToSweep
+                | glass_wallet::service::Error::AlreadySwept,
+            ) = &swept
+            {
+                let _ = storage.clear();
             }
             let swept = swept.map_err(gift_error)?;
             #[derive(Serialize)]
