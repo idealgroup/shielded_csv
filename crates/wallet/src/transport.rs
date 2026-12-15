@@ -2,6 +2,7 @@
 //! requests through a [`Transport`], which each frontend supplies —
 //! [`ReqwestTransport`] natively and in the browser, or a mock in tests.
 
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use std::future::Future;
 use std::pin::Pin;
@@ -109,38 +110,39 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(not(target_arch = "wasm32"))]
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// [`Transport`] over [`reqwest`]: native sockets, or the browser's `fetch`
-/// on wasm.
+/// [`Transport`] over [`reqwest`] natively, and over the browser's `fetch`,
+/// called directly, on wasm: reqwest's wasm client throws from inside the
+/// module when a response carries no URL, as one a host's own `fetch` builds
+/// can (`new Response(...)`), which ends a Node process and leaves the call
+/// unanswered.
 ///
 /// `get`, `post` and `put` follow redirects by reqwest's (in the browser,
 /// `fetch`'s) defaults, so a courier, bridge or publisher may redirect an
 /// upload or a read. [`Transport::post_unforwarded`], which only the names
 /// client uses, never forwards its body to another origin: natively a 307
 /// or 308 to another origin fails it ([`same_origin_bodies`]); in the
-/// browser it is sent through `fetch` directly with `redirect: "error"`, so
-/// any redirect fails it, one within the origin included.
+/// browser it is sent with `redirect: "error"`, so any redirect fails it,
+/// one within the origin included.
 #[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(Default))]
 pub struct ReqwestTransport {
+    #[cfg(not(target_arch = "wasm32"))]
     http: reqwest::Client,
     /// [`Transport::post_unforwarded`]'s client, with [`same_origin_bodies`].
     #[cfg(not(target_arch = "wasm32"))]
     unforwarded: reqwest::Client,
 }
 
+// On wasm the browser's fetch governs timeouts.
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for ReqwestTransport {
     fn default() -> Self {
-        let builder = reqwest::Client::builder();
-        // Timeouts are a native reqwest feature; on wasm the browser's fetch
-        // governs them.
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT);
         Self {
-            http: builder
+            http: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("reqwest client builds with valid timeouts"),
-            #[cfg(not(target_arch = "wasm32"))]
             unforwarded: reqwest::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -160,6 +162,7 @@ impl ReqwestTransport {
         Arc::new(Self::default())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn complete(
         builder: reqwest::RequestBuilder,
         max_body: usize,
@@ -228,6 +231,7 @@ fn parse_http_date(date: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + m * 60 + s).ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Transport for ReqwestTransport {
     fn request<'a>(
         &'a self,
@@ -290,7 +294,6 @@ impl Transport for ReqwestTransport {
         ))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn post_unforwarded<'a>(
         &'a self,
         url: &'a str,
@@ -306,8 +309,65 @@ impl Transport for ReqwestTransport {
             max_body,
         ))
     }
+}
 
-    #[cfg(target_arch = "wasm32")]
+#[cfg(target_arch = "wasm32")]
+impl Transport for ReqwestTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        let mut headers = Vec::new();
+        if let Some(authorization) = authorization {
+            headers.push(("authorization", authorization));
+        }
+        if !body.is_empty() {
+            headers.push(("content-type", "application/octet-stream".into()));
+        }
+        Box::pin(browser::send(method, url, headers, body, max_body, false))
+    }
+
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(browser::send(
+            "GET",
+            url,
+            Vec::new(),
+            Vec::new(),
+            max_body,
+            false,
+        ))
+    }
+
+    fn post<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        let headers = vec![("content-type", content_type.into())];
+        Box::pin(browser::send("POST", url, headers, body, max_body, false))
+    }
+
+    fn put<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        let headers = vec![("content-type", content_type.into())];
+        Box::pin(browser::send("PUT", url, headers, body, max_body, false))
+    }
+
     fn post_unforwarded<'a>(
         &'a self,
         url: &'a str,
@@ -315,7 +375,8 @@ impl Transport for ReqwestTransport {
         body: Vec<u8>,
         max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(browser::post(url, content_type, body, max_body))
+        let headers = vec![("content-type", content_type.into())];
+        Box::pin(browser::send("POST", url, headers, body, max_body, true))
     }
 }
 
@@ -339,10 +400,11 @@ fn same_origin_bodies(attempt: reqwest::redirect::Attempt) -> reqwest::redirect:
     reqwest::redirect::Policy::default().redirect(attempt)
 }
 
-/// [`Transport::post_unforwarded`] in the browser: a `POST` through `fetch`
-/// as reqwest's wasm client calls it (method, a `content-type` header, the body as a
+/// [`ReqwestTransport`] in the browser: a request through `fetch` as
+/// reqwest's wasm client calls it (method, headers, the body as a
 /// `Uint8Array` unless empty, the default `cors` mode and `same-origin`
-/// credentials, the global `fetch` or a service worker's), but with
+/// credentials, the global `fetch` or a service worker's), without reading
+/// the response's URL; for [`Transport::post_unforwarded`] with
 /// `redirect: "error"`, which reqwest does not expose: a redirect fails the
 /// request before the body is sent anywhere else.
 #[cfg(target_arch = "wasm32")]
@@ -373,23 +435,27 @@ mod browser {
         format!("{value:?}").into()
     }
 
-    pub(super) async fn post(
+    pub(super) async fn send(
+        method: &str,
         url: &str,
-        content_type: &str,
+        headers: Vec<(&str, String)>,
         body: Vec<u8>,
         max_body: usize,
+        unforwarded: bool,
     ) -> Result<Response, TransportError> {
         let init = web_sys::RequestInit::new();
-        init.set_method("POST");
-        let headers = web_sys::Headers::new().map_err(error)?;
-        headers
-            .append("content-type", content_type)
-            .map_err(error)?;
-        init.set_headers(&headers);
+        init.set_method(method);
+        let sent = web_sys::Headers::new().map_err(error)?;
+        for (name, value) in headers {
+            sent.append(name, &value).map_err(error)?;
+        }
+        init.set_headers(&sent);
         if !body.is_empty() {
             init.set_body(&js_sys::Uint8Array::from(&body[..]));
         }
-        init.set_redirect(web_sys::RequestRedirect::Error);
+        if unforwarded {
+            init.set_redirect(web_sys::RequestRedirect::Error);
+        }
         let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(error)?;
         let response: web_sys::Response = JsFuture::from(fetch(&request))
             .await

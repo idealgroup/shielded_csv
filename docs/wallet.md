@@ -3022,9 +3022,11 @@ any other, the record unchanged and the tip still the sender's to take back.
 Natively it fails a request answered by a 307 or 308, which would resend the
 body, pointing at another origin (scheme, host, port); redirects within the
 origin, and 301, 302 and 303 (which drop the body), are followed. In the
-browser it sends these requests through `fetch` itself with
-`redirect: "error"` (reqwest's wasm client exposes no redirect mode), so any
-redirect fails them, one within the origin included: stricter than native.
+browser every request goes through `fetch` itself, not reqwest's wasm client,
+which exposes no redirect mode and throws from inside the module on a
+response without a URL (one a host's own `fetch` built); these with
+`redirect: "error"`, so any redirect fails them, one within the origin
+included: stricter than native.
 The rule covers the names service's calls only: the escrow hand-over, name
 registrations (the sign-in code), bundle uploads, claims and the other signed
 names calls. Every other request keeps the default redirects, natively and
