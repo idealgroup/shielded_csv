@@ -38,3 +38,24 @@ test("the hash of a remote source's build is given without a pin, and over http 
     assert.equal(await ShieldedWallet.getModuleHash({ source }), hash, source);
   }
 });
+
+test("nothing is read from outside the source, nor through a redirect", async (t) => {
+  const fetched = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    fetched.push([String(url), init?.redirect]);
+    throw new Error("no network in this test");
+  });
+  // A local source whose manifest names files elsewhere: refused before any request.
+  const dir = path.join(root, "unused");
+  for (const glue of ["https://example.invalid/x.js", "../outside/glass_wallet.js", "file:///etc/passwd"]) {
+    const elsewhere = source(path.join(root, `elsewhere-${fetched.length}-${glue.length}`));
+    const manifest = JSON.parse(fs.readFileSync(path.join(elsewhere, "manifest.json"), "utf8"));
+    fs.writeFileSync(path.join(elsewhere, "manifest.json"), JSON.stringify({ ...manifest, glue }));
+    await assert.rejects(ShieldedWallet.initialize({ options: { dir, source: elsewhere } }), /is not under the wallet module's source .*: it was not loaded/);
+    await assert.rejects(ShieldedWallet.getModuleHash({ source: elsewhere }), /is not under the wallet module's source/);
+  }
+  assert.deepEqual(fetched, []);
+  // A remote source is fetched with redirects refused.
+  await assert.rejects(ShieldedWallet.getModuleHash({ source: "https://wallet.example/sdk/" }), /no network/);
+  assert.deepEqual(fetched, [["https://wallet.example/sdk/manifest.json", "error"]]);
+});

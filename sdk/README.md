@@ -69,17 +69,57 @@ local copy of the module (`WALLET_MODULE_DIR=<directory>`). Needs Node.js 22
 or newer.
 
 - **The directory is the wallet.** `dir` holds the keyfile, seed included,
-  and the withdrawal tokens a post earned (`storage.json`, readable by its
-  owner only), of every wallet kept in it (see Several wallets). It must belong to the server's user and be
-  writable by no one else, or it is refused. Keep it private, and back up
-  `storage.json`; `lock` and `module/` beside it are not part of the wallet.
+  and the withdrawal tokens a post earned, of every wallet kept in it (see
+  Several wallets), in `storage.<generation>.json` files readable by their
+  owner only: the highest is the wallets as they are, and older ones are
+  kept for a while.
+  It must belong to the server's user and be writable by no one else, or
+  it is refused. Keep it private, and back up the highest
+  `storage.<generation>.json`; `claim.<generation>`, `lock` (with any
+  `lock.takeover.<hash>`) and `module/` beside it are not part of the wallet. A directory of an earlier version
+  of this SDK, with a `storage.json`, is refused.
 - **One process at a time.** While a wallet of the directory is open, no
-  other process may use it: a second is refused with `WalletInUseError`,
-  and gets in once the first has called `cleanup()` on all its wallets.
-  Every save checks, under a lock file, that no other process wrote since,
-  so one that got in anyway (another container on the same volume) is
-  refused its saves instead of saving over the first. A save writes the
-  whole file, or fails and leaves the old one.
+  other process, nor another worker thread of this one, may use it: a
+  second is refused with `WalletInUseError`, and gets in once the first has
+  called `cleanup()` on all its wallets. Threads check the open file
+  descriptor against the lock file, so clock changes cannot displace the
+  owner. With Node's default worker file tracking, the same process can
+  reopen the directory after a worker is terminated. A restarted process
+  can reclaim a dead process's lock even if it has the same PID. The lock
+  records when its holder started, as the system gives it (on Linux from
+  `/proc`, with the boot's id; on macOS and other Unix from `ps`), so a
+  lock whose PID now belongs to an unrelated process, as after a container
+  restart, is reclaimed too. So is the lock of a holder that has exited
+  but that its parent has not yet reaped (a zombie, which keeps its PID and
+  start), once the system confirms it: from the state in `/proc` on Linux,
+  from `ps` elsewhere. Where the start cannot be read (Windows, no `/proc`
+  and no `ps`, or a lock of an earlier version), any live process with the
+  PID that is not confirmed a zombie counts as the holder, and its lock is
+  kept; a state that cannot be read never counts as a zombie. Such a
+  lock is replaced by one rename, never removed first, and by one taker at
+  a time, which holds `lock.takeover.<hash>` while it looks again that the
+  holder is gone. The guard's name hashes the target filename and the
+  observed lock record, so it stays the same length after repeated
+  crashes during takeover. The guard can itself be taken over if its
+  owner dies, and is removed once the takeover is over.
+  A save writes the whole state to a new file, claims the generation it
+  read and commits the next one, with hard links that never replace a
+  file: only one save can claim a generation, so one that got in anyway
+  (another container on the same volume), or that read the state before
+  another process saved, however long it was paused, is refused its saves
+  instead of saving over the other. A save commits whole, or fails having
+  committed nothing, but for one that committed and then could not sync
+  the directory: it throws, as not known to be durable, and the wallet
+  goes on from what it committed. A save that died between its claim and
+  its commit is committed for it, as the state it claimed, once five
+  seconds old (a wallet opened before then saves on from that copy); the
+  copy keeps its file name for good, but once older than the generations
+  kept it holds a tombstone instead of the keyfiles. A recovery creates a
+  temporary file named for its target generation and checks that the
+  generation is still needed before writing any keyfiles. Pruning removes
+  these temporary links before freeing the generation's name. A paused
+  recovery therefore cannot put back a pruned keyfile, even if it crashes
+  on its next operation.
 - **It runs the module with your server's rights.** A `source` on another
   machine, the default included, therefore needs `moduleHash` (see Pinning
   the module), and plain `http:` is refused except to this machine
@@ -88,6 +128,9 @@ or newer.
   `moduleHash`, it is checked the same way. A local directory has the
   layout of the host's `/sdk/`: `manifest.json`, and the build's two files
   in the directory its hash names (see Hosting).
+  Everything is read from under the source: a manifest naming a file
+  anywhere else (another host, or above the source's directory) is
+  refused, and so is a redirect.
 - **It needs a module with the storage option.** A wallet module without
   `GlassWallet.use_storage` is refused.
 - **One directory per process,** loaded from one `source` for one network: a
@@ -113,7 +156,8 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
 
 - A name is 1 to 64 of the characters `A-Z`, `a-z`, `0-9`, `_` and `-`.
   Without one the wallet is the storage's unnamed wallet, which is another
-  wallet again.
+  wallet again. A wallet module from before named wallets keeps the
+  unnamed one only: a call with a name is refused with it.
 - `exists`, `remove` and `importKeyfile` take the same `name`.
 - **A wallet opened by name should have to exist.** Names are compared as
   written (`User_42` is not `user_42`), and `initialize` makes a wallet when
@@ -125,13 +169,15 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
   there: two copies of one wallet, both in use, would sign from the same
   state. To rename one, export its keyfile, `remove` it and import it under
   the new name. The check holds across tabs: every call that stores, opens
-  or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes a lock
-  over the whole storage for as long as it runs, whatever name it gives, so
-  two tabs importing one wallet under two names take turns and the second
-  is refused. `initialize` looks at what is stored and opens, makes or
-  restores the wallet under that one hold, so a wallet another tab put in
-  place meanwhile is never opened as the one asked for. An open wallet
-  holds only its own name's lock.
+  or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes one
+  more Web Lock, `shielded-csv-wallet-sdk:storage!`, over the whole storage
+  for as long as it runs, whatever name it gives, so two tabs importing one
+  wallet under two names take turns and the second is refused; in Node
+  without Web Locks, the calls of the process take turns. `initialize` looks
+  at what is stored and opens, makes or restores the wallet under that one
+  hold, so a wallet another tab put in place meanwhile is never opened as
+  the one asked for. A restore waits for its backup under it, so other
+  changes wait meanwhile. An open wallet holds only its own name's lock.
 - Each wallet makes one transaction per block and syncs by itself; more
   wallets do not make one of them faster.
 - In Node all of a directory's wallets are in one file, written whole at
@@ -200,10 +246,11 @@ What is different, and stays different:
   equals `invoice.address` of the invoice it settled. `getAddress()` is for
   when you do not need to tell payments apart. What is known of an invoice
   is what its address received, so invoices on one address share their
-  payments: a bill written on the wallet's own address
-  (`couriers.withTerms(await getAddress(), { amount })`) is paid, for
-  `waitForInvoice`, by its amount arriving after the call, and
-  `getInvoiceStatus` of it counts everything the address ever received.
+  payments: do not bill on the wallet's own address
+  (`couriers.withTerms(await getAddress(), { amount })`), since one payment
+  there is every such bill's. `waitForInvoice` refuses such a bill without
+  `minSats`, and `getInvoiceStatus` of it counts everything the address
+  ever received.
 
 ## API
 
@@ -211,17 +258,20 @@ What is different, and stays different:
 returns `{ wallet, mnemonic }`. Also static: `exists(options?)`,
 `remove(options?)`, `importKeyfile(bytes, options?, { replace? })`,
 `getModuleHash({ source? })`. `remove` and `importKeyfile` need the wallet
-closed. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
+closed. `importKeyfile`, like `initialize` with words, replaces whatever is
+stored under the name, a wallet or a keyfile this version cannot read, only
+with `replace`. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
 `walletUrl`, `sync`, `syncIntervalMs`; in Node, `dir`. A page names the same
-`source`, `moduleHash` and `storage` in every call: another is refused.
+`source`, `moduleHash` and `storage` in every call: another is refused, also
+in a call made while the first is still loading the module.
 
 | `wallet.` | |
 | --- | --- |
 | `getBalance()` | `{ balance }` in sats, a bigint. |
 | `getAddress()` | The wallet's address as text for a payer. The address is the same every time; the text is signed anew and differs, so compare `parseInvoice(text).address`. |
 | `createInvoice({ amountSats?, memo? })` | `{ invoice: { encodedInvoice, address, amountSats, memo } }`. |
-| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already; for one without an amount, at the next payment, or with `minSats` once it has received that much in all (so a payment made before the wait counts). Without `timeoutMs` it has no end. |
-| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
+| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already. For an invoice without an amount, it ends at the next payment. With `minSats`, earlier payments count toward the total. `timeoutMs` accepts any finite, nonnegative number of milliseconds. The deadline runs from the initial status check and applies even if a payment event runs before a delayed timer. Omit `timeoutMs` to wait indefinitely. |
+| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice, or the one a pay link carries (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
 | `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s): `id`, `transferDirection`, `totalValue`, `status`, `delivery`, `address`, `coin`, `createdTime`. `receiverAddress` is an address, an invoice or a pay link. A batch is made whole or not at all. |
 | `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. The transfer that paid a withdrawal or a Lightning payment carries it as `withdrawal` or `lightning`. |
 | `withdraw({ onchainAddress, amountSats, reuseAddress? })`, `getWithdrawalFeeQuote({ amountSats, withdrawalAddress })` | Withdraw to a Bitcoin address; what the bridge takes as its fee. |
@@ -231,7 +281,7 @@ closed. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
 | `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
 | `mint(amountSats)` | Unbacked demo coins, in the balance and spendable at once. Returns `{ balance }`. |
 | `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
-| `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished. |
+| `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished; calls made after it are refused. |
 | `withdrawals`, `lightning`, `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
 
 ### Withdrawing to Bitcoin
@@ -470,29 +520,50 @@ slow lookups can take minutes; its failure comes as `sync:error
 ## Rules that matter
 
 - **Amounts are whole sats, and more than none.** A transfer, gift, invoice
-  or mint of 0 is refused. An amount you pass (`amountSats`, `minSats`)
-  is a number or a bigint. What comes back is a bigint for a balance, as in
-  Spark, and a number everywhere else (`totalValue`, `receivedSats`), so
-  convert before you subtract one from the other.
+  (`couriers.withTerms` included) or mint of 0 is refused, and so is a
+  transfer without `amountSats` to an invoice that asks for 0, and a wait
+  for 0 (`minSats`). An amount you pass (`amountSats`, `minSats`) is a
+  number or a bigint; `minSats`, a total, may be past what a number holds
+  exactly. What comes back is a bigint for a balance, as in Spark, and for
+  an invoice's totals (`receivedSats`, `pendingSats`), which add up
+  payments; a number everywhere else (`totalValue`), so convert before you
+  subtract one from the other.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
-  another tab. That needs a secure context (https or localhost), and
-  `initialize` refuses a page that is not one. In Node another process is
+  another tab. That needs Web Locks and a secure context (https or
+  localhost): `initialize` refuses a page without them. In Node another process is
   refused the whole directory while a wallet of it is open.
 - **In a page, the wallet is in `localStorage`** unless you pass
   `options.storage`: an object with `getItem`, `setItem` and `removeItem`
-  whose `setItem` has stored the value by the time it returns. A page or
-  process has one such storage.
+  whose `setItem` has stored the value by the time it returns (anything
+  else is refused; `null` is none). A page or process has one such storage.
+- **Not the wallet app's wallet.** The unnamed wallet of a page's
+  `localStorage` is kept under the key the network's wallet app keeps its
+  own under, and the app keeps more of it than the SDK sees (a copy shared
+  between its tabs that can be newer, a wallet made ahead that it may
+  discard): it would put its own back over what the SDK saved. So the SDK
+  refuses that wallet on the app's origin (the one `walletUrl` names) and
+  on any origin where the app has kept a wallet; there, open a wallet by
+  `name` or pass a storage of your own as `options.storage` (`localStorage`
+  itself, or `null`, passed so, is the same store and refused the same). Elsewhere, while the SDK has it open it
+  holds the app's lock (`glass-wallet`), and a gift claim holds the one the
+  app's claim of that gift takes, so an app opened on the origin later
+  waits for the SDK rather than save over it.
 - **The 12 words and the keyfile are the money.** Never log or send them.
   `ShieldedWallet.remove()` without them loses the coins.
 - **What is wrong with a call is said at once.** A transfer that names no
-  receiver, an intent that is no text, one intent or one invoice named
-  twice in a batch: refused as `not-made` before the call waits for its
-  turn. `batchTransfer([])` does nothing.
-- **`cleanup()` finishes what was asked.** A transfer already asked for is
-  made before the wallet closes; one asked for afterwards is refused.
-- **The sync runs every `syncIntervalMs`,** 4000 by default and at least
-  250. If the publisher refuses a transaction because it cannot store it,
+  receiver, an intent that is no text, a receiver that is no address or
+  invoice of this network, one intent or one address named twice in a batch
+  (whatever texts name it): refused as `not-made` before the call waits for
+  its turn. `batchTransfer([])` does nothing.
+- **`cleanup()` finishes what was asked.** A transfer, gift or other call
+  already asked for is finished before the wallet closes, and a sync round
+  under way stops at its next step, raising no `sync:error`. Every call on
+  the wallet made once `cleanup()` is called, in the same tick too, is
+  refused at once ("the wallet is closed"); a transfer, gift, mint or
+  `claimProof` as `not-made`.
+- **The sync runs every `syncIntervalMs`,** 4000 by default, at least
+  250 and at most 2147483647 (about 24.8 days, the longest a timer holds). If the publisher refuses a transaction because it cannot store it,
   the sync raises `sync:error (publish)` and asks again once a minute;
   transfers wait behind it meanwhile, and one that waits two minutes is
   refused with that reason.
@@ -536,7 +607,8 @@ another network description, and `options.walletUrl` points `getPayLink` at
 another wallet app (by default the site `source` belongs to).
 
 `initialize` checks that the module has every call this SDK makes and fails
-with "this SDK is out of date" if the hosted module has moved on.
+with "lacks calls this SDK makes" if not: the module is an older build than
+this SDK, or one this SDK is too old for.
 
 ### Pinning the module
 

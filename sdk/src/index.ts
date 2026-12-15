@@ -25,7 +25,7 @@
  * device (`localStorage`, or the `storage` given), a transfer settles with
  * the next block, and an `intent` makes a retried transfer safe.
  */
-import { connect, lightningOf, servedModuleHash } from "./engine.js";
+import { connect, lightningOf, MAX_TIMER_MS, servedModuleHash, waitTime } from "./engine.js";
 import type {
   ConnectOptions,
   Contacts,
@@ -39,6 +39,7 @@ import type {
   PaymentError as EnginePaymentError,
   PublisherStatus,
   Recipient,
+  RequestStatus,
   Sdk,
   Steps,
   Transfer,
@@ -157,6 +158,8 @@ export interface WalletOptions {
    * Keep the wallet here instead of in the page's `localStorage`: an object
    * with `getItem`, `setItem` and `removeItem` whose `setItem` has stored
    * the value by the time it returns. One storage per page or process.
+   * The page's `localStorage` passed here, or `null`, is the default store,
+   * as if none were.
    */
   storage?: ConnectOptions["storage"];
   /**
@@ -174,9 +177,9 @@ export interface WalletOptions {
   module?: unknown;
   /**
    * Run the background sync (confirm, deliver, receive, follow withdrawals
-   * and Lightning payments, back up), every `syncIntervalMs` (4000). On by
-   * default; turn it off only to drive the wallet yourself with
-   * {@link ShieldedWallet.steps}.
+   * and Lightning payments, back up), every `syncIntervalMs` (4000; from 250
+   * to 2147483647, the longest a timer holds). On by default; turn it off
+   * only to drive the wallet yourself with {@link ShieldedWallet.steps}.
    */
   sync?: boolean;
   syncIntervalMs?: number;
@@ -372,9 +375,10 @@ export interface WalletInvoice {
 export interface InvoiceStatus {
   /** By confirmed transfers alone. */
   status: "OPEN" | "PARTLY_PAID" | "PAID";
-  receivedSats: number;
-  /** Handed over, its block not landed yet. */
-  pendingSats: number;
+  /** In all, by confirmed transfers: a bigint, since an address can receive more than a number holds exactly. */
+  receivedSats: bigint;
+  /** Handed over, its block not landed yet. A bigint, as `receivedSats`. */
+  pendingSats: bigint;
   transferIds: string[];
 }
 
@@ -426,6 +430,14 @@ function paymentError(e: any, outcome?: PaymentError["paymentOutcome"]): any {
   return error;
 }
 
+// A total to wait for: more than 0 sats, and as large as a total can be
+// (a bigint), where an amount to pay is at most what a number holds exactly.
+function atLeastOne(minSats: number | bigint): bigint {
+  if (typeof minSats !== "bigint" && !Number.isSafeInteger(minSats)) throw new TypeError("minSats must be a whole number of sats");
+  if (minSats <= 0) throw new TypeError("minSats must be more than 0 sats");
+  return BigInt(minSats);
+}
+
 function transferId(id: string): number {
   const number = Number(id);
   if (!/^(0|[1-9]\d*)$/.test(id) || !Number.isSafeInteger(number)) throw new TypeError(`"${id}" is not a transfer id`);
@@ -440,9 +452,11 @@ export class ShieldedWallet {
   #listeners = new Map<string, Set<(...args: any[]) => void>>();
   #transfers: Promise<unknown> = Promise.resolve();
   #open = true;
+  // Set as `cleanup` is called: from then on every call on the wallet is refused at once.
+  #cleanup: Promise<void> | null = null;
   #balance: bigint | undefined;
   #address: Promise<string> | undefined;
-  #reading: Promise<Map<string, number>> | null = null;
+  #reading: Promise<Map<string, bigint>> | null = null;
 
   /** The network this wallet is on. */
   readonly network: NetworkConfig;
@@ -497,18 +511,30 @@ export class ShieldedWallet {
     this.#wallet = wallet;
     this.#syncs = syncs;
     this.network = sdk.network;
-    this.contacts = wallet.contacts;
-    this.couriers = wallet.couriers;
-    this.steps = wallet.steps;
-    this.withdrawals = wallet.withdrawals;
+    // Each refused once `cleanup` is called, as this class's own calls are.
+    const guarded = <T extends object>(group: T): T =>
+      Object.fromEntries(Object.entries(group).map(([name, call]) => [name, (...args: unknown[]) => this.#use(() => call(...args))])) as T;
+    this.contacts = guarded(wallet.contacts);
+    this.couriers = guarded(wallet.couriers);
+    this.steps = guarded(wallet.steps);
+    this.withdrawals = guarded(wallet.withdrawals);
     this.lightning = {
-      ...wallet.lightning,
+      ...guarded(wallet.lightning),
       payAddress: (params) => this.#spend(() => wallet.payLightning(params)),
     };
     this.gifts = {
-      ...wallet.gifts,
+      claim: (secret, options) => this.#use(() => wallet.gifts.claim(secret, options)),
       // A gift is paid by a transfer of this wallet, so it waits its turn as one.
-      give: (secret, amount, options) => this.#spend(() => wallet.gifts.give(secret, amount, options)),
+      // Its options are read as the call is made, not at its turn.
+      give: (secret, amount, options) => {
+        let waitMs: number;
+        try {
+          waitMs = waitTime(options?.waitMs, 0);
+        } catch (e) {
+          return Promise.reject(paymentError(e, "not-made"));
+        }
+        return this.#spend(() => wallet.gifts.give(secret, amount, { waitMs }));
+      },
       newSecret: () => sdk.newGiftSecret(),
       getStatus: (secret) => sdk.giftStatus(secret),
       getAddress: (secret) => sdk.giftAddress(secret),
@@ -557,8 +583,8 @@ export class ShieldedWallet {
    *
    * What is stored is looked at, and the wallet opened, made or restored,
    * under that wallet's lock and the storage's, held through both: another
-   * tab cannot replace the wallet in between and have it opened in place of
-   * the one these words name.
+   * tab or process cannot replace the wallet in between and have it opened
+   * in place of the one these words name.
    *
    * Throws `WalletInUseError` if that wallet (`options.name`) is open
    * already, here or in another tab. In a page it needs a secure context
@@ -567,8 +593,8 @@ export class ShieldedWallet {
   static async initialize(params: InitializeParams = {}): Promise<{ wallet: ShieldedWallet; mnemonic: string | undefined }> {
     const options = params.options ?? {};
     // Refused here, before a wallet is opened that a failed start would leave open.
-    if (options.sync !== false && options.syncIntervalMs !== undefined && !(options.syncIntervalMs >= 250)) {
-      throw new TypeError("options.syncIntervalMs is at least 250");
+    if (options.sync !== false && options.syncIntervalMs !== undefined && !(options.syncIntervalMs >= 250 && options.syncIntervalMs <= MAX_TIMER_MS)) {
+      throw new TypeError(`options.syncIntervalMs is at least 250 and at most ${MAX_TIMER_MS}`);
     }
     const sdk = await connect(options);
     const words = params.mnemonicOrSeed?.trim().split(/\s+/).join(" ");
@@ -608,11 +634,21 @@ export class ShieldedWallet {
 
   /**
    * Store a keyfile from {@link exportKeyfile}; `initialize` opens it then.
-   * A wallet already stored under this name is replaced only with
-   * `replace`, and must not be open.
+   * Whatever is stored under this name, a wallet or a keyfile this version
+   * cannot read, is replaced only with `replace`, and must not be open.
+   * Refused if the storage keeps the wallet under another name; imports and
+   * restores under other names take turns with it, so two made together
+   * cannot both store it.
    */
   static async importKeyfile(keyfile: Uint8Array, options: WalletOptions = {}, { replace = false }: { replace?: boolean } = {}): Promise<void> {
     await (await connect(options)).importKeyfile(keyfile, { replace });
+  }
+
+  // A call on the wallet, refused once `cleanup` was called; what spends is
+  // refused as a `PaymentError` that made nothing.
+  #use<T>(call: () => Promise<T>, spends = false): Promise<T> {
+    if (this.#cleanup) return Promise.reject(spends ? paymentError(new Error("the wallet is closed"), "not-made") : new Error("the wallet is closed"));
+    return call();
   }
 
   #toTransfer = (t: Transfer): WalletTransfer => ({
@@ -658,8 +694,8 @@ export class ShieldedWallet {
   }
 
   /** The balance in sats: transfers received and confirmed, less those made. */
-  async getBalance(): Promise<{ balance: bigint }> {
-    return { balance: BigInt(await this.#wallet.balance()) };
+  getBalance(): Promise<{ balance: bigint }> {
+    return this.#use(async () => ({ balance: BigInt(await this.#wallet.balance()) }));
   }
 
   /**
@@ -671,17 +707,17 @@ export class ShieldedWallet {
    * payment you expect, hand out {@link createInvoice}.
    */
   getAddress(): Promise<string> {
-    return this.#wallet.staticRequest();
+    return this.#use(() => this.#wallet.staticRequest());
   }
 
   /** The wallet's identity, hex: the same on every device holding this wallet. */
   getIdentity(): Promise<string> {
-    return this.#wallet.identity();
+    return this.#use(() => this.#wallet.identity());
   }
 
   /** The 12 backup words. Never log or send them. */
-  async getMnemonic(): Promise<string | undefined> {
-    return (await this.#wallet.mnemonic()) ?? undefined;
+  getMnemonic(): Promise<string | undefined> {
+    return this.#use(async () => (await this.#wallet.mnemonic()) ?? undefined);
   }
 
   /**
@@ -691,31 +727,27 @@ export class ShieldedWallet {
    * whether that one was paid.
    */
   async createInvoice(params: { amountSats?: number | bigint; memo?: string } = {}): Promise<WalletInvoice> {
-    const encodedInvoice = await this.#wallet.createRequest({ amount: params.amountSats, memo: params.memo });
+    const encodedInvoice = await this.#use(() => this.#wallet.createRequest({ amount: params.amountSats, memo: params.memo }));
     const { address, amount } = this.#sdk.parseRequest(encodedInvoice);
     return { invoice: { encodedInvoice, address, amountSats: amount ?? undefined, memo: params.memo } };
   }
 
   /**
    * What one of this wallet's invoices (or its address) has received. It
-   * goes by the invoice's address: invoices on one address, as every bill
-   * written on the wallet's own address is, share what it received.
+   * goes by the invoice's address: invoices on one address, as bills written
+   * on the wallet's own address are, share what it received.
    * `receivedSats` can exceed the invoice's amount, when it was paid more
    * than once. Throws for another wallet's invoice.
    */
   async getInvoiceStatus(encodedInvoice: string): Promise<InvoiceStatus> {
-    if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
-    return this.#invoiceStatus(encodedInvoice);
+    // Whose it is and what it received, in one call: one accepted before `cleanup` is answered.
+    const status = await this.#use(() => this.#wallet.ownRequestStatus(encodedInvoice));
+    if (status === null) throw new Error("this is not an invoice of this wallet");
+    return invoiceStatus(status);
   }
 
   async #invoiceStatus(encodedInvoice: string): Promise<InvoiceStatus> {
-    const status = await this.#wallet.requestStatus(encodedInvoice);
-    return {
-      status: status.status === "paid" ? "PAID" : status.status === "partly_paid" ? "PARTLY_PAID" : "OPEN",
-      receivedSats: Number(status.received),
-      pendingSats: Number(status.pending),
-      transferIds: status.payments.map((payment) => String(payment.id)),
-    };
+    return invoiceStatus(await this.#wallet.requestStatus(encodedInvoice));
   }
 
   /**
@@ -726,36 +758,79 @@ export class ShieldedWallet {
    *   before the call. So a server that starts again and waits again on its
    *   open orders is told at once of those paid while it was down.
    * - otherwise, an invoice that names an amount: that amount (`PAID`), also
-   *   at once if it was paid already. A bill written on the wallet's own
-   *   address (`couriers.withTerms(await getAddress(), { amount })`) shares
-   *   that address with every other such bill, so it is paid by its amount
-   *   arriving after the call, not by what the address had;
+   *   at once if it was paid already;
    * - otherwise, an invoice without an amount (the address included):
    *   anything more than it had received at the call.
+   *
+   * A bill with an amount written on the wallet's own address
+   * (`couriers.withTerms(await getAddress(), { amount })`) is refused
+   * without `minSats`: every payment to that address is every such bill's,
+   * so one payment would end the wait of each, and a shop would fulfil
+   * several orders for it. Bill with {@link createInvoice}, whose invoice
+   * has an address of its own.
    *
    * `transferIds` in the result are the transfers the address received: one
    * wait can end on several that arrived together, so go by the ids.
    *
    * Rejects if `timeoutMs` passes first (0: if it is not so already), if
    * the invoice is not this wallet's, or when the wallet is cleaned up.
-   * Without a timeout the wait has no end: give one for an invoice that may
-   * never be paid.
+   * `timeoutMs` may be any finite number of milliseconds, however long.
+   * Without one the wait has no end (omit it: `Infinity` is refused): give
+   * one for an invoice that may never be paid.
    */
   async waitForInvoice(encodedInvoice: string, options: { timeoutMs?: number; minSats?: number | bigint } = {}): Promise<InvoiceStatus> {
+    if (this.#cleanup) throw new Error("the wallet is closed");
     const { address, amountSats } = this.parseInvoice(encodedInvoice);
-    const wanted = options.minSats === undefined ? undefined : BigInt(options.minSats);
-    if (options.timeoutMs !== undefined && !(options.timeoutMs >= 0)) throw new TypeError("timeoutMs is 0 or more");
-    if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
-    // What an address received is all that is known of an invoice. One made
-    // by `createInvoice` has an address of its own, so what that received
-    // paid this invoice. The wallet's own address is every bill's that was
-    // written on it: such a bill is paid by what arrives from now on.
-    const shared = address === (await (this.#address ??= this.#wallet.address()));
-    let had: number | undefined;
-    // Coins credited to the address between this call and the first look at it.
-    let early = 0;
+    // A wait for nothing would end at once, as if paid.
+    if (amountSats === 0) throw new TypeError("this invoice asks for 0 sats: it cannot tell a payment");
+    const wanted = options.minSats === undefined ? undefined : atLeastOne(options.minSats);
+    // Read as the call is made.
+    const timeoutMs = options.timeoutMs;
+    if (timeoutMs !== undefined && !(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0)) {
+      throw new TypeError("timeoutMs is a finite number of milliseconds, 0 or more: omit it to wait without end");
+    }
+    let had: bigint | undefined;
+    // Coins credited to the address from this call on, until the first look
+    // at it: listened for before anything is awaited, so that one credited
+    // while the invoice is looked up counts as arriving after the call.
+    let early = 0n;
+    let closed = false;
+    // Set once the wait has begun.
+    let check: (() => void) | undefined;
+    let close: (() => void) | undefined;
+    const stops = [
+      // Only a transfer to this invoice's address can change what it has
+      // received: a wallet with many open invoices looks at one per coin.
+      this.#wallet.on("coin_received", (e) => {
+        if (e.transfer.counterparty !== address) return;
+        if (had === undefined) early += BigInt(e.transfer.amount);
+        check?.();
+      }),
+      this.#wallet.on("closed", () => {
+        closed = true;
+        close?.();
+      }),
+    ];
+    try {
+      if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
+      // What an address received is all that is known of an invoice. One made
+      // by `createInvoice` has an address of its own, so what that received
+      // paid this invoice. The wallet's own address is every bill's that was
+      // written on it: a payment there cannot be told to be this bill's.
+      const shared = address === (await (this.#address ??= this.#wallet.address()));
+      if (shared && amountSats !== undefined && wanted === undefined) {
+        throw new TypeError(
+          "a bill on the wallet's own address cannot tell its payment from another bill's on it: make one with createInvoice, which has an address of its own (or pass minSats)",
+        );
+      }
+      if (closed) throw new Error("the wallet was cleaned up");
+    } catch (e) {
+      stops.forEach((off) => off());
+      throw e;
+    }
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let deadline = Infinity;
       let settled = false;
       const settle = (finish: () => void) => {
         settled = true;
@@ -763,31 +838,35 @@ export class ShieldedWallet {
         clearTimeout(timer);
         finish();
       };
-      const check = () =>
+      const expire = () => settle(() => reject(new Error("the invoice was not paid in time")));
+      const look = () =>
         this.#received()
           .then((received) => {
-            const now = received.get(address) ?? 0;
+            if (settled) return;
+            if (Date.now() >= deadline) return expire();
+            const now = received.get(address) ?? 0n;
             had ??= now - early;
-            const enough = wanted !== undefined ? BigInt(now) >= wanted : amountSats === undefined ? now > had : now >= (shared ? had : 0) + amountSats;
-            if (!enough || settled) return;
+            const enough = wanted !== undefined ? now >= wanted : amountSats === undefined ? now > had : now >= BigInt(amountSats);
+            if (!enough) return;
             // What is reported is the wallet's own account of the invoice.
             return this.#invoiceStatus(encodedInvoice).then((status) => void (settled || settle(() => resolve(status))));
           })
           .catch((error) => void (settled || settle(() => reject(error))));
-      const stops = [
-        // Only a transfer to this invoice's address can change what it has
-        // received: a wallet with many open invoices looks at one per coin.
-        this.#wallet.on("coin_received", (e) => {
-          if (e.transfer.counterparty !== address) return;
-          if (had === undefined) early += e.transfer.amount;
-          void check();
-        }),
-        this.#wallet.on("closed", () => settled || settle(() => reject(new Error("the wallet was cleaned up")))),
-      ];
+      check = () => void look();
+      close = () => settled || settle(() => reject(new Error("the wallet was cleaned up")));
       // The time runs from the first look, so that 0 means "is it so now".
-      void check().then(() => {
-        if (settled || options.timeoutMs === undefined) return;
-        timer = setTimeout(() => settled || settle(() => reject(new Error("the invoice was not paid in time"))), options.timeoutMs);
+      void look().then(() => {
+        if (settled || timeoutMs === undefined) return;
+        // A timer holds at most MAX_TIMER_MS, and a longer one would fire at
+        // once: a longer wait is timed in parts, each to the deadline by the
+        // clock, since a timer may fire late (after the machine slept).
+        deadline = Date.now() + timeoutMs;
+        const arm = () => {
+          const left = deadline - Date.now();
+          if (left <= 0) return expire();
+          timer = setTimeout(() => settled || arm(), Math.min(left, MAX_TIMER_MS));
+        };
+        arm();
       });
     });
   }
@@ -795,12 +874,15 @@ export class ShieldedWallet {
   // What each address has received in confirmed transfers. One reading of
   // the history answers everyone who asks while it is under way: a shop
   // waiting on hundreds of invoices reads it once, not once for each.
-  #received(): Promise<Map<string, number>> {
+  // Summed as bigints: a total past 2^53 sats would not be exact as a number.
+  #received(): Promise<Map<string, bigint>> {
     this.#reading ??= this.#wallet
       .history()
       .then((history) => {
-        const received = new Map<string, number>();
-        for (const t of history) if (t.direction === "received") received.set(t.counterparty, (received.get(t.counterparty) ?? 0) + t.amount);
+        const received = new Map<string, bigint>();
+        for (const t of history) {
+          if (t.direction === "received") received.set(t.counterparty, (received.get(t.counterparty) ?? 0n) + BigInt(t.amount));
+        }
         return received;
       })
       .finally(() => {
@@ -809,7 +891,11 @@ export class ShieldedWallet {
     return this.#reading;
   }
 
-  /** Read an address or invoice and check its signature. Throws if it is not one for this network. */
+  /**
+   * Read an address or invoice, or the one a pay link ({@link getPayLink})
+   * carries, and check its signature. Throws if it is not one for this
+   * network.
+   */
   parseInvoice(encodedInvoice: string): ParsedInvoice {
     const parsed = this.#sdk.parseRequest(encodedInvoice);
     return {
@@ -848,20 +934,50 @@ export class ShieldedWallet {
    * call (`paid-before`, with `paidIntents`).
    */
   async batchTransfer(params: TransferParams[]): Promise<WalletTransfer[]> {
+    if (this.#cleanup) throw paymentError(new Error("the wallet is closed"), "not-made");
     // What is wrong with the call itself is said at once, before its turn.
     const refuse = (message: string) => paymentError(new TypeError(message), "not-made");
-    if (!Array.isArray(params) || params.some((p) => p === null || typeof p !== "object")) throw refuse("a transfer is an object of parameters");
-    if (params.length === 0) return [];
-    for (const p of params) {
+    if (!Array.isArray(params)) throw refuse("a transfer is an object of parameters");
+    // Every index, holes too: `some` and `map` skip a hole of a sparse array.
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i];
+      if (p === null || typeof p !== "object") throw refuse("a transfer is an object of parameters");
+    }
+    // Read once, as the call is made: what is checked is what is paid, even
+    // if the caller changes its objects before the transfer's turn.
+    let taken: TransferParams[];
+    try {
+      taken = params.map((p) => ({
+        receiverAddress: p.receiverAddress,
+        amountSats: p.amountSats,
+        intent: p.intent,
+        tell: p.tell,
+        attachCard: p.attachCard,
+        requireUnpaid: p.requireUnpaid,
+        listed: p.listed === undefined ? undefined : structuredClone(p.listed),
+      }));
+    } catch (e) {
+      throw paymentError(e, "not-made");
+    }
+    if (taken.length === 0) return [];
+    for (const p of taken) {
       if (typeof p.receiverAddress !== "string") throw refuse("receiverAddress is the receiver's address or invoice, as text");
       if (p.intent !== undefined && typeof p.intent !== "string") throw refuse("intent is a text of your own, at most 128 bytes");
     }
     const once = (values: (string | undefined)[]) => new Set(values).size === values.length;
-    if (!once(params.flatMap((p) => p.intent ?? []))) throw refuse("two transfers of one call have the same intent");
-    if (!once(params.map((p) => p.receiverAddress.trim()))) throw refuse("two transfers of one call go to the same invoice: name it once");
+    if (!once(taken.flatMap((p) => p.intent ?? []))) throw refuse("two transfers of one call have the same intent");
+    // By the address paid, not the text: one request has many texts (with a
+    // prefix, in capitals, in a pay link, each `getAddress()` signed anew).
+    let addresses: string[];
+    try {
+      addresses = taken.map((p) => this.#sdk.parseRequest(p.receiverAddress).address);
+    } catch (e) {
+      throw paymentError(e, "not-made");
+    }
+    if (!once(addresses)) throw refuse("two transfers of one call go to the same address: name it once");
     return this.#spend(async () => {
       const paid = await this.#wallet.pay(
-        params.map((p) => ({
+        taken.map((p) => ({
           to: p.receiverAddress,
           amount: p.amountSats,
           intent: p.intent,
@@ -886,6 +1002,7 @@ export class ShieldedWallet {
   // transaction per block, so the next waits for the last one's block. What
   // it throws is a `PaymentError`.
   #spend<T>(make: () => Promise<T>): Promise<T> {
+    if (this.#cleanup) return Promise.reject(paymentError(new Error("the wallet is closed"), "not-made"));
     const run = this.#transfers.then(async () => {
       try {
         // Only the background sync brings the last transfer's block in.
@@ -1009,20 +1126,20 @@ export class ShieldedWallet {
     if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(offset) || offset < 0) {
       throw new TypeError("limit and offset are whole numbers, 0 or more");
     }
-    const transfers = (await this.#wallet.history()).slice(offset, offset + limit).map(this.#toTransfer);
+    const transfers = (await this.#use(() => this.#wallet.history())).slice(offset, offset + limit).map(this.#toTransfer);
     return { transfers, offset: offset + transfers.length };
   }
 
   /** One transfer by its id; `undefined` if the wallet has none with it. */
   async getTransfer(id: string): Promise<WalletTransfer | undefined> {
     const number = transferId(id);
-    const found = (await this.#wallet.history()).find((t) => t.id === number);
+    const found = (await this.#use(() => this.#wallet.history())).find((t) => t.id === number);
     return found && this.#toTransfer(found);
   }
 
   /** Transfers handed to this wallet whose block has not landed: not yet in the balance. */
   async getPendingTransfers(): Promise<PendingTransfer[]> {
-    return (await this.#wallet.incoming()).map(toPending);
+    return (await this.#use(() => this.#wallet.incoming())).map(toPending);
   }
 
   /**
@@ -1033,7 +1150,7 @@ export class ShieldedWallet {
    * hand it over, not to look.
    */
   async getTransferProof(id: string): Promise<string> {
-    return this.#wallet.proof(transferId(id));
+    return this.#use(() => this.#wallet.proof(transferId(id)));
   }
 
   /**
@@ -1055,38 +1172,52 @@ export class ShieldedWallet {
    * Demo issuance: credit `amountSats` out of thin air. The coins are
    * unbacked; for development and test networks.
    */
-  async mint(amountSats: number | bigint): Promise<{ balance: bigint }> {
-    return { balance: BigInt(await this.#wallet.mint(amountSats)) };
+  mint(amountSats: number | bigint): Promise<{ balance: bigint }> {
+    return this.#use(async () => ({ balance: BigInt(await this.#wallet.mint(amountSats)) }), true);
   }
 
   /** One round of the background work now, besides the ones that run by themselves. */
   sync(): Promise<void> {
-    return this.#wallet.sync();
+    return this.#use(() => this.#wallet.sync());
   }
 
   /** The whole wallet, seed included, as bytes for {@link ShieldedWallet.importKeyfile}. Keep it secret. */
   exportKeyfile(): Promise<Uint8Array> {
-    return this.#wallet.exportKeyfile();
+    return this.#use(() => this.#wallet.exportKeyfile());
   }
 
   /** The block-explorer page of a transfer's Bitcoin transaction, once known. */
   async getExplorerUrl(id: string): Promise<string | undefined> {
-    return (await this.#wallet.explorerUrl(transferId(id))) ?? undefined;
+    return (await this.#use(() => this.#wallet.explorerUrl(transferId(id)))) ?? undefined;
   }
 
   /** The publisher's status: a cheap check that the network is reachable. */
   getPublisherStatus(): Promise<PublisherStatus> {
-    return this.#wallet.status();
+    return this.#use(() => this.#wallet.status());
   }
 
   /**
    * Stop the background sync and let go of the wallet, once the calls
-   * already made have finished. No event is raised after it.
+   * already made have finished. Every call on the wallet made once
+   * `cleanup` is called is refused at once, a transfer, gift or mint as a
+   * `PaymentError` that made nothing. No event is raised after it.
    */
-  async cleanup(): Promise<void> {
-    // A transfer already asked for may still be waiting for its turn.
-    await this.#transfers;
-    await this.#wallet.close();
-    this.#open = false;
+  cleanup(): Promise<void> {
+    this.#cleanup ??= (async () => {
+      // A transfer already asked for may still be waiting for its turn.
+      await this.#transfers;
+      await this.#wallet.close();
+      this.#open = false;
+    })();
+    return this.#cleanup;
   }
+}
+
+function invoiceStatus(status: RequestStatus): InvoiceStatus {
+  return {
+    status: status.status === "paid" ? "PAID" : status.status === "partly_paid" ? "PARTLY_PAID" : "OPEN",
+    receivedSats: BigInt(status.received),
+    pendingSats: BigInt(status.pending),
+    transferIds: status.payments.map((payment) => String(payment.id)),
+  };
 }
