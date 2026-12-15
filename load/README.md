@@ -7,6 +7,14 @@ backup uploads and the courier's signed reads). Everything runs against a node o
 network is involved. The services are unaudited demo software, so this tests
 latency, limits and memory, not security.
 
+**Proving is not measured.** The only prover in this repository is the
+stub, the `Mock` `AccountProver` (see "Recursive PCD remains a stub" in
+[status](../docs/status.md)); [MORPS](../docs/morps.md) describes the prover
+that would replace it. No run generates or verifies a real proof, so the
+faucet's welcome and redeem throughput, its CPU and RAM, and any host sizing
+taken from these runs leave proving out. Repeat the runs once a MORPS prover
+is integrated before using their numbers to size a host.
+
 ```sh
 nix develop                           # k6 (1.6 to 2.4 work); nix-shell -p jq heaptrack for the extras
 cargo build --release --locked -p glass-cli --bin glass --example load_data
@@ -59,6 +67,7 @@ k6's measured overall request rate across the whole run, including gaps.
 | `publisher.js` | `POST /tx` of valid signed sigils (anchored at genesis, so a node takes them for 100 blocks: use a fresh node), `/status`, `/health`; a `429 backlogged` is the node's own bound and counted apart | `load_data` |
 | `mixed.js` | courier load (`COURIER_VUS`), wallet-style proof requests and `POST /tx` at fixed rates, and a canary asking every service's `/health` 20 times a second; thresholds on the canary's p99 (250 ms) and each route's p95. Run with `COURIER_VUS=0` for the baseline | seeded chain, `load_data` |
 | `web.js` | `/`, `/metrics`, `POST /create` of the web app server (`PORT=18300 node server.js` in `web/` after `npm run build`; not started by `profile.sh`) | |
+| `faucet.js` | a new wallet's faucet traffic: `/status`, `POST /welcome` (a request of its own, `503` `full`/`empty` counted apart) and `/welcome-status` on the welcome listener; one in `SIGNIN_EVERY` (10) also signs in (`/login/github`, the mock provider, `/callback`, `POST /tokens`); `REDEEM_RATE` (30 a minute) first tokens spent on `POST /redeem`, a scenario of its own | `FAUCET=1` |
 | `seed.js` | `profile.sh` runs it: the first `SEED_SIGILS` sigils, then waits for the blocks | `load_data` |
 
 `restart.sh` kills the node (SIGKILL) under courier load, restarts it, and
@@ -117,6 +126,90 @@ transactions and publications only then, and the scripts ask only about
 landed blocks.
 Each write request has its own expected status codes, so composing scripts in
 the mixed workload does not change which responses count as successful.
+
+## Faucet
+
+`FAUCET=1 load/profile.sh faucet` runs `glass faucet` beside the node as a
+deployment does: `glass faucet address` makes its wallet, the rendered
+config's `[genesis_deposit]` pays it, and the faucet credits block 1 when it
+starts. Its public API is on `18140` and its welcome listener on `18141`.
+The sign-in campaign starts today (UTC) for 14 days with no enrolment
+limits. `[faucet.github]`'s endpoints point at `load/oauth-mock.mjs` on
+`18150`: a stand-in for GitHub that signs in whichever user the authorize
+URL names, checks PKCE S256, and reports accounts made in 2015. It needs
+`node`. No faucet code path changes.
+
+Faucet runs (the spike's too) take validator sequencing: with `SEQUENCING`
+unset `profile.sh` sets `validator` and says so, and it refuses
+`SEQUENCING=l1` before making any data. Under L1 sequencing block 1, which
+pays the faucet, is the first DA block the node scans, and the memory DA
+mines one only when a sigil is published; the faucet serves only once it
+has credited block 1, so it would never start.
+
+Once the faucet serves, the `faucet_data` example writes into the run
+directory what k6 cannot make:
+
+- `FAUCET_WELCOMES` (90,000) payment requests, each from a new offline
+  wallet naming the node's courier;
+- `FAUCET_SIGNINS` (9,000) wallets' blinded token requests under the day
+  keys the faucet's `/status` publishes;
+- `FAUCET_REDEEMS` (200) accounts it signs in itself, with their unblinded
+  first tokens.
+
+It prints its timings. On an M4 with 10 cores, 20,000 requests take about
+6 s, and 300 sign-ins' requests about 1 s. Each row is used once. The
+defaults fit the default ramp: six levels of `LEVEL_STRIDE` (15,000)
+welcomes, one in `SIGNIN_EVERY` (10) signing in. A plan that needs more
+rows than were made (levels × `LEVEL_STRIDE`, or `RATE` × `DURATION` + 1
+steady, since a constant arrival rate may start one more at its end, with
+the sign-in it may take, and one redeem more) stops before it starts,
+naming the count to raise. A level that
+takes more than its stride counts `data_exhausted`, which fails the run.
+
+Every redeem must be paid (`redeems_ok`, a rate threshold of its own),
+except `503 busy`: the faucet's bound on a claim waiting for the last
+payout, counted apart as `redeems_busy`. Redeem latency has no bound.
+
+`samples.csv` gains `faucet_rss_kb,faucet_cpu_pct`. k6 logs each row it
+saw accepted, and each redeem paid, to `console.log` (`--console-output`; the records are read in any `--log-format`),
+and `faucet_data` writes the courier mailbox each row is paid at
+(`welcome-mailboxes.json`, `redeem-mailboxes.json`). After k6,
+`profile.sh` waits up to `FAUCET_DRAIN` seconds (300) until every one of
+those recipients has a proof at the courier. The faucet hands a coin over
+only once the publisher holds its sigil, so a proof means the payout was
+made and published. A recipient counts once however often it was
+delivered to, so re-deliveries cannot hide a missing one. A drain that
+does not finish fails the run. It then prints the batches from the
+faucet's log, `welcomed N on one sigil` and `publishing N welcomes` (made,
+then published by a later cycle), the rate made from the first batch to
+the last, and the recipients delivered to and the re-deliveries. That rate
+is the launch's real welcome throughput.
+
+```sh
+cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+FAUCET=1 PROFILER=none load/profile.sh faucet -e MODE=steady -e RATE=50 -e DURATION=20
+```
+
+These results leave out proving ([see above](#load-tests)).
+
+Measured on an M4 (10 cores, 24 GB, macOS), validator sequencing, with k6,
+the node and the faucet on one host:
+
+- 50 new wallets a second, with no redeems, kept up: 1,501 welcomes accepted
+  and all paid. The faucet paid a batch of 100 every 2 s, one per ledger
+  block, which caps welcomes at about 50 a second.
+- Once 1,000 welcomes are queued, new ones get `503 full`. A refused
+  welcome does not wake the payer, so it falls back to its 5 s poll, and
+  throughput drops to 20 a second while the backlog is largest.
+- Claims are paid one at a time, each after the last payout lands. While
+  one waits, no welcome is paid. At 30 redeems a minute, no welcome was paid
+  for as long as redeems ran (34 s in a 30 s run, 94 s in a ramp). Redeem p50
+  was 60 ms, p95 9 s and max 30 s.
+- The HTTP routes stayed fast. `welcome` p95 was 0.3 ms, `status` 23 ms and
+  `callback` 16 ms. `tokens` took 35-48 ms: P-384 signing that reaches
+  600% faucet CPU when 64 VUs sign in. In a ramp at 64 VUs, p95 was 209 ms
+  across routes. The node stayed under 5% CPU and 21 MiB, and the faucet
+  under 40 MiB.
 
 ## Floods
 
@@ -333,6 +426,8 @@ and peaks at 1.5x the table while it rehashes. With `B=200` and full 2,000
 sigil bundles the window holds 400,000 nullifiers, 15 to 35 GB.
 
 ## Limits these runs show
+
+These limits leave out proving ([see above](#load-tests)).
 
 - Courier: one lock around every operation, fsyncs included, so writes cap
   at 50 to 100 per second and a read waits behind them (p50 of a list grows

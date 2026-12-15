@@ -11,6 +11,8 @@ export const U = {
   validator: __ENV.VALIDATOR || 'http://127.0.0.1:18120',
   explorer: __ENV.EXPLORER || 'http://127.0.0.1:18130',
   web: __ENV.WEB || 'http://127.0.0.1:18300',
+  faucet: __ENV.FAUCET_URL || 'http://127.0.0.1:18140',
+  welcome: __ENV.WELCOME_URL || 'http://127.0.0.1:18141',
 };
 export const DATA = __ENV.DATA || './data';
 

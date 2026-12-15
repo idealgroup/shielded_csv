@@ -26,15 +26,32 @@
 # given, to run beside a node that holds them. Linux samples /proc; macOS ps
 # and lsof.
 #
+# FAUCET=1 also runs `glass faucet` beside the node (public API :18140,
+# welcomes :18141), funded by the genesis deposit as deployments are, its
+# sign-in campaign starting today with GitHub's endpoints pointed at
+# load/oauth-mock.mjs (:18150, needs node); then makes faucet.js's data with
+# the faucet_data example into the run directory, samples the faucet beside
+# the node, and after k6 waits for each welcome it accepted (and redeem
+# paid), which k6 logs to console.log, to reach its recipient's mailbox.
+# It runs under validator sequencing: with SEQUENCING unset it takes
+# validator, and SEQUENCING=l1 is refused. Under L1 sequencing block 1, which
+# pays the faucet, is the first DA block the node scans, and the memory DA
+# mines one only when a sigil is published: the faucet, which serves once it
+# has credited block 1, would wait for it.
+#
 # Environment: GLASS (node binary, default release/glass under CARGO_TARGET_DIR or target), FLOOD
 # (the flood example, default release/examples/flood there), RUN_DIR
 # (default load/runs/<script>-<time>, or <script>-<time>-NN for a run started
 # in the same second as another), DATA (load_data output, generated when
 # missing; default load/runs/data, or data-port<PORT_OFFSET> on moved ports,
-# whose origin its signatures name), PROFILER (heaptrack|none), SEQUENCING (l1|validator), PORT_OFFSET,
+# whose origin its signatures name), PROFILER (heaptrack|none), SEQUENCING (l1|validator, default l1,
+# validator with FAUCET=1), PORT_OFFSET,
 # LOAD_BUNDLE and LOAD_INTERVAL (sigils per block under L1, seconds between
 # flushes or batch checks), LOAD_STORE_MB and LOAD_BACKUP_MB (courier caps), NOFILE (the node's fd limit, default 1024 as
-# under systemd), NOSEED=1 (skip seeding), SEED_SIGILS.
+# under systemd), NOSEED=1 (skip seeding), SEED_SIGILS, FAUCET=1, FAUCET_WELCOMES,
+# FAUCET_SIGNINS, FAUCET_REDEEMS (faucet_data's rows), FAUCET_DRAIN (seconds to
+# wait for every accepted welcome's and paid redeem's recipient to be
+# delivered to, default 300; the run fails if one is not).
 set -euo pipefail
 script=${1:?usage: load/profile.sh <script> [k6 args...]}
 shift
@@ -43,6 +60,14 @@ source "$here/ready.sh"
 root=$(dirname "$here")
 GLASS=${GLASS:-${CARGO_TARGET_DIR:-$root/target}/release/glass}
 FLOOD=${FLOOD:-${CARGO_TARGET_DIR:-$root/target}/release/examples/flood}
+# Faucet runs need validator sequencing (above), checked before any data is made.
+if [ -n "${FAUCET:-}" ]; then
+  case ${SEQUENCING:-} in
+    '') SEQUENCING=validator; echo "FAUCET=1: running under validator sequencing (SEQUENCING=validator)" ;;
+    l1) echo "FAUCET=1 needs SEQUENCING=validator, not l1: under L1 sequencing the memory DA mines block 1, which pays the faucet, only once a sigil is published, so the faucet would never start" >&2; exit 1 ;;
+  esac
+  export SEQUENCING
+fi
 name=$script
 [ "$script" = flood ] && name=flood-${1:-}
 # A run directory of its own (ready.sh), unless RUN_DIR names one.
@@ -56,7 +81,7 @@ RUN_DIR=$(cd "$RUN_DIR" && pwd)
 # Before any data is made, the offset's reservation (ready.sh), held to the
 # end of the run, and then its ports: a run on these ports shares its dataset.
 reserve "$RUN_DIR" || { [ -z "$made_run_dir" ] || rmdir "$RUN_DIR"; exit 1; }
-ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} || exit 1
+ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} || exit 1
 host_line
 render_config "$RUN_DIR/node.toml"
 export_urls
@@ -73,6 +98,37 @@ if [ -n "${CADDY:-}" ]; then
     -e '/^\ttls {/,/^\t}/d' -e 's|127\.0\.0\.1:\(8[0-9][0-9]0\)|127.0.0.1:1\1|g' \
     "$root/deploy/Caddyfile" | sed -E "${shifts[@]}" >"$RUN_DIR/Caddyfile"
 fi
+if [ -n "${FAUCET:-}" ]; then
+  export FAUCET_URL=http://127.0.0.1:$(port 18140) WELCOME_URL=http://127.0.0.1:$(port 18141) FAUCET_DATA=$RUN_DIR
+  oauth=http://127.0.0.1:$(port 18150)
+  # As deploy/glass_coins.toml's, with a campaign from today (UTC) and no
+  # enrolment limits; its requests name the node's courier.
+  cat >>"$RUN_DIR/node.toml" <<TOML
+
+[faucet]
+addr = "127.0.0.1:$(port 18140)"
+url = "$FAUCET_URL"
+app = "http://127.0.0.1:$(port 18300)/"
+data_dir = "faucet"
+courier = "$(awk -F'"' '/^\[/{s=$0} s=="[courier]" && /^url = /{print $2}' "$RUN_DIR/node.toml")"
+welcome_addr = "127.0.0.1:$(port 18141)"
+welcome_amount = 2
+amount = 100
+campaign_start = "$(date -u +%Y-%m-%d)"
+campaign_days = 14
+
+[faucet.github]
+client_id = "load"
+client_secret = "load-secret"
+auth_url = "$oauth/authorize"
+token_url = "$oauth/token"
+userinfo_url = "$oauth/user"
+TOML
+  # The faucet's wallet first, then the deposit to it, as a deployment's
+  # first start: block 1 pays it, and the faucet credits that.
+  address=$(cd "$RUN_DIR" && "$GLASS" faucet --config node.toml address)
+  printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 2100000000000000\n' "$address" >>"$RUN_DIR/node.toml"
+fi
 
 mkdir -p "$DATA"
 DATA=$(cd "$DATA" && pwd)
@@ -86,7 +142,7 @@ launch=("$GLASS")
 cd "$RUN_DIR"
 (ulimit -n "${NOFILE:-1024}"; exec "${launch[@]}" node --config node.toml) >node.log 2>&1 &
 launcher=$!
-cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${sampler:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
+cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${faucet:-}" "${mock:-}" "${sampler:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
 
 wait_for_services "$launcher"
 if [ -n "${CADDY:-}" ]; then
@@ -94,6 +150,25 @@ if [ -n "${CADDY:-}" ]; then
   caddy=$!
   for _ in $(seq 100); do curl -sf -o /dev/null "127.0.0.1:$caddy_port/courier/health" && break; sleep 0.1; done
   curl -sf -o /dev/null "127.0.0.1:$caddy_port/courier/health" || { echo "caddy did not start; see $RUN_DIR/caddy.log" >&2; exit 1; }
+fi
+if [ -n "${FAUCET:-}" ]; then
+  node "$here/oauth-mock.mjs" "$(port 18150)" load-secret >oauth.log 2>&1 &
+  mock=$!
+  # Each line timed, for the welcomes' pace after the run.
+  (exec "$GLASS" faucet --config node.toml) > >(perl -MTime::HiRes=time -ne '$|=1; printf "%.3f %s", time, $_' >faucet.log) 2>&1 &
+  faucet=$!
+  # It serves once it has credited the deposit block 1 pays.
+  deadline=$((SECONDS + ${STARTUP_TIMEOUT:-30} * 2))
+  until curl -sf -o /dev/null "$FAUCET_URL/health" && curl -sf -o /dev/null "$oauth/health"; do
+    kill -0 "$faucet" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] || { echo "the faucet did not start; see $RUN_DIR/faucet.log" >&2; exit 1; }
+    sleep 0.2
+  done
+  echo "faucet: balance $(curl -sf "$FAUCET_URL/status" | jq -r .balance)"
+  # faucet.js's default ramp: 6 levels of LEVEL_STRIDE (15,000) welcomes,
+  # one in 10 signing in.
+  (cd "$root" && cargo run -q --release --locked -p glass-cli --example faucet_data -- --config "$RUN_DIR/node.toml" \
+    --faucet "$FAUCET_URL" --welcomes "${FAUCET_WELCOMES:-90000}" --signins "${FAUCET_SIGNINS:-9000}" \
+    --redeems "${FAUCET_REDEEMS:-200}" "$RUN_DIR")
 fi
 # The node's own pid: heaptrack's launcher starts it as a child; without it
 # the launcher's subshell execs the node. Found among the launcher's
@@ -114,9 +189,10 @@ pid=$launcher
 
 # cpu_pct: the node's CPU time over the last interval's wall time (100 is one
 # core); hwm_kb: the kernel's high-water mark, or on macOS the running max.
-echo "t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct" >samples.csv
+# With FAUCET=1, the faucet's RSS and CPU too.
+echo "t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct${faucet:+,faucet_rss_kb,faucet_cpu_pct}" >samples.csv
 (
-  start=$(now_s) last=$start cpu_last= hwm=0
+  start=$(now_s) last=$start cpu_last= fcpu_last= hwm=0
   while kill -0 "$pid" 2>/dev/null; do
     now=$(now_s)
     read -r rss h fds threads cpu < <(proc_sample "$pid") || break
@@ -125,10 +201,14 @@ echo "t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct" >samples.csv
     # du fails when courier files vanish mid-walk: the last size stands.
     disk=$(du -sk courier 2>/dev/null | cut -f1) || true
     disk=${disk:-${disk_last:-0}} disk_last=$disk
+    frss= fcpu=
+    [ -z "${faucet:-}" ] || read -r frss _ _ _ fcpu < <(proc_sample "$faucet") || true
     awk -v t="$now" -v s="$start" -v l="$last" -v c="$cpu" -v cl="${cpu_last:-$cpu}" \
-      -v rest="$rss,$hwm,$fds,$threads,${disk:-0}" \
-      'BEGIN{ printf "%d,%s,%.1f\n", t - s, rest, (t > l ? (c - cl) / (t - l) * 100 : 0) }' >>samples.csv
-    last=$now cpu_last=$cpu
+      -v rest="$rss,$hwm,$fds,$threads,${disk:-0}" -v f="${faucet:-}" -v fr="${frss:-0}" \
+      -v fc="${fcpu:-0}" -v fcl="${fcpu_last:-${fcpu:-0}}" \
+      'BEGIN{ d = t > l ? t - l : 0; printf "%d,%s,%.1f", t - s, rest, (d ? (c - cl) / d * 100 : 0)
+              if (f != "") printf ",%s,%.1f", fr, (d ? (fc - fcl) / d * 100 : 0); print "" }' >>samples.csv
+    last=$now cpu_last=$cpu fcpu_last=${fcpu:-}
     sleep 1
   done
 ) &
@@ -141,7 +221,7 @@ flood_urls=(--publisher "$PUBLISHER" --vrpc "$VRPC" --archive "$ARCHIVE" --valid
   --courier "$(awk -F'"' '/^\[/{s=$0} s=="[courier]" && /^url = /{print $2}' node.toml)")
 if [ -z "${NOSEED:-}" ] && [ "$script" = flood ]; then
   "$FLOOD" seed "${flood_urls[@]}" --first-sigil 0 --count "${SEED_SIGILS:-3000}" --data "$DATA" >seed.log 2>&1
-elif [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier ] && [ "$script" != backup ] && [ "$script" != web ]; then
+elif [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier ] && [ "$script" != backup ] && [ "$script" != web ] && [ "$script" != faucet ]; then
   "${k6[@]}" -e SEED_SIGILS="${SEED_SIGILS:-3000}" "$here/seed.js" >seed.log 2>&1
 fi
 sleep 2
@@ -152,14 +232,72 @@ load_status=0
 if [ "$script" = flood ]; then
   "$FLOOD" "$@" "${flood_urls[@]}" --data "$DATA" --out "$RUN_DIR/summary.json" 2>&1 | tee flood.log || load_status=$?
 else
-  "${k6[@]}" --summary-export="$RUN_DIR/summary.json" "$@" "$here/$script.js" | tee k6.log | { grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|hot_|refused|corrupt" || true; } || load_status=$?
+  "${k6[@]}" --summary-export="$RUN_DIR/summary.json" --console-output="$RUN_DIR/console.log" "$@" "$here/$script.js" | tee k6.log | { grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|hot_|refused|corrupt|welcomes_|signins_|redeems_|exhausted" || true; } || load_status=$?
 fi
 
+# The welcomes k6 saw accepted, paid and delivered. k6 logs each row it saw
+# accepted (and each redeem paid) to console.log, in any --log-format; faucet_data's
+# welcome-mailboxes.json and redeem-mailboxes.json name the courier mailbox
+# each row is paid at. Every one of those mailboxes must hold a proof: a
+# recipient counts once however many times it was delivered to, so a
+# re-delivery cannot stand in for a missing one. A run whose recipients
+# are not all delivered to within FAUCET_DRAIN fails.
+# The faucet's timed log then gives its batches: `welcomed N on one sigil`,
+# and `publishing N welcomes: <error>`, made and then published by a later
+# cycle (the delivery check says whether it was); a batch the faucet could
+# not record is not taken and is logged when it is paid. Made per second
+# from the first batch to the last is the faucet's real welcome throughput.
+# Without summary.json (k6 args that disable or move it) nothing is checked,
+# so the run fails; a moved --console-output leaves the summary's count
+# unmatched by console.log's records, which fails it below.
+if [ -n "${FAUCET:-}" ] && [ ! -f summary.json ]; then
+  echo "faucet: no summary.json from k6 (--summary-mode disabled, or --summary-export moved?): cannot check the welcomes' delivery" >&2
+  [ "$load_status" -ne 0 ] || load_status=1
+fi
+if [ -n "${FAUCET:-}" ] && [ -f summary.json ]; then
+  ended=$(now_s)
+  accepted=$(jq '.metrics.welcomes_accepted.count // 0' summary.json)
+  redeemed=$(jq '.metrics.redeems_paid.count // 0' summary.json)
+  # Each record is the whole message, `<record> <row>`, found wherever k6's
+  # --log-format frames it (text's msg="…", json's "msg":"…", raw bare): a
+  # format given in the k6 args moves the frame, not the record.
+  rows() { { grep -oE "(^|[^a-z0-9-])$1 [0-9]+" console.log 2>/dev/null || true; } | sed -E 's/.* ([0-9]+)$/\1/' | jq -r --slurpfile m "$2" 'tonumber as $n | $m[0][$n]'; }
+  { rows welcome-accepted welcome-mailboxes.json; rows redeem-paid redeem-mailboxes.json; } | LC_ALL=C sort -u >owed.txt
+  owed=$(wc -l <owed.txt | tr -d ' ')
+  if [ "$owed" -ne $((accepted + redeemed)) ]; then
+    echo "faucet: k6 logged $owed recipients accepted or paid, its summary $((accepted + redeemed)): cannot check their delivery" >&2
+    [ "$load_status" -ne 0 ] || load_status=1
+  fi
+  # Each delivered mailbox once, then the files at the owed ones.
+  delivered() { find courier -mindepth 2 -type f ! -name '.tmp-*' ! -path 'courier/backup/*' 2>/dev/null | awk -F/ '{print $2}'; }
+  undelivered() { delivered | LC_ALL=C sort -u | LC_ALL=C comm -23 owed.txt - | wc -l | tr -d ' '; }
+  deadline=$((SECONDS + ${FAUCET_DRAIN:-300}))
+  while [ "$(undelivered)" -gt 0 ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "faucet: $(undelivered) of $owed recipients (welcomes accepted, redeems paid) have no proof at the courier after ${FAUCET_DRAIN:-300} s" >&2
+      [ "$load_status" -ne 0 ] || load_status=1
+      break
+    fi
+    sleep 1
+  done
+  files=$(delivered | awk 'NR == FNR { owed[$1]; next } $1 in owed { n++ } END { print n + 0 }' owed.txt -)
+  awk -v accepted="$accepted" -v ended="$ended" -v redeemed="$redeemed" -v owed="$owed" -v missing="$(undelivered)" -v files="$files" \
+    '$3 == "welcomed" || ($3 == "publishing" && $5 == "welcomes:") {
+       if (!first) { first = $1; f = $4 }; last = $1; n += $4; b++; if ($3 == "publishing") retried += $4; if ($1 <= ended) during += $4 }
+     $4 == "welcomes" && $5 == "not" && $6 == "paid:" { dropped += $3 }
+     END { printf "welcomes: %d accepted, %d made in %d batches (%d published on a retry, %d not paid), %.1f/s from the first batch to the last; last batch %.0f s after the load\n",
+           accepted, n, b, retried, dropped, (last > first ? (n - f) / (last - first) : 0), last - ended
+           printf "welcomes: %d made while the load ran, %d still queued when it ended\n", during, accepted - during
+           printf "delivered: %d of %d recipients (%d welcomes, %d redeems paid), %d proofs at them (%d re-deliveries)\n",
+           owed - missing, owed, accepted, redeemed, files, files - (owed - missing) }' faucet.log
+  grep -cE "faucet: (publishing|ratcheting|a payout failed|delivering|recovering|[0-9]+ welcomes not paid)" faucet.log | awk '$1 > 0 {print "faucet errors in faucet.log: " $1}' || true
+fi
 # In braces with stderr dropped, so the shell does not report the jobs killed.
 {
   kill "$sampler" || true
   wait "$sampler" || true
   sampler=
+  [ -z "${faucet:-}" ] || kill "$faucet" "$mock" || true
   kill "$pid" || true # SIGTERM; under heaptrack the file is written as the node exits
   for _ in $(seq 240); do kill -0 "$pid" || break; sleep 0.5; done
   wait "$launcher" || true
@@ -169,6 +307,8 @@ awk -F, 'NR>1{ if ($2>max) max=$2; if ($4>fd) fd=$4; if ($6>disk) disk=$6; last=
   NR>2{ if ($7>cpu) cpu=$7; sum+=$7; n++ }
   END{printf "rss peak %.0f MiB, last %.0f MiB; max open fds %d; courier dir %.0f MiB; cpu peak %.0f%%, mean %.0f%%\n",
       max/1024, last/1024, fd, disk/1024, cpu, n ? sum/n : 0}' samples.csv
+[ -z "${faucet:-}" ] || awk -F, 'NR>1{ if ($8>max) max=$8 } NR>2{ if ($9>cpu) cpu=$9; sum+=$9; n++ }
+  END{printf "faucet rss peak %.0f MiB; cpu peak %.0f%%, mean %.0f%%\n", max/1024, cpu, n ? sum/n : 0}' samples.csv
 if command -v jq >/dev/null && [ -f summary.json ]; then
   jq -r '.metrics | if .accepted then "accepted sigils: \(.accepted.count), backlogged (429): \(.backlogged.count // 0)" else empty end' summary.json
 fi
