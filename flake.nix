@@ -42,6 +42,9 @@
               # scripts/build-wasm.sh installs the right one when it does not.
               pkgs.wasm-bindgen-cli_0_2_127
               nodejs
+              # Builds sdk/ (`npm run build` there); sdk/package-lock.json
+              # pins the same version for a build outside this shell.
+              pkgs.typescript
               pkgs.python3
               pkgs.importNpmLock.hooks.linkNodeModulesHook
               # The load scripts in load/, and the proxy the attack suite

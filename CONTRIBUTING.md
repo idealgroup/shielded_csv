@@ -105,6 +105,9 @@ documented compiler/header variables.
 `scripts/build-wasm.sh web/client/pkg` builds the package the [web app](web/README.md)
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.
+A change to [`sdk/`](sdk/README.md), or to a binding it calls, also runs the
+SDK's build and tests against that package: `npm run build && npm test` in
+`sdk/`, as CI's `web` job does.
 
 ## Rust toolchain bumps
 
