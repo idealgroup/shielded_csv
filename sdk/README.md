@@ -124,7 +124,11 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
   importing its keyfile, under a second name is refused while the first is
   there: two copies of one wallet, both in use, would sign from the same
   state. To rename one, export its keyfile, `remove` it and import it under
-  the new name.
+  the new name. The check holds across tabs: every call that stores, opens
+  or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes a lock
+  over the whole storage for as long as it runs, whatever name it gives, so
+  two tabs importing one wallet under two names take turns and the second
+  is refused. An open wallet holds only its own name's lock.
 - Each wallet makes one transaction per block and syncs by itself; more
   wallets do not make one of them faster.
 - In Node all of a directory's wallets are in one file, written whole at
