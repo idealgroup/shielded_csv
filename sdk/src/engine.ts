@@ -912,9 +912,11 @@ export interface Withdrawals {
    * same post gives the same tokens again, as after a restore. With
    * `withdrawalId`, a withdrawal that {@link Withdrawal.needsUnlock}, the
    * post is claimed at the bridge that one was made for, and the call
-   * resolves after a check of the withdrawals has offered it a token
-   * ({@link check}); a check that fails is left to the sync. Throws an
-   * {@link UnlockError}.
+   * resolves after that withdrawal's claim was made again with one of the
+   * tokens, if it still waits for one; `tokensLeft` counts what is left
+   * after it. Other withdrawals waiting are given theirs by the next round
+   * of the sync ({@link check}), and a bridge that cannot be asked leaves
+   * the named one to it too. Throws an {@link UnlockError}.
    */
   unlock(post: string, options?: { withdrawalId?: string }): Promise<{ tokensLeft: number }>;
   /** The gate of the bridge a withdrawal was made for, whose tokens finish it when it {@link Withdrawal.needsUnlock}. */
@@ -2073,12 +2075,16 @@ export class Wallet {
     isAddress: (text) => this.#call((raw) => raw.is_l1_address(text)),
     addressUsed: (address) => this.#call((raw) => raw.withdrawal_address_used(address)),
     unlock: async (post, options = {}) => {
+      // Read once, as the call is made: the post is redeemed at this
+      // withdrawal's bridge and its token given to this withdrawal, whatever
+      // the caller does with `options` meanwhile.
+      const withdrawalId = options.withdrawalId;
       const unlocked = await this.#call(async (raw) => {
         const refused = (unlockCode: UnlockError["unlockCode"], error: any) =>
           Object.assign(error !== null && typeof error === "object" ? error : new Error(String(error)), { unlockCode });
         const link = post.trim();
         if (!POST_ADDRESS.test(link)) throw refused("not_a_post", new TypeError("this is not the link to a post on X"));
-        const payment = options.withdrawalId === undefined ? undefined : paymentId(options.withdrawalId);
+        const payment = withdrawalId === undefined ? undefined : paymentId(withdrawalId);
         // Read first: a record that cannot be read is not written over, and the post is not looked up for nothing.
         const kept = this.#kept(raw);
         let gate: Gate | null;
@@ -2117,18 +2123,23 @@ export class Wallet {
           reserved: had?.reserved ?? [],
         });
         this.#keep(kept);
+        // For the withdrawal named, if it waits for a token, its claim is
+        // made now with one, and `needsUnlock` changes on the bridge's answer
+        // to it, as in a round: the token goes to it, not to another waiting
+        // at the same gate. This is done in the turn that stored the tokens,
+        // so a check or sync round queued meanwhile cannot give the token
+        // away first, nor offer this withdrawal another. A bridge that cannot
+        // be asked leaves it to the next round. The count is read after, as
+        // that claim may have taken a token.
+        let changed: Withdrawal | undefined;
+        if (withdrawalId !== undefined) changed = await this.#claimWithToken(raw, withdrawalId, gate).catch(() => undefined);
         // A claim that waits for a token is made with the next sync round,
-        // or below for the withdrawal named.
-        if (options.withdrawalId === undefined) this.#withdrawalsChecked = 0;
-        return { gate, tokensLeft: this.#settleTokens(raw, gate) };
+        // due at once.
+        this.#withdrawalsChecked = 0;
+        return { changed, tokensLeft: this.#settleTokens(raw, gate) };
       });
-      if (options.withdrawalId === undefined) return { tokensLeft: unlocked.tokensLeft };
-      // For a withdrawal waiting for a token, its claim is made now, and
-      // `needsUnlock` changes on the bridge's answer to it, as in a round. A
-      // bridge that cannot be asked leaves it to the next round. The count
-      // is read after, as that claim may have taken a token.
-      await this.#checkWithdrawals().catch(() => {});
-      return { tokensLeft: await this.#call((raw) => this.#settleTokens(raw, unlocked.gate)) };
+      if (unlocked.changed) this.#emit({ type: "withdrawal_updated", withdrawal: unlocked.changed });
+      return { tokensLeft: unlocked.tokensLeft };
     },
     getGate: (withdrawalId) => this.#call(async (raw) => this.#gate(raw, await raw.bridge_status(paymentId(withdrawalId)))),
     list: () => this.#call((raw) => this.#withdrawalsOf(raw)),
@@ -2423,6 +2434,37 @@ export class Wallet {
     });
     for (const withdrawal of changed) this.#emit({ type: "withdrawal_updated", withdrawal });
     return all;
+  }
+
+  // Make the claim of withdrawal `id`, which waits for a token
+  // (`needsUnlock`), again with a token kept for `gate`, its bridge's, as a
+  // round does for each such withdrawal (`#checkWithdrawals`), and by the
+  // same rules: the token is taken before it is offered and given back if
+  // the wallet did not give it (the bridge held the claim without), and
+  // `needsUnlock` changes on the bridge's answer. One that does not wait
+  // for a token is left as it is, and spends none. Runs in the caller's
+  // wallet turn; returns the withdrawal if what it shows changed, for the
+  // caller to announce once that turn is over.
+  async #claimWithToken(raw: Raw, id: string, gate: Gate): Promise<Withdrawal | undefined> {
+    if (!this.#needTokens.has(id)) return undefined;
+    const before = this.#withdrawalsOf(raw).find((w) => w.id === id);
+    this.#settleTokens(raw, gate);
+    const token = this.#takeToken(raw, gate);
+    // None left: it waits on.
+    if (!token) return undefined;
+    let given: boolean | null = null;
+    let retried: { state: string; needs_token: boolean; token_tried: boolean; held: boolean };
+    try {
+      retried = await raw.retry_withdrawal_claim(paymentId(id), token);
+      given = retried.token_tried === true;
+    } finally {
+      this.#returnToken(raw, gate, token, given);
+    }
+    // The token given was refused too: it waits for a post until a round finds another taken.
+    const needs = given && retried.needs_token ? true : undefined;
+    if (retried.state === "payout_recorded" || (retried.held && needs !== true)) this.#needTokens.delete(id);
+    const after = this.#withdrawalsOf(raw).find((w) => w.id === id);
+    return after && (before?.status !== after.status || before.needsUnlock !== after.needsUnlock) ? after : undefined;
   }
 
   // Whether the bridges are to be asked now: unsettled withdrawals are

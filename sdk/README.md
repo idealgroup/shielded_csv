@@ -362,9 +362,10 @@ on X earns one batch per campaign, for one wallet.
 - A withdrawal whose claim the bridge refuses for its token is given one
   kept token by each round of the sync. With none left, or the one offered
   refused too, it waits, costing nothing, with `needsUnlock` set:
-  `unlock(post, { withdrawalId })` makes the claim at once with a token
-  the post gave, and the flag clears once the bridge says it holds the
-  claim. The bridges are asked
+  `unlock(post, { withdrawalId })` makes that withdrawal's claim at once
+  with a token the post gave (others waiting get theirs with the next
+  round), and the flag clears once the bridge says it holds the claim;
+  `tokensLeft` counts what is left after it. The bridges are asked
   once when the wallet is opened, with the sync off too, so `needsUnlock`
   holds from the first read; a round that gets no answer from a
   withdrawal's bridge leaves it as it was.
