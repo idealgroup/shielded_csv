@@ -2103,13 +2103,15 @@ export class Wallet {
         // A claim that waits for a token is made with the next sync round,
         // or below for the withdrawal named.
         if (options.withdrawalId === undefined) this.#withdrawalsChecked = 0;
-        return { tokensLeft: this.#settleTokens(raw, gate) };
+        return { gate, tokensLeft: this.#settleTokens(raw, gate) };
       });
+      if (options.withdrawalId === undefined) return { tokensLeft: unlocked.tokensLeft };
       // For a withdrawal waiting for a token, its claim is made now, and
       // `needsUnlock` changes on the bridge's answer to it, as in a round. A
-      // bridge that cannot be asked leaves it to the next round.
-      if (options.withdrawalId !== undefined) await this.#checkWithdrawals().catch(() => {});
-      return unlocked;
+      // bridge that cannot be asked leaves it to the next round. The count
+      // is read after, as that claim may have taken a token.
+      await this.#checkWithdrawals().catch(() => {});
+      return { tokensLeft: await this.#call((raw) => this.#settleTokens(raw, unlocked.gate)) };
     },
     getGate: (withdrawalId) => this.#call(async (raw) => this.#gate(raw, await raw.bridge_status(paymentId(withdrawalId)))),
     list: () => this.#call((raw) => this.#withdrawalsOf(raw)),
