@@ -31,8 +31,8 @@ CPU peaks and its mean CPU. Results land
 in `load/runs/<script>-<time>/`, or `<script>-<time>-02/` and on for runs
 started in the same second (`summary.json`, `k6.log`, `samples.csv`:
 `t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct` every second, `cpu_pct`
-the node's CPU time over the second's wall time, 100 per busy core;
-`node.log`). The
+the node's CPU time over the second's wall time, 100 per busy core, then
+`k6_rss_kb,k6_cpu_pct,k6_fds` for k6 on the same host; `node.log`). The
 request data is made once by `load_data` into `load/runs/data` from a fixed
 seed. The generator signs against the genesis root derived from the rendered node config. The profiler reuses complete fixture files when the genesis root, sigil count, CAS key and step counts, fill key count, and seed all match. It regenerates missing files and datasets with an older genesis-only stamp. The backup uploads are signed for the config's
 `[courier] url`, which their signatures cover. The courier's reads, which
@@ -66,8 +66,10 @@ k6's measured overall request rate across the whole run, including gaps.
 | `validator.js`, `explorer.js` | `/root/{root}`; `/status`, `/blocks`, `/pending`, `/bundle`, `/publication` | seeded chain |
 | `publisher.js` | `POST /tx` of valid signed sigils (anchored at genesis, so a node takes them for 100 blocks: use a fresh node), `/status`, `/health`; a `429 backlogged` is the node's own bound and counted apart | `load_data` |
 | `mixed.js` | courier load (`COURIER_VUS`), wallet-style proof requests and `POST /tx` at fixed rates, and a canary asking every service's `/health` 20 times a second; thresholds on the canary's p99 (250 ms) and each route's p95. Run with `COURIER_VUS=0` for the baseline | seeded chain, `load_data` |
-| `web.js` | `/`, `/metrics`, `POST /create` of the web app server (`PORT=18300 node server.js` in `web/` after `npm run build`; not started by `profile.sh`) | |
+| `web.js` | `/`, `/metrics`, `POST /create` of the web app server (`PORT=18300 node server.js` in `web/` after `npm run build`, or `WEB=1`) | |
 | `faucet.js` | a new wallet's faucet traffic: `/status`, `POST /welcome` (a request of its own, `503` `full`/`empty` counted apart) and `/welcome-status` on the welcome listener; one in `SIGNIN_EVERY` (10) also signs in (`/login/github`, the mock provider, `/callback`, `POST /tokens`); `REDEEM_RATE` (30 a minute) first tokens spent on `POST /redeem`, a scenario of its own | `FAUCET=1` |
+| `spike.js` | the launch spike: new wallets a second at each of `LEVELS`, with the open tabs, pending-coin reads, `POST /tx` and a canary they bring; below | `FAUCET=1 WEB=1`, `load_data` |
+| `tabs.js` | signed courier `POST /list` alone at `LEVELS` lists a second (1,000 to 16,000), one a second per visible wallet tab: the courier's tab capacity | `load_data` |
 | `seed.js` | `profile.sh` runs it: the first `SEED_SIGILS` sigils, then waits for the blocks | `load_data` |
 
 `restart.sh` kills the node (SIGKILL) under courier load, restarts it, and
@@ -84,16 +86,17 @@ block every `block_time_ms` (2 s), batches to the memory DA, 64-byte
 receipts, under the public demo validator key. `PORT_OFFSET` (default 0)
 moves every port, Caddy's `18400` too, and the URLs the runners give k6 and
 `flood`, so a run can sit beside a node that holds `18080`-`18130`
-(`PORT_OFFSET=1000`: `19080`-`19130`). On moved ports the default dataset
-is `load/runs/data-port<offset>`: its uploads and signed reads name the
-courier's origin, and each run rewrites `signed.json`, so runs beside each
-other keep their own. Before it makes any data, a run reserves its offset
-until it exits (`load/runs/.reserved-port<offset>`, naming its pid and run
-directory), so a second `profile.sh` or `restart.sh` on the same offset
-refuses to start rather than rewrite the first's fixtures while it reads
-them; a reservation whose pid is gone is taken over. It then refuses while
-anything answers on a port it would bind. A `DATA` set by hand is not
-reserved: runs on different offsets given the same one share it.
+(`PORT_OFFSET=1000`: `19080`-`19130`). On moved ports the default datasets
+are `load/runs/data-port<offset>` (and `data-spike-port<offset>`): their
+uploads and signed reads name the courier's origin, and each run rewrites
+`signed.json`, so runs beside each other keep their own. Before it makes
+any data, a run reserves its offset until it exits
+(`load/runs/.reserved-port<offset>`, naming its pid and run directory), so
+a second `profile.sh` or `restart.sh` on the same offset refuses to start
+rather than rewrite the first's fixtures while it reads them; a reservation
+whose pid is gone is taken over. It then refuses while anything answers on
+a port it would bind. A `DATA` set by hand is not reserved: runs on
+different offsets given the same one share it.
 `profile.sh` and `restart.sh` run on
 Linux and macOS: on Linux the sampler reads `/proc`; on macOS `ps` and
 `lsof`, and `hwm_kb` is the running maximum of the RSS.
@@ -170,20 +173,22 @@ Every redeem must be paid (`redeems_ok`, a rate threshold of its own),
 except `503 busy`: the faucet's bound on a claim waiting for the last
 payout, counted apart as `redeems_busy`. Redeem latency has no bound.
 
-`samples.csv` gains `faucet_rss_kb,faucet_cpu_pct`. k6 logs each row it
-saw accepted, and each redeem paid, to `console.log` (`--console-output`; the records are read in any `--log-format`),
-and `faucet_data` writes the courier mailbox each row is paid at
-(`welcome-mailboxes.json`, `redeem-mailboxes.json`). After k6,
+`samples.csv` gains `faucet_rss_kb,faucet_cpu_pct,faucet_fds`. k6 logs each
+row it saw accepted, and each redeem paid, to `console.log`
+(`--console-output`; the records are read in any `--log-format`), and `faucet_data` writes the courier mailbox each row
+is paid at (`welcome-mailboxes.json`, `redeem-mailboxes.json`). After k6,
 `profile.sh` waits up to `FAUCET_DRAIN` seconds (300) until every one of
 those recipients has a proof at the courier. The faucet hands a coin over
 only once the publisher holds its sigil, so a proof means the payout was
-made and published. A recipient counts once however often it was
-delivered to, so re-deliveries cannot hide a missing one. A drain that
-does not finish fails the run. It then prints the batches from the
-faucet's log, `welcomed N on one sigil` and `publishing N welcomes` (made,
-then published by a later cycle), the rate made from the first batch to
-the last, and the recipients delivered to and the re-deliveries. That rate
-is the launch's real welcome throughput.
+made and published. A recipient counts once
+however often it was delivered to, so re-deliveries cannot hide a missing
+one, and stand-in proofs in `load_data`'s mailboxes are not looked at. A
+drain that does not finish fails the run, as does a missing `summary.json`
+(`--summary-mode disabled`), which leaves nothing to check. It then prints the batches from
+the faucet's log, `welcomed N on one sigil` and `publishing N welcomes`
+(made, then published by a later cycle), the rate made from the first
+batch to the last, and the recipients delivered to and the re-deliveries.
+That rate is the launch's real welcome throughput.
 
 ```sh
 cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
@@ -210,6 +215,214 @@ the node and the faucet on one host:
   600% faucet CPU when 64 VUs sign in. In a ramp at 64 VUs, p95 was 209 ms
   across routes. The node stayed under 5% CPU and 21 MiB, and the faucet
   under 40 MiB.
+
+## Launch spike
+
+`FAUCET=1 WEB=1 load/profile.sh spike` asks how many new wallets a second
+the services take. `WEB=1` runs `web/server.js` (`npm ci` in `web/` first)
+on `18300` with `TRUST_PROXY=loopback`, a fixed `CAPTCHA_HMAC_KEY` and
+`FAUCET_WELCOME_URL` at the faucet's welcome listener. It serves a copy of
+`WEB_DIST` (default `web/dist`, a built app) from the run directory.
+Beside it runs `load/solver.mjs` on `18310` (`SOLVER_THREADS`, 4): it
+solves the server's challenges for k6 with the browser's own code path
+(altcha-lib's `solveChallenge` over `web/`'s Argon2id). `samples.csv` gains
+`<name>_rss_kb,<name>_cpu_pct,<name>_fds` for the faucet, the web server,
+the solver and k6, which share the host. The spike uses its own
+dataset, `load/runs/data-spike`, with `LOAD_FILL_KEYS` (64,000) fill keys
+for one backup upload a wallet and `LOAD_SIGILS` (100,000) sigils, and
+20,000 welcome requests (`FAUCET_WELCOMES`; the default levels take
+15,505). A plan that needs more welcome requests, stand-in proofs or
+sigils than there are stops before it starts, naming the count to raise.
+
+Each new wallet is one iteration, made at `LEVELS` a second (25, 50, 100,
+200, 400), each level for `STEP_SECS` (20), with its own thresholds. A
+wallet does what the browser does on a first visit:
+
+- `GET /` and the files `index.html` preloads, with `Accept-Encoding: br,
+  gzip` and an empty cache (about 1.1 MB on the wire with this build);
+- the vRPC's non-inclusion of a fresh nullifier, the faucet's `/status` and
+  the server's `/welcome-retry`;
+- `POST /create` of a welcome request of its own, from an address in a /24
+  of its own (`X-Forwarded-For`), as `captcha.js` does it. A `challenge`
+  is solved by the solver, then the wallet waits what a device would
+  (`SOLVE_SECS`, default the server's estimate for one desktop core, 0.6 s
+  × 2^(level − 1): 9.6 s at the surge's level 5), and sends the solution,
+  up to 3 rounds. The server's `busy`, a `429` with `{ "error": "busy",
+  "retry_after": <seconds> }` (its challenge queue full, or the client's
+  challenge limiter), is waited out and asked again, up to `BUSY_TRIES`
+  (10). Outcomes are counted apart: queued free, queued once solved, and
+  the refusals for capacity: gave up busy, still challenged after 3 rounds,
+  each challenge at a higher level than the one solved (unsolved), and
+  `welcome: false` `full`. Anything else is an operational failure,
+  `create_failed` by error: `welcome: false` `unavailable` or another
+  error, an unexpected status or any other `429` (`http 429
+  rate_limited`), a lost connection, `create malformed` (an answer that is
+  not a JSON object with a `welcome` or a challenge with its level),
+  `solver malformed` (no solution with an integer `counter` and a
+  lowercase hex `derivedKey` of the challenge's key length and prefix), a
+  challenge the solver could not solve, `solution rejected` (a solution
+  answered with a challenge no higher than its own: the server checked it
+  and refused it), or `exception`. Each wallet's own
+  /24 stays far inside the challenge limiter (20 at once an address, 60 a
+  /24), so a busy answer in this run is the server's queue;
+- one 4 KiB first backup upload, while `fill.json`'s rows last. It must
+  be stored (`204`). A `507` (the backup cap full) is counted apart as
+  backups full and fails the level: a new wallet's first backup must be
+  kept.
+
+Each level also brings what those wallets leave behind. Open tabs (level ×
+`SESSION_SECS`, 60, or `TABS`; at most `POLL_MAX`, unbounded by default)
+each send one signed courier `POST /list` a second (four mailboxes each). Pending welcome coins make about
+`PENDING_SECS` (5) × 2 vRPC proof reads a second for each new wallet, at a
+fixed rate, since k6 cannot follow each wallet's timeline. There are also
+`POST /tx` at `TX_RATE` (20) a second, each level on sigils of its own
+(`TX_RATE` × `STEP_SECS` + 1 from `FIRST_SIGIL`), and a canary on every service's
+`/health` (the web server's `/welcome-retry`) 20 times a second. With
+`PROOFS=1`, each new wallet also brings a stand-in coin proof of
+`PROOF_BYTES` (200 KiB, as `courier.js`), at most `PROOF_RATE` (50, what
+the faucet pays) a second. It is posted to a mailbox, then fetched and
+deleted with signatures `load_data` made (`--proofs`, `SPIKE_PROOFS`
+8,000). Real proof sizes are unknown while PCD proofs are stubs, so this
+stands in for them.
+
+A level holds when the canary's p99 is under `CANARY_P99_MS` (250), every
+route's p95 under `P95_MS` (500), the wasm under `P95_WASM_MS` (2,000),
+`/create` under `P95_CREATE_MS` (2,500), fewer than `ERR_RATE` (1%) of
+requests fail, and its correctness holds: every check passes, and no
+`/create` fails operationally, no backup is refused full and no data runs
+out (`checks`, `create_failed`, `backups_full`, `data_exhausted`, each
+per level). `/create` waits behind the server's queue of challenges,
+which it bounds at 150 (about 2 s of work) before answering busy. Dropped
+iterations fail a level only in the canary, which has VUs to spare. A drop
+there means k6 itself, or every service, fell behind. Elsewhere drops are
+counted.
+
+The faucet pays at most about 100 welcomes a block (50 a second at 2 s
+blocks). From 50 wallets a second its backlog passes 100, the server's
+surge starts, and most `/create`s answer challenges, which is expected.
+Making a challenge costs the server one Argon2id key (16 MiB, about 27 ms;
+17 ms on an M4) on a pool of 2 threads. It mints at most about 74
+challenges a second (about 115 on an M4), and past 150 waiting it answers
+`busy`. That bound, not the node, is why `/create` fails from 100 wallets a
+second. The challenges keep the deployed memory, so making one costs what
+it will at launch. `CAPTCHA_COUNTER` (1/32 here, deployed 15) makes their
+counters 0 or 1, so the solver needs one or two keys per challenge.
+Deployed, a level-5 counter is drawn from 240 to 480 (15 to 30 at level 1,
+× 2^4), about 360 keys, 9.7 s of one desktop core: the solver on one host
+would take the CPU it is measuring. After k6, `profile.sh` reports how many welcomes
+were paid while the load ran and how many were still queued.
+`load/table.sh` prints one column a level: each route's p95, the canary's
+p99, failures, `/create` outcomes, checks failed, backups full, KB a wallet
+and MB/s over the level's length (`step_secs`, which the run records).
+
+```sh
+cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+scripts/build-wasm.sh web/client/pkg  # then web/dist, as web/README.md builds it
+(cd web && npm ci && npm run build)
+NOFILE=65536 WEB_NOFILE=65536 FAUCET_NOFILE=65536 FAUCET=1 WEB=1 PROFILER=none load/profile.sh spike
+load/table.sh load/runs/spike-*/summary.json
+NOFILE=65536 SEQUENCING=validator PROFILER=none load/profile.sh tabs -e LEVELS=4000,6000,8000,10000,12000
+```
+
+On a target host, run `profile.sh` there with all processes on the one
+host. k6 then competes with the services for CPU. To keep it off the host,
+run k6 on a second machine and point `PUBLISHER`, `VRPC`, `ARCHIVE`,
+`COURIER`, `VALIDATOR`, `EXPLORER`, `FAUCET_URL`, `WELCOME_URL`, `WEB`,
+`CREATE_URL` and `SOLVER` at it. The data must still come from that node's config (`load_data --reuse
+--config`, and `faucet_data` against its faucet), within the signed reads'
+ten minutes. Caddy keeps its own client address in `X-Forwarded-For`
+unless the k6 host is in its `trusted_proxies`. Without that, every wallet
+is one address, and `/create`'s per-address limits answer instead.
+
+With `CADDY=1`, k6 reaches the node's services, the faucet (`/faucet`) and
+the web app (`/`) through Caddy (`deploy/Caddyfile`'s paths and timeouts).
+Seeding and `POST /create` still go direct. On one host every request then
+reaches the node as one address, `127.0.0.1`, and its per-caller limits
+answer most requests `429`. That is what a shared address does, so the run
+measures Caddy's cost for the static app and not capacity. The faucet's
+deliveries through Caddy are limited the same way. On a real host they come
+from its own address, which is exempt. macOS has only `127.0.0.1` on
+loopback, so k6's `--local-ips` cannot spread the clients here. A capacity
+run through Caddy needs a second machine, or Linux, where 127/8 is all
+loopback, with many source addresses.
+
+### Measured on this M4 Mac
+
+These numbers leave out proving ([see above](#load-tests)), and
+`PROOF_BYTES` only stands in for a proof's size. Repeat them once a MORPS
+prover is integrated before sizing a host from them.
+
+Measured on an M4 Mac (10 cores, 24 GB) with everything on one host,
+validator sequencing, `NOFILE=65536 WEB_NOFILE=65536 FAUCET_NOFILE=65536`,
+solving with `CAPTCHA_COUNTER` 1/32 and the default `SOLVE_SECS`. Times are
+p95 in ms (the canary's worst p99):
+
+| level (wallets/s) | 25 | 50 | 100 | 200 | 400 |
+| --- | --- | --- | --- | --- | --- |
+| web index / js / wasm | 0.6 / 0.9 / 2.6 | 4.7 / 4.1 / 13 | 510 / 201 / 694 | 1,599 / 1,586 / 867 | 1,196 / 1,565 / 746 |
+| `POST /create` | 1.3 | 53 | 3,800 | 1,797 | 2,217 |
+| admitted, s | 0 | 9.7 | 29 | 34 | 28 |
+| courier list / backup | 14 / 21 | 23 / 25 | 239 / 397 | 1,074 / 5,184 | 1,443 / 3,142 |
+| vRPC non-inclusion / range | 0.4 / 0.5 | 1.8 / 3.1 | 181 / 236 | 1,013 / 2,336 | 1,135 / 1,849 |
+| canary worst p99 | 0.5 | 7.4 | 282 | 1,493 | 465 |
+| failed | 0% | 0% | 6.0% | 25% | 38% |
+| queued free / once solved | 501 / 0 | 273 / 727 | 0 / 1,571 | 0 / 1,734 | 0 / 818 |
+| `busy` answers / gave up | 0 / 0 | 0 / 0 | 5,328 / 1 | 11,357 / 138 | 25,405 / 355 |
+| dropped wallets / tab lists | 0 / 0 | 0 / 3 | 180 / 32,490 | 856 / 200,998 | 2,440 / 369,051 |
+| wallets' MB/s | 29 | 57 | 63 | 38 | 45 |
+
+Levels 25 and 50 held. At 50 the surge was on, and three in four wallets
+solved a level-5 challenge and were admitted 9.7 s later (p95). The faucet
+accepted 5,624 welcomes over the ramp and paid 5,617 while the load ran,
+with 7 left at the end; each of the 5,624 recipients then had its proof
+at the courier, none twice. Admissions outran its 50 a second only during
+the levels from 100, and it caught up in the pauses between levels. From 100 the server
+answered `busy`: challenges are minted on two threads, and admission (p95
+29 s) caps new wallets near 80 a second. The host was also out of CPU. k6
+used up to 8 cores and 10 GB, the node 3.5, and the web server and the
+solver 2 to 3.5 each. k6 dropped iterations, and from 100 the canary did
+too. Beyond 50 these numbers describe this machine, not the node.
+
+Peaks: node 155 MiB, 349% CPU, 7,581 fds; faucet 135 MiB, 27% CPU, 4,456
+fds; web server 485 MiB, 220% CPU, 4,219 fds. With the faucet at its
+unit's 1,024 fds, a ramp failed at 100. The faucet could not write its
+keyfile (`Too many open files`): one batch of 100 welcomes was signed and
+not published, and went out on a later cycle; deliveries failed and were
+retried. All 5,602 recipients got their proof, 2,640 of them first after
+the load ended and 1,486 more than 5 s after the last batch, and 819
+proofs were delivered again to recipients that had theirs. Its `/status` p95 reached 22 s. With
+the node and the web server at 1,024 fds, the earlier ramp lost the
+courier (`500 Too many open files`) and crashed the web server (`EMFILE`).
+macOS's listen backlog (`kern.ipc.somaxconn` 128) resets some of k6's new
+connections under load; Linux allows 4,096. `lsof` reports at most 10,000
+fds.
+
+With `PROOFS=1` (200 KiB proofs at up to 50 a second, levels 25, 50, 100),
+25 a second held: proof post, fetch and delete p95 56 to 66 ms. At 50 a
+second, 10 MB/s of proofs, the courier fell behind. Post, fetch, delete and
+list p95 were 1.3 to 1.5 s, and vRPC range proofs on the same node took
+7 s. Courier writes stop keeping up between 25 and 50 such proofs a second
+alongside the rest.
+
+Through Caddy (levels 25 and 50), the static app's p95 matched the direct
+run (index 4.3 ms, wasm 13 ms at 50). 75% of all requests were the node's
+`429`s for one address.
+
+### The courier's tab capacity
+
+`load/profile.sh tabs` sends signed `POST /list`s alone at `LEVELS` lists a
+second; see the table above. A level holds while p95 stays under `P95_MS`
+(500), fewer than `ERR_RATE` (1%) fail and k6 drops fewer than `DROP_RATE`
+(1%) of its lists, so a level that served much less than its rate does not
+pass. `load/table.sh` prints each level's lists served a second, latency,
+failures and drops. On this Mac (`NOFILE=65536`, validator
+sequencing), ramps from 4,000 and from 6,000 held up to 10,000 lists a
+second, at p95 3.3 ms and 4.2 node cores. At 12,000 the host ran out of CPU
+(node up to 7.5 cores, k6 5). k6 then grew to 4,000 connections, and only
+8,200 lists a second were served without failing, at p95 660 ms. A ramp
+from 1,000 broke earlier, at 8,000 (5,300 served, p95 970 ms), once a stall had k6 open
+4,000 connections. The courier holds about 10,000 visible tabs while its
+connections stay few, and less once they multiply.
 
 ## Floods
 

@@ -39,6 +39,29 @@
 # mines one only when a sigil is published: the faucet, which serves once it
 # has credited block 1, would wait for it.
 #
+# WEB=1 also runs the web app's server (web/server.js, `npm ci` in web/
+# first) on :18300 with TRUST_PROXY=loopback, a fixed CAPTCHA_HMAC_KEY and,
+# with FAUCET=1, FAUCET_WELCOME_URL at the faucet's welcome listener. It
+# serves a copy of WEB_DIST (default web/dist, a built app) from the run
+# directory, and profile.sh then sets WEB to its URL for k6. The spike script
+# (load/spike.js) wants FAUCET=1 WEB=1, and its own dataset (DATA default
+# load/runs/data-spike, with LOAD_FILL_KEYS fill keys, default 64,000, and
+# LOAD_SIGILS sigils, default 100,000).
+# WEB_NOFILE and FAUCET_NOFILE are the web server's and the faucet's fd
+# limits (default 1024, as their units give).
+# Its challenges keep the deployed Argon2id memory, so making one costs the
+# server what it will at launch, but CAPTCHA_COUNTER (default 1/32) makes
+# their counters 0 or 1: load/solver.mjs (:18310, SOLVER_THREADS, default 4,
+# also started) then answers them for k6 in one or two derivations, and
+# spike.js waits the device's solving time itself. With PROOFS=1, load_data
+# also signs SPIKE_PROOFS (8,000) stand-in proofs of PROOF_BYTES for spike.js.
+#
+# With CADDY=1 and a k6 script, k6 goes through Caddy: the node's services,
+# the faucet (/faucet) and the web app (/, deploy/Caddyfile's :3000) at
+# :18400. Seeding and POST /create go direct (CREATE_URL): on one host,
+# through Caddy, every request is one address to the node's and the web
+# server's per-address limits.
+#
 # Environment: GLASS (node binary, default release/glass under CARGO_TARGET_DIR or target), FLOOD
 # (the flood example, default release/examples/flood there), RUN_DIR
 # (default load/runs/<script>-<time>, or <script>-<time>-NN for a run started
@@ -73,6 +96,15 @@ name=$script
 # A run directory of its own (ready.sh), unless RUN_DIR names one.
 made_run_dir=
 [ -n "${RUN_DIR:-}" ] || { RUN_DIR=$(run_dir "$name"); made_run_dir=1; }
+# The spike takes a 4 KiB first backup upload per wallet, every fourth fill
+# key: a dataset of its own, so the others' is not regenerated.
+data_args=()
+if [ "$script" = spike ]; then
+  DATA=${DATA:-$(data_dir data-spike)}
+  data_args=("${LOAD_SIGILS:-100000}" 64 1000 "${LOAD_FILL_KEYS:-64000}")
+  [ -z "${PROOFS:-}" ] || data_args+=(--proofs "${SPIKE_PROOFS:-8000}" --proof-bytes "${PROOF_BYTES:=204800}")
+  export PROOF_BYTES
+fi
 DATA=${DATA:-$(data_dir data)}
 export DATA
 mkdir -p "$RUN_DIR"
@@ -81,7 +113,7 @@ RUN_DIR=$(cd "$RUN_DIR" && pwd)
 # Before any data is made, the offset's reservation (ready.sh), held to the
 # end of the run, and then its ports: a run on these ports shares its dataset.
 reserve "$RUN_DIR" || { [ -z "$made_run_dir" ] || rmdir "$RUN_DIR"; exit 1; }
-ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} || exit 1
+ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} ${WEB:+18300 18310} || exit 1
 host_line
 render_config "$RUN_DIR/node.toml"
 export_urls
@@ -91,11 +123,11 @@ if [ -n "${CADDY:-}" ]; then
   sed "s|^url = \"http://127.0.0.1:$(port 18110)\"|url = \"http://127.0.0.1:$caddy_port/courier\"|" \
     "$RUN_DIR/node.toml" >"$RUN_DIR/node.toml.tmp" && mv "$RUN_DIR/node.toml.tmp" "$RUN_DIR/node.toml"
   shifts=()
-  while IFS= read -r line; do shifts+=("$line"); done < <(shift_ports 18080 18090 18100 18110 18120 18130 18140)
+  while IFS= read -r line; do shifts+=("$line"); done < <(shift_ports 18080 18090 18100 18110 18120 18130 18140 18300)
   sed -e 's|^\tadmin .*|\tadmin off|' -e '/^import /d' \
     -e "s|^https://DEPLOY_HOST {|http://127.0.0.1:$caddy_port {\\
 	bind 127.0.0.1|" \
-    -e '/^\ttls {/,/^\t}/d' -e 's|127\.0\.0\.1:\(8[0-9][0-9]0\)|127.0.0.1:1\1|g' \
+    -e '/^\ttls {/,/^\t}/d' -e 's|127\.0\.0\.1:\(8[0-9][0-9]0\)|127.0.0.1:1\1|g' -e 's|127\.0\.0\.1:3000|127.0.0.1:18300|g' \
     "$root/deploy/Caddyfile" | sed -E "${shifts[@]}" >"$RUN_DIR/Caddyfile"
 fi
 if [ -n "${FAUCET:-}" ]; then
@@ -133,7 +165,7 @@ fi
 mkdir -p "$DATA"
 DATA=$(cd "$DATA" && pwd)
 (cd "$root" && cargo run -q --release --locked -p glass-cli --example load_data -- \
-  --reuse --config "$RUN_DIR/node.toml" "$DATA")
+  --reuse --config "$RUN_DIR/node.toml" "$DATA" ${data_args[@]+"${data_args[@]}"})
 
 profiler=${PROFILER:-heaptrack}
 command -v heaptrack >/dev/null || profiler=none
@@ -142,7 +174,7 @@ launch=("$GLASS")
 cd "$RUN_DIR"
 (ulimit -n "${NOFILE:-1024}"; exec "${launch[@]}" node --config node.toml) >node.log 2>&1 &
 launcher=$!
-cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${faucet:-}" "${mock:-}" "${sampler:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
+cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${faucet:-}" "${mock:-}" "${web:-}" "${solver:-}" "${sampler:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
 
 wait_for_services "$launcher"
 if [ -n "${CADDY:-}" ]; then
@@ -155,7 +187,9 @@ if [ -n "${FAUCET:-}" ]; then
   node "$here/oauth-mock.mjs" "$(port 18150)" load-secret >oauth.log 2>&1 &
   mock=$!
   # Each line timed, for the welcomes' pace after the run.
-  (exec "$GLASS" faucet --config node.toml) > >(perl -MTime::HiRes=time -ne '$|=1; printf "%.3f %s", time, $_' >faucet.log) 2>&1 &
+  # The faucet's and web server's units set no LimitNOFILE: systemd's 1024
+  # (FAUCET_NOFILE and WEB_NOFILE move them).
+  (ulimit -n "${FAUCET_NOFILE:-1024}"; exec "$GLASS" faucet --config node.toml) > >(perl -MTime::HiRes=time -ne '$|=1; printf "%.3f %s", time, $_' >faucet.log) 2>&1 &
   faucet=$!
   # It serves once it has credited the deposit block 1 pays.
   deadline=$((SECONDS + ${STARTUP_TIMEOUT:-30} * 2))
@@ -165,10 +199,43 @@ if [ -n "${FAUCET:-}" ]; then
   done
   echo "faucet: balance $(curl -sf "$FAUCET_URL/status" | jq -r .balance)"
   # faucet.js's default ramp: 6 levels of LEVEL_STRIDE (15,000) welcomes,
-  # one in 10 signing in.
+  # one in 10 signing in. The spike's default ramp takes 15,505 and signs no
+  # one in.
+  welcomes=90000 signins=9000 redeems=200
+  [ "$script" != spike ] || welcomes=20000 signins=0 redeems=0
   (cd "$root" && cargo run -q --release --locked -p glass-cli --example faucet_data -- --config "$RUN_DIR/node.toml" \
-    --faucet "$FAUCET_URL" --welcomes "${FAUCET_WELCOMES:-90000}" --signins "${FAUCET_SIGNINS:-9000}" \
-    --redeems "${FAUCET_REDEEMS:-200}" "$RUN_DIR")
+    --faucet "$FAUCET_URL" --welcomes "${FAUCET_WELCOMES:-$welcomes}" --signins "${FAUCET_SIGNINS:-$signins}" \
+    --redeems "${FAUCET_REDEEMS:-$redeems}" "$RUN_DIR")
+fi
+if [ -n "${WEB:-}" ]; then
+  dist=${WEB_DIST:-$root/web/dist}
+  [ -f "$dist/index.html" ] || { echo "no built app at $dist: set WEB_DIST, or build it (web/README.md: scripts/build-wasm.sh web/client/pkg, then npm ci and npm run build in web/)" >&2; exit 1; }
+  [ -d "$root/web/node_modules/altcha-lib" ] || { echo "web/ has no node_modules: npm ci in web/" >&2; exit 1; }
+  # server.js serves ./dist and keeps metrics.json in its working directory.
+  mkdir -p web && cp -R "$dist" web/dist
+  export WEB=http://127.0.0.1:$(port 18300) SOLVER=http://127.0.0.1:$(port 18310)
+  echo "web: CAPTCHA_COUNTER=${CAPTCHA_COUNTER:=0.03125}, solver threads ${SOLVER_THREADS:=4}"
+  (cd web && ulimit -n "${WEB_NOFILE:-1024}" && PORT=$(port 18300) HOST=127.0.0.1 TRUST_PROXY=loopback CAPTCHA_HMAC_KEY=load-test-captcha-key \
+    CAPTCHA_COUNTER=$CAPTCHA_COUNTER FAUCET_WELCOME_URL=${WELCOME_URL:+$WELCOME_URL/welcome} exec node "$root/web/server.js") >web.log 2>&1 &
+  web=$!
+  node "$here/solver.mjs" "$(port 18310)" "$SOLVER_THREADS" >solver.log 2>&1 &
+  solver=$!
+  deadline=$((SECONDS + ${STARTUP_TIMEOUT:-30}))
+  until curl -sf -o /dev/null "$WEB/welcome-retry" && curl -sf -o /dev/null "$SOLVER/health"; do
+    kill -0 "$web" 2>/dev/null && kill -0 "$solver" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] \
+      || { echo "the web server or solver did not start; see $RUN_DIR/web.log, solver.log" >&2; exit 1; }
+    sleep 0.2
+  done
+fi
+# The script's URLs through Caddy; seeding goes direct, since through Caddy
+# every request is one caller to the node's per-caller limits.
+via_caddy=()
+if [ -n "${CADDY:-}" ] && [ "$script" != flood ]; then
+  caddy_url=http://127.0.0.1:$caddy_port
+  via_caddy=(-e "PUBLISHER=$caddy_url/publisher" -e "VRPC=$caddy_url/vrpc" -e "ARCHIVE=$caddy_url/archive"
+    -e "COURIER=$caddy_url/courier" -e "VALIDATOR=$caddy_url/validator" -e "EXPLORER=$caddy_url/explorer-api")
+  [ -z "${FAUCET:-}" ] || via_caddy+=(-e "FAUCET_URL=$caddy_url/faucet")
+  [ -z "${WEB:-}" ] || via_caddy+=(-e "CREATE_URL=$WEB" -e "WEB=$caddy_url")
 fi
 # The node's own pid: heaptrack's launcher starts it as a child; without it
 # the launcher's subshell execs the node. Found among the launcher's
@@ -189,26 +256,52 @@ pid=$launcher
 
 # cpu_pct: the node's CPU time over the last interval's wall time (100 is one
 # core); hwm_kb: the kernel's high-water mark, or on macOS the running max.
-# With FAUCET=1, the faucet's RSS and CPU too.
-echo "t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct${faucet:+,faucet_rss_kb,faucet_cpu_pct}" >samples.csv
+# Then <name>_rss_kb,<name>_cpu_pct,<name>_fds of the faucet (FAUCET=1), the
+# web server (WEB=1) and k6, all sharing the host: 0 while one is not running.
+extras=(k6)
+[ -z "${solver:-}" ] || extras=(solver "${extras[@]}")
+[ -z "${web:-}" ] || extras=(web "${extras[@]}")
+[ -z "${faucet:-}" ] || extras=(faucet "${extras[@]}")
+header="t,rss_kb,hwm_kb,fds,threads,courier_kb,cpu_pct"
+for e in "${extras[@]}"; do header="$header,${e}_rss_kb,${e}_cpu_pct,${e}_fds"; done
+echo "$header" >samples.csv
 (
-  start=$(now_s) last=$start cpu_last= fcpu_last= hwm=0
+  start=$(now_s) last=$start cpu_last= hwm=0
+  elast=()
   while kill -0 "$pid" 2>/dev/null; do
     now=$(now_s)
-    read -r rss h fds threads cpu < <(proc_sample "$pid") || break
-    [ -n "$rss" ] || break
+    # A sample that fails (ps or lsof under load) is skipped, not the rest.
+    rss=
+    read -r rss h fds threads cpu < <(proc_sample "$pid") || true
+    if [ -z "$rss" ]; then sleep 1; continue; fi
     [ "$h" -gt 0 ] && hwm=$h || { [ "$rss" -gt "$hwm" ] && hwm=$rss; }
     # du fails when courier files vanish mid-walk: the last size stands.
     disk=$(du -sk courier 2>/dev/null | cut -f1) || true
     disk=${disk:-${disk_last:-0}} disk_last=$disk
-    frss= fcpu=
-    [ -z "${faucet:-}" ] || read -r frss _ _ _ fcpu < <(proc_sample "$faucet") || true
-    awk -v t="$now" -v s="$start" -v l="$last" -v c="$cpu" -v cl="${cpu_last:-$cpu}" \
-      -v rest="$rss,$hwm,$fds,$threads,${disk:-0}" -v f="${faucet:-}" -v fr="${frss:-0}" \
-      -v fc="${fcpu:-0}" -v fcl="${fcpu_last:-${fcpu:-0}}" \
-      'BEGIN{ d = t > l ? t - l : 0; printf "%d,%s,%.1f", t - s, rest, (d ? (c - cl) / d * 100 : 0)
-              if (f != "") printf ",%s,%.1f", fr, (d ? (fc - fcl) / d * 100 : 0); print "" }' >>samples.csv
-    last=$now cpu_last=$cpu fcpu_last=${fcpu:-}
+    # CPU times in pairs, now and last; RSS and fds in pairs.
+    pairs="$cpu ${cpu_last:-$cpu}" others=
+    i=0
+    for e in "${extras[@]}"; do
+      case $e in
+        faucet) p=$faucet ;;
+        web) p=$web ;;
+        solver) p=$solver ;;
+        k6) p=$(pgrep -n -f "summary-export=$RUN_DIR/summary.json" || true) ;;
+      esac
+      er=0 ec= ef=0
+      [ -z "$p" ] || read -r er _ ef _ ec < <(proc_sample "$p") || true
+      if [ -n "$ec" ]; then pairs="$pairs $ec ${elast[$i]:-$ec}"; else pairs="$pairs 0 0"; fi
+      others="$others ${er:-0} ${ef:-0}"
+      elast[$i]=$ec
+      i=$((i + 1))
+    done
+    awk -v t="$now" -v s="$start" -v l="$last" -v rest="$rss,$hwm,$fds,$threads,${disk:-0}" -v pairs="$pairs" -v others="$others" \
+      'BEGIN{ d = t > l ? t - l : 0; n = split(pairs, p, " "); split(others, o, " ")
+              printf "%d,%s,%.1f", t - s, rest, (d ? (p[1] - p[2]) / d * 100 : 0)
+              for (i = 3; i < n; i += 2) { k = (i - 1) / 2
+                printf ",%s,%.1f,%s", o[2 * k - 1], (d && p[i + 1] <= p[i] ? (p[i] - p[i + 1]) / d * 100 : 0), o[2 * k] }
+              print "" }' >>samples.csv
+    last=$now cpu_last=$cpu
     sleep 1
   done
 ) &
@@ -221,7 +314,7 @@ flood_urls=(--publisher "$PUBLISHER" --vrpc "$VRPC" --archive "$ARCHIVE" --valid
   --courier "$(awk -F'"' '/^\[/{s=$0} s=="[courier]" && /^url = /{print $2}' node.toml)")
 if [ -z "${NOSEED:-}" ] && [ "$script" = flood ]; then
   "$FLOOD" seed "${flood_urls[@]}" --first-sigil 0 --count "${SEED_SIGILS:-3000}" --data "$DATA" >seed.log 2>&1
-elif [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier ] && [ "$script" != backup ] && [ "$script" != web ] && [ "$script" != faucet ]; then
+elif [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier ] && [ "$script" != backup ] && [ "$script" != web ] && [ "$script" != faucet ] && [ "$script" != tabs ]; then
   "${k6[@]}" -e SEED_SIGILS="${SEED_SIGILS:-3000}" "$here/seed.js" >seed.log 2>&1
 fi
 sleep 2
@@ -232,7 +325,7 @@ load_status=0
 if [ "$script" = flood ]; then
   "$FLOOD" "$@" "${flood_urls[@]}" --data "$DATA" --out "$RUN_DIR/summary.json" 2>&1 | tee flood.log || load_status=$?
 else
-  "${k6[@]}" --summary-export="$RUN_DIR/summary.json" --console-output="$RUN_DIR/console.log" "$@" "$here/$script.js" | tee k6.log | { grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|hot_|refused|corrupt|welcomes_|signins_|redeems_|exhausted" || true; } || load_status=$?
+  "${k6[@]}" --summary-export="$RUN_DIR/summary.json" --console-output="$RUN_DIR/console.log" ${via_caddy[@]+"${via_caddy[@]}"} "$@" "$here/$script.js" | tee k6.log | { grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|backups_|hot_|refused|corrupt|welcomes_|signins_|redeems_|exhausted|create_|skipped" || true; } || load_status=$?
 fi
 
 # The welcomes k6 saw accepted, paid and delivered. k6 logs each row it saw
@@ -240,8 +333,9 @@ fi
 # welcome-mailboxes.json and redeem-mailboxes.json name the courier mailbox
 # each row is paid at. Every one of those mailboxes must hold a proof: a
 # recipient counts once however many times it was delivered to, so a
-# re-delivery cannot stand in for a missing one. A run whose recipients
-# are not all delivered to within FAUCET_DRAIN fails.
+# re-delivery cannot stand in for a missing one, and the stand-in proofs
+# (PROOFS=1) to load_data's mailboxes are not looked at. A run whose
+# recipients are not all delivered to within FAUCET_DRAIN fails.
 # The faucet's timed log then gives its batches: `welcomed N on one sigil`,
 # and `publishing N welcomes: <error>`, made and then published by a later
 # cycle (the delivery check says whether it was); a batch the faucet could
@@ -298,6 +392,7 @@ fi
   wait "$sampler" || true
   sampler=
   [ -z "${faucet:-}" ] || kill "$faucet" "$mock" || true
+  [ -z "${web:-}" ] || { kill "$web" "$solver"; wait "$web" "$solver"; } || true
   kill "$pid" || true # SIGTERM; under heaptrack the file is written as the node exits
   for _ in $(seq 240); do kill -0 "$pid" || break; sleep 0.5; done
   wait "$launcher" || true
@@ -307,8 +402,12 @@ awk -F, 'NR>1{ if ($2>max) max=$2; if ($4>fd) fd=$4; if ($6>disk) disk=$6; last=
   NR>2{ if ($7>cpu) cpu=$7; sum+=$7; n++ }
   END{printf "rss peak %.0f MiB, last %.0f MiB; max open fds %d; courier dir %.0f MiB; cpu peak %.0f%%, mean %.0f%%\n",
       max/1024, last/1024, fd, disk/1024, cpu, n ? sum/n : 0}' samples.csv
-[ -z "${faucet:-}" ] || awk -F, 'NR>1{ if ($8>max) max=$8 } NR>2{ if ($9>cpu) cpu=$9; sum+=$9; n++ }
-  END{printf "faucet rss peak %.0f MiB; cpu peak %.0f%%, mean %.0f%%\n", max/1024, cpu, n ? sum/n : 0}' samples.csv
+# The others' peaks, by their columns; a mean over the seconds each ran.
+awk -F, 'NR==1{ for (i = 8; i <= NF; i += 3) { name[i] = $i; sub(/_rss_kb$/, "", name[i]) }; next }
+  { for (i in name) { if ($i > rss[i]) rss[i] = $i; if ($(i+2) > fd[i]) fd[i] = $(i+2)
+      if ($i > 0 && NR > 2) { if ($(i+1) > cpu[i]) cpu[i] = $(i+1); sum[i] += $(i+1); n[i]++ } } }
+  END{ for (i = 8; i in name; i += 3) printf "%s rss peak %.0f MiB, max open fds %d; cpu peak %.0f%%, mean %.0f%%\n",
+         name[i], rss[i]/1024, fd[i], cpu[i], n[i] ? sum[i]/n[i] : 0 }' samples.csv
 if command -v jq >/dev/null && [ -f summary.json ]; then
   jq -r '.metrics | if .accepted then "accepted sigils: \(.accepted.count), backlogged (429): \(.backlogged.count // 0)" else empty end' summary.json
 fi
