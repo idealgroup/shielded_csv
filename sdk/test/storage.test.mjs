@@ -62,6 +62,29 @@ test("a save that cannot write every byte throws and leaves the old file", async
   assert.deepEqual(leftovers(dir), []);
 });
 
+test("a save whose directory cannot be synced throws, and the next save of this process is not refused", () => {
+  const dir = directory();
+  const file = path.join(dir, "storage.json");
+  const storage = _storage(file);
+  storage.setItem("a", "1");
+  const fsync = fs.fsyncSync;
+  let calls = 0;
+  // A save syncs its temporary file, then the directory once renamed.
+  fs.fsyncSync = (fd) => {
+    if (++calls === 2) throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+    return fsync(fd);
+  };
+  try {
+    assert.throws(() => storage.setItem("b", "2"), /EIO/);
+  } finally {
+    fs.fsyncSync = fsync;
+  }
+  assert.equal(storage.getItem("b"), "2");
+  storage.setItem("c", "3");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).data, { a: "1", b: "2", c: "3" });
+  assert.deepEqual(leftovers(dir), []);
+});
+
 test("a save lock left by a saver that died is taken over", () => {
   const dir = directory();
   const file = path.join(dir, "storage.json");
