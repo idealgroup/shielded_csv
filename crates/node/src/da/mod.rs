@@ -151,6 +151,14 @@ pub trait NullifierDa {
     /// a time, starting from `from_height`. The caller owns the cursor and
     /// drives it by repeatedly calling [`NullifierScanner::next_block`].
     fn scanner(&self, from_height: u32) -> Self::Scanner;
+
+    /// The DA height of a block `error`, from a scan, says this backend no
+    /// longer has and never will again, as one a pruned node discarded: the
+    /// scan stops there rather than ask again. None by default.
+    fn pruned_height(error: &Self::Error) -> Option<u32> {
+        let _ = error;
+        None
+    }
 }
 
 /// A shared reference to a backend is itself a backend (all methods take
@@ -227,6 +235,10 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
 
     fn scanner(&self, from_height: u32) -> Self::Scanner {
         (**self).scanner(from_height)
+    }
+
+    fn pruned_height(error: &Self::Error) -> Option<u32> {
+        D::pruned_height(error)
     }
 }
 

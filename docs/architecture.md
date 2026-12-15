@@ -223,3 +223,42 @@ spender of its first input, which it reads from the chain and the mempool alone.
 fails this is lost, and its bundle is published again.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.
+
+`da = "bitcoin"` runs on Bitcoin mainnet through a `bitcoind` the node reaches by
+JSON-RPC (`[bitcoind]`, default `http://127.0.0.1:8332`); there is no mainnet esplora
+backend. This is unaudited software: on mainnet only the DA funding key holds real
+bitcoin, which pays the fees of the publisher's transactions, and the coins the network
+carries are still demo issuance backed by nothing. Before it reaches the chain the node
+refuses what would publish nothing or put that bitcoin at risk: `da_publish = "annex"`
+(Bitcoin Core does not relay it), any public demo or test key in any role (the DA key, the
+validator's, the publisher's and the bridge's, including their demo defaults, and a
+validator or publisher a non-signing node pins by `[validator] pubkey` or
+`[publisher] pubkey`),
+`[bridge] payout_secret` (it would pay real bitcoin for unbacked coins), and a
+`[bitcoind] url` off the loopback interface (JSON-RPC is plain HTTP; reach a remote node
+through an SSH tunnel). At startup it then refuses a `bitcoind` whose
+`getblockchaininfo` names another chain than `main`.
+
+The `bitcoind` may be pruned. The node needs no transaction index: it reads a block's
+transactions by the block's hash, and its own transactions through a watch-only wallet
+(`glass-coins-watch`) holding the funding address's descriptor; the explorer's
+`/bundle/{txid}` reads a confirmed transaction in the block the publication index holds
+it in. It must keep every block
+from the network's `scan_start_height` on, for as long as the network runs: a new data
+directory, or one reset after a format change, scans again from there, and a scan cannot
+pass a block the node pruned. So the prune target must cover the network's whole
+lifetime, or the node must not prune. At startup the node refuses a `bitcoind` that has
+pruned the block its scan reads next: a new ledger's `scan_start_height`, a resumed
+ledger's block after its cursor, or where a replay of deferred data starts (a new
+ledger without a `scan_start_height` seeds its scan from the tip and reads nothing
+older). One that has pruned past `scan_start_height` but not past that is only warned
+about: a reset data directory would stall. A scan that still reaches a pruned block,
+as after a reorganisation below the saved cursor while the node was down, or a replay
+from further back, stops with an error naming the height (Bitcoin Core's `Block not
+available (pruned data)`, `DaError::BlockPruned`) rather than ask for it again. The
+watch-only wallet imports the descriptor without a rescan, which a pruned node could not
+do across the blocks it dropped: the node imports it when it starts, before it prints
+`publisher address: …`, and only what that address receives afterwards is seen. Fund
+it after that line, or set `[bitcoind] rescan_since` to a Unix time before the funding,
+whose blocks the node still holds. A full rescan, or `rescan_since = 0`, which asks for
+one, is refused on mainnet.

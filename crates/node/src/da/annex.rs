@@ -1,8 +1,10 @@
 //! Taproot-[annex] data-availability backend.
 //!
 //! Serves any Bitcoin backend selected by [`BitcoinNetwork`] — hosted Mutinynet
-//! esplora, a bitcoind over JSON-RPC, or local regtest — so it is named for the
-//! annex framing it uses, not for Mutinynet specifically.
+//! esplora, a bitcoind over JSON-RPC, local regtest, or a mainnet bitcoind —
+//! so it is named for the annex framing it uses, not for Mutinynet
+//! specifically. On mainnet only [`Carrier::Witness`] relays, and the node
+//! refuses the annex there.
 //!
 //! [`BitcoinNetwork`]: super::network::BitcoinNetwork
 //!
@@ -256,7 +258,8 @@ pub struct AnnexDa {
 impl AnnexDa {
     /// `marker_prefix` is hex-encoded, at most a txid's
     /// [`DA_MARKER_MAX_BYTES`]; empty disables mining. The network
-    /// (Signet or Regtest) follows from the [`BitcoinNetwork`] variant.
+    /// (Signet, Regtest or Bitcoin) follows from the [`BitcoinNetwork`]
+    /// variant.
     pub fn new(
         secret_key: SecretKey,
         backend: BitcoinNetwork,
@@ -334,6 +337,13 @@ impl AnnexDa {
         &self.backend
     }
 
+    /// Have an RPC backend watch the funding address now (see
+    /// [`BitcoinNetwork::watch`]): without a rescan, only what the address
+    /// receives after this is seen.
+    pub async fn watch(&self) -> Result<(), DaError> {
+        self.backend.watch(&self.address(), &self.descriptor).await
+    }
+
     /// Whether `txid` carries this network's marker, which every publication
     /// does: one without it is not fetched.
     pub fn has_marker(&self, txid: &Txid) -> bool {
@@ -343,14 +353,39 @@ impl AnnexDa {
     /// The publication in transaction `txid`, read from the chain: which
     /// carrier it used and its bytes as mined, whatever this node's own
     /// carrier is. `None` unless the transaction exists, has our txid marker
-    /// and carries a publication. An RPC backend needs the block hash (or
-    /// `txindex=1`) to find a confirmed transaction, which this does not pass.
-    pub async fn carried(&self, txid: Txid) -> Result<Option<Carried>, DaError> {
+    /// and carries a publication.
+    ///
+    /// An RPC backend without `txindex=1` finds a confirmed transaction
+    /// only in its block: it is asked in each of `blocks`, those the caller
+    /// knows it to be in, before its mempool (and index, if it has one). A
+    /// block it cannot read leaves the next; the error is returned only if
+    /// nothing else finds the transaction. Esplora finds it by txid alone
+    /// and is not given them, which would fetch each whole block.
+    pub async fn carried(
+        &self,
+        txid: Txid,
+        blocks: &[BlockHash],
+    ) -> Result<Option<Carried>, DaError> {
         if !self.has_marker(&txid) {
             return Ok(None);
         }
-        let tx = self.backend.transaction(txid, None).await?;
-        Ok(tx.as_ref().and_then(carried))
+        let blocks = match self.backend {
+            BitcoinNetwork::MutinynetEsplora(_) => &[][..],
+            _ => blocks,
+        };
+        let mut failed = None;
+        for hash in blocks {
+            match self.backend.transaction(txid, Some(hash)).await {
+                Ok(Some(tx)) => return Ok(carried(&tx)),
+                Ok(None) => {}
+                Err(error) => failed = Some(error),
+            }
+        }
+        match (self.backend.transaction(txid, None).await, failed) {
+            (Ok(Some(tx)), _) => Ok(carried(&tx)),
+            (Ok(None), Some(error)) | (Err(_), Some(error)) => Err(error),
+            (result, None) => Ok(result?.as_ref().and_then(carried)),
+        }
     }
 
     /// The outputs a publication may spend at the publisher address, as
@@ -429,7 +464,9 @@ impl AnnexDa {
         let records: Vec<Record> = self.records.lock().unwrap().clone();
         let esplora = match &self.backend {
             BitcoinNetwork::MutinynetEsplora(esplora) => Some(esplora),
-            BitcoinNetwork::MutinynetRpc(_) | BitcoinNetwork::Regtest(_) => None,
+            BitcoinNetwork::MutinynetRpc(_)
+            | BitcoinNetwork::Regtest(_)
+            | BitcoinNetwork::Mainnet(_) => None,
         };
         let mut landed = Vec::new();
         let mut candidates = Vec::new();
@@ -1294,7 +1331,13 @@ async fn scan_block(
 ) -> Result<BlockPublications, DaError> {
     let hash = backend.block_hash(height).await?;
     let (prev_hash, median_time) = backend.block_parent(&hash).await?;
-    let txids = backend.block_txids(&hash).await?;
+    let txids = (backend.block_txids(&hash).await).map_err(|error| match pruned(&error) {
+        true => DaError::BlockPruned {
+            height,
+            block: hash,
+        },
+        false => error,
+    })?;
 
     let mut publications = Vec::new();
     // Read once, when the first marker transaction needs it.
@@ -1335,6 +1378,20 @@ async fn scan_block(
     })
 }
 
+/// `RPC_MISC_ERROR`, Bitcoin Core's answer for a block it has pruned.
+const RPC_MISC_ERROR: i32 = -1;
+
+/// Whether Bitcoin Core answered that it has pruned the block asked for
+/// (`Block not available (pruned data)`), as opposed to one it has not
+/// downloaded yet, which it may still get.
+fn pruned(error: &DaError) -> bool {
+    matches!(
+        error,
+        DaError::Rpc(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(rpc)))
+            if rpc.code == RPC_MISC_ERROR && rpc.message.contains("pruned data")
+    )
+}
+
 impl NullifierDa for AnnexDa {
     type Handle = AnnexId;
     type Error = DaError;
@@ -1343,6 +1400,14 @@ impl NullifierDa for AnnexDa {
     /// A networked esplora or bitcoind can fail over to a replica that is
     /// behind, or reindex.
     const MAY_LAG: bool = true;
+
+    /// A block a pruned bitcoind no longer has ([`DaError::BlockPruned`]).
+    fn pruned_height(error: &DaError) -> Option<u32> {
+        match error {
+            DaError::BlockPruned { height, .. } => Some(*height),
+            _ => None,
+        }
+    }
 
     /// Every block is read with its median time past (esplora's
     /// `mediantime`, bitcoind's `getblockheader`): a block bitcoind reports
@@ -1587,6 +1652,12 @@ pub enum DaError {
         txid: Txid,
         block: BlockHash,
     },
+    /// A pruned bitcoind no longer has the block at `height`, which the
+    /// scan needs: asking again never gets it.
+    BlockPruned {
+        height: u32,
+        block: BlockHash,
+    },
 }
 
 impl core::fmt::Display for DaError {
@@ -1665,6 +1736,10 @@ impl core::fmt::Display for DaError {
                     "the backend listed {txid} in block {block} but could not return it"
                 )
             }
+            Self::BlockPruned { height, block } => write!(
+                f,
+                "bitcoind has pruned block {block} at height {height}, which the scan needs"
+            ),
         }
     }
 }
@@ -2701,6 +2776,34 @@ mod tests {
         assert_eq!(block.publications.len(), 1);
         assert_eq!(genesis.next_height, 1);
         server.abort();
+    }
+
+    /// Only Bitcoin Core's answer for a pruned block is one that asking
+    /// again never changes; one it has not downloaded yet may come.
+    #[test]
+    fn a_pruned_block_is_told_from_one_not_yet_there() {
+        let answer = |code, message: &str| {
+            DaError::Rpc(bitcoincore_rpc::Error::JsonRpc(
+                bitcoincore_rpc::jsonrpc::Error::Rpc(bitcoincore_rpc::jsonrpc::error::RpcError {
+                    code,
+                    message: message.into(),
+                    data: None,
+                }),
+            ))
+        };
+        assert!(pruned(&answer(-1, "Block not available (pruned data)")));
+        assert!(!pruned(&answer(
+            -1,
+            "Block not available (not fully downloaded)"
+        )));
+        assert!(!pruned(&answer(-5, "Block not found")));
+        let block = BlockHash::from_byte_array([1; 32]);
+        let error = DaError::BlockPruned { height: 7, block };
+        assert_eq!(<AnnexDa as NullifierDa>::pruned_height(&error), Some(7));
+        assert_eq!(
+            <AnnexDa as NullifierDa>::pruned_height(&DaError::NoAnchor),
+            None
+        );
     }
 
     #[test]

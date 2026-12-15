@@ -4154,8 +4154,9 @@ The CLI is `wallet withdraw --to <address|hex script> --amount <sats>
 [--reuse-script]` and `wallet withdrawals` (a Lightning destination given to
 `withdraw` is paid through the Lightning payout service instead: [Lightning
 payments](#lightning-payments)); an address is checked against the DA chain's network
-(signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
-use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
+(signet for Mutinynet, regtest for `da = "regtest"`, mainnet for `da = "bitcoin"`).
+Both Bitcoin test chains use the `tscsv` payment-request prefix, mainnet `scsv`; only
+memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
 

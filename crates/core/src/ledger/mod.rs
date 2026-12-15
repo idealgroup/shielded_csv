@@ -1431,6 +1431,15 @@ impl<I: SigilStore> Ledger<I> {
         self.replay_start.is_some() || self.replay_until.is_some() || self.replay_ready
     }
 
+    /// The lowest DA height a replay of deferred data, due, under way or
+    /// still to come, scans from again: the scan reads that block once more
+    /// however far past it the cursor is.
+    pub fn replay_height(&self) -> Option<u32> {
+        (self.replay_start.iter().chain(&self.deferred_from))
+            .map(|point| point.from_height)
+            .min()
+    }
+
     /// Whether DA data already scanned is still held back: a future block
     /// waits for a missing predecessor, or a replay of deferred data is due
     /// or under way. Until this clears, the history may not yet hold every
