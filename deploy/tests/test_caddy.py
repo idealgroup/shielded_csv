@@ -1,4 +1,4 @@
-"""Run the shared-host transaction independently of the L2 demo workflow."""
+"""Run the shared-host Caddy transaction of the main deploy (deploy/caddy-transaction.sh)."""
 import json
 import os
 import select

@@ -1,9 +1,9 @@
 # The node the k6 scripts load under validator sequencing, as the mainnet
 # launch runs: node.toml's services and window, with the validator ordering
 # sigils into ledger blocks every block_time_ms and posting them to the
-# memory DA in batches (deploy/glass_coins_l2.toml). The validator is the
-# publisher, so [publisher] names no key: the node signs receipts and blocks
-# with [validator] secret. Run it
+# memory DA in batches (docs/consensus.md, Sequencing modes). The validator
+# is the publisher, so [publisher] names no key: the node signs receipts and
+# blocks with [validator] secret. Run it
 # from the run directory: the courier keeps its files in ./courier.
 da = "memory"
 uniqueness_window = 200

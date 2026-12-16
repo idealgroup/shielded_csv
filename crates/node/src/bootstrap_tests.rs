@@ -682,11 +682,12 @@ async fn startup_waits_for_an_empty_lagging_backend() {
     assert_eq!(services.committer.cursor().await.unwrap().height, 0);
 }
 
+/// A validator-sequenced node whose scan starts at the chain's beginning
+/// (`scan_start_height = 0`) recovers every batch after its data directory
+/// is replaced.
 #[tokio::test]
-async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
+async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
     use glass_core::ledger::batch::Batch;
-    let deployed: Config =
-        toml::from_str(include_str!("../../../deploy/glass_coins_l2.toml")).unwrap();
     let dir = std::env::temp_dir().join(format!("glass-l2-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let key = validator_key(5);
@@ -694,7 +695,7 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
     cfg.validator_pubkey = Some(key.public());
     cfg.publisher_key = PublicKey(key.public());
-    cfg.scan_start_height = deployed.scan_start_height;
+    cfg.scan_start_height = Some(0);
     let mut sequencer = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         publisher: Some(test_publisher().public()),
@@ -709,7 +710,7 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     caught_up(&initial, &da).await;
     assert_eq!(root(&initial), sequencer.root());
     drop(initial);
-    // The deploy moves incompatible ledger data aside. A replacement
+    // A reset moves incompatible ledger data aside. A replacement
     // directory must recover every predecessor, not seed at the live tip.
     std::fs::remove_dir_all(&dir).unwrap();
     let second = sequencer
@@ -729,8 +730,8 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The L2 deploy's reset keeps `queue.bin` and `bundles.jsonl` and rebuilds
-/// the ledger around them. The publisher replays its signed blocks into the
+/// A reset that keeps `queue.bin` and `bundles.jsonl` rebuilds the ledger
+/// around them. The publisher replays its signed blocks into the
 /// fresh ledger and checkpoints it before the scan starts, so the scan finds
 /// a checkpoint without a cursor and resumes, not seeds. Without
 /// `scan_start_height` that resume is from DA height 0: every earlier batch
@@ -780,7 +781,7 @@ async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() 
     assert_eq!(node.index.publications_at(&block.root).unwrap().height, 40);
     drop(node);
 
-    // deploy/rebuild-l2-ledger.sh: everything but the queue and the log.
+    // The reset: everything but the queue and the log goes.
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if matches!(

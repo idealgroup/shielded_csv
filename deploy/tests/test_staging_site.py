@@ -394,7 +394,6 @@ class StagingSite(unittest.TestCase):
     def test_the_restart_step_runs_the_script_and_nothing_else_resets(self):
         step = workflow_step('Install and restart the node', WORKFLOW)
         self.assertIn('bash "$stage/restart-node.sh" "$stage"\n', step)
-        self.assertNotIn('rebuild-l2-ledger.sh', step)
         self.assertNotIn('ExecMainStatus', step)
         self.assertNotIn('rm -rf /var/lib', step)
 
@@ -652,7 +651,7 @@ class StagingSite(unittest.TestCase):
                 self.assertEqual(self.files(data), {**self.OLD, **self.PAYOUT, **self.KEPT})
                 self.assertEqual([call for call in host.read()['calls'] if call[0] == 'systemctl'], [])
 
-    def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/glass_coins.toml', 'deploy/glass_coins_l2.toml'),
+    def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/glass_coins.toml',),
               change=lambda config: config, markers=''):
         config = base / 'glass_coins.toml'
         config.write_text(change((STAGING / 'glass_coins.toml').read_text()))
@@ -738,9 +737,16 @@ class StagingSite(unittest.TestCase):
             result, config = self.fresh(base, others=(taken,))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.network_of(config)[0], digest[4:8])
-            demo = {re.search(r'(?m)^marker = "([0-9a-f]+)"$', (ROOT / path).read_text()).group(1)
-                    for path in ['deploy/glass_coins.toml', 'deploy/glass_coins_l2.toml']}
-            self.assertEqual(demo, {'5c07', '5c06'})
+            demo = re.search(r'(?m)^marker = "([0-9a-f]+)"$', (ROOT / 'deploy/glass_coins.toml').read_text()).group(1)
+            self.assertEqual(demo, '5c07')
+            # So is the retired validator-sequenced demo's, which no config
+            # sets any more: a run whose hash begins with it takes the next
+            # two bytes.
+            retired = '46369900124-1'
+            self.assertEqual(hashlib.sha256(retired.encode()).hexdigest()[:8], '5c06e340')
+            result, config = self.fresh(base, retired)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.network_of(config)[0], 'e340')
 
     def test_a_network_is_not_started_on_a_value_nobody_chose(self):
         cases = [
@@ -809,15 +815,13 @@ class StagingSite(unittest.TestCase):
         self.assertIn('markers=$dir/network-markers\n', (STAGING / 'reserve-marker.sh').read_text())
         self.assertIn('python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \\\n'
                       '  "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \\\n'
-                      '  deploy/glass_coins.toml deploy/glass_coins_l2.toml\n', choose)
+                      '  deploy/glass_coins.toml\n', choose)
         order = [source.index(f'      - name: {name}\n') for name in
                  ['Set up ssh', "Choose this deploy's network", 'Build the web app',
                   'Copy the binary, config, units, app and Caddy site']]
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        l2_unit = ROOT / 'deploy/glasscoins-node-l2.service'
-        self.assertIn('RestartPreventExitStatus=65 66 78\n', l2_unit.read_text())
         for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node.service']:
             self.assertIn('RestartPreventExitStatus=65 66 77 78\n', unit.read_text(), unit.name)
         # The L1 demo fails its deploy for either, with the data in place

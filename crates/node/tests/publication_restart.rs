@@ -56,16 +56,21 @@ async fn reset_after_deep_reorg_republishes_orphaned_signed_batch() {
     for _ in 0..30 {
         da.mine(vec![]);
     }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/rebuild-l2-ledger.sh");
-    assert!(
-        std::process::Command::new("bash")
-            .arg(script)
-            .arg(&dir)
-            .arg(base.join("backup"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    // Reset the ledger while the node is stopped: every file but the
+    // queue, the signed-block log and the DA publication records moves
+    // aside, and those three stay in place.
+    let backup = base.join("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_owned();
+        if !matches!(
+            name.to_str(),
+            Some("queue.bin" | "bundles.jsonl" | "da-publications.json")
+        ) {
+            std::fs::rename(&path, backup.join(name)).unwrap();
+        }
+    }
     let mut p = open(&da, &dir);
     for height in 0..=30 {
         p.commit_block(

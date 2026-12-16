@@ -16,7 +16,7 @@ written here. Every network setting also comes from <config>
 with: the DA marker, the nonce, consensus windows, sequencing mode and validator key
 (and under L1 sequencing the publisher key; under validator sequencing the
 validator is the publisher), as node_config.app_settings reads them for the
-main and L2 deploys too. They are the network identity the wallet checks
+main deploy too. They are the network identity the wallet checks
 every signed root under: built with another value of any of them, it takes
 none of the node's roots. The whole config must be in the subset
 node_config.py reads (a trailing comment is allowed); a setting in another
@@ -27,7 +27,7 @@ from pathlib import Path
 import re
 import sys
 
-# The reader the main and L2 deploys use too, in deploy/.
+# The reader the main deploy uses too, in deploy/.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import node_config  # noqa: E402
 

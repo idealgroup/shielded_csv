@@ -154,7 +154,7 @@ jobs:
           tip=$(curl -fsS --retry 5 --retry-delay 3 --retry-all-errors --max-time 20 https://mutinynet.com/api/blocks/tip/height)
           python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \
             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \
-            deploy/glass_coins.toml deploy/glass_coins_l2.toml
+            deploy/glass_coins.toml
 
       - name: Read the installed staging network
         if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true

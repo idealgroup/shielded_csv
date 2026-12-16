@@ -1013,6 +1013,23 @@ class MainNode(unittest.TestCase):
         self.assertIn('\nRestart=always\n', unit)
         self.assertIn('\nRestartPreventExitStatus=65 66 77 78\n', unit)
 
+    def test_prune_removes_backups_by_the_stamp_in_their_name(self):
+        # The stand-in `date` puts the cutoff at 2026-11-05.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            host = Host(base)
+            old = [base / 'node.bak-20260101T000000Z', base / 'faucet.bak-20261104T235959Z']
+            recent = [base / 'node.bak-20261112T000000Z', base / 'node.bak-20261105T000000Z.ABCDEFGH']
+            for directory in old + recent:
+                directory.mkdir()
+                (directory / 'state.bin').write_text('old ledger')
+            script = base / 'prune'
+            script.write_text((ROOT / 'deploy/glasscoins-prune').read_text().replace('/var/lib/glasscoins', str(base)))
+            result = host.run(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(directory.exists() for directory in old))
+            self.assertTrue(all(directory.exists() for directory in recent))
+
 
 if __name__ == '__main__':
     unittest.main()

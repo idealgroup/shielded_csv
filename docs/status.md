@@ -232,10 +232,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
     few unlinked rows up again (sent payments by nullifier, received coins by their time) and
     links them once the batch has landed and the node indexed it; a wallet
     that never updates again keeps them unlinked;
-  - the only shipped config using the mode is the second demo node,
-    [`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), on a
-    network of its own (its own marker, keys and ports) beside the
-    L1-sequenced demo.
+  - the only shipped config using the mode is the staging site's,
+    [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml),
+    on a network of its own (its own marker and keys) on another host than
+    the L1-sequenced demo.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet
