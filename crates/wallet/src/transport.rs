@@ -133,7 +133,8 @@ pub struct ReqwestTransport {
     unforwarded: reqwest::Client,
 }
 
-// On wasm the browser's fetch governs timeouts.
+// On wasm this sets no deadline: the browser binding's `TimeoutTransport`
+// (crates/wallet-wasm) gives each request 30 s.
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for ReqwestTransport {
     fn default() -> Self {

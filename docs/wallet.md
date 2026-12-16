@@ -4458,8 +4458,8 @@ grouped by their services, with a client of each), `fetch_lightning_statuses`
 its payment names), which the browser runs apart so that a slow service
 holds no wallet call up. The lookups are made eight at a time, the next as
 soon as any is answered, so a service that does not answer holds a refresh
-up for about one request timeout (30 s natively; the browser's own in the
-browser) for each eight of its lookups, not one per lookup, and the other
+up for about one request timeout (30 s, natively and in the browser
+binding) for each eight of its lookups, not one per lookup, and the other
 services' lookups are made meanwhile. The answers are kept together once
 all are in: the wait is then bounded by about that one timeout, which a
 single slow lookup already costs, so keeping each service's answers apart,
