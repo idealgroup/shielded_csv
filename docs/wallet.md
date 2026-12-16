@@ -3022,9 +3022,25 @@ any other, the record unchanged and the tip still the sender's to take back.
 Natively it fails a request answered by a 307 or 308, which would resend the
 body, pointing at another origin (scheme, host, port); redirects within the
 origin, and 301, 302 and 303 (which drop the body), are followed. In the
-browser it sends these requests through `fetch` itself with
-`redirect: "error"` (reqwest's wasm client exposes no redirect mode), so any
-redirect fails them, one within the origin included: stricter than native.
+browser every request goes through `fetch` itself, not reqwest's wasm client,
+which exposes no redirect mode and throws from inside the module on a
+response without a URL (one a host's own `fetch` built); these with
+`redirect: "error"`, so any redirect fails them, one within the origin
+included: stricter than native. A URL that does not parse or names no
+host (a relative one, `data:`, `blob:`) fails before `fetch` is called, as
+in reqwest but for `blob:` URLs, which reqwest's wasm client passed to
+`fetch` and this refuses. As in reqwest, a request dropped unfinished (the
+browser binding's 30 s deadline passed) aborts its `fetch`; it also cancels
+the read of its body. Whatever a host's `fetch` answers or throws (not a
+`Response`, a proxy of one, a promise whose `then` throws, a body already
+read from, a chunk that is not a `Uint8Array`, an error whose message
+cannot be read), the call fails with the request's error instead of
+throwing out of the module. The answer, its headers, body stream and reader
+are read only through this realm's own `Response`, `Headers` and stream
+getters and methods, the built-in ones even where a host installed a
+subclass as the global `Response` or `Uint8Array`: they take a genuine one
+from any realm and ignore a subclass's overrides. A chunk that would take the body past its limit is
+refused before it is copied.
 The rule covers the names service's calls only: the escrow hand-over, name
 registrations (the sign-in code), bundle uploads, claims and the other signed
 names calls. Every other request keeps the default redirects, natively and
@@ -4442,8 +4458,8 @@ grouped by their services, with a client of each), `fetch_lightning_statuses`
 its payment names), which the browser runs apart so that a slow service
 holds no wallet call up. The lookups are made eight at a time, the next as
 soon as any is answered, so a service that does not answer holds a refresh
-up for about one request timeout (30 s natively; the browser's own in the
-browser) for each eight of its lookups, not one per lookup, and the other
+up for about one request timeout (30 s, natively and in the browser
+binding) for each eight of its lookups, not one per lookup, and the other
 services' lookups are made meanwhile. The answers are kept together once
 all are in: the wait is then bounded by about that one timeout, which a
 single slow lookup already costs, so keeping each service's answers apart,
