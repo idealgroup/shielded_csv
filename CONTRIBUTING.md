@@ -228,15 +228,15 @@ keep the gap small. It needs the Nix setup above.
    in `crates/core/src/parameters.rs`. Keep private discussion out.
 
 Consensus, wallet keyfiles and backups, and the versioned node and service
-stores start at 1 for the public Bitcoin mainnet launch. Both the format
-reset and the mainnet deployment must land on `main` before the first
-manual `deploy-mainnet.yml` dispatch. Start once with a fresh network and
-fresh wallets. Leave the installed staging network in place.
+stores start at 1 for the public release. Changing the consensus version
+changes the network identity and genesis. Use fresh wallets and data
+directories. Resolve pending work on the original network and keep its
+wallets and signed logs separate.
 
-There is no migration from the preceding development builds. Their
-keyfiles and backups carry a *higher* number than the new
-baseline, so a numeric check for a lower format will not recognise them as
-older. Keep the originals separate from the new network's data.
+The preceding development builds used *higher* format numbers. Their
+keyfiles and backups fail decoding before any older-format check can
+offer recovery. There is no migration. Some earlier builds also used 1,
+so matching format numbers alone do not establish compatibility.
 
 ### The nonce rule
 

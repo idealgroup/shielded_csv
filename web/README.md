@@ -903,11 +903,6 @@ dispatching `Deploy staging`. The private mainnet uses separate build
 and deploy dispatches for initial startup behind maintenance and for
 public cutover. [Mainnet launch sequence](../deploy/mainnet/README.md#launch-sequence)
 
-**Version-1 format reset.** The mainnet network starts on the version-1
-consensus and storage formats, with fresh wallets and data directories.
-Leave staging on its installed release: its existing development ledger
-cannot be upgraded in place to the new consensus version.
-
 The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
 verifies their HTTPS endpoints, then calls the reusable staging workflow for
 dev-wallet and `dev-faucet.shieldedcsv.com` from the same commit. Main failure
@@ -1122,7 +1117,9 @@ snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
 **Staging.** The [reusable staging workflow](../.github/workflows/deploy-staging.yml)
-runs after a successful main deployment or by manual dispatch from a branch.
+runs after a successful demo upgrade or by manual dispatch from a branch.
+Demo resets skip staging. The version-1 build cannot resume the existing
+development ledger, so keep its installed release and signed state together.
 Staging has its own validator, faucet campaign with GitHub and X sign-ins,
 courier, Mutinynet bridge and Lightning payout service. The bridge's post
 gate uses the [stand-in for X](../deploy/staging/x-standin.mjs) served under
