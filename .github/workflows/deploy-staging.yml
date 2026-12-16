@@ -1,5 +1,5 @@
-# Called by deploy.yml after main succeeds. By default, including on manual
-# dispatch, the selected ref upgrades the backend and web app together on
+# Called by deploy.yml after main succeeds, and run by hand on its own: no
+# push runs either. By default, including on manual dispatch, the selected ref upgrades the backend and web app together on
 # staging's own network. The new binary and browser wallet must derive the
 # installed identity from the prepared config. An incompatible identity or
 # store needs a deliberate staging reset. Main's reset input never grants one.

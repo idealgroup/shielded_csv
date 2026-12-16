@@ -1,7 +1,7 @@
 """One main revision deploys main before the independent dev-wallet host.
 
 These checks read workflow control fields; they never dispatch a run or use
-the deployment credentials.
+the deployment credentials. The pipeline runs only when dispatched by hand.
 """
 import json
 import os
@@ -68,10 +68,13 @@ class DeployAutomation(unittest.TestCase):
         self.main = (ROOT / '.github/workflows/deploy.yml').read_text()
         self.dev = (ROOT / '.github/workflows/deploy-staging.yml').read_text()
 
-    def test_main_automatically_calls_dev_only_after_successful_main_deploy(self):
+    def test_main_runs_only_by_hand_and_calls_dev_only_after_successful_main_deploy(self):
         events = block(self.main, 'on')
-        self.assertIn('main', value(block(events, 'push', 2), 'branches', 4))
+        # wallet.shieldedcsv.com serves real users from the mainnet launch:
+        # no merge may redeploy anything.
         self.assertRegex(events, r'(?m)^  workflow_dispatch:')
+        self.assertNotRegex(events, r'(?m)^  (?!workflow_dispatch:)\S',
+                            'Deploy must have no trigger but a manual dispatch')
         jobs = block(self.main, 'jobs')
         main_job = block(jobs, 'deploy', 2)
         dev_job = block(jobs, 'deploy-dev', 2)
@@ -89,6 +92,26 @@ class DeployAutomation(unittest.TestCase):
         self.assertNotRegex(value(dev_job, 'if', 4) or '', r'\b(?:always|failure|cancelled)\s*\(',
                             'dev must not bypass a failed/cancelled main deployment')
         self.assertIn(value(dev_job, 'continue-on-error', 4), [None, 'false'])
+
+    def test_main_refuses_the_mainnet_host_before_copying_anything(self):
+        job = block(block(self.main, 'jobs'), 'deploy', 2)
+        names = re.findall(r'(?m)^      - name: (.+)$', job)
+        refuse = names.index('Refuse the Bitcoin mainnet host')
+        self.assertEqual(names[refuse - 1], 'Set up ssh')
+        self.assertEqual(names[refuse + 1], 'Copy binary, config, units, app and DA key')
+        remote = re.search(r"deploy \\\n\s+'([^']+)'", workflow_step('Refuse the Bitcoin mainnet host'))[1]
+        with tempfile.TemporaryDirectory() as root:
+            local = remote.replace(' /etc/', f' {root}/etc/')
+            run = lambda: subprocess.run(['sh', '-c', local], capture_output=True, text=True)
+            self.assertEqual(run().returncode, 0, 'a host without the mainnet network is deployed to')
+            for marker in ['etc/glasscoins/glass_coins_mainnet.toml', 'etc/glasscoins/network-mainnet',
+                           'etc/systemd/system/glasscoins-node-mainnet.service']:
+                with self.subTest(marker=marker):
+                    path = Path(root) / marker
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('')
+                    self.assertNotEqual(run().returncode, 0)
+                    path.unlink()
 
     def test_dev_is_reusable_or_manually_dispatched_without_a_competing_push(self):
         events = block(self.dev, 'on')

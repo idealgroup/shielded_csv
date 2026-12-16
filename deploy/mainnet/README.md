@@ -11,24 +11,56 @@ issuance. Operators must accept and bound that risk independently.
 
 ## One cutover
 
-1. Land both the version-1 reset and the mainnet launch changes on `main`.
+1. Land the Bitcoin Core backend and launch services on `main`. Complete any
+   in-place staging rehearsal on a compatible build before landing the
+   version-1 reset. The reset changes network identity even with the same
+   staging configuration. Start mainnet with fresh wallets and data directories.
    Before any SSH step, the workflow checks consensus, wallet/backup,
    ledger sidecar, publisher index, bridge store and Lightning log versions.
    A future format bump needs explicit compatibility review and an updated
    release check. A matching number alone cannot identify a network.
-2. Leave the installed staging release, wallets, bridge and Lightning logs
-   in place. The automatic `Deploy` job targets Mutinynet. A version mismatch
-   can stop its ordinary upgrade. **Skip both `Deploy/reset_network` and
-   `Deploy staging/reset_staging_network` for this launch.** Neither starts
-   the Bitcoin network. No push runs the mainnet job.
+2. Mainnet takes over `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`,
+   which today name the Mutinynet wallet's host, 89.167.40.38. Its `Deploy`
+   job runs only by hand, so no merge redeploys it, and it is not
+   dispatched once the names move. Leave `DEPLOY_HOST` and
+   `DEPLOY_HOST_KEY` as they are: a stray dispatch would reach the mainnet
+   host by name, but ssh refuses its key, which is not the pinned
+   `DEPLOY_HOST_KEY`, and the job's first remote step stops at the mainnet
+   files. **Skip both `Deploy/reset_network` and `Deploy
+   staging/reset_staging_network`.** Neither starts the Bitcoin network. No
+   push runs the mainnet job.
 3. Prepare the host and both payout services below. Verify the public values
    from the exact release offline. Separately approve the runner, launch,
-   operator budgets and funding. After launch approval, dispatch **Deploy
-   the Bitcoin mainnet network** from `main` with `first_start=true` once, on
-   a new host. Routine upgrades leave that input false. A routine dispatch
-   accepts closed payout rails with a warning, so confirm in its log that
-   both rails are open. No job resets data.
-4. Check the current invocation of `glasscoins-node-mainnet` on the host.
+   operator budgets and funding. Lower both names' DNS TTL a day ahead.
+4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
+   from `main` with `first_start=true` once, while the names still point at
+   the Mutinynet host. The installer starts and checks every service on
+   loopback, then the job's last step, which checks the public origins by
+   name over HTTPS, fails: they still answer from the Mutinynet host, and
+   Caddy cannot get the new host's certificates before DNS points at it.
+   Confirm the installer reached `Public services checked`. Users still
+   see the Mutinynet wallet.
+5. Point both names' A/AAAA records at the new host. Until cached records
+   expire some visitors still reach the Mutinynet wallet; the new host's
+   first requests wait for certificates. Then dispatch again with
+   `first_start=false` (routine upgrades always do): its public checks must
+   pass. A routine dispatch accepts closed payout rails with a warning, so
+   confirm in its log that both rails are open. No job resets data.
+6. The Mutinynet demo networks shut down after launch. Their coins are
+   unbacked test coins and do not carry over: no Mutinynet balance appears
+   in the mainnet wallet. Announce the shutdown before step 5's DNS change.
+   Browser storage stays with the origin, the mainnet app cannot read a
+   Mutinynet keyfile, and a wallet created there can replace the stored
+   copy, so ask anyone who wants to keep their test wallet to save its file
+   first (Hold to backup, then Save wallet file). Do not promise that the
+   file or the words restore it at another origin: that needs the
+   Mutinynet network still running, its encrypted backups and a compatible
+   build. Stop the Mutinynet wallet's services on 89.167.40.38 after the
+   DNS change. The staging rehearsal (`dev-wallet.shieldedcsv.com` and
+   `dev-faucet.shieldedcsv.com`, on its own host) is not part of this
+   shutdown and keeps running; upgrade it with a `Deploy staging` dispatch
+   alone.
+7. Check the current invocation of `glasscoins-node-mainnet` on the host.
    Confirm the publisher address against the independently controlled DA
    key. The watch-only wallet imports it without a rescan. Only payments
    arriving after import are seen. DA fee funding requires its own approval.
@@ -42,7 +74,7 @@ of three blocks and bump after three blocks are deliberate. Check the
 The validator is also the publisher identity. Wallets derive their identity
 from the same [rendered TOML](../glass_coins_mainnet.toml) as the backend
 and pin its validator. The workflow checks the native and WASM identities
-and the main-chain request family before packaging.
+and the main-chain request family (`scsv1…`) before packaging.
 
 ## Campaign and wallet
 

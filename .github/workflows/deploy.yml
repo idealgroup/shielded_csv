@@ -1,5 +1,14 @@
-# A merge to main deploys the main wallet/welcome faucet, then dev-wallet/dev-faucet
-# from the same commit, each with its own configuration and Environment.
+# Run by hand only (Actions > Deploy > Run workflow, from main): it deploys
+# the Mutinynet main wallet/welcome faucet, then dev-wallet/dev-faucet from
+# the same commit, each with its own configuration and Environment. No push
+# runs it: wallet.shieldedcsv.com becomes the Bitcoin mainnet wallet at
+# launch, which has real users from then on, so a merge must not redeploy
+# anything, and the Mutinynet main wallet shuts down then
+# (deploy/mainnet/README.md, One cutover): staging is upgraded by
+# dispatching deploy-staging.yml alone. A stray dispatch after the name
+# moves fails at ssh (the mainnet host's key is not DEPLOY_HOST_KEY), and
+# the job stops before copying anything to a host that has the mainnet
+# network installed.
 # Build the glass binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
@@ -84,8 +93,6 @@
 name: Deploy
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       recover_faucet:
@@ -109,7 +116,8 @@ env:
   CADDY_SHA512: 8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9
   # When social login is enabled, its page, API and callbacks use this host.
   # Welcomes-only mode uses DEPLOY_HOST. Caller env does not reach the staging
-  # workflow this one calls, which sets its own.
+  # workflow this one calls, which sets its own. The Bitcoin mainnet faucet
+  # takes this name at launch: enabling social login here needs another.
   FAUCET_HOST: faucet.shieldedcsv.com
   # One-line activation: keep welcomes on main, enable social login when ready.
   FAUCET_SOCIAL_ENABLED: "false"
@@ -246,6 +254,14 @@ jobs:
             GlobalKnownHostsFile /dev/null
             StrictHostKeyChecking yes
           CFG
+
+      # The Bitcoin mainnet host is never this job's: should DEPLOY_HOST and
+      # DEPLOY_HOST_KEY name it (the mainnet wallet took this site's name),
+      # the job stops before it copies or installs anything there.
+      - name: Refuse the Bitcoin mainnet host
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
+            'for f in /etc/glasscoins/glass_coins_mainnet.toml /etc/glasscoins/network-mainnet /etc/systemd/system/glasscoins-node-mainnet.service; do if [ -e "$f" ]; then echo "$f: this is the Bitcoin mainnet host" >&2; exit 1; fi; done'
 
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), whose path the later steps read from
