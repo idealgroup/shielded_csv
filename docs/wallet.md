@@ -3026,9 +3026,12 @@ browser every request goes through `fetch` itself, not reqwest's wasm client,
 which exposes no redirect mode and throws from inside the module on a
 response without a URL (one a host's own `fetch` built); these with
 `redirect: "error"`, so any redirect fails them, one within the origin
-included: stricter than native. As in reqwest, a request dropped
-unfinished (the browser binding's 30 s deadline passed) aborts its `fetch`;
-it also cancels the read of its body.
+included: stricter than native. A URL that does not parse or names no
+host (a relative one, `data:`, `blob:`) fails before `fetch` is called, as
+in reqwest but for `blob:` URLs, which reqwest's wasm client passed to
+`fetch` and this refuses. As in reqwest, a request dropped unfinished (the
+browser binding's 30 s deadline passed) aborts its `fetch`; it also cancels
+the read of its body.
 The rule covers the names service's calls only: the escrow hand-over, name
 registrations (the sign-in code), bundle uploads, claims and the other signed
 names calls. Every other request keeps the default redirects, natively and

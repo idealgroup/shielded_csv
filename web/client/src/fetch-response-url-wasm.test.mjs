@@ -7,8 +7,9 @@ import init, { GlassWallet } from "../pkg/glass_wallet.js";
 // built, whose `url` is empty. The compiled wallet reads such an answer as
 // any other: it never reads the response's URL. Whatever else a host's fetch
 // answers or throws, the call settles with an error and nothing is thrown
-// outside it; and a request that outlives its deadline has its fetch aborted
-// and its body's read cancelled.
+// outside it; a URL with no host fails before fetch is called; and a request
+// that outlives its deadline has its fetch aborted and its body's read
+// cancelled.
 test("WASM settles every call whatever a host's fetch answers", async () => {
   const nativeTimeout = globalThis.setTimeout;
   // The wallet's 30 s request deadline, shortened so a test can reach it.
@@ -67,6 +68,20 @@ test("WASM settles every call whatever a host's fetch answers", async () => {
       await settles("an odd answer");
     }
     assert.match(await settles("a rejection"), /error sending request/);
+
+    // A proof service's URL with no host fails before fetch is called:
+    // fetch would resolve a relative one against the page and read a
+    // `data:` or `blob:` one itself.
+    globalThis.fetch = answering(async () => new Response("unavailable", { status: 503 }));
+    for (const url of ["vrpc.example", "data:text/plain,unavailable", "blob:http://courier.invalid/x"]) {
+      asked = [];
+      const settled = await settle({
+        ...network, vrpc: url, validator_url: url,
+        validator: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      });
+      assert.match(settled, /^rejected: .*builder error/, url);
+      assert.equal(asked.length, 0, `${url}: fetch was called`);
+    }
 
     // Past the deadline, the request's fetch is aborted, and a body still
     // being read is cancelled: a host's stream need not heed the signal.

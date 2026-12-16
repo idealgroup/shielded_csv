@@ -408,9 +408,12 @@ fn same_origin_bodies(attempt: reqwest::redirect::Attempt) -> reqwest::redirect:
 /// `redirect: "error"`, which reqwest does not expose: a redirect fails the
 /// request before the body is sent anywhere else.
 ///
-/// As in reqwest, a request dropped before it completes (a deadline passed)
-/// aborts its `fetch`; it also cancels the read of its body, which a stream
-/// a host built need not stop for on the abort signal.
+/// A URL that does not parse, or names no host (a relative one, `data:`,
+/// `blob:`), fails the request before `fetch` is called (reqwest refused
+/// these but for `blob:`, which it passed to `fetch`). As in reqwest, a
+/// request dropped before it completes (a deadline passed) aborts its
+/// `fetch`; it also cancels the read of its body, which a stream a host
+/// built need not stop for on the abort signal.
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::{Response, TransportError};
@@ -468,6 +471,12 @@ mod browser {
         max_body: usize,
         unforwarded: bool,
     ) -> Result<Response, TransportError> {
+        // Checked as reqwest checks it, so `fetch` never resolves a relative
+        // URL against the page or reads a `data:` or `blob:` one.
+        let url = reqwest::Url::parse(url).map_err(|e| format!("builder error: {e}"))?;
+        if !url.has_host() {
+            return Err("builder error: URL scheme is not allowed".into());
+        }
         let controller = web_sys::AbortController::new().map_err(error)?;
         let signal = controller.signal();
         let mut pending = Pending {
@@ -488,7 +497,8 @@ mod browser {
             init.set_redirect(web_sys::RequestRedirect::Error);
         }
         init.set_signal(Some(&signal));
-        let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(error)?;
+        let request =
+            web_sys::Request::new_with_str_and_init(url.as_str(), &init).map_err(error)?;
         // The global `fetch`, which in a service worker is the worker's own;
         // a host's may answer with something other than a promise.
         let answer = call(&js_sys::global(), "fetch", &[&request])

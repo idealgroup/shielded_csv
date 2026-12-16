@@ -29,8 +29,9 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # The browser's clock, which mailbox signatures and contact updates are timed
 # by. The browser transport sends every call through `fetch` itself: reqwest's
 # wasm client throws on a response without a URL, and does not expose the
-# redirect mode the names service's calls need. It still aborts a dropped
-# request's `fetch` through an `AbortController`, as reqwest's client does.
+# redirect mode the names service's calls need. It still checks each URL with
+# reqwest's `Url` as reqwest would, and aborts a dropped request's `fetch`
+# through an `AbortController`, as reqwest's client does.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
