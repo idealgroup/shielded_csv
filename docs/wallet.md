@@ -3031,7 +3031,16 @@ host (a relative one, `data:`, `blob:`) fails before `fetch` is called, as
 in reqwest but for `blob:` URLs, which reqwest's wasm client passed to
 `fetch` and this refuses. As in reqwest, a request dropped unfinished (the
 browser binding's 30 s deadline passed) aborts its `fetch`; it also cancels
-the read of its body.
+the read of its body. Whatever a host's `fetch` answers or throws (not a
+`Response`, a proxy of one, a promise whose `then` throws, a body already
+read from, a chunk that is not a `Uint8Array`, an error whose message
+cannot be read), the call fails with the request's error instead of
+throwing out of the module. The answer, its headers, body stream and reader
+are read only through this realm's own `Response`, `Headers` and stream
+getters and methods, the built-in ones even where a host installed a
+subclass as the global `Response` or `Uint8Array`: they take a genuine one
+from any realm and ignore a subclass's overrides. A chunk that would take the body past its limit is
+refused before it is copied.
 The rule covers the names service's calls only: the escrow hand-over, name
 registrations (the sign-in code), bundle uploads, claims and the other signed
 names calls. Every other request keeps the default redirects, natively and
