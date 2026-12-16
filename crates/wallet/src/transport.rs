@@ -407,6 +407,10 @@ fn same_origin_bodies(attempt: reqwest::redirect::Attempt) -> reqwest::redirect:
 /// the response's URL; for [`Transport::post_unforwarded`] with
 /// `redirect: "error"`, which reqwest does not expose: a redirect fails the
 /// request before the body is sent anywhere else.
+///
+/// As in reqwest, a request dropped before it completes (a deadline passed)
+/// aborts its `fetch`; it also cancels the read of its body, which a stream
+/// a host built need not stop for on the abort signal.
 #[cfg(target_arch = "wasm32")]
 mod browser {
     use super::{Response, TransportError};
@@ -435,6 +439,27 @@ mod browser {
         }
     }
 
+    /// The request's lifetime: dropped, as when the caller's deadline
+    /// passes or the read ends, it aborts the `fetch` (harmless once the
+    /// body is read) and cancels the body's reader, if one was taken.
+    struct Pending {
+        controller: web_sys::AbortController,
+        reader: Option<web_sys::ReadableStreamDefaultReader>,
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.controller.abort();
+            if let Some(reader) = self.reader.take() {
+                // Awaited apart, so a cancel that rejects is not unhandled.
+                let cancelled = JsFuture::from(reader.cancel());
+                wasm_bindgen_futures::spawn_local(async {
+                    let _ = cancelled.await;
+                });
+            }
+        }
+    }
+
     pub(super) async fn send(
         method: &str,
         url: &str,
@@ -443,6 +468,12 @@ mod browser {
         max_body: usize,
         unforwarded: bool,
     ) -> Result<Response, TransportError> {
+        let controller = web_sys::AbortController::new().map_err(error)?;
+        let signal = controller.signal();
+        let mut pending = Pending {
+            controller,
+            reader: None,
+        };
         let init = web_sys::RequestInit::new();
         init.set_method(method);
         let sent = web_sys::Headers::new().map_err(error)?;
@@ -456,6 +487,7 @@ mod browser {
         if unforwarded {
             init.set_redirect(web_sys::RequestRedirect::Error);
         }
+        init.set_signal(Some(&signal));
         let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(error)?;
         // The global `fetch`, which in a service worker is the worker's own;
         // a host's may answer with something other than a promise.
@@ -490,12 +522,15 @@ mod browser {
         let reader: web_sys::ReadableStreamDefaultReader = call(&stream, "getReader", &[])
             .map_err(error)?
             .unchecked_into();
+        pending.reader = Some(reader.clone());
         loop {
             let read = JsFuture::from(reader.read()).await.map_err(error)?;
             if js_sys::Reflect::get(&read, &"done".into())
                 .map_err(error)?
                 .is_truthy()
             {
+                // Read to its end: nothing to cancel.
+                pending.reader = None;
                 return Ok(Response {
                     status,
                     body: out,
@@ -507,11 +542,7 @@ mod browser {
             );
             let len = chunk.length() as usize;
             if len > max_body - out.len() {
-                // Awaited apart, so a cancel that rejects is not unhandled.
-                let cancelled = JsFuture::from(reader.cancel());
-                wasm_bindgen_futures::spawn_local(async {
-                    let _ = cancelled.await;
-                });
+                // `pending`, dropped, cancels the rest.
                 return Err("response body too large".into());
             }
             let start = out.len();

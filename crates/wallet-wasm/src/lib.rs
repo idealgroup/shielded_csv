@@ -810,7 +810,8 @@ async fn sleep(ms: u32) {
 const REQUEST_TIMEOUT_MS: u32 = 30_000;
 
 /// [`ReqwestTransport`] with [`REQUEST_TIMEOUT_MS`] on every request;
-/// dropping the timed-out request aborts its `fetch`.
+/// dropping the timed-out request aborts its `fetch` and cancels the read
+/// of its body.
 struct TimeoutTransport(ReqwestTransport);
 
 impl TimeoutTransport {
@@ -834,6 +835,8 @@ async fn within_deadline(
         Poll::Pending
     })
     .await;
+    // Dropped now, so a timed-out `fetch` is aborted at once.
+    drop(request);
     // A page being left (closed, reloaded, navigated away) has its requests
     // aborted, and the code waiting on them goes on running for a moment.
     // That failure is not a service's answer, and nobody is there to be told
