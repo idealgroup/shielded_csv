@@ -903,6 +903,11 @@ dispatching `Deploy staging`. The private mainnet uses separate build
 and deploy dispatches for initial startup behind maintenance and for
 public cutover. [Mainnet launch sequence](../deploy/mainnet/README.md#launch-sequence)
 
+**Version-1 format reset.** The mainnet network starts on the version-1
+consensus and storage formats, with fresh wallets and data directories.
+Leave staging on its installed release: its existing development ledger
+cannot be upgraded in place to the new consensus version.
+
 The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
 verifies their HTTPS endpoints, then calls the reusable staging workflow for
 dev-wallet and `dev-faucet.shieldedcsv.com` from the same commit. Main failure
@@ -938,20 +943,11 @@ together when compatible with the installed staging network. A `Deploy`
 dispatch's staging call uses the same path, and dispatching `Deploy staging`
 from `main` upgrades staging alone.
 
-Main upgrades require the recorded network by default. The publication
-baseline starts main at consensus and store format 1 on a fresh network
-before public launch. Use staging's configuration for validator sequencing,
-the faucet campaign, Bitcoin withdrawals, Lightning and X tips. Supply
-main's own domains, service credentials, funded services, DA marker,
-network identity and state directories. The public withdrawal gate uses
-X directly. Staging keeps its test stand-in.
-
-After the launch configuration is ready, dispatch `Deploy` from `main` with
-`reset_network=true`. An explicit main reset skips the staging deploy that
-follows the main one. A regular deploy still checks staging's installed identity before
-upgrading it. Since both environments compile the same consensus version,
-the new build cannot upgrade staging's existing development ledger in place.
-Staging can continue serving its installed release.
+Demo upgrades require the recorded network by default. A change of identity,
+including the version reset, stops an ordinary upgrade before it replaces
+the installed network. Dispatching `Deploy` with `reset_network=true` starts
+a new Mutinynet demo under a fresh identity and skips the staging job.
+Neither a demo reset nor a staging reset is part of the Bitcoin mainnet launch.
 
 If a candidate node fails, the main installer tries to resume the previously
 healthy node using its prior release, regardless of the faucet's prior

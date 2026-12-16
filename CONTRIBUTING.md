@@ -228,9 +228,13 @@ keep the gap small. It needs the Nix setup above.
    in `crates/core/src/parameters.rs`. Keep private discussion out.
 
 Consensus, wallet keyfiles and backups, and the versioned node and service
-stores start at 1 for the public launch on main. This reset requires a
-fresh network and fresh wallets. It provides no migration from the preceding development
-builds. Their keyfiles and backups carry a *higher* number than the new
+stores start at 1 for the public Bitcoin mainnet launch. Both the format
+reset and the mainnet deployment must land on `main` before the first
+manual `deploy-mainnet.yml` dispatch. Start once with a fresh network and
+fresh wallets. Leave the installed staging network in place.
+
+There is no migration from the preceding development builds. Their
+keyfiles and backups carry a *higher* number than the new
 baseline, so a numeric check for a lower format will not recognise them as
 older. Keep the originals separate from the new network's data.
 
@@ -252,8 +256,9 @@ identity.
 A new identity starts a new network. Coins stay on the previous ledger.
 If the browser can still decode an existing keyfile, it recognises the
 network mismatch and offers to save the file or start anew. An incompatible
-keyfile fails decoding before that check. Dispatch `Deploy` from `main` with
-`reset_network=true` to start a new network. The host only accepts an
+keyfile fails decoding before that check. Dispatching `Deploy` from `main`
+with `reset_network=true` replaces only the Mutinynet demo. Skip that
+dispatch for the public Bitcoin mainnet launch. The demo host only accepts an
 identity it has never run: it keeps the identities of the networks
 before, and refuses one of them, so reverting to an earlier revision does not
 deploy. Under the identity it runs it changes nothing it cannot resume: if
