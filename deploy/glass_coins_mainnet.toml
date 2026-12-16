@@ -11,7 +11,7 @@
 # lifetime: the node scans them on its first start and again after a data
 # directory reset, and a pruned node cannot serve them twice.
 #
-# The workflow renders this file once (deploy/render-l2-node-config.sh),
+# The workflow renders this file once (deploy/mainnet/render.py),
 # putting the validator's key in place of the L2_VALIDATOR_PUBKEY
 # placeholder and the REQUIRED scan start height in place of 0. Both secrets
 # (GLASS_VALIDATOR_SECRET and GLASS_DA_SECRET) are installed in
@@ -28,6 +28,8 @@ da_publish = "witness"
 # batch, which the pruned node still holds. Never choose a new tip for an
 # existing network: predecessors are required.
 scan_start_height = 0
+# Consumed by the node when the first checkpoint is durable.
+ledger_start_permit = "/var/lib/glasscoins/node-mainnet/first-start"
 uniqueness_window = 200
 max_anchor_age = 100
 sequencing = "validator"
@@ -40,6 +42,13 @@ marker = "5c08"
 # (`openssl rand -hex 32`). Changing it makes a new network; the deploy
 # refuses to install a config whose identity differs from the installed one.
 nonce = "49e7c899c23a4e918c01d7fbb16666dfac525e5febcdfde4a1086e9d4f2d8351"
+
+# Block 1 issues the faucet its demo allocation. No BTC backs this amount.
+# The installer binds the recipient to a new local wallet once, then checks
+# the installed recipient and the exact original amount on every upgrade.
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 2390000
 
 [bitcoind]
 # Bitcoin Core's JSON-RPC on the loopback interface (the node refuses any
@@ -106,3 +115,61 @@ block_time_ms = 2000
 [explorer]
 enable = true
 addr = "127.0.0.3:9530"
+
+[courier]
+enable = true
+addr = "127.0.0.3:9510"
+url = "https://DEPLOY_HOST/courier"
+data_dir = "/var/lib/glasscoins/node-mainnet/courier"
+mailbox_cap = 64
+store_cap_mb = 1024
+ttl_hours = 168
+backup_cap_mb = 256
+backup_ttl_days = 365
+
+# This DA node must never accept withdrawals or hold a payout key. The
+# public wallet discovers both rails through a separately operated bridge.
+[bridge]
+enable = false
+
+[wallet]
+keyfile = "/run/glass-mainnet-faucet/cli-wallet.bin"
+courier = "https://DEPLOY_HOST/courier"
+explorer = "https://mempool.space"
+names = "https://FAUCET_HOST/faucet/names"
+withdraw = "https://DEPLOY_HOST/bridge"
+
+# One UTC week, Dec 18 through Dec 24 inclusive. Bound the demo allocation
+# by 1000 * (800 + 6 * 230) + 210000 = 2390000. Staging's daily admission
+# limits further restrict actual enrolment and late sign-ins get fewer days.
+[faucet]
+addr = "127.0.0.3:9540"
+url = "https://FAUCET_HOST/faucet"
+app = "https://FAUCET_HOST/"
+issuer = "https://DEPLOY_HOST/faucet"
+data_dir = "/var/lib/glass-mainnet-faucet/faucet"
+courier = "https://DEPLOY_HOST/courier"
+welcome_addr = "127.0.0.3:9541"
+welcome_amount = 2
+amount = 230
+first_amount = 800
+campaign_start = "2026-12-18"
+campaign_days = 7
+campaign_repeat = false
+created_before = "2026-02-01"
+enrolment_cap = 1000
+enrolments_first_day = 300
+enrolments_per_day = 100
+welcome_budget = 210000
+
+[faucet.github]
+client_id = "GITHUB_CLIENT_ID"
+
+[faucet.x]
+client_id = "X_CLIENT_ID"
+
+[names]
+enable = true
+data_dir = "/var/lib/glass-mainnet-faucet/names"
+app = "https://DEPLOY_HOST/"
+profiles = "https://x.com"

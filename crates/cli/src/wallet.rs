@@ -6,7 +6,7 @@
 //! wallet init                                  # create an account
 //! wallet restore                               # restore it from the 12 words (stdin) and its backup
 //! wallet address [--new｜--index N]             # show a payment request
-//!   (a bech32m `tscsv1…`/`rscsv1…` string naming a receiving address and,
+//!   (a bech32m `scsv1…`/`tscsv1…`/`rscsv1…` string naming a receiving address and,
 //!    with --courier configured, the courier to deliver to; --amount and
 //!    --memo add those. --new issues a fresh diversified address; addresses
 //!    are unlinkable, so give each payer its own)
@@ -263,7 +263,7 @@ enum Commands {
     /// Pay every `--to` on one sigil: make the coins, publish, wait for the
     /// block, ratchet, and deliver each proof.
     ///
-    /// Each `--to` is a payment request (`tscsv1…`; a bare address is
+    /// Each `--to` is a payment request for this chain (a bare address is
     /// refused), followed by up to two values, told apart by their form: an amount
     /// (digits; required when the request names none, and equal to it when
     /// it does), and where the proof goes — a courier (`http(s)://…`; the
@@ -3179,7 +3179,18 @@ mod tests {
     }
 
     #[test]
-    fn regtest_uses_test_requests_and_checks_regtest_addresses() {
+    fn request_prefix_courier_lists_and_withdrawal_addresses_agree_with_the_da_chain() {
+        for (da, chain, l1) in [
+            ("bitcoin", Chain::Main, Some(L1Network::Bitcoin)),
+            ("mutinynet", Chain::Test, Some(L1Network::Signet)),
+            ("regtest", Chain::Test, Some(L1Network::Regtest)),
+            ("memory", Chain::Local, None),
+        ] {
+            check_da_chain(da, chain, l1);
+        }
+    }
+
+    fn check_da_chain(da: &str, chain: Chain, l1: Option<L1Network>) {
         #[derive(clap::Parser)]
         struct Args {
             #[command(flatten)]
@@ -3187,26 +3198,31 @@ mod tests {
         }
         let args = <Args as clap::Parser>::try_parse_from(["wallet"]).unwrap();
         let file = Config {
-            da: Some("regtest".into()),
+            da: Some(da.into()),
             ..Config::default()
         };
         let network = args.network.network(&file).unwrap();
-        assert_eq!(network.chain, Chain::Test);
+        assert_eq!(network.chain, chain);
+        assert_eq!(glass_node::courier::hrp_for_da(da), chain.hrp());
         let seed = glass_core::resource::id::IDSeed([0x11; 32]);
         let opening = glass_core::resource::id::MailboxOpening {
             key: seed.mailbox_key(0).derive_pubkey(),
             binding: [0x22; 32],
         };
-        assert!(
-            PaymentRequest::new(network.chain, network.id(), opening, [0; 16])
-                .signed(&seed.mailbox_key(0))
-                .unwrap()
-                .encode()
-                .unwrap()
-                .starts_with("tscsv1")
-        );
+        let request = PaymentRequest::new(network.chain, network.id(), opening, [0; 16])
+            .signed(&seed.mailbox_key(0))
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(request.starts_with(&format!("{}1", chain.hrp())));
+        for other in [Chain::Main, Chain::Test, Chain::Local] {
+            assert_eq!(
+                PaymentRequest::parse(&request, other, network.id()).is_ok(),
+                other == chain
+            );
+        }
         let expected = withdrawal_network(file.da.as_deref(), network.chain);
-        assert_eq!(expected, Some(L1Network::Regtest));
+        assert_eq!(expected, l1);
         let pair = bitcoin::secp256k1::Keypair::from_secret_key(
             bitcoin::secp256k1::SECP256K1,
             &bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
@@ -3220,7 +3236,7 @@ mod tests {
             );
             assert_eq!(
                 script_of_address(&address.to_string(), expected).is_ok(),
-                chain == L1Network::Regtest
+                l1.is_none_or(|required| chain == required)
             );
         }
     }

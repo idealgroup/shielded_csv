@@ -900,8 +900,9 @@ struct WindowRecord {
     welcomed: Option<u64>,
 }
 
-/// Open `window`'s token secret and records in `files`, making a secret
-/// if there is none. With a repeating schedule `window_file` is written
+/// Open `window`'s token secret and records in `files`, making what is
+/// missing (the records before the secret), and refusing records with
+/// entries and no secret. With a repeating schedule `window_file` is written
 /// first, naming the window and `welcomed`, what welcomes had paid when it
 /// opened, so a secret made after it is known to be this window's.
 async fn open_window(
@@ -922,9 +923,29 @@ async fn open_window(
             .map_err(|e| anyhow::anyhow!(e))
             .context("recording the campaign window")?;
     }
-    let secret = Secret::open(&FileStorage::open(&files[0])?).await?;
-    let issuer = Issuer::open(FileStorage::open(&files[1])?).await?;
-    let redeemer = Redeemer::open(FileStorage::open(&files[2])?, issuer_name).await?;
+    // The records are made before the secret they are keyed by, so a stop
+    // between the two leaves them empty with no secret, and the next start
+    // goes on. Records with entries and no secret are a restore that lost
+    // it: a new secret would let every account enrol again. (Deleting a
+    // window's files can leave that too, but they are deleted again before
+    // any window opens.) A secret without a record is opened with an empty
+    // one, as earlier releases left a window until its first sign-in or
+    // claim; the mainnet faucet's unit refuses that layout before it starts
+    // (deploy/mainnet/check-faucet-records.py).
+    let [key, issued, spent] = files;
+    let made_before = key
+        .try_exists()
+        .with_context(|| format!("reading {}", key.display()))?;
+    let issuer = Issuer::open(FileStorage::open(issued)?).await?;
+    let redeemer = Redeemer::open(FileStorage::open(spent)?, issuer_name).await?;
+    anyhow::ensure!(
+        made_before || (issuer.is_empty().await && redeemer.is_empty()),
+        "the faucet's records of issuance and spent tokens hold entries without the token \
+         secret {} they were made under, so a restore lost it: restore tokens.key, issued.json \
+         and spent.json together",
+        key.display()
+    );
+    let secret = Secret::open(&FileStorage::open(key)?).await?;
     Ok(Live {
         keys: tokens::keys(&secret, &window),
         window,
@@ -1394,10 +1415,34 @@ impl Faucet {
         let today = tokens::day_of(now());
         let window = schedule.and_then(|schedule| schedule.window(today));
         let welcomed_file = FileStorage::open(dir.join("welcomed.json"))?;
+        // Written at the first start, so a restore that lost it can be
+        // told from a faucet that has paid no welcome. Without it the
+        // count starts from everything the wallet has paid, welcomes and
+        // claims: never less than the welcomes paid, so a lost record
+        // holds welcomes back rather than paying their budget again. A
+        // new wallet has paid nothing and starts from 0.
         let welcome_spent = match welcomed_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
             Some(bytes) => serde_json::from_slice::<u64>(&bytes)
                 .context("reading what the faucet's welcomes have paid")?,
-            None => 0,
+            None => {
+                let paid = wallet
+                    .history()
+                    .iter()
+                    .filter(|t| t.direction == Direction::Sent)
+                    .fold(0u64, |paid, t| paid.saturating_add(t.amount.0));
+                if paid != 0 {
+                    println!(
+                        "faucet: welcomed.json is missing; welcomes count as having paid all \
+                         {paid} the wallet has paid"
+                    );
+                }
+                welcomed_file
+                    .save(paid.to_string().as_bytes())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+                    .context("recording what the faucet's welcomes have paid")?;
+                paid
+            }
         };
         // What welcomes had paid when the window under way opened: as its
         // record says when the files on disk are its own, and otherwise

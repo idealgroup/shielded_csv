@@ -1,12 +1,12 @@
 [Unit]
-Description=Glass Coins node, validator-sequenced network on Bitcoin mainnet (publisher, vRPC, archive, validator, explorer)
+Description=Glass Coins node, validator-sequenced network on Bitcoin mainnet (publisher, vRPC, archive, validator, explorer, courier)
 # The DA layer is the pruned bitcoind on this host (deploy/mainnet-bitcoin.conf).
 After=network-online.target bitcoind.service
 Wants=network-online.target bitcoind.service
 
 [Service]
-User=glasscoins
-Group=glasscoins
+User=glass-mainnet-node
+Group=glass-mainnet-node
 # Reads bitcoind's RPC cookie, which bitcoind makes readable by its group.
 SupplementaryGroups=bitcoin
 WorkingDirectory=/var/lib/glasscoins/node-mainnet
@@ -21,7 +21,14 @@ RestartSec=10
 # of another consensus version; 78: a bridge claim log the verifier cannot
 # read. Restarting fixes none of them, and on this network no deploy job
 # resets anything: they are left to an operator.
-RestartPreventExitStatus=65 66 78
+# 77: missing checkpoint without the first-start permit.
+RestartPreventExitStatus=65 66 77 78
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/glasscoins/node-mainnet
 
 [Install]
 WantedBy=multi-user.target

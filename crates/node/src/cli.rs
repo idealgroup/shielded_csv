@@ -3911,12 +3911,19 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
                 "pubkey = \"L2_VALIDATOR_PUBKEY\"",
                 &format!("secret = \"{}\"", "5b".repeat(32)),
             )
+            .replace("FAUCET_ADDRESS", &"ab".repeat(32))
+            .replace("DEPLOY_HOST", "wallet.example")
             .replace("127.0.0.1:8332", "127.0.0.1:1")
             .replace(
                 "cookie = \"/var/lib/bitcoind/.cookie\"",
                 "user = \"u\"\npassword = \"p\"",
             )
             .replace("/var/lib/glasscoins/node-mainnet", dir.to_str().unwrap());
+        // Give the candidate the same one-use permit as an authorized
+        // first install. It must reach the chain check without any reset.
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate: Config = toml::from_str(&deployed).unwrap();
+        std::fs::write(dir.join("first-start"), candidate.nonce.unwrap()).unwrap();
         let reached = run_with(deployed, "deployed").await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(

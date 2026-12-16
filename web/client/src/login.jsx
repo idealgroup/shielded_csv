@@ -16,7 +16,7 @@ import { pickFile } from "./shell.jsx";
 // (report.jsx), the quiet Report an issue link at the foot opens them, with
 // `login` or `restore` for the view it was tapped in; the prerendered login
 // has none, and the link appears once the app has loaded.
-export function Login({ error: openError = "", errorKey = 0, restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
+export function Login({ mainnet = false, error: openError = "", errorKey = 0, restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(openError);
@@ -78,6 +78,12 @@ export function Login({ error: openError = "", errorKey = 0, restoring: initialR
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV wallet</h1>
+      {mainnet && !restoring && (
+        <p className="mb-2 text-center text-[13px] leading-5">
+          Experimental, unaudited wallet. Use test funds only. Demo coins have no BTC backing.
+          Withdrawals depend on the operator’s remaining funds.
+        </p>
+      )}
       {/* I already have a wallet puts the 12 words in place of the two buttons. */}
       {restoring ? (
         <section aria-label="Enter your 12 words" className="flex flex-col gap-2">

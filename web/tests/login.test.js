@@ -201,3 +201,16 @@ test("Login shows a repeated wallet opening error with the same message when it 
     assert.equal(host.querySelector("button"), create);
   } finally { await act(async () => root.unmount()); host.remove(); }
 });
+
+test("mainnet shows the demo funding limits before wallet creation", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    for (const mainnet of [true, false]) {
+      await act(async () => { root.render(React.createElement(Login, { mainnet })); });
+      assert.equal(container.textContent.includes("Demo coins have no BTC backing"), mainnet);
+      assert.equal(container.textContent.includes("operator’s remaining funds"), mainnet);
+      assert.match(container.textContent, /Create new wallet/);
+    }
+  } finally { await act(async () => root.unmount()); }
+});

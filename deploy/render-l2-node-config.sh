@@ -12,8 +12,8 @@
 # whatever the substitution does, the app and its node are built from the
 # same text. .github/workflows/deploy-mainnet.yml renders
 # deploy/glass_coins_mainnet.toml with it, from that Environment's MAINNET_*
-# settings under these names; that template has no courier, so DEPLOY_HOST
-# is checked and unused there. The output holds public values only; it is
+# settings under these names; DEPLOY_HOST there names the public wallet,
+# independent of the SSH target. The output holds public values only; it is
 # still written private (umask 077), and a partial file is never left at
 # <output>.
 set -euo pipefail

@@ -241,13 +241,6 @@ it (the faucet's wallet is a keyfile; one that does, as
 nonce), and any change to `[genesis_deposit]`. None of these is in the
 identity.
 
-The Bitcoin mainnet network ([`deploy/glass_coins_mainnet.toml`](deploy/glass_coins_mainnet.toml))
-has a nonce and marker of its own and is deployed only by hand
-([`deploy-mainnet.yml`](.github/workflows/deploy-mainnet.yml)); its install
-refuses any change of identity, its nonce included, and resets nothing, so a
-change that needs a new network there needs an operator who retires the old
-one first.
-
 A new identity is a new network: wallets of the network before are refused as
 another network's and offered to save themselves or start anew, and their
 coins are gone with its ledger. Dispatch `Deploy` from `main` with
@@ -275,6 +268,12 @@ needs a migration and cannot be deployed as a new network. Staging checks
 upgrades against its independent network identity and requires an explicit
 `Deploy staging` dispatch with `reset_staging_network=true` to replace it
 under a fresh DA marker.
+
+The [public Bitcoin mainnet launch](deploy/mainnet/README.md) has its own
+marker, nonce, host and Environment. Once both the version reset and the
+mainnet deployment have landed, only an approved, manual
+[`deploy-mainnet.yml`](.github/workflows/deploy-mainnet.yml) dispatch from
+`main` can start it. This workflow never runs a demo or staging reset.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).

@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { createECDH } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { createWithdrawRails } from "../../web/client/src/withdraw.js";
+import { payoutServer, preflight } from "./payouts.mjs";
+
+const network = {
+  chain: "main", sequencing: "validator", validator: "11".repeat(32),
+  courier: "https://wallet.example/courier", withdraw: "https://wallet.example/bridge",
+};
+const policy = {
+  network_id: "22".repeat(32), bridge: "33".repeat(32), address: "bc1p" + "q".repeat(58),
+  gate_key: createECDH("secp384r1").generateKeys("hex", "compressed"),
+  lightning_recipient: "44".repeat(32), lightning_mailbox: "55".repeat(32), lightning_identity: "66".repeat(32),
+  bitcoin_budget_sats: 70000, lightning_budget_sats: 80000,
+  opens: "2026-12-25", epoch: "mainnet-1",
+};
+
+// The SDK checks signatures and request scope. These tests exercise what is
+// approved for publication once the installed wallet has made that decision.
+function fixture() {
+  const standing = {
+    address: policy.lightning_recipient, mailbox: policy.lightning_mailbox,
+    courier: network.courier, card: false, amount: null, identity: policy.lightning_identity,
+  };
+  const wallet = {
+    network_id: () => policy.network_id,
+    usable_bridge_status: text => !!JSON.parse(text).lightning,
+    usable_lightning_request: (net, request) => net === network && request.startsWith("signed-"),
+    parse_request: () => standing,
+  };
+  const bridge = {
+    network_id: policy.network_id, bridge: policy.bridge, receipt_key: network.validator,
+    address: policy.address, payouts: "broadcast", lightning: "https://wallet.example/lightning",
+    budget_sats: policy.bitcoin_budget_sats, opens: policy.opens, depth: 1, min_value: 800, max_value: 20000,
+    fees: { p2wpkh: 142, p2wsh: 154, p2tr: 154 }, scripts: ["p2tr", "p2wsh", "p2wpkh"],
+    gate: {
+      issuer: network.withdraw, epoch: policy.epoch, oembed: "https://publish.x.com/oembed",
+      tokens: 8, require: ["@ShieldedCSV"], key: policy.gate_key,
+    },
+  };
+  const lightning = {
+    budget_sats: policy.lightning_budget_sats, daily_sats: 500000,
+    network: "bitcoin", min_sats: 100, max_sats: 20000, fee_limit_sats: 10, retry_secs: 600,
+    courier: network.courier, opens: policy.opens, request: "signed-standing-request",
+  };
+  const answers = {
+    "9560/health": () => new Response("OK"),
+    "9575/health": () => new Response("OK"),
+    "9560/status": () => Response.json(bridge),
+    "9575/status": () => Response.json(lightning),
+  };
+  return { bridge, lightning, standing, wallet, answers, calls: [] };
+}
+
+async function serve(t, state, pins = policy) {
+  const server = payoutServer(state.wallet, network, pins, async (url, options) => {
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(new URL(url).hostname, "127.0.0.3");
+    const which = new URL(url).port + new URL(url).pathname;
+    state.calls.push(which);
+    return state.answers[which]();
+  });
+  state.server = server;
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return (path, options) => fetch(`http://127.0.0.1:${server.address().port}${path}`, options);
+}
+
+test("only the wallet's two discovery routes are served, with no cached terms", async t => {
+  const state = fixture();
+  const get = await serve(t, state);
+  assert.equal((await get("/bridge/claims")).status, 404);
+  assert.equal((await get("/bridge/status?extra")).status, 404);
+  assert.equal((await get("/bridge/status", { method: "POST" })).status, 405);
+  assert.equal((await get("/lightning/status", { method: "OPTIONS" })).status, 204);
+  assert.equal(state.calls.length, 0);
+  const response = await get("/bridge/status");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  assert.deepEqual(await response.json(), state.bridge);
+  state.lightning.request = "signed-again";
+  assert.deepEqual(await (await get("/lightning/status")).json(), state.lightning);
+});
+
+test("the installed network and independently approved policy must agree", () => {
+  const { wallet } = fixture();
+  for (const pins of [
+    { opens: "2026-12-24" }, { epoch: "staging-4" }, { network_id: "55".repeat(32) },
+    { closes: "2026-12-24" }, { closes: "2026-02-30" }, { address: "tb1q" + "a".repeat(38) },
+    { bitcoin_budget_sats: 0 }, { lightning_budget_sats: undefined },
+    { bridge: network.validator }, { gate_key: undefined }, { lightning_recipient: undefined }, { lightning_mailbox: undefined },
+    { lightning_identity: undefined }, { lightning_identity: "6".repeat(63) },
+  ]) assert.throws(() => payoutServer(wallet, network, { ...policy, ...pins }));
+  for (const changed of [{ chain: "test" }, { withdraw: "https://other.example/bridge" }]) {
+    assert.throws(() => payoutServer(wallet, { ...network, ...changed }, policy));
+  }
+});
+
+test("a wrong bridge key, network or stand-in gate closes both rails and recovery", async t => {
+  const state = fixture();
+  const get = await serve(t, state);
+  const original = structuredClone(state.bridge);
+  for (const changed of [
+    { bridge: network.validator }, { network_id: undefined }, { gate: undefined },
+    ...[{ oembed: "http://127.0.0.1:9570/oembed" }, { epoch: "staging" }, { require: [] },
+      { issuer: "https://other.example/bridge" }, { tokens: 1 }, { key: "02" + "ff".repeat(48) },
+      { key: createECDH("secp384r1").generateKeys("hex", "compressed") }]
+      .map(change => ({ gate: { ...original.gate, ...change } })),
+  ]) {
+    Object.assign(state.bridge, original, changed);
+    assert.deepEqual(await (await get("/bridge/status")).json(), {});
+    assert.equal((await get("/lightning/status")).status, 503);
+  }
+});
+
+test("a paused, recording or changed bridge keeps claim recovery under its pinned key and gate", async t => {
+  const state = fixture();
+  const get = await serve(t, state);
+  const original = structuredClone(state.bridge);
+  const recovery = { bridge: original.bridge, gate: original.gate };
+  for (const changed of [
+    { paused: "holding payouts" }, { min_value: 1000 }, { budget_sats: 90000 }, { payouts: "recorded" },
+    { address: undefined }, { receipt_key: policy.bridge }, { depth: 0 }, { max_value: 21000 },
+    { scripts: ["p2tr"] }, { fees: {} }, { opens: undefined }, { closes: "2027-01-01" },
+    { lightning: "https://other.example/lightning" },
+  ]) {
+    Object.assign(state.bridge, original, changed);
+    assert.deepEqual(await (await get("/bridge/status")).json(), recovery);
+    assert.equal((await get("/lightning/status")).status, 503);
+  }
+  Object.assign(state.bridge, original);
+  state.wallet.usable_bridge_status = () => false;
+  assert.deepEqual(await (await get("/bridge/status")).json(), recovery);
+  state.wallet.usable_bridge_status = text => !!JSON.parse(text).lightning;
+  // An unhealthy bridge with a matching status still serves recovery only.
+  state.answers["9560/health"] = () => new Response("holding", { status: 503 });
+  assert.deepEqual(await (await get("/bridge/status")).json(), recovery);
+  assert.equal((await get("/lightning/status")).status, 503);
+});
+
+test("a held or mismatched Lightning service preserves token recovery only", async t => {
+  const state = fixture();
+  const get = await serve(t, state);
+  const original = { ...state.lightning, paused: undefined, closes: undefined };
+  for (const changed of [
+    { budget_sats: 90000 }, { daily_sats: undefined }, { paused: "holding payouts" }, { network: "signet" }, { request: "unsigned" },
+    { courier: "https://other.example/courier" }, { min_sats: 0 }, { max_sats: 100000 },
+    { retry_secs: 1 }, { fee_limit_sats: 99 }, { closes: "2027-01-01" },
+  ]) {
+    Object.assign(state.lightning, original, changed);
+    const { bridge, gate } = state.bridge;
+    assert.deepEqual(await (await get("/bridge/status")).json(), { bridge, gate });
+    assert.equal((await get("/lightning/status")).status, 503);
+  }
+  Object.assign(state.lightning, original);
+  const standing = { ...state.standing };
+  for (const changed of [
+    { amount: 1 }, { card: true }, { courier: null }, { address: "55".repeat(32) }, { mailbox: "66".repeat(32) },
+    // A provider re-signing the request under another account identity
+    // keeps the address and mailbox, but its payout coins pay elsewhere.
+    { identity: "77".repeat(32) }, { identity: null },
+  ]) {
+    Object.assign(state.standing, standing, changed);
+    assert.equal((await get("/lightning/status")).status, 503);
+  }
+});
+
+test("oversize, invalid or unavailable replies hide new withdrawals from the web app", async t => {
+  const state = fixture();
+  const get = await serve(t, state);
+  const rails = createWithdrawRails({ url: "/bridge", fetch: get, usable: state.wallet.usable_bridge_status });
+  await rails.check();
+  assert.ok(rails.available);
+  for (const reply of [
+    () => new Response("OK", { status: 503 }),
+    () => new Response("unexpected"),
+    () => { throw new Error("offline"); },
+  ]) {
+    state.answers["9560/health"] = reply;
+    await rails.check();
+    assert.equal(rails.available, false);
+    assert.ok(rails.configured);
+  }
+  state.answers["9560/health"] = () => new Response("OK");
+  for (const reply of [
+    () => new Response("broken JSON"),
+    () => new Response(JSON.stringify(state.bridge) + " ".repeat(65536)),
+    () => new Response(null, { status: 302 }),
+  ]) {
+    state.answers["9560/status"] = reply;
+    assert.deepEqual(await (await get("/bridge/status")).json(), {});
+  }
+});
+
+test("concurrent readers share one check and a later caller sees an outage", async t => {
+  const state = fixture();
+  const pending = Promise.withResolvers();
+  state.answers["9575/health"] = () => pending.promise;
+  const get = await serve(t, state);
+  const entered = Promise.withResolvers();
+  let count = 0;
+  state.server.on("request", () => { if (++count === 2) entered.resolve(); });
+  const reads = Promise.all([get("/bridge/status"), get("/lightning/status")]);
+  await entered.promise;
+  pending.resolve(new Response("OK"));
+  assert.deepEqual((await reads).map(response => response.status), [200, 200]);
+  assert.equal(state.calls.length, 4);
+  state.answers["9575/health"] = () => new Response("holding", { status: 503 });
+  assert.equal((await get("/lightning/status")).status, 503);
+  assert.equal(state.calls.length, 8);
+});
+
+test("first start requires both providers, a routine upgrade only reports closed rails", async () => {
+  const state = fixture();
+  const fetch = async url => state.answers[new URL(url).port + new URL(url).pathname]();
+  const check = mode => preflight(state.wallet, network, policy, mode, fetch);
+  assert.deepEqual(await check("first"), []);
+  assert.deepEqual(await check("upgrade"), []);
+  await assert.rejects(check(undefined), /Usage/);
+  await assert.rejects(preflight(state.wallet, { ...network, chain: "test" }, policy, "upgrade", fetch));
+
+  state.bridge.paused = "holding payouts";
+  await assert.rejects(check("first"), /Bitcoin bridge/);
+  assert.deepEqual(await check("upgrade"), [
+    "Bitcoin bridge unavailable or outside the launch policy: new withdrawals are closed.",
+    "Claim recovery remains available from the bridge.",
+  ]);
+  delete state.bridge.paused;
+  state.answers["9575/health"] = () => { throw new Error("offline"); };
+  await assert.rejects(check("first"), /Lightning service/);
+  assert.equal((await check("upgrade")).length, 2);
+  state.answers["9560/status"] = () => new Response("down", { status: 503 });
+  assert.deepEqual(await check("upgrade"), [
+    "Bitcoin bridge unavailable or outside the launch policy: new withdrawals are closed.",
+    "Lightning service unavailable or outside the launch policy: new withdrawals are closed.",
+    "The bridge offers no claim recovery now.",
+  ]);
+});
+
+const wasm = new URL("../../web/client/pkg/glass_wallet_bg.wasm", import.meta.url);
+test("the compiled wallet accepts the adapter's gate and rejects an incomplete status",
+  { skip: !existsSync(wasm) && "build web/client/pkg to exercise the wallet" }, async () => {
+    const { default: init, GlassWallet } = await import("../../web/client/pkg/glass_wallet.js");
+    await init({ module_or_path: await readFile(wasm) });
+    const { bridge } = fixture();
+    bridge.bridge = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), true);
+    delete bridge.lightning;
+    assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), false);
+    assert.equal(typeof GlassWallet.usable_lightning_request, "function");
+  });

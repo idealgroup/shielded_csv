@@ -1721,6 +1721,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bitcoin_lists_open_only_under_the_mainnet_prefix() {
+        let dir = scratch();
+        let courier = Courier {
+            store: Arc::new(CourierStore::open(dir.clone(), limits()).unwrap()),
+            url: PublicUrl::parse(ORIGIN).unwrap(),
+            hrp: hrp_for_da("bitcoin"),
+        };
+        let alice = owner(1);
+        let envelope = courier.sealed_list(&alice.opening, vec![]);
+        for prefix in ["scsv", "tscsv", "rscsv"] {
+            let info = envelope_info(prefix, Purpose::List, &alice.opening.mailbox());
+            assert_eq!(
+                open(&alice.key, None, &info, &envelope).is_some(),
+                prefix == "scsv"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn signed_access_lists_fetches_and_deletes() {
         let server = serve(CourierLimits::default()).await;

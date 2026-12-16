@@ -48,6 +48,11 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     // A request is signed again with other terms or another courier, on its own address.
     const request = await wallet.new_request();
     const { address } = GlassWallet.parse_request(network, request);
+    // A signed, amountless request on our courier is still no Lightning
+    // standing request without the identity that binds payout instructions.
+    assert.equal(GlassWallet.usable_lightning_request(network, request), false);
+    assert.equal(GlassWallet.usable_lightning_request({}, request), false);
+    assert.equal(GlassWallet.parse_request(network, request).identity, null);
     const priced = GlassWallet.parse_request(network, wallet.with_terms(request, 5n, "dinner"));
     assert.deepEqual([priced.address, priced.amount, priced.memo], [address, 5, "dinner"]);
     const moved = GlassWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));

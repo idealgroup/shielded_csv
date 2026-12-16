@@ -1,73 +1,211 @@
 #!/usr/bin/env bash
-# install-mainnet-node.sh <stage>: install the Bitcoin mainnet network node
-# from a staging directory .github/workflows/deploy-mainnet.yml filled: the
-# binary (glass), the rendered glass_coins_mainnet.toml, the unit, the
-# secrets file node-mainnet.env and node_config.py.
-#
-# It never replaces a network: an installed config whose identity (scan
-# origin, marker, windows, sequencing, keys, nonce) differs from the new
-# one is refused, and nothing is reset. A network that has started must be
-# changed by an operator, if at all.
+# Install one matched mainnet release. The second argument permits an empty
+# host's first start only. There is no reset, rescan or wallet rotation path.
 set -euo pipefail
 stage=$1
-config_dir=/etc/glasscoins
+first=$2
+[[ $first == true || $first == false ]] || exit 2
+etc=/etc/glasscoins
 config=glass_coins_mainnet.toml
-unit=glasscoins-node-mainnet
+node=glasscoins-node-mainnet
+faucet=glass-mainnet-faucet
+app=glass-mainnet-app
+payouts=glass-mainnet-payouts
+timer=glass-mainnet-ip-intel.timer
+node_dir=/var/lib/glasscoins/node-mainnet
+faucet_dir=/var/lib/glass-mainnet-faucet
+root=/opt/glass-mainnet
+site=/etc/caddy/conf.d/glass-mainnet.caddy
+units=/etc/systemd/system
+records=$faucet_dir/faucet/wallet
+campaign_marker=$etc/faucet-mainnet-campaign
+lib=/usr/local/lib/glass-mainnet
+binary=/usr/local/bin/glass-mainnet
+fail() { echo "$*" >&2; exit 1; }
+# The faucet's campaign records must be ones it could have left, and once
+# the root marker records that the window opened, all of them. The faucet's
+# unit runs the same check, installed in $lib, before every start.
+check_records() {
+  python3 -I "$1/check-faucet-records.py" "$etc/$config" "$records" "$campaign_marker" "$etc/network-mainnet" "$(date -u +%F)"
+}
 
-getent group bitcoin >/dev/null || { echo "no bitcoin group: set up bitcoind first (deploy/mainnet-bitcoin.conf)" >&2; exit 1; }
-if ! id glasscoins >/dev/null 2>&1; then
-  useradd --system --home-dir /var/lib/glasscoins --shell /usr/sbin/nologin glasscoins
+# Check the candidate, policy and existing custody before changing service.
+getent group bitcoin >/dev/null || fail "Set up Bitcoin Core first."
+systemctl is-active --quiet bitcoind
+systemctl is-active --quiet caddy
+grep -Eq '^import /etc/caddy/conf.d/\*\.caddy$' /etc/caddy/Caddyfile || fail "Caddy must import the site's directory."
+for user in glass-mainnet-node "$faucet" "$app" glass-mainnet-status; do
+  id "$user" >/dev/null || fail "Provision the mainnet service accounts first."
+done
+for provider in GITHUB X; do
+  grep -Eq "^GLASS_FAUCET_${provider}_SECRET=.+" "$etc/faucet-mainnet.env" || fail "Missing faucet OAuth credential."
+done
+[[ -x /usr/bin/node && -s "$etc/payouts-mainnet.json" ]] || fail "Missing Node.js or the operator payout policy."
+deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first")
+network=$(cat "$stage/network-id")
+[[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
+if [[ $first == true ]]; then
+  for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$binary" "$units/$node.service"; do
+    [[ ! -e $path && ! -L $path ]] || fail "A mainnet installation already exists. No first-start permit issued."
+  done
+else
+  registry=$faucet_dir/names/$network
+  [[ -s $registry/names.json && -s $registry/used.bin && -d $registry/escrow ]] ||
+    fail "Missing the installed names registry. Restore its escrow and address records together."
+  [[ -s $node_dir/archive/state.bin && ! -e $node_dir/first-start && ! -L $node_dir/first-start &&
+     -s $faucet_dir/faucet/wallet/wallet.bin && -d $faucet_dir/names && -d $node_dir/courier ]] ||
+    fail "Missing mainnet checkpoint, courier or wallet, or an unfinished first start. Restore the original state."
+  # An empty spent or issuance record would let redeemed tokens pay again
+  # or accounts enrol again. The faucet writes its welcome record at its
+  # first start and a window's records when it opens. The root marker
+  # outlives a restore of the faucet's directory.
+  [[ -s $records/welcomed.json ]] ||
+    fail "Missing the faucet's welcome record. Restore the faucet wallet directory whole."
+  check_records "$stage"
+  cmp -s "$stage/node-mainnet.env" "$etc/node-mainnet.env" || fail "Refusing to rotate the installed DA or validator key."
+  [[ $("$binary" faucet --config "$etc/$config" network) == "$network" ]] || fail "Installed network mismatch."
 fi
 
-# Refuse to install while a port of this node is held by anything else.
-for port in 9480 9490 9500 9520 9530; do
-  pid=$(ss -Hltnp "sport = :$port" | grep -oE "pid=[0-9]+" | head -n 1 | cut -d= -f2)
-  [ -z "$pid" ] && continue
-  [ "$(ps -o unit= -p "$pid")" = "$unit.service" ] && continue
-  echo "port $port is held by pid $pid; choose other ports in deploy/$config" >&2
-  exit 1
+# A free port is normal. A listener may belong only to the service being
+# replaced. The external bridge and Lightning listeners are never stopped.
+for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9540:$faucet 9541:$faucet 9550:$app 9561:$payouts; do
+  port=${entry%:*}
+  listeners=$(ss -Hltnp "sport = :$port")
+  [[ -n $listeners ]] || continue
+  while IFS= read -r listener; do
+    [[ $first == false && $listener =~ pid=([0-9]+) ]] || fail "Unexpected listener on port $port."
+    [[ $(ps -o unit= -p "${BASH_REMATCH[1]}" | tr -d '[:space:]') == "${entry#*:}.service" ]] ||
+      fail "Port $port belongs to another unit."
+  done <<< "$listeners"
 done
 
-nonce() { grep -E '^nonce = "[0-9a-f]{64}"' "$1" || true; }
-if [ -f "$config_dir/$config" ]; then
-  # The identity the wallet derives (marker, nonce, consensus windows,
-  # sequencing, validator and publisher keys) and the scan origin, as the
-  # node reads them.
-  python3 - "$stage" "$config_dir/$config" "$stage/$config" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-import node_config
+# Unpack and validate before a service is stopped. Only the public candidate
+# is readable by the faucet user. The SSH stage and secrets remain private.
+install -d -m 755 "$root"
+release=$(mktemp -d "$root/.release.XXXXXXXXXX")
+trap 'rm -rf -- "$release"' EXIT
+install -d -m 755 "$release/app"
+tar xzf "$stage/app.tar.gz" --no-same-owner -C "$release/app"
+install -m 644 "$stage/payouts.mjs" "$release/app/payouts.mjs"
+sdk_list=$etc/sdk-mainnet-builds
+sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
+sh "$stage/keep-sdk-builds.sh" save "$root/app" "$release/kept" "$sdk_list"
+sh "$stage/keep-sdk-builds.sh" restore "$release/app" "$release/kept" "$sdk_list" "$sdk_build"
+install -m 755 "$stage/glass" "$release/glass"
+install -m 644 "$stage/$config" "$release/$config"
+chmod 755 "$release"
+caddy validate --adapter caddyfile --config "$stage/site.caddy"
+# Exercise the same policy and signed request checks as discovery before
+# the one-use permit is issued. Providers must be provisioned independently.
+# A routine upgrade proceeds while a provider is down or paused: discovery
+# then closes new withdrawals and keeps claim recovery where it can.
+if [[ $first == true ]]; then mode=first; else mode=upgrade; fi
+(cd "$release/app" && runuser -u glass-mainnet-status -- /usr/bin/node ./payouts.mjs --check "$mode")
 
-
-def identity(path):
-    config = node_config.read_file(path)
-    return node_config.app_settings(config), node_config.integer(config, "", "scan_start_height")
-
-
-if identity(sys.argv[2]) != identity(sys.argv[3]):
-    raise SystemExit("refusing to change the identity of the installed network")
-PY
-  if [ "$(nonce "$config_dir/$config")" != "$(nonce "$stage/$config")" ]; then
-    echo "refusing to change the nonce of the installed network" >&2
-    exit 1
-  fi
+if [[ $first == true ]]; then
+  # Names checks for overlapping directories by resolving each service's
+  # path. Give the faucet traversal only. Node children stay private (0077).
+  install -d -m 710 -o glass-mainnet-node -g "$faucet" "$node_dir"
+  install -d -m 700 -o "$faucet" -g "$faucet" "$faucet_dir/faucet" "$faucet_dir/names"
 fi
-[ -n "$(nonce "$stage/$config")" ] || { echo "the new config has no nonce" >&2; exit 1; }
+runuser -u "$faucet" -- test -x "$node_dir" || fail "The names service cannot resolve the node's state paths."
+if [[ $first == false ]]; then
+  # The faucet owns an exclusive wallet lock. Verify its release with the
+  # candidate offline, before replacing any installed executable.
+  systemctl stop "$faucet"
+fi
+verify_wallet() {
+  local recipient
+  recipient=$(runuser -u "$faucet" -- "$release/glass" faucet --config "$release/$config" address) || return 1
+  [[ $recipient =~ ^[0-9a-f]{64}$ ]] || return 1
+  if [[ $first == false ]]; then
+    [[ $recipient == "$(tail -1 "$etc/network-mainnet")" ]] || return 1
+  fi
+  sed "s/^recipient = \"FAUCET_ADDRESS\"$/recipient = \"$recipient\"/" "$release/$config" > "$release/filled.toml" || return 1
+  grep -qxF "recipient = \"$recipient\"" "$release/filled.toml" || return 1
+  printf '%s\n%s\n%s\n' "$network" "$deposit" "$recipient" > "$release/record"
+}
+if ! verify_wallet; then
+  if [[ $first == false ]]; then systemctl start "$faucet"; fi
+  fail "Unable to verify the original faucet recipient. No release installed."
+fi
+if [[ $first == true ]]; then
+  # A first-start failure after this point requires operator inspection. No
+  # retry can manufacture a second permit or replace this wallet.
+  install -m 600 "$release/record" "$etc/network-mainnet"
+  sed -n 's/^nonce = "\([0-9a-f]*\)"$/\1/p' "$release/$config" > "$release/permit"
+  [[ $(wc -c < "$release/permit") -eq 65 ]] || fail "Invalid first-start permit."
+  install -m 600 -o glass-mainnet-node "$release/permit" "$node_dir/first-start"
+  sync "$etc/network-mainnet" "$etc" "$node_dir/first-start" "$node_dir"
+else
+  systemctl stop "$timer" glass-mainnet-ip-intel "$app" "$payouts" "$node"
+fi
 
-install -m 755 "$stage/glass" /usr/local/bin/glass-mainnet
-install -d -o glasscoins -g glasscoins -m 750 /var/lib/glasscoins
-install -d -o glasscoins -g glasscoins -m 750 /var/lib/glasscoins/node-mainnet
-install -d -m 755 "$config_dir"
-install -m 640 -o root -g glasscoins "$stage/node-mainnet.env" "$config_dir/node-mainnet.env"
-install -m 644 "$stage/$config" "$config_dir/$config"
-install -m 644 "$stage/$unit.service" "/etc/systemd/system/$unit.service"
-rm -f "$stage/node-mainnet.env"
+install -m 755 "$release/glass" "$binary.new"
+mv -f "$binary.new" "$binary"
+install -d -m 755 "$lib"
+install -m 644 "$stage/check-faucet-records.py" "$stage/node_config.py" "$lib/"
+install -m 600 "$stage/node-mainnet.env" "$etc/node-mainnet.env"
+install -m 644 "$release/filled.toml" "$etc/$config.new"
+mv -f "$etc/$config.new" "$etc/$config"
+install -m 644 "$stage/"*.service "$stage/$timer" "$units/"
+if [[ -d $root/app ]]; then mv "$root/app" "$release/old-app"; fi
+mv "$release/app" "$root/app"
 systemctl daemon-reload
-systemctl reset-failed "$unit" 2>/dev/null || true
-systemctl enable "$unit"
-systemctl restart "$unit"
-sleep 10
-systemctl is-active "$unit"
-# The DA funding address: fund it only after this line first appears (see
-# docs/architecture.md); the watch-only wallet does not rescan earlier blocks.
-journalctl -u "$unit" --no-pager -n 500 | grep -m 1 "publisher address" || echo "the node has not printed its publisher address yet: journalctl -u $unit"
+systemctl reset-failed "$node" "$faucet" "$app" "$payouts" 2>/dev/null || true
+systemctl enable "$node" "$faucet" "$app" "$payouts" "$timer"
+
+http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
+ready() {
+  local unit=$1 check=$2
+  for ((attempt=0; attempt<120; attempt++)); do
+    if systemctl is-active --quiet "$unit" && "$check" 2>/dev/null; then return 0; fi
+    systemctl is-failed --quiet "$unit" && break
+    sleep 1
+  done
+  fail "Check $unit on the host. No state was reset."
+}
+node_ready() {
+  [[ -s $node_dir/archive/state.bin && ! -e $node_dir/first-start ]] || return 1
+  for port in 9480 9490 9500 9510 9520 9530; do http "$port/health" > /dev/null || return 1; done
+}
+app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
+faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
+# First start requires both rails open. An upgrade accepts closed rails:
+# both open, or Lightning 503 and a bridge answer of `{}` or recovery only.
+payouts_ready() {
+  local bridge code
+  bridge=$(http 9561/bridge/status) || return 1
+  code=$(curl --noproxy '*' -sS --max-time 6 -o /dev/null -w '%{http_code}' "http://127.0.0.3:9561/lightning/status") || return 1
+  python3 -c '
+import json, sys
+status, code, first = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3] == "true"
+opened = code == "200" and isinstance(status, dict) and bool(status.get("lightning"))
+closed = code == "503" and isinstance(status, dict) and set(status) in (set(), {"bridge", "gate"})
+sys.exit(not (opened or (closed and not first)))
+' "$bridge" "$code" "$first"
+}
+systemctl start "$node"
+ready "$node" node_ready
+systemctl start "$faucet" "$app" "$timer" "$payouts"
+ready "$app" app_ready
+ready "$faucet" faucet_ready
+ready "$payouts" payouts_ready
+# Records the window's opening in the root marker once all three exist.
+check_records "$lib"
+
+# Keep an existing site if validation or reload fails. The directory is
+# imported by the dedicated host's Caddyfile.
+if [[ -e $site ]]; then cp -p "$site" "$release/previous.caddy"; fi
+install -m 644 "$stage/site.caddy" "$site"
+if ! caddy validate --config /etc/caddy/Caddyfile || ! systemctl reload caddy; then
+  if [[ -f $release/previous.caddy ]]; then
+    cp -p "$release/previous.caddy" "$site"
+  else
+    rm -f "$site"
+  fi
+  systemctl reload caddy || true
+  fail "Caddy refused the mainnet site."
+fi
+sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
+echo "Public services checked. Confirm the current publisher address in the node journal on the host."

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Write the staging app's network.json:
-`network-json.py <host> <faucet-host> <config> <file> [<build>]`.
+"""Write the staging or mainnet wallet network.json:
+`network-json.py [--mainnet] <host> <faucet-host> <config> <file> [<build>]`.
+
+With --mainnet, use the public Bitcoin network, its explorer and its
+independent withdrawal service. Default to the staging configuration below.
 
 Rewrites <file> (web/client/network.json) to name the node services, and
 the app server's metrics, captcha and Report an issue routes, under
@@ -48,7 +51,7 @@ def enabled(config, section):
     return node_config.boolean(config, section, "enable") is True
 
 
-def main(host, faucet_host, config_path, network_path, build=None):
+def main(host, faucet_host, config_path, network_path, build=None, *, mainnet=False):
     for name in (host, faucet_host):
         if not re.fullmatch(r"[A-Za-z0-9.-]+", name):
             raise SystemExit("each host must be a bare host name")
@@ -82,8 +85,16 @@ def main(host, faucet_host, config_path, network_path, build=None):
         network["names"] = network["faucet"].rstrip("/") + "/names"
     else:
         network.pop("names", None)
-    network["chain"] = "test"
-    network["network"] = "staging"
+    if mainnet:
+        if (setting(config, "", "da") != "bitcoin" or enabled(config, "bridge")
+                or setting(config, "wallet", "withdraw") != network["withdraw"]
+                or setting(config, "wallet", "names") != network.get("names")
+                or any(setting(config, s, k) != network["courier"] for s, k in
+                       [("courier", "url"), ("wallet", "courier"), ("faucet", "courier")])):
+            raise SystemExit("mainnet wallet service URLs disagree with the launch config")
+        network["explorer"] = setting(config, "wallet", "explorer")
+    network["chain"] = "main" if mainnet else "test"
+    network["network"] = "main" if mainnet else "staging"
     if build is not None:
         network["build"] = build
     else:
@@ -95,6 +106,8 @@ def main(host, faucet_host, config_path, network_path, build=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (5, 6):
+    mainnet = sys.argv[1:2] == ["--mainnet"]
+    args = sys.argv[2:] if mainnet else sys.argv[1:]
+    if len(args) not in (4, 5):
         raise SystemExit(__doc__)
-    main(*sys.argv[1:])
+    main(*args, mainnet=mainnet)

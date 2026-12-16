@@ -226,8 +226,8 @@ on Mutinynet.
 
 `da = "bitcoin"` runs on Bitcoin mainnet through a `bitcoind` the node reaches by
 JSON-RPC (`[bitcoind]`, default `http://127.0.0.1:8332`); there is no mainnet esplora
-backend. This is unaudited software: on mainnet only the DA funding key holds real
-bitcoin, which pays the fees of the publisher's transactions, and the coins the network
+backend. This is unaudited software: on the mainnet DA node only the DA funding key
+holds real bitcoin, which pays the fees of the publisher's transactions, and the coins the network
 carries are still demo issuance backed by nothing. Before it reaches the chain the node
 refuses what would publish nothing or put that bitcoin at risk: `da_publish = "annex"`
 (Bitcoin Core does not relay it), any public demo or test key in any role (the DA key, the
@@ -262,7 +262,10 @@ do across the blocks it dropped: the node imports it when it starts, before it p
 it after that line, or set `[bitcoind] rescan_since` to a Unix time before the funding,
 whose blocks the node still holds. A full rescan, or `rescan_since = 0`, which asks for
 one, is refused on mainnet. The deployed mainnet network's config, its pruned `bitcoind`
-setup and its manual deploy are described in [the web app's deploy notes](../web/README.md#deploy).
+setup and its manual deploy are described in [the launch runbook](../deploy/mainnet/README.md).
+The public site checks two independent operator services before advertising withdrawals.
+Their payout funds, limits, authorization, logs and recovery belong to the operators.
+Neither service gets the validator or DA signing key.
 
 Every transaction of one publication (the annex transaction, or the commit and its
 reveal) pays one fee rate, each for its own signed virtual size, rounded up as Bitcoin
