@@ -15,6 +15,7 @@
 # (load/README.md) and the dev shell (caddy).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+source "$here/ready.sh"
 duration=${DURATION:-30}
 
 # scenario and its extra flood arguments
@@ -36,16 +37,16 @@ declare -A extra=(
 order=(idle slowloris slow-body mailbox-spam store-fill backup-fill list-amplify auth-junk tx-junk tx-bad-sig tx-queue proof-flood explorer-flood)
 [ $# -gt 0 ] && order=("$@")
 
-mkdir -p "$here/runs"
 results=()
 failed=0
 for scenario in "${order[@]}"; do
   [ -n "${extra[$scenario]+x}" ] || { echo "unknown scenario $scenario" >&2; exit 2; }
   echo "=== $scenario" >&2
-  dir=$here/runs/attack-$scenario-$(date +%Y%m%d-%H%M%S)
+  # A run directory of its own (ready.sh), its log beside it.
+  dir=$(run_dir "attack-$scenario") || exit 1
   # shellcheck disable=SC2046,SC2086 # the extra arguments are words
   RUN_DIR=$dir CADDY=1 PROFILER=${PROFILER:-none} LOAD_STORE_MB=${LOAD_STORE_MB:-256} LOAD_BACKUP_MB=${LOAD_BACKUP_MB:-64} \
-    "$here/profile.sh" flood "$scenario" --base http://127.0.0.1:18400 --source-ips "${SOURCE_IPS:-1}" \
+    "$here/profile.sh" flood "$scenario" --base "http://127.0.0.1:$((18400 + ${PORT_OFFSET:-0}))" --source-ips "${SOURCE_IPS:-1}" \
     $([[ ${extra[$scenario]} == *--duration* ]] || echo --duration "$duration") ${extra[$scenario]} >"$dir.log" 2>&1
   status=$?
   # The canary routes that degraded, from the run's table.

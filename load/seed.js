@@ -1,6 +1,9 @@
 // Seeds the chain the read-service scripts ask about: posts the first
 // SEED_SIGILS (default 3000) sigils of data/sigils.json to the publisher and
-// waits until the node has published them all.
+// waits until the node has published them all. Under validator sequencing a
+// block is sequenced before its batch is posted and lands, and only then
+// does the explorer index its transactions and publications: it waits for
+// that too, so the read scripts find them.
 import http from 'k6/http';
 import exec from 'k6/execution';
 import { sleep, fail } from 'k6';
@@ -25,13 +28,24 @@ export default function () {
 }
 
 export function teardown() {
+  // The newest block once every seeded sigil is in one; under validator
+  // sequencing it must then land.
+  let last = null;
   for (let i = 0; i < 600; i++) {
-    // The publisher's /status counts only queued sigils. Its last bundle
-    // can still be in flight after that count reaches zero.
-    const pending = http.get(`${U.explorer}/pending`).json();
-    const blocks = http.get(`${U.explorer}/status`).json('shielded_blocks');
-    if (pending.queued.length === 0 && pending.in_flight === null && blocks > 0) return;
+    if (last === null) {
+      // The publisher's /status counts only queued sigils. Its last bundle
+      // can still be in flight after that count reaches zero.
+      const pending = http.get(`${U.explorer}/pending`).json();
+      const status = http.get(`${U.explorer}/status`).json();
+      if (pending.queued.length === 0 && pending.in_flight === null && status.shielded_blocks > 0) {
+        if (status.sequencing !== 'validator') return;
+        last = http.get(`${U.explorer}/blocks?limit=1`).json()[0].number;
+      }
+    } else {
+      const [block] = http.get(`${U.explorer}/blocks?before=${last + 1}&limit=1`).json();
+      if (block && block.state === 'l1_confirmed') return;
+    }
     sleep(1);
   }
-  fail('the publisher did not publish the seeded sigils within 600 s');
+  fail(`the node did not publish the seeded sigils within 600 s${last === null ? '' : `: block ${last} has not landed`}`);
 }

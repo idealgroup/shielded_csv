@@ -22,7 +22,14 @@
 //! entry is the [`ENTRY_BYTES`] of `content.bin` at `offset`, which the
 //! scripts post before reading. `hot`: one more mailbox with its list
 //! authorization, new each run. `cas` and `fill`: the `GET /backup/{key}`
-//! authorization of each CAS and fill key, in their files' order.
+//! authorization of each CAS and fill key, in their files' order. `lists`:
+//! `POST /list` bodies in hex, each the signed time and then [`LIST_BATCH`] of
+//! the mailboxes in turn, as a wallet's background cycle lists its addresses.
+//! `proofs` (`--proofs N`): `[mailbox index, id, fetch authorization, delete
+//! authorization]` for N stand-in coin proofs of `--proof-bytes`, each the
+//! bytes `0, 1, … 255, 0, …` with its number (u64 LE) over the first 8,
+//! which k6 builds without holding `content.bin`. They are posted to that
+//! mailbox and then fetched and deleted as their recipient would.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -48,6 +55,8 @@ const ENTRY_BYTES: usize = 1024;
 /// How far ahead of now the signed reads are dated; the courier takes a
 /// time within 300 s of its clock.
 const READ_AHEAD: u64 = 240;
+/// Mailboxes in one `POST /list` body: about what a new wallet's cycle lists.
+const LIST_BATCH: usize = 4;
 
 #[derive(Parser)]
 struct Args {
@@ -71,6 +80,12 @@ struct Args {
     /// Courier mailboxes in `signed.json`.
     #[arg(long, default_value_t = 500)]
     mailboxes: u64,
+    /// Stand-in coin proofs in `signed.json`.
+    #[arg(long, default_value_t = 0)]
+    proofs: u64,
+    /// The size of each, at least 8 bytes.
+    #[arg(long, default_value_t = 200 * 1024)]
+    proof_bytes: usize,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -88,6 +103,8 @@ fn generate(args: Args) -> anyhow::Result<()> {
         config,
         reuse,
         mailboxes,
+        proofs,
+        proof_bytes,
     } = args;
     let file = Config::load(Some(&config))?;
     let courier = file.courier.url.clone().unwrap_or_else(|| {
@@ -138,7 +155,14 @@ fn generate(args: Args) -> anyhow::Result<()> {
             key_of,
         )?;
     }
-    signed_reads(&out, &courier, seed, mailboxes, cas_keys, fill_keys, key_of)
+    signed_reads(
+        &out,
+        &courier,
+        seed,
+        [mailboxes, cas_keys, fill_keys],
+        (proofs, proof_bytes),
+        key_of,
+    )
 }
 
 /// The files `--reuse` keeps: content, sigils and backup uploads.
@@ -222,9 +246,8 @@ fn signed_reads(
     out: &std::path::Path,
     courier: &PublicUrl,
     seed: u64,
-    mailboxes: u64,
-    cas_keys: u64,
-    fill_keys: u64,
+    [mailboxes, cas_keys, fill_keys]: [u64; 3],
+    (proofs, proof_bytes): (u64, usize),
     key_of: impl Fn(u64) -> IDSeed,
 ) -> anyhow::Result<()> {
     let content = fs::read(out.join("content.bin"))?;
@@ -232,11 +255,12 @@ fn signed_reads(
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         + READ_AHEAD;
-    let auth = |key: &PrivateKey, subject: &[u8], route: &str| {
+    let signed = |method: &str, key: &PrivateKey, subject: &[u8], route: &str| {
         let target = format!("{}{route}", courier.prefix);
-        let message = mailbox_message(&courier.origin, "GET", &target, t);
+        let message = mailbox_message(&courier.origin, method, &target, t);
         authorization(subject, t, &sign(key, &message))
     };
+    let auth = |key: &PrivateKey, subject: &[u8], route: &str| signed("GET", key, subject, route);
     // A mailbox's key, and its row up to the list authorization.
     let mailbox = |key: &PrivateKey, binding| {
         let opening = MailboxOpening {
@@ -267,6 +291,57 @@ fn signed_reads(
             row
         })
         .collect();
+    // The same mailboxes, LIST_BATCH to a body, signed over `POST /list`.
+    let list_message = mailbox_message(
+        &courier.origin,
+        "POST",
+        &format!("{}/list", courier.prefix),
+        t,
+    );
+    let lists: Vec<String> = (0..mailboxes)
+        .collect::<Vec<_>>()
+        .chunks(LIST_BATCH)
+        .map(|chunk| {
+            let mut body = t.to_be_bytes().to_vec();
+            for &n in chunk {
+                let key = key_of(2 << 32 | n).mailbox_key(0);
+                let opening = MailboxOpening {
+                    key: key.derive_pubkey(),
+                    binding: hash(Untagged, &[&[seed, n].map(u64::to_le_bytes).concat()]),
+                };
+                body.extend_from_slice(&opening.to_bytes());
+                body.extend_from_slice(&sign(&key, &list_message).0.serialize());
+            }
+            hex::encode(body)
+        })
+        .collect();
+    // Proofs spread over the mailboxes, each numbered (so its own id), with
+    // the reads its recipient signs.
+    anyhow::ensure!(
+        proofs == 0 || (proof_bytes >= 8 && mailboxes > 0),
+        "proofs need --proof-bytes of at least 8, and mailboxes"
+    );
+    let mut proof: Vec<u8> = (0..proof_bytes).map(|i| i as u8).collect();
+    let proof_rows: Vec<serde_json::Value> = (0..proofs)
+        .map(|p| {
+            let n = p % mailboxes;
+            let key = key_of(2 << 32 | n).mailbox_key(0);
+            let opening = MailboxOpening {
+                key: key.derive_pubkey(),
+                binding: hash(Untagged, &[&[seed, n].map(u64::to_le_bytes).concat()]),
+            };
+            proof[..8].copy_from_slice(&p.to_le_bytes());
+            let id = hex::encode(hash(Untagged, &[&proof]));
+            let route = format!("/{}/{id}", hex::encode(opening.mailbox().0));
+            let subject = opening.to_bytes();
+            serde_json::json!([
+                n,
+                id,
+                signed("GET", &key, &subject, &route),
+                signed("DELETE", &key, &subject, &route)
+            ])
+        })
+        .collect();
     // A new hot mailbox each run, so a node can take the hot test again.
     let (_, hot) = mailbox(
         &key_of(3 << 32).mailbox_key(0),
@@ -285,6 +360,8 @@ fn signed_reads(
         "hot": hot,
         "cas": backup_reads(&mut (0..cas_keys)),
         "fill": backup_reads(&mut (0..fill_keys).map(|n| 1 << 32 | n)),
+        "lists": lists,
+        "proofs": proof_rows,
     });
     fs::write(out.join("signed.json"), serde_json::to_vec(&json)?)?;
     Ok(())
@@ -311,6 +388,8 @@ mod tests {
                 config: config.clone(),
                 reuse: true,
                 mailboxes: 1,
+                proofs: 0,
+                proof_bytes: 1,
             })
             .unwrap();
         };
@@ -369,6 +448,8 @@ mod tests {
                 config: config.clone(),
                 reuse: true,
                 mailboxes: 1,
+                proofs: 0,
+                proof_bytes: 1,
             })
             .unwrap();
             let rows: Vec<[String; 2]> =

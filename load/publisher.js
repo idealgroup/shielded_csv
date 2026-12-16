@@ -11,8 +11,8 @@ import { Counter } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
 import { U, DATA, plan, unhex, get } from './lib.js';
 
-const sigils = new SharedArray('sigils', () => JSON.parse(open(`${DATA}/sigils.json`)));
-const first = Number(__ENV.FIRST_SIGIL || 5000); // the seed script uses the first 3000
+export const sigils = new SharedArray('sigils', () => JSON.parse(open(`${DATA}/sigils.json`)));
+export const first = Number(__ENV.FIRST_SIGIL || 5000); // the seed script uses the first 3000
 const backlogged = new Counter('backlogged');
 const resent = new Counter('resent_409');
 const accepted = new Counter('accepted');
