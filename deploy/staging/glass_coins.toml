@@ -20,7 +20,9 @@
 # from /etc/glass-faucet-test/faucet.env. Both files are made on the host by
 # hand and no deploy reads or writes them.
 #
-# The mainnet config's DA fee settings are left out until the node has them.
+# Staging rehearses the carrier and validator cadence. Its Mutinynet backend
+# uses a fixed fee rate, so it cannot rehearse Bitcoin Core fee estimation
+# or replacement of a stuck reveal.
 
 da = "mutinynet"
 # Mainnet carries batches in commit-reveal witness envelopes, since Bitcoin

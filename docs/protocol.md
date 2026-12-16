@@ -440,10 +440,10 @@ the validator's x-only key, which the ledger attributes every sigil to.
 batch, taken over the blocks in order and each block's sigils in publication
 order; that sequence is the order the randomizers run in. A batch of exactly
 one sigil is checked as that sigil's BIP340 signature `nonce ‖ response`.
-Blocks are sequenced and signed about every two seconds and usually hold one
-to three sigils, long before the validator gathers the unposted blocks into a
-batch when it flushes. No signature made at sequencing time can cover an
-aggregate formed at flush time, which is why a block's body has no response
+The validator sequences and signs blocks at the configured minimum interval
+(`[validator] block_time_ms`). At flush time it gathers the unposted blocks
+into batches. No signature made at sequencing time can cover an aggregate
+formed at flush time, which is why a block's body has no response
 and the batch has its own. Aggregating per batch rather than per block saves
 32 bytes for every sigil after the first in the batch, rather than in each
 block. The costs:
