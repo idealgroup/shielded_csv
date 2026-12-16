@@ -1,7 +1,9 @@
 # Network configuration template for
 # .github/workflows/deploy-staging.yml: a wallet on a network of its own
 # that differs from the demo network (deploy/glass_coins.toml) in five ways.
-# The validator sequences it (`sequencing`, [validator] block_time_ms); the
+# The validator sequences it (`sequencing`, [validator] block_time_ms), as
+# a rehearsal of the mainnet network, with its 2 s block time and its
+# commit-reveal witness carrier (`da_publish`, as on the demo network); the
 # faucet runs a repeating campaign with GitHub and X sign-ins ([faucet]); a bridge
 # pays withdrawals behind a post gate ([bridge]); a Lightning payout service pays
 # Lightning for coins ([lightning]); and the faucet serves the names service,
@@ -17,8 +19,14 @@
 # /etc/glass-faucet-test/node.env, and the faucet its OAuth client secrets
 # from /etc/glass-faucet-test/faucet.env. Both files are made on the host by
 # hand and no deploy reads or writes them.
+#
+# The mainnet config's DA fee settings are left out until the node has them.
 
 da = "mutinynet"
+# Mainnet carries batches in commit-reveal witness envelopes, since Bitcoin
+# Core does not relay an annex there, so staging rehearses that carrier. Only
+# the publishing carrier changes: every node reads both.
+da_publish = "witness"
 # deploy/staging/fresh-network.py sets the scan start and marker for
 # an explicit reset. The values here are for tests and local runs.
 # The height the node starts scanning at: a little below the DA chain's tip

@@ -369,10 +369,10 @@ config:
   blocks into as many batches as needed, each at most 360,000 bytes. One
   flush sends those batches in ordinal order while earlier batches can still
   be awaiting confirmation. A lost batch is posted again byte for byte.
-  The L2 demo uses
+  The L2 demo and staging use
   `da_publish = "witness"`: each batch is carried by a commit transaction and
-  a reveal transaction, whose witness contains the batch bytes. Under this mode
-  `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
+  a reveal transaction, whose witness contains the batch bytes. Under validator
+  sequencing `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
   batch holds one BIP 458 aggregate response over every sigil of every block
   it carries, and ingest verifies it first: if it fails, the whole batch is
   rejected, every sigil in it counted as rejected and no block applied or
