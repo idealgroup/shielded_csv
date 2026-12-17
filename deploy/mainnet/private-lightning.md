@@ -2,7 +2,9 @@
 
 Use a separate wallet directory, a dedicated synced mainnet LND and
 a restricted payment macaroon. Keep TLS trust and credentials on the
-payout host only. Set the REST endpoint to https://127.0.0.1:8080.
+[mainnet VPS](../payout-host/README.md#one-vps-and-one-core) under separate
+service accounts. LND polls the publisher's local Core. Set the REST
+endpoint to https://127.0.0.1:8080.
 Preserve the complete payment history, active channel state and backups.
 The service refuses to skip LND history. A wallet from another network
 or an older format requires manual reconciliation.

@@ -5,7 +5,8 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
-const host = "127.0.0.3";
+const launchHost = "127.0.0.3";
+export const rehearsalHost = "127.0.0.4";
 const limit = 64 * 1024; // The wallet's bound for each status.
 const digest = /^[a-f0-9]{64}$/;
 
@@ -102,7 +103,7 @@ function passes(check) {
   }
 }
 
-async function read(fetch, port, path, signal) {
+async function read(fetch, host, port, path, signal) {
   const response = await fetch(`http://${host}:${port}/${path}`, { signal, redirect: "error" });
   requireMatch(response.status === 200);
   const chunks = [];
@@ -116,10 +117,10 @@ async function read(fetch, port, path, signal) {
 }
 
 // A provider's health and parsed status object, each null when unavailable.
-async function provider(fetch, port) {
+async function provider(fetch, host, port) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
-  const get = path => read(fetch, port, path, controller.signal).catch(() => null);
+  const get = path => read(fetch, host, port, path, controller.signal).catch(() => null);
   try {
     const [health, body] = await Promise.all([get("health"), get("status")]);
     const status = passes(() => JSON.parse(body));
@@ -138,8 +139,9 @@ async function provider(fetch, port) {
 // and, for the bridge, separately for claim recovery (`recovery`).
 function checkProviders(wallet, network, policy, fetch, rehearsal = false) {
   const origin = checkConfig(wallet, network, policy, rehearsal);
+  const host = rehearsal ? rehearsalHost : launchHost;
   return async () => {
-    const [bitcoin, lightning] = await Promise.all([provider(fetch, 9560), provider(fetch, 9575)]);
+    const [bitcoin, lightning] = await Promise.all([provider(fetch, host, 9560), provider(fetch, host, 9575)]);
     const open = ({ healthy, status }, check) => healthy && status ? passes(() => {
       check(status);
       requireMatch(Buffer.byteLength(JSON.stringify(status)) <= limit);
@@ -236,6 +238,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.error(note);
     }
   } else {
-    payoutServer(module.GlassWallet, network, policy).listen(9561, host);
+    payoutServer(module.GlassWallet, network, policy).listen(9561, launchHost);
   }
 }

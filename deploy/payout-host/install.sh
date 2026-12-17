@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Called manually on the private payout server. Installs no secrets and
-# deliberately does not reload, enable or start any service.
+# Manual only. Install no secrets and never reload, enable or start services.
 set -euo pipefail
 [[ $# == 3 && $EUID == 0 ]] || exit 2
 bin=$1
@@ -8,46 +7,29 @@ config=$2
 network=$3
 [[ $network =~ ^[0-9a-f]{64}$ && -x $bin ]]
 here=$(cd "$(dirname "$0")" && pwd)
-mode=$(python3 "$here/core_rpc.py" mode "$config")
-if [[ -e /etc/scsv-payout/bridge.toml || -e /etc/scsv-payout/lightning.toml ]]; then
-    installed=$(python3 "$here/core_rpc.py" mode /etc/scsv-payout)
-    [[ $installed == "$mode" ]] || { echo "Use separate rehearsal and launch installations." >&2; exit 1; }
-fi
-case $mode in
-    shared)
-        id scsv-core >/dev/null
-        command -v bitcoin-cli >/dev/null
-        state=$(systemctl show -p ActiveState --value scsv-core-ready.service)
-        [[ $state == inactive || $state == failed ]]
-        ;;
-    local)
-        [[ ! -e /etc/systemd/system/scsv-core-tunnel.service ]]
-        ;;
-    *) exit 1 ;;
-esac
-for role in bridge lightning; do
-    state=$(systemctl show -p ActiveState --value "scsv-$role.service")
+instance=$(python3 "$here/core_rpc.py" instance "$config")
+[[ $instance == launch || $instance == "smoke-${network:0:10}" ]]
+etc=/etc/scsv-payout/$instance
+lib=/usr/local/lib/scsv-payout/$instance
+command -v bitcoin-cli >/dev/null
+for role in core-ready bridge lightning; do
+    state=$(systemctl show -p ActiveState --value "scsv-$role@$instance.service")
     [[ $state == inactive || $state == failed ]]
-    id "scsv-$role" >/dev/null
-    [[ $("$bin" faucet --config "$config/$role.toml" network) == "$network" ]]
-    grep -qxF "network_id = \"$network\"" "$config/$role.toml"
 done
-if [[ $mode == shared ]]; then
-    install -d -m 0755 /usr/local/lib/scsv-payout
-    install -m 0644 "$here/core_rpc.py" "$here/../node_config.py" /usr/local/lib/scsv-payout/
-    install -m 0644 "$here"/scsv-core-{ready,tunnel}.service /etc/systemd/system/
-fi
-install -d -m 0755 /etc/scsv-payout
-install -o root -g root -m 0755 "$bin" /usr/local/bin/scsv-payout
-unit=$(mktemp)
-trap 'rm -f "$unit"' EXIT
 for role in bridge lightning; do
-    cat "$here/scsv-$role.service" > "$unit"
-    if [[ $mode == shared ]]; then
-        cat "$here/shared.conf" >> "$unit"
-    elif [[ $role == bridge ]]; then
-        cat "$here/local-bridge.conf" >> "$unit"
+    id "scsv-$role-$instance" >/dev/null
+    [[ $("$bin" faucet --config "$config/$role.toml" network) == "$network" ]]
+    pin="network_id = \"$network\""
+    grep -qxF "$pin" "$config/$role.toml"
+    if [[ -e $etc/$role.toml ]]; then
+        grep -qxF "$pin" "$etc/$role.toml" || { echo "Refusing to replace a different network." >&2; exit 1; }
     fi
-    install -o root -g "scsv-$role" -m 0640 "$config/$role.toml" /etc/scsv-payout/
-    install -o root -g root -m 0644 "$unit" "/etc/systemd/system/scsv-$role.service"
 done
+install -d -m 0755 "$etc" "$lib"
+install -m 0755 "$bin" "$lib/scsv-payout"
+install -m 0644 "$here/core_rpc.py" "$here/../node_config.py" "$lib/"
+install -m 0644 "$here"/scsv-{core-ready,bridge,lightning}@.service /etc/systemd/system/
+for role in bridge lightning; do
+    install -o root -g "scsv-$role-$instance" -m 0640 "$config/$role.toml" "$etc/"
+done
+printf 'Installed payout instance %s. Services remain stopped.\n' "$instance"

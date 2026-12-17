@@ -1,4 +1,4 @@
-"""Loopback-only Core access for a capped rehearsal on the payout host."""
+"""Use the mainnet host’s local Core for both rehearsal and launch."""
 from decimal import Decimal
 import json
 import os
@@ -12,38 +12,53 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import node_config
 
-PORT = 18334
-CREDENTIAL = "/etc/scsv-payout/bridge.rpc"
+PORT = 8332
+CREDENTIAL = "/var/lib/bitcoind/.cookie"
+PUBLIC = "https://wallet.shieldedcsv.com"
 
 
-def backend(shared):
-    if shared:
-        return f"http://127.0.0.1:{PORT}", CREDENTIAL
-    return "http://127.0.0.1:8332", "/var/lib/bitcoind/.cookie"
+def profile(smoke, network):
+    if not re.fullmatch("[0-9a-f]{64}", network):
+        raise ValueError("invalid network")
+    # Short unit/user suffix only. The installer checks the full ID on upgrades.
+    return ("smoke-" + network[:10], "127.0.0.4") if smoke else ("launch", "127.0.0.3")
 
 
 def check_pair(bridge, lightning):
-    """Select unit dependencies from both reviewed policies, never an install flag."""
-    def target(config, section):
-        return node_config.setting(config, section + ".provider", "rehearsal_target")
+    """Validate both identities, listeners, storage and credentials before copying."""
+    def expect(config, section, key, value):
+        if node_config.setting(config, section, key) != value:
+            raise ValueError("unexpected provider configuration")
 
-    shared = target(bridge, "bridge") is not None
-    if shared != (target(lightning, "lightning") is not None):
+    network = node_config.setting(bridge, "bridge.provider", "network_id")
+    expect(lightning, "lightning.provider", "network_id", network)
+    smoke = node_config.setting(bridge, "bridge.provider", "rehearsal_target") is not None
+    if smoke != (node_config.setting(lightning, "lightning.provider", "rehearsal_target") is not None):
         raise ValueError("mixed provider modes")
-    if shared:
-        # Adding target fields to a public launch candidate must not opt it in.
-        origin = node_config.setting(bridge, "wallet", "courier") or ""
-        if (not re.fullmatch(r"https://[a-z0-9-]+\.test/courier", origin)
-                or node_config.setting(lightning, "wallet", "courier") != origin):
+    instance, host = profile(smoke, network)
+    courier = node_config.setting(bridge, "wallet", "courier") or ""
+    if smoke:
+        if not re.fullmatch(r"https://[a-z0-9-]+\.test/courier", courier):
             raise ValueError("expected an isolated rehearsal origin")
-    for name, expected in zip(("url", "cookie"), backend(shared)):
-        if node_config.setting(bridge, "bitcoind", name) != expected:
-            raise ValueError("unexpected Core backend")
-    return shared
+    elif courier != PUBLIC + "/courier":
+        raise ValueError("expected launch origin")
+    expect(lightning, "wallet", "courier", courier)
+    expect(bridge, "bitcoind", "url", f"http://127.0.0.1:{PORT}")
+    expect(bridge, "bitcoind", "cookie", CREDENTIAL)
+    expect(bridge, "bridge", "addr", f"{host}:9560")
+    expect(bridge, "vrpc", "addr", f"{host}:9491")
+    expect(lightning, "lightning", "addr", f"{host}:9575")
+    expect(bridge, "bridge", "data_dir", f"/var/lib/scsv-bridge-{instance}/claims")
+    expect(bridge, "vrpc", "data_dir", f"/var/lib/scsv-bridge-{instance}/ledger")
+    expect(lightning, "lightning", "data_dir", f"/var/lib/scsv-lightning-{instance}/payouts")
+    expect(lightning, "lightning.lnd", "endpoint", "https://127.0.0.1:8080")
+    expect(lightning, "lightning.lnd", "macaroon_file", f"/etc/scsv-payout/{instance}/lightning.macaroon")
+    expect(lightning, "lightning.lnd", "tls_cert", f"/etc/scsv-payout/{instance}/lnd.cert")
+    return instance
 
 
 def rpc(*args):
-    # No implicit local node, home directory config, or password on argv.
+    # Pin the local socket and cookie. Ignore the operator’s personal CLI config.
     result = subprocess.run([
         "bitcoin-cli", "-conf=/dev/null", "-datadir=/etc/scsv-payout",
         "-rpcconnect=127.0.0.1", f"-rpcport={PORT}", f"-rpccookiefile={CREDENTIAL}",
@@ -73,13 +88,13 @@ def monitor(height):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "mode":
+        if len(sys.argv) == 3 and sys.argv[1] == "instance":
             folder = Path(sys.argv[2])
-            shared = check_pair(*(node_config.read_file(folder / (role + ".toml"))
+            instance = check_pair(*(node_config.read_file(folder / (role + ".toml"))
                                   for role in ("bridge", "lightning")))
-            print("shared" if shared else "local")
-        elif sys.argv[1:] == ["monitor"]:
-            config = node_config.read_file(Path("/etc/scsv-payout/bridge.toml"))
+            print(instance)
+        elif len(sys.argv) == 3 and sys.argv[1] == "monitor":
+            config = node_config.read_file(Path(sys.argv[2]))
             monitor(node_config.integer(config, "", "scan_start_height"))
         else:
             raise ValueError("invalid arguments")

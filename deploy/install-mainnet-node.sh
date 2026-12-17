@@ -77,7 +77,7 @@ else
 fi
 
 # A free port is normal. A listener may belong only to the service being
-# replaced. The external bridge and Lightning listeners are never stopped.
+# replaced. The separately managed local payout providers are never stopped.
 for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9540:$faucet 9541:$faucet 9550:$app 9561:$payouts; do
   port=${entry%:*}
   listeners=$(ss -Hltnp "sport = :$port")

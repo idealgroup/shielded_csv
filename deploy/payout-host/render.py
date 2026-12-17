@@ -8,9 +8,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import node_config
-from core_rpc import backend
+from core_rpc import CREDENTIAL, PORT, PUBLIC, profile
 
-PUBLIC = "https://wallet.shieldedcsv.com"
 ROOT = "/var/lib/scsv"
 
 
@@ -100,11 +99,11 @@ budget_sats = {budget}
             text += f'rehearsal_target = "{plan[target]}"\n'
         return text
 
-    url, credential = backend(smoke)
+    instance, host = profile(smoke, plan["network_id"])
     bridge = common + f"""enable = true
-addr = "127.0.0.1:9560"
+addr = "{host}:9560"
 lightning = "{origin}/lightning"
-data_dir = "{ROOT}-bridge/claims"
+data_dir = "{ROOT}-bridge-{instance}/claims"
 min_value = 800
 max_value = 20000
 depth = 1
@@ -115,27 +114,27 @@ tokens = 8
 require = ["@ShieldedCSV"]
 oembed = "https://publish.x.com/oembed"
 [bitcoind]
-url = "{url}"
-cookie = "{credential}"
+url = "http://127.0.0.1:{PORT}"
+cookie = "{CREDENTIAL}"
 [vrpc]
 enable = true
-addr = "127.0.0.1:9490"
+addr = "{host}:9491"
 retention = {integer("vrpc", "retention")}
-data_dir = "{ROOT}-bridge/ledger"
+data_dir = "{ROOT}-bridge-{instance}/ledger"
 """ + provider("bitcoin", "script", 2000)
     lightning = common + f"""enable = false
 [lightning]
 network = "bitcoin"
-addr = "127.0.0.1:9575"
-data_dir = "{ROOT}-lightning/payouts"
+addr = "{host}:9575"
+data_dir = "{ROOT}-lightning-{instance}/payouts"
 min_sats = 100
 max_sats = 20000
 retry_secs = 600
 daily_sats = 500000
 [lightning.lnd]
 endpoint = "https://127.0.0.1:8080"
-macaroon_file = "/etc/scsv-payout/lightning.macaroon"
-tls_cert = "/etc/scsv-payout/lnd.cert"
+macaroon_file = "/etc/scsv-payout/{instance}/lightning.macaroon"
+tls_cert = "/etc/scsv-payout/{instance}/lnd.cert"
 fee_limit_sats = 10
 """ + provider("lightning", "payment_hash", 110)
     return {"bridge.toml": bridge, "lightning.toml": lightning}

@@ -32,8 +32,8 @@ class Providers(unittest.TestCase):
 
     def test_render_and_isolation(self):
         configs = render.render(self.source, self.plan)
-        self.assertIn('addr = "127.0.0.1:9560"', configs["bridge.toml"])
-        self.assertIn('addr = "127.0.0.1:9575"', configs["lightning.toml"])
+        self.assertIn('addr = "127.0.0.4:9560"', configs["bridge.toml"])
+        self.assertIn('addr = "127.0.0.4:9575"', configs["lightning.toml"])
         for config in configs.values():
             self.assertNotIn("secret", config)
             self.assertNotIn("FAUCET_ADDRESS", config)
@@ -51,40 +51,51 @@ class Providers(unittest.TestCase):
             del plan[name]
         return render.render(self.source.replace("smoke.test", "wallet.shieldedcsv.com"), plan)
 
-    def test_shared_core_only_for_rehearsals(self):
+    def test_one_core_separate_routes_and_state(self):
         rehearsal = render.render(self.source, self.plan)
         launch = self.launch()
         bridge = rehearsal["bridge.toml"]
-        self.assertTrue(core_rpc.check_pair(bridge, rehearsal["lightning.toml"]))
-        self.assertIn('url = "http://127.0.0.1:18334"', bridge)
-        self.assertIn('cookie = "/etc/scsv-payout/bridge.rpc"', bridge)
-        self.assertNotIn("/var/lib/bitcoind", bridge)
-        self.assertFalse(core_rpc.check_pair(launch["bridge.toml"], launch["lightning.toml"]))
-        self.assertIn('url = "http://127.0.0.1:8332"', launch["bridge.toml"])
-        self.assertIn('cookie = "/var/lib/bitcoind/.cookie"', launch["bridge.toml"])
+        for configs, instance, host in [(rehearsal, "smoke-ababababab", "127.0.0.4"),
+                                         (launch, "launch", "127.0.0.3")]:
+            btc, ln = configs["bridge.toml"], configs["lightning.toml"]
+            self.assertEqual(core_rpc.check_pair(btc, ln), instance)
+            self.assertIn('url = "http://127.0.0.1:8332"', btc)
+            self.assertIn('cookie = "/var/lib/bitcoind/.cookie"', btc)
+            self.assertIn(f'addr = "{host}:9560"', btc)
+            self.assertIn(f'addr = "{host}:9491"', btc)
+            self.assertIn(f'addr = "{host}:9575"', ln)
+            self.assertIn(f'/var/lib/scsv-bridge-{instance}/claims', btc)
+            self.assertIn(f'/var/lib/scsv-lightning-{instance}/payouts', ln)
+            self.assertIn(f'/etc/scsv-payout/{instance}/lightning.macaroon', ln)
+        site = (HERE.parent / "mainnet/site.caddy").read_text()
+        for port in (9560, 9561, 9575):
+            self.assertIn(f"reverse_proxy 127.0.0.3:{port}", site)
+        self.assertNotIn("127.0.0.4", site)
+        self.assertNotIn(":9491", site)
         with self.assertRaises(ValueError):
             core_rpc.check_pair(bridge, launch["lightning.toml"])
-        for config in (bridge.replace("18334", "8332"), bridge.replace("127.0.0.1", "mainnet-private"),
-                       bridge.replace("bridge.rpc", "other.rpc")):
+        for before, after in (("8332", "18334"), ("127.0.0.1", "mainnet-private"),
+                              ("127.0.0.4", "127.0.0.3"), (".cookie", "other.rpc"),
+                              ("smoke-ababababab", "launch"), ("9491", "9490")):
             with self.assertRaises(ValueError):
-                core_rpc.check_pair(config, rehearsal["lightning.toml"])
+                core_rpc.check_pair(bridge.replace(before, after), rehearsal["lightning.toml"])
         with self.assertRaises(ValueError):
-            core_rpc.check_pair(launch["bridge.toml"].replace("8332", "18334"), launch["lightning.toml"])
+            core_rpc.check_pair(launch["bridge.toml"], launch["lightning.toml"].replace(
+                "/launch/lightning.macaroon", "/smoke/lightning.macaroon"))
 
     def test_installer_selects_units_without_starting_services(self):
         # Exercise the installer with file copies confined to a disposable tree.
-        for shared, configs in [(False, self.launch()), (True, render.render(self.source, self.plan))]:
-            with self.subTest(shared=shared), tempfile.TemporaryDirectory() as directory:
+        for instance, configs in [("launch", self.launch()), ("smoke-ababababab", render.render(self.source, self.plan))]:
+            with self.subTest(instance=instance), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 units = root / "etc/systemd/system"
                 units.mkdir(parents=True)
-                (root / "usr/local/bin").mkdir(parents=True)
                 for name, text in configs.items():
                     (root / name).write_text(text)
                 script = (HERE / "install.sh").read_text()
                 script = script.replace('$EUID', '0').replace('/etc/', f'{root}/etc/')
                 script = script.replace('/usr/local/', f'{root}/usr/local/')
-                script = re.sub(r'-o root -g (?:root|"scsv-\$role") ', '', script)
+                script = re.sub(r'-o root -g (?:root|"scsv-\$role-\$instance") ', '', script)
                 stubs = """
 id() { return 0; }
 systemctl() { [[ $1 == show ]] || exit 1; echo inactive; }
@@ -95,14 +106,28 @@ bitcoin-cli() { exit 1; }
                 binary.chmod(0o700)
                 subprocess.run(["bash", "-c", stubs + script, HERE / "install.sh", binary, root,
                                 self.plan["network_id"]], check=True)
-                bridge = (units / "scsv-bridge.service").read_text()
-                lightning = (units / "scsv-lightning.service").read_text()
-                for unit in (bridge, lightning):
-                    self.assertEqual("BindsTo=scsv-core-ready.service" in unit, shared)
-                self.assertEqual("Requires=bitcoind.service" in bridge, not shared)
-                self.assertEqual("SupplementaryGroups=bitcoin" in bridge, not shared)
-                self.assertEqual((units / "scsv-core-tunnel.service").exists(), shared)
-                self.assertEqual((units / "scsv-core-ready.service").exists(), shared)
+                etc = root / "etc/scsv-payout" / instance
+                for role in ("bridge", "lightning"):
+                    unit = (units / f"scsv-{role}@.service").read_text()
+                    self.assertIn("BindsTo=scsv-core-ready@%i.service", unit)
+                    self.assertIn("After=scsv-core-ready@%i.service", unit)
+                    self.assertIn(f"StateDirectory=scsv-{role}-%i", unit)
+                    self.assertIn(f"User=scsv-{role}-%i", unit)
+                    self.assertIn("Restart=no", unit)
+                    self.assertEqual("SupplementaryGroups=bitcoin" in unit, role == "bridge")
+                    self.assertEqual((etc / f"{role}.toml").read_text(), configs[f"{role}.toml"])
+                self.assertTrue((root / "usr/local/lib/scsv-payout" / instance / "core_rpc.py").is_file())
+                self.assertTrue((units / "scsv-core-ready@.service").is_file())
+                self.assertFalse((units / "scsv-core-tunnel.service").exists())
+                self.assertFalse((units / "scsv-forward.service").exists())
+                # Never overwrite an existing network, even with the same short suffix.
+                config = etc / "bridge.toml"
+                other = config.read_text().replace(self.plan["network_id"], "ab"*31 + "ef")
+                config.write_text(other)
+                result = subprocess.run(["bash", "-c", stubs + script, HERE / "install.sh", binary,
+                                         root, self.plan["network_id"]], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(config.read_text(), other)
 
     def test_core_ready_only_while_synced_and_retained(self):
         info = dict(chain="main", initialblockdownload=False, pruned=True, pruneheight=990000,
@@ -114,32 +139,26 @@ bitcoin-cli() { exit 1; }
                 core_rpc.check_chain(dict(info, **change), 990000, 100000)
         with patch.dict(os.environ, NOTIFY_SOCKET="/unused"), patch("core_rpc.socket.socket") as sock, \
                 patch("core_rpc.time.time", return_value=100000), patch("core_rpc.time.sleep"), \
-                patch("core_rpc.rpc", side_effect=[info, OSError("lost tunnel")]):
+                patch("core_rpc.rpc", side_effect=[info, OSError("local RPC unavailable")]):
             with self.assertRaises(OSError):
                 core_rpc.monitor(990000)
             sock.return_value.__enter__.return_value.sendall.assert_called_once_with(b"READY=1\nWATCHDOG=1")
 
-    def test_tunnel_and_provider_dependencies(self):
-        tunnel = (HERE / "scsv-core-tunnel.service").read_text()
-        self.assertIn("-L 127.0.0.1:18334:127.0.0.1:8332", tunnel)
-        self.assertIn("StrictHostKeyChecking=yes", tunnel)
-        self.assertIn("ExitOnForwardFailure=yes", tunnel)
-        ready = (HERE / "scsv-core-ready.service").read_text()
-        self.assertIn("BindsTo=scsv-core-tunnel.service", ready)
+    def test_local_core_dependencies(self):
+        ready = (HERE / "scsv-core-ready@.service").read_text()
+        self.assertIn("BindsTo=bitcoind.service", ready)
+        self.assertIn("After=bitcoind.service", ready)
         self.assertIn("Type=notify", ready)
-        shared = (HERE / "shared.conf").read_text()
-        self.assertIn("BindsTo=scsv-core-ready.service", shared)
-        self.assertIn("After=scsv-core-ready.service", shared)
-        self.assertIn("Restart=no", shared)
-        lnd = (HERE / "lnd-rehearsal.conf.example").read_text()
-        self.assertIn("bitcoind.rpchost=127.0.0.1:18334", lnd)
+        self.assertIn("SupplementaryGroups=bitcoin", ready)
+        lnd = (HERE / "lnd.conf.example").read_text()
+        self.assertIn("bitcoind.rpchost=127.0.0.1:8332", lnd)
         self.assertIn("bitcoind.rpcpolling=true", lnd)
         with patch("core_rpc.subprocess.run") as run:
             run.return_value.stdout = b"{}"
             smoke.core("getblockchaininfo")
             cmd = run.call_args.args[0]
-            self.assertIn("-rpcport=18334", cmd)
-            self.assertIn("-rpccookiefile=/etc/scsv-payout/bridge.rpc", cmd)
+            self.assertIn("-rpcport=8332", cmd)
+            self.assertIn("-rpccookiefile=/var/lib/bitcoind/.cookie", cmd)
             self.assertNotIn("-datadir=/var/lib/bitcoind", cmd)
 
     @unittest.skipUnless(os.getenv("PROVIDER_TEST_BINARY"), "set PROVIDER_TEST_BINARY for native config checks")
