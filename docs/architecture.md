@@ -223,3 +223,71 @@ spender of its first input, which it reads from the chain and the mempool alone.
 fails this is lost, and its bundle is published again.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.
+
+`da = "bitcoin"` runs on Bitcoin mainnet through a `bitcoind` the node reaches by
+JSON-RPC (`[bitcoind]`, default `http://127.0.0.1:8332`); there is no mainnet esplora
+backend. This is unaudited software: on mainnet only the DA funding key holds real
+bitcoin, which pays the fees of the publisher's transactions, and the coins the network
+carries are still demo issuance backed by nothing. Before it reaches the chain the node
+refuses what would publish nothing or put that bitcoin at risk: `da_publish = "annex"`
+(Bitcoin Core does not relay it), any public demo or test key in any role (the DA key, the
+validator's, the publisher's and the bridge's, including their demo defaults, and a
+validator or publisher a non-signing node pins by `[validator] pubkey` or
+`[publisher] pubkey`),
+`[bridge] payout_secret` (it would pay real bitcoin for unbacked coins), and a
+`[bitcoind] url` off the loopback interface (JSON-RPC is plain HTTP; reach a remote node
+through an SSH tunnel). At startup it then refuses a `bitcoind` whose
+`getblockchaininfo` names another chain than `main`.
+
+The `bitcoind` may be pruned. The node needs no transaction index: it reads a block's
+transactions by the block's hash, and its own transactions through a watch-only wallet
+(`glass-coins-watch`) holding the funding address's descriptor; the explorer's
+`/bundle/{txid}` reads a confirmed transaction in the block the publication index holds
+it in. It must keep every block
+from the network's `scan_start_height` on, for as long as the network runs: a new data
+directory, or one reset after a format change, scans again from there, and a scan cannot
+pass a block the node pruned. So the prune target must cover the network's whole
+lifetime, or the node must not prune. At startup the node refuses a `bitcoind` that has
+pruned the block its scan reads next: a new ledger's `scan_start_height`, a resumed
+ledger's block after its cursor, or where a replay of deferred data starts (a new
+ledger without a `scan_start_height` seeds its scan from the tip and reads nothing
+older). One that has pruned past `scan_start_height` but not past that is only warned
+about: a reset data directory would stall. A scan that still reaches a pruned block,
+as after a reorganisation below the saved cursor while the node was down, or a replay
+from further back, stops with an error naming the height (Bitcoin Core's `Block not
+available (pruned data)`, `DaError::BlockPruned`) rather than ask for it again. The
+watch-only wallet imports the descriptor without a rescan, which a pruned node could not
+do across the blocks it dropped: the node imports it when it starts, before it prints
+`publisher address: …`, and only what that address receives afterwards is seen. Fund
+it after that line, or set `[bitcoind] rescan_since` to a Unix time before the funding,
+whose blocks the node still holds. A full rescan, or `rescan_since = 0`, which asks for
+one, is refused on mainnet.
+
+Every transaction of one publication (the annex transaction, or the commit and its
+reveal) pays one fee rate, each for its own signed virtual size, rounded up as Bitcoin
+Core rounds what it requires (`crates/node/src/da/fees.rs`). On a `bitcoind` backend
+(`regtest`, `bitcoin`) the rate is `estimatesmartfee` for `[publisher]
+fee_target_blocks` (default 6), raised to `fee_floor` (default and minimum 1 sat/vB) and
+to the node's `mempoolminfee`, and lowered to `fee_cap` (default 10 sat/vB). Without an
+estimate, as on a young regtest chain, or when the node cannot be asked, the
+publication pays the floor, or the mempool minimum if that is higher, and the node says
+so once. The mempool minimum is read apart from the estimate, so it binds also when
+`fee_floor` equals `fee_cap`, which asks for no estimate. While the mempool takes
+nothing at or below the cap the publisher signs nothing (`DaError::FeeAboveCap`) and
+retries every flush. On `mutinynet` esplora is not asked for an estimate: publications pay the
+floor, as they always have. The rate also prices inputs: an output worth no more than
+an input costs at that rate is never spent.
+
+With `[publisher] fee_bump_blocks` set (default 0, off), a `bitcoind` backend also
+raises the fee of a commit-reveal publication whose reveal has waited that many blocks
+in the node's mempool: before each flush, it signs a replacement reveal of the same
+commit with one more funding input and a higher fee, which lifts the commit and the
+unconfirmed commits it chains on (`AnnexDa::bump`, `fees::bump`). Whatever
+`fee_bump_blocks` says, a reveal the node's mempool refuses for paying less than it takes,
+as once its minimum has risen, is signed again the same way at the current rate
+(`AnnexDa::reissue`, `fees::reissue`). Both sign only for a bundle the flush found
+the ledger can still accept something from (`Publisher::fee_scope`, `FeeScope::live`);
+a dead one's retry in that flush (`Publisher::is_dead_payload`) only sends what was
+signed before; a commit refused so, on an anchor still confirmed
+and unspent, gets a new attempt on that anchor at the current rate (`AnnexDa::advance`). The batch bytes do not change; [Consensus](consensus.md) describes how the replacement interacts with the
+publication records, retries and pruning.

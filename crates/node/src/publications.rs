@@ -826,6 +826,20 @@ impl PublicationIndex {
         })
     }
 
+    /// The hashes of the DA blocks the index holds the transaction `txid`
+    /// (display hex) in, as the index keeps them, newest first: where a node
+    /// without a transaction index finds it once it is confirmed.
+    pub fn carrier_blocks(&self, txid: &str) -> Vec<String> {
+        let inner = self.0.lock().unwrap();
+        let mut hashes: Vec<String> = Vec::new();
+        for block in inner.blocks.iter().rev() {
+            if block.txs.iter().any(|tx| tx.txid == txid) && !hashes.contains(&block.block_hash) {
+                hashes.push(block.block_hash.clone());
+            }
+        }
+        hashes
+    }
+
     /// Every ledger root under which a sigil with this nullifier was
     /// accepted, as indexed: one per use of the key. The caller orders them
     /// by the ledger's history, which is what decides which use came first.
@@ -1862,6 +1876,29 @@ mod tests {
         drop(index);
         assert_eq!(height(&PublicationIndex::open(&dir).unwrap()), Some(4));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A transaction is found in every block the index holds it in, newest
+    /// first, and in none a rewind took out.
+    #[test]
+    fn a_carrier_is_found_in_the_blocks_it_was_scanned_in() {
+        let index = PublicationIndex::default();
+        let at = |height: u32| {
+            let mut copy = block(1, 0xa1);
+            copy.height = height;
+            copy.block_hash = hex::encode([height as u8; 32]);
+            copy
+        };
+        index.record(at(3)).unwrap();
+        index.record(at(5)).unwrap();
+        let txid = format!("{:064x}", 1);
+        let hashes = |heights: &[u8]| -> Vec<String> {
+            heights.iter().map(|h| hex::encode([*h; 32])).collect()
+        };
+        assert_eq!(index.carrier_blocks(&txid), hashes(&[5, 3]));
+        assert_eq!(index.carrier_blocks(&format!("{:064x}", 2)), hashes(&[]));
+        index.rewind_after(3).unwrap();
+        assert_eq!(index.carrier_blocks(&txid), hashes(&[3]));
     }
 
     /// The numbering a listing reads is kept as blocks are recorded, a

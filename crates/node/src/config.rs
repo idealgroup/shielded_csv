@@ -30,8 +30,9 @@ pub const DEFAULT_FILE: &str = "glass_coins.toml";
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// DA backend for all services: `memory`, `mutinynet` or `regtest` (a
-    /// local `bitcoind -regtest`, reached as `[bitcoind]` says).
+    /// DA backend for all services: `memory`, `mutinynet`, `regtest` (a
+    /// local `bitcoind -regtest`) or `bitcoin` (a mainnet `bitcoind`, which
+    /// may be pruned); the last two are reached as `[bitcoind]` says.
     pub da: Option<String>,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
     /// protocol parameter, identical for every service and every wallet.
@@ -99,12 +100,15 @@ pub struct Config {
 }
 
 /// The `bitcoind` JSON-RPC interface the node reaches a regtest chain
-/// through (`da = "regtest"`). The node keeps watch-only wallets on it for
-/// the publisher's address and, when it broadcasts payouts, the bridge's.
+/// (`da = "regtest"`) or mainnet (`da = "bitcoin"`) through. The node keeps
+/// watch-only wallets on it for the publisher's address and, when it
+/// broadcasts payouts, the bridge's.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BitcoindSection {
-    /// JSON-RPC URL; default `http://127.0.0.1:18443`, regtest's port.
+    /// JSON-RPC URL; default `http://127.0.0.1:18443` (regtest's port), or
+    /// `http://127.0.0.1:8332` (mainnet's) under `da = "bitcoin"`, which
+    /// refuses a host off the loopback interface.
     pub url: Option<String>,
     /// `rpcuser` and `rpcpassword`, when the node authenticates by them.
     pub user: Option<String>,
@@ -112,6 +116,13 @@ pub struct BitcoindSection {
     /// The `.cookie` file of the bitcoind data directory, when it
     /// authenticates by cookie. Set this or `user` and `password`.
     pub cookie: Option<PathBuf>,
+    /// Unix time the watch-only wallet rescans from when it first imports
+    /// an address, so funds sent to it since are seen. Unset, regtest
+    /// rescans the whole chain and mainnet does not rescan at all: there
+    /// only what an address receives after the node first starts is seen.
+    /// A pruned node must still hold the blocks from this time on; mainnet
+    /// refuses 0, a full rescan.
+    pub rescan_since: Option<u64>,
 }
 
 /// `[genesis_deposit]`: the coin block 1 pays, `amount` to the address
@@ -152,6 +163,29 @@ pub struct PublisherSection {
     pub max_queue: Option<usize>,
     /// Seconds between publish (flush) attempts; at least 1.
     pub interval: Option<u64>,
+    /// On a Bitcoin DA, the least fee rate a publication pays, in sat/vB:
+    /// what it pays when the backend has no estimate, and all it ever pays
+    /// on `mutinynet`, whose esplora is not asked. Default and minimum 1.
+    pub fee_floor: Option<f64>,
+    /// On an RPC backend (`regtest`, `bitcoin`), the most fee rate a
+    /// publication pays, in sat/vB: a higher estimate is lowered to it, and
+    /// while the node's mempool takes nothing at or below it nothing is
+    /// published. Default 10, or `fee_floor` if that is higher; at least
+    /// `fee_floor`.
+    pub fee_cap: Option<f64>,
+    /// On an RPC backend, the confirmation target in blocks that Bitcoin
+    /// Core's `estimatesmartfee` is asked for; default 6, at most 1008.
+    pub fee_target_blocks: Option<u16>,
+    /// On an RPC backend, how many blocks a publication may wait in the
+    /// node's mempool before the publisher raises its fee with a
+    /// replacement reveal of the same commit, which adds one funding input,
+    /// and again each time the replacement has waited as long, up to
+    /// `fee_cap`. Default 0: never. A reveal the node's mempool refuses for
+    /// its fee is signed again at the current rate whatever this says.
+    /// Either is signed only for a bundle the publisher found, that flush,
+    /// the ledger can still accept something from: not one whose sigils
+    /// have all expired.
+    pub fee_bump_blocks: Option<u32>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
 }
@@ -942,6 +976,7 @@ mod tests {
         assert!(full.bitcoind.cookie.is_some());
         assert!(full.bitcoind.user.is_some());
         assert!(full.bitcoind.password.is_some());
+        assert!(full.bitcoind.rescan_since.is_some());
         assert!(full.bridge.payout_secret.is_some());
         assert!(full.validator.pubkey.is_some());
         assert!(full.validator.secret.is_some());
@@ -953,6 +988,10 @@ mod tests {
         assert!(full.publisher.bundle.is_some());
         assert!(full.publisher.max_queue.is_some());
         assert!(full.publisher.interval.is_some());
+        assert!(full.publisher.fee_floor.is_some());
+        assert!(full.publisher.fee_cap.is_some());
+        assert!(full.publisher.fee_target_blocks.is_some());
+        assert!(full.publisher.fee_bump_blocks.is_some());
         assert!(full.publisher.data_dir.is_some());
         assert!(full.vrpc.addr.is_some());
         assert!(full.vrpc.retention.is_some());

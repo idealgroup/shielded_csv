@@ -75,8 +75,9 @@ pub struct NodeArgs {
     /// override the shared top-level settings.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
-    /// DA backend: `memory` (offline, default), `mutinynet`, or `regtest`
-    /// (a local `bitcoind -regtest`; see `[bitcoind]` in the config).
+    /// DA backend: `memory` (offline, default), `mutinynet`, `regtest` (a
+    /// local `bitcoind -regtest`) or `bitcoin` (a mainnet `bitcoind`, which
+    /// may be pruned); see `[bitcoind]` in the config.
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
@@ -154,7 +155,7 @@ struct Settings {
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
-    /// How `da = "regtest"` reaches its bitcoind.
+    /// How `da = "regtest"` and `da = "bitcoin"` reach their bitcoind.
     bitcoind: crate::da::network::RpcConfig,
 }
 
@@ -196,6 +197,8 @@ struct PublisherSettings {
     bundle: usize,
     max_queue: usize,
     interval: u64,
+    /// What its publications pay on a Bitcoin DA.
+    fees: crate::da::fees::FeePolicy,
     data_dir: Option<std::path::PathBuf>,
     /// Under L1 sequencing, the identity this publisher signs its DA
     /// bundles and receipts with; `None` under validator sequencing, where
@@ -231,6 +234,138 @@ struct CourierSettings {
     url: glass_core::courier::PublicUrl,
     data_dir: PathBuf,
     limits: CourierLimits,
+}
+
+/// The `da` value that selects Bitcoin mainnet.
+const MAINNET_DA: &str = "bitcoin";
+
+/// Secret keys anyone with the repository has: the fixed demo keys a role
+/// falls back to without one of its own (validator `0x11…`, publisher
+/// `0x22…`, bridge `0x33…`), and the keys the shipped configs, examples and
+/// tests use (`0x44…`, `0x07…`, and the Mutinynet test wallet
+/// `1234567890abcdef…`). Fine on a test chain; on mainnet a DA key among
+/// them is a wallet anyone can drain, and a signing key among them lets
+/// anyone sign for the network, so `da = "bitcoin"` refuses all of them.
+const PUBLIC_TEST_SECRETS: [[u8; 32]; 6] = [
+    [0x11; 32],
+    [0x22; 32],
+    [0x33; 32],
+    [0x44; 32],
+    [0x07; 32],
+    [
+        0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd,
+        0xef, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab,
+        0xcd, 0xef,
+    ],
+];
+
+/// The keys of [`PUBLIC_TEST_SECRETS`], as `key` makes one from a secret.
+fn public_test_keys<K>(key: impl Fn(SecretKey) -> K) -> impl Iterator<Item = K> {
+    (PUBLIC_TEST_SECRETS.iter())
+        .map(move |secret| key(SecretKey::from_slice(secret).expect("a valid test key")))
+}
+
+/// What `da = "bitcoin"` refuses before it reaches the chain, where its DA
+/// key pays real fees:
+///
+/// - `da_publish = "annex"`: Bitcoin Core does not relay a non-empty annex,
+///   so no publication would ever leave the node's own mempool.
+/// - Any key of [`PUBLIC_TEST_SECRETS`], for any role: the DA funding key,
+///   the validator's, the publisher's (including its demo default under L1
+///   sequencing) and the bridge's (including its demo default), and the
+///   public key of one pinned as the network's validator or publisher by a
+///   node that does not sign as it. Keys are compared by their x-only
+///   public keys, which is all any role signs or pays to, so a key's
+///   negation, with the same x-only key and funding address, is refused
+///   too.
+/// - `[bridge] payout_secret`: the bridge would pay real bitcoin for coins
+///   that are demo issuance, backed by nothing.
+/// - A `[bitcoind] url` that is not on the loopback interface: JSON-RPC is
+///   plain HTTP, and its credentials and the node's transactions would
+///   cross the network in the clear. A remote node is reached through an
+///   SSH tunnel's local end.
+fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
+    let refuse = |what: &str| -> anyhow::Result<()> {
+        anyhow::bail!("refusing to run on Bitcoin mainnet (da = \"{MAINNET_DA}\"): {what}")
+    };
+    if settings.carrier == Carrier::Annex {
+        refuse(
+            "da_publish is \"annex\" (the default), which Bitcoin Core does not relay; set \
+             da_publish = \"witness\"",
+        )?;
+    }
+    // By the x-only key the funding address is derived from: a key and its
+    // negation have the same one, and so the same address.
+    let funding = |key: SecretKey| key.x_only_public_key(secp256k1::SECP256K1).0;
+    if let Some(secret) = settings.secret.as_deref()
+        && let Ok(secret) = SecretKey::from_str(secret)
+        && public_test_keys(funding).any(|key| key == funding(secret))
+    {
+        refuse("the DA funding key is a public demo or test key, which anyone can spend from")?;
+    }
+    if let Some(validator) = &settings.validator
+        && public_test_keys(ValidatorKey::new).any(|key| key.public() == validator.key.public())
+    {
+        refuse("[validator] secret is a public demo or test key")?;
+    }
+    if let Some(publisher) = &settings.publisher {
+        if let Some(key) = &publisher.key
+            && public_test_keys(PublisherKey::new).any(|demo| demo.public() == key.public())
+        {
+            refuse("[publisher] secret is unset or a public demo or test key")?;
+        }
+        if let Some((key, _)) = &publisher.sequencing
+            && public_test_keys(ValidatorKey::new).any(|demo| demo.public() == key.public())
+        {
+            refuse("[validator] secret is a public demo or test key")?;
+        }
+    }
+    // A node that does not sign pins the network's signers by their public
+    // keys; a demo key there makes a network anyone can sign for.
+    let pinned_validators = (settings.validator_pubkey.iter())
+        .chain(settings.validator_relay.iter().map(|(_, key)| key));
+    for pinned in pinned_validators {
+        if public_test_keys(ValidatorKey::new).any(|demo| demo.public() == *pinned) {
+            refuse("[validator] pubkey is a public demo or test key")?;
+        }
+    }
+    if public_test_keys(PublisherKey::new).any(|demo| demo.public() == settings.publisher_key) {
+        refuse("[publisher] pubkey is a public demo or test key")?;
+    }
+    if let Some(bridge) = &settings.bridge {
+        if bridge.payout_key.is_some() {
+            refuse(
+                "[bridge] payout_secret would pay real bitcoin for coins that are demo \
+                 issuance; unset it, and the bridge records payouts only",
+            )?;
+        }
+        let ours = bridge.key.public();
+        if public_test_keys(glass_core::claim::withdrawal::BridgeKey::new)
+            .any(|demo| demo.public() == ours)
+        {
+            refuse("[bridge] secret is unset or a public demo or test key")?;
+        }
+    }
+    let loopback = reqwest::Url::parse(&settings.bitcoind.url)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            let ip = host.trim_start_matches('[').trim_end_matches(']');
+            Some(
+                host == "localhost"
+                    || ip
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()),
+            )
+        })
+        .unwrap_or(false);
+    if !loopback {
+        refuse(
+            "[bitcoind] url is not on the loopback interface (127.0.0.1, ::1 or localhost); \
+             JSON-RPC is plain HTTP, so reach a remote node through an SSH tunnel",
+        )?;
+    }
+    Ok(())
 }
 
 /// Where a node that does not keep its keys in the config file reads them:
@@ -352,11 +487,74 @@ fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// The fee policy `[publisher]` sets (see [`crate::da::fees`]): a floor of
+/// at least 1 sat/vB, a cap of at least the floor (default 10 sat/vB, or
+/// the floor if higher), a confirmation target of 1 to 1008 blocks, and the
+/// blocks a publication waits before its fee is raised (default 0, never).
+fn publisher_fees(
+    section: &crate::config::PublisherSection,
+) -> anyhow::Result<crate::da::fees::FeePolicy> {
+    use crate::da::fees::{DEFAULT_TARGET_BLOCKS, FeePolicy, FeeRate};
+    let rate = |name: &str, sat_per_vb: f64| {
+        FeeRate::from_sat_per_vb(sat_per_vb)
+            .with_context(|| format!("[publisher] {name} must be a positive rate in sat/vB"))
+    };
+    let floor = match section.fee_floor {
+        Some(floor) => rate("fee_floor", floor)?,
+        None => FeeRate::MIN_RELAY,
+    };
+    anyhow::ensure!(
+        floor >= FeeRate::MIN_RELAY,
+        "[publisher] fee_floor must be at least 1 sat/vB, the least every Bitcoin node relays"
+    );
+    let cap = match section.fee_cap {
+        Some(cap) => rate("fee_cap", cap)?,
+        None => floor.max(FeeRate::from_sat_per_kvb(10_000)),
+    };
+    anyhow::ensure!(
+        cap >= floor,
+        "[publisher] fee_cap must be at least fee_floor"
+    );
+    let target_blocks = section.fee_target_blocks.unwrap_or(DEFAULT_TARGET_BLOCKS);
+    anyhow::ensure!(
+        (1..=1008).contains(&target_blocks),
+        "[publisher] fee_target_blocks must be between 1 and 1008, the targets bitcoind estimates"
+    );
+    Ok(FeePolicy {
+        floor,
+        cap,
+        target_blocks,
+        bump_after: section.fee_bump_blocks.unwrap_or(0),
+    })
+}
+
 /// Settings the config file sets that this node, as configured, never
 /// reads: each is reported at startup, so an operator does not tune a value
 /// that changes nothing.
-fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
+fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<String> {
     let mut ignored = Vec::new();
+    let estimates = matches!(da, "regtest" | MAINNET_DA);
+    for (name, set) in [
+        ("fee_cap", file.publisher.fee_cap.is_some()),
+        (
+            "fee_target_blocks",
+            file.publisher.fee_target_blocks.is_some(),
+        ),
+        ("fee_bump_blocks", file.publisher.fee_bump_blocks.is_some()),
+    ] {
+        if set && !estimates {
+            ignored.push(format!(
+                "[publisher] {name} is not used on da = \"{da}\": only a bitcoind backend \
+                 (regtest or bitcoin) is asked for a fee estimate or has its publications' fees \
+                 raised, and publications here pay fee_floor"
+            ));
+        }
+    }
+    if file.publisher.fee_floor.is_some() && da == "memory" {
+        ignored.push(
+            "[publisher] fee_floor is not used on da = \"memory\", which pays no fees".to_string(),
+        );
+    }
     if let Some(ms) = file.validator.block_time_ms
         && sequencing == Sequencing::L1
     {
@@ -396,7 +594,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .map(|name| name.parse().map_err(anyhow::Error::msg))
         .transpose()?
         .unwrap_or_default();
-    for ignored in ignored_settings(&file, sequencing) {
+    let da = opts
+        .da
+        .or(file.da.clone())
+        .unwrap_or_else(|| "memory".into());
+    for ignored in ignored_settings(&file, sequencing, &da) {
         eprintln!("warning: {ignored}");
     }
 
@@ -497,6 +699,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // busy loop against the DA backend.
     let interval = file.publisher.interval.unwrap_or(2);
     anyhow::ensure!(interval > 0, "[publisher] interval must be positive");
+    let fees = publisher_fees(&file.publisher)?;
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -717,19 +920,27 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             (None, None, None) => RpcAuth::None,
             _ => anyhow::bail!("[bitcoind] takes either `cookie`, or `user` and `password`"),
         };
-        // A full rescan, so funds sent before the node's first start are
-        // seen: instant on a regtest chain.
-        RpcConfig::new(
-            section
-                .url
-                .unwrap_or_else(|| "http://127.0.0.1:18443".into()),
-        )
-        .with_auth(auth)
-        .with_rescan(ImportRescan::Full)
+        let mainnet = da == MAINNET_DA;
+        // On regtest a full rescan, so funds sent before the node's first
+        // start are seen: instant on a regtest chain. On mainnet none, which
+        // a pruned node could not do: the address is funded after the node
+        // first watches it, unless `rescan_since` reaches back to the funds.
+        let rescan = match section.rescan_since {
+            Some(time) => ImportRescan::Since(time),
+            None if mainnet => ImportRescan::None,
+            None => ImportRescan::Full,
+        };
+        let url = match mainnet {
+            true => "http://127.0.0.1:8332",
+            false => "http://127.0.0.1:18443",
+        };
+        RpcConfig::new(section.url.unwrap_or_else(|| url.into()))
+            .with_auth(auth)
+            .with_rescan(rescan)
     };
 
     let settings = Settings {
-        da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        da,
         consensus,
         publisher_key,
         validator_pubkey,
@@ -755,6 +966,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 bundle,
                 max_queue,
                 interval,
+                fees,
                 data_dir: file.publisher.data_dir,
                 key: publisher_signer,
                 sequencing: (sequencing == Sequencing::Validator)
@@ -798,6 +1010,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         bridge,
         bitcoind,
     };
+    if settings.da == MAINNET_DA {
+        refuse_unsafe_mainnet(&settings)?;
+    }
     if let Some(payout_key) = settings.bridge.as_ref().and_then(|b| b.payout_key) {
         if settings.bridge.as_ref().unwrap().data_dir.is_none() {
             anyhow::bail!("[bridge] payout_secret requires a persistent data_dir");
@@ -868,8 +1083,14 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             let backend = crate::da::network::BitcoinNetwork::regtest(settings.bitcoind.clone());
             run_bitcoin(settings, backend, ledger_start).await
         }
+        MAINNET_DA => {
+            let backend = crate::da::network::BitcoinNetwork::mainnet(settings.bitcoind.clone())?;
+            run_bitcoin(settings, backend, ledger_start).await
+        }
         other => {
-            anyhow::bail!("unknown da `{other}`, expected `memory`, `mutinynet` or `regtest`")
+            anyhow::bail!(
+                "unknown da `{other}`, expected `memory`, `mutinynet`, `regtest` or `{MAINNET_DA}`"
+            )
         }
     };
     finish_startup(result)
@@ -941,6 +1162,7 @@ trait ScanTrail: PublicationLedger {
     fn scan_start_height(&self) -> Option<u32>;
     fn checkpoint(&mut self) -> std::io::Result<()>;
     fn has_replay(&self) -> bool;
+    fn replay_height(&self) -> Option<u32>;
     fn replay_from(&mut self) -> std::io::Result<Option<u32>>;
     fn restore_scan_trail(&mut self, trail: &[Cursor]) -> std::io::Result<()>;
     fn replay_chain_trail(&self) -> Vec<Cursor>;
@@ -994,6 +1216,10 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn has_replay(&self) -> bool {
         Ledger::has_replay(self)
+    }
+
+    fn replay_height(&self) -> Option<u32> {
+        Ledger::replay_height(self)
     }
 
     fn replay_from(&mut self) -> std::io::Result<Option<u32>> {
@@ -2087,6 +2313,16 @@ async fn scan_loop<D: NullifierDa>(
         let asked = unix_now();
         let block = match scanner.try_next_block().await {
             Ok(block) => block,
+            // Asked again, a pruned node never has it: on a reorganisation
+            // below a saved cursor, or a replay, as much as at a start.
+            Err(e) if let Some(height) = D::pruned_height(&e) => {
+                anyhow::bail!(
+                    "the DA backend no longer has the block at height {height}, which the scan \
+                     needs ({e:?}): bitcoind has pruned it. Keep every block the ledger may \
+                     read (a larger prune target, or no pruning) and let bitcoind fetch it \
+                     again, as by a -reindex"
+                );
+            }
             Err(e) => {
                 eprintln!("scan error (retrying): {e:?}");
                 tokio::time::sleep(SCAN_POLL).await;
@@ -3044,13 +3280,22 @@ where
     D: NullifierDa,
     S: glass_core::ledger::SigilStore,
 {
-    let watched: Vec<_> = {
+    let (watched, scope) = {
         let publisher = publisher.lock().await;
         publisher.acknowledge_scanned();
-        (publisher.watched().into_iter())
+        let watched: Vec<_> = (publisher.watched().into_iter())
             .map(|(bid, bytes, handles)| (bid, publisher.generation(bid), bytes, handles))
-            .collect()
+            .collect();
+        let scope =
+            publisher.fee_scope(watched.iter().map(|(bid, _, bytes, _)| (*bid, &bytes[..])));
+        (watched, scope)
     };
+    // Before the watched payloads are looked for, so that one whose fee was
+    // raised is answered for by its new carrier in the same round. Only a
+    // watched bundle the ledger can still accept something from gets a new
+    // fee; a dead one's retry below signs nothing new: what was signed is
+    // sent again.
+    da.bump_fees(&scope).await;
     for (bid, generation, bytes, handles) in watched {
         let republished = match crate::publisher::known(da, &bytes, &handles).await {
             Ok(true) => continue,
@@ -3075,7 +3320,9 @@ where
                 continue;
             }
         };
-        println!("republished a payload the DA layer lost: {handle:?}");
+        // Also how a payload whose carrier a fee bump replaced gets the new
+        // handle: nothing is built then (see `AnnexDa::advance`).
+        println!("republished a payload the DA layer lost, or whose fee it raised: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
     }
     let mut remaining = publisher.lock().await.ready_items();
@@ -3129,7 +3376,96 @@ async fn run_memory(settings: Settings, ledger_start: LedgerStart) -> anyhow::Re
     join_servers(set).await
 }
 
-/// Run on a Bitcoin chain reached through `backend`: Mutinynet or regtest.
+/// What a mainnet node checks of its bitcoind before it opens its ledger:
+/// that the node follows mainnet. Returns the height below which it has
+/// pruned every block, if it prunes, for [`check_pruned_blocks`].
+async fn check_mainnet_bitcoind(
+    backend: &crate::da::network::BitcoinNetwork,
+    settings: &Settings,
+) -> anyhow::Result<Option<u32>> {
+    let info = backend
+        .chain_info()
+        .await
+        .map_err(|e| anyhow::anyhow!("asking bitcoind which chain it follows: {e}"))?
+        .context("an RPC backend reports its chain")?;
+    let expected = backend.expected_chain().unwrap_or("main");
+    anyhow::ensure!(
+        info.chain == expected,
+        "bitcoind at {} follows the `{}` chain, not `{expected}`: da = \"{MAINNET_DA}\" needs a \
+         mainnet node",
+        settings.bitcoind.url,
+        info.chain
+    );
+    Ok(info.prune_height)
+}
+
+/// The lowest DA height the scan reads from here on, as [`start_scan`] and
+/// [`scan_loop`] choose it, read before [`start_ledger`]: the block after
+/// the saved cursor; with none, `scan_start_height` (0 unset) for a ledger
+/// that has started its scan, and for a fresh one its explicit origin; a
+/// replay of deferred data from lower down. `None` when nothing below the
+/// tip is read: a fresh ledger without an origin seeds its scan from the
+/// tip's headers.
+async fn next_scan_height<D>(services: &Services<D>) -> Option<u32>
+where
+    D: NullifierDa + Send + 'static,
+{
+    let cursor = services.committer.cursor().await;
+    let (started, origin, replay) = services
+        .committer
+        .with_trail(|ledger| {
+            (
+                ledger.has_checkpoint() || ledger.has_replay(),
+                ledger.scan_start_height(),
+                ledger.replay_height(),
+            )
+        })
+        .await;
+    let next = match (cursor, started) {
+        (Some(cursor), _) => Some(cursor.height.saturating_add(1)),
+        (None, true) => Some(origin.unwrap_or(0)),
+        (None, false) => origin,
+    };
+    next.into_iter().chain(replay).min()
+}
+
+/// Refuse to scan on a bitcoind that has pruned the block the scan reads
+/// next ([`next_scan_height`]): it would ask for it again and again and
+/// never get it. Checked before [`start_ledger`], so a refused new ledger
+/// keeps its `ledger_start_permit`. A node that has pruned past
+/// `scan_start_height` but not past where its ledger reads is only warned:
+/// a data directory reset would stall. This takes the saved cursor as it
+/// is: a reorganisation below it while the node was down, or a later
+/// replay, can still send the scan to a pruned block, which then stops it
+/// ([`NullifierDa::pruned_height`]).
+async fn check_pruned_blocks<D>(
+    services: &Services<D>,
+    settings: &Settings,
+    pruned: u32,
+) -> anyhow::Result<()>
+where
+    D: NullifierDa + Send + 'static,
+{
+    if let Some(next) = next_scan_height(services).await {
+        anyhow::ensure!(
+            next >= pruned,
+            "bitcoind has pruned every block below {pruned}, and the scan reads DA height {next} \
+             next: it would never get that block. Keep every block from scan_start_height on (a \
+             larger prune target, or no pruning)"
+        );
+    }
+    if let Some(start) = settings.scan_start_height.filter(|start| *start < pruned) {
+        eprintln!(
+            "warning: bitcoind has pruned every block below {pruned}, and this network's scan \
+             starts at {start}: a data directory reset would never catch up. Keep every block \
+             from scan_start_height on (a larger prune target, or no pruning)"
+        );
+    }
+    Ok(())
+}
+
+/// Run on a Bitcoin chain reached through `backend`: Mutinynet, regtest or
+/// mainnet.
 async fn run_bitcoin(
     settings: Settings,
     backend: crate::da::network::BitcoinNetwork,
@@ -3147,6 +3483,12 @@ async fn run_bitcoin(
         .as_ref()
         .and_then(|bridge| bridge.payout_key)
         .map(|key| Payer::new(key, &backend));
+    let pruned = match backend {
+        crate::da::network::BitcoinNetwork::Mainnet(_) => {
+            check_mainnet_bitcoind(&backend, &settings).await?
+        }
+        _ => None,
+    };
     let mut annex = AnnexDa::new(secret_key, backend, settings.marker, settings.carrier)?;
     // A publisher keeps the records of what it published beside its log, so
     // a restart carries on with the same anchors and signed attempts.
@@ -3155,14 +3497,29 @@ async fn run_bitcoin(
     {
         annex = annex.with_state(&dir)?;
     }
+    if let Some(publisher) = &settings.publisher {
+        annex = annex.with_fees(publisher.fees);
+    }
     let da: &'static AnnexDa = Box::leak(Box::new(annex));
-
-    let services = build_services(&settings, da, &ledger_start)?;
-    start_ledger(&services, &da, &ledger_start).await?;
-    catch_up(&services, &da).await?;
-    if services.publisher.is_some() {
+    if settings.publisher.is_some() {
+        // On mainnet the watch-only wallet is set up before the address is
+        // shown, and without a rescan: what is sent to it after this line
+        // is seen, what was sent before it is not, unless `[bitcoind]
+        // rescan_since` reaches back to it.
+        if matches!(da.backend(), crate::da::network::BitcoinNetwork::Mainnet(_)) {
+            da.watch()
+                .await
+                .map_err(|e| anyhow::anyhow!("watching the publisher address in bitcoind: {e}"))?;
+        }
         println!("publisher address: {}", da.address());
     }
+
+    let services = build_services(&settings, da, &ledger_start)?;
+    if let Some(pruned) = pruned {
+        check_pruned_blocks(&services, &settings, pruned).await?;
+    }
+    start_ledger(&services, &da, &ledger_start).await?;
+    catch_up(&services, &da).await?;
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
             PubHandle::Pruned(p) => {
@@ -3182,7 +3539,7 @@ async fn run_bitcoin(
         &mut set,
         &services,
         &settings,
-        Some(explorer::bundles_from_chain(da)),
+        Some(explorer::bundles_from_chain(da, services.index.clone())),
         payer,
     )
     .await?;
@@ -3381,6 +3738,210 @@ mod tests {
                     .starts_with("[bridge] checks claims against this node's own ledger view"),
                 "{name}"
             );
+        }
+    }
+
+    /// `da = "bitcoin"` refuses, before it reaches the chain, what would
+    /// publish nothing or put real bitcoin at risk: the annex, every public
+    /// demo or test key, bridge payouts, and an RPC URL off the loopback
+    /// interface. A config without any of them gets as far as asking its
+    /// bitcoind which chain it follows.
+    #[tokio::test]
+    async fn mainnet_refuses_what_is_unsafe_there() {
+        const OK: &str = r#"
+da = "bitcoin"
+da_publish = "witness"
+secret = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+sequencing = "validator"
+[bitcoind]
+url = "http://127.0.0.1:1"
+[publisher]
+enable = true
+[validator]
+enable = true
+secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
+"#;
+        let run_with = |config: String, name: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "glass-node-mainnet-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(&path, config).unwrap();
+            let args = NodeArgs {
+                config: Some(path.clone()),
+                da: None,
+                da_publish: None,
+                uniqueness_window: None,
+                max_anchor_age: None,
+                secret: None,
+                marker: None,
+                scan_start_height: None,
+                validator_secret: None,
+                sequencing: None,
+            };
+            async move {
+                let refused = run(args).await.unwrap_err().to_string();
+                std::fs::remove_file(&path).unwrap();
+                refused
+            }
+        };
+        let test_key = "1234567890abcdef".repeat(4);
+        // A key's negation: the same x-only key, the same funding address.
+        let negated = |hex: &str| {
+            let key = SecretKey::from_str(hex).unwrap();
+            assert_eq!(
+                key.x_only_public_key(secp256k1::SECP256K1).0,
+                key.negate().x_only_public_key(secp256k1::SECP256K1).0
+            );
+            hex::encode(key.negate().secret_bytes())
+        };
+        let demo = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let demo_validator = hex::encode(ValidatorKey::new(demo).public().serialize());
+        let demo_publisher = hex::encode(PublisherKey::new(demo).public().to_bytes());
+        for (name, config, refusal) in [
+            (
+                "annex",
+                OK.replace("da_publish = \"witness\"\n", ""),
+                "da_publish is \"annex\"",
+            ),
+            (
+                "test-da-key",
+                OK.replace(&"5a".repeat(32), &test_key),
+                "the DA funding key is a public demo or test key",
+            ),
+            (
+                "negated-test-da-key",
+                OK.replace(&"5a".repeat(32), &negated(&test_key)),
+                "the DA funding key is a public demo or test key",
+            ),
+            (
+                "negated-demo-validator-key",
+                OK.replace(&"5b".repeat(32), &negated(&"11".repeat(32))),
+                "[validator] secret is a public demo or test key",
+            ),
+            (
+                "demo-validator-key",
+                OK.replace(&"5b".repeat(32), &"11".repeat(32)),
+                "[validator] secret is a public demo or test key",
+            ),
+            (
+                "demo-publisher-key",
+                OK.replace("sequencing = \"validator\"\n", "")
+                    .replace("[validator]\nenable = true\n", "[validator]\n")
+                    .replace(&format!("secret = \"{}\"\n", "5b".repeat(32)), ""),
+                "[publisher] secret is unset or a public demo or test key",
+            ),
+            (
+                "demo-validator-pubkey",
+                format!(
+                    "{}[vrpc]\nenable = true\n",
+                    OK.replace("[publisher]\nenable = true\n", "").replace(
+                        &format!("enable = true\nsecret = \"{}\"\n", "5b".repeat(32)),
+                        &format!("pubkey = \"{demo_validator}\"\n"),
+                    )
+                ),
+                "[validator] pubkey is a public demo or test key",
+            ),
+            (
+                "demo-publisher-pubkey",
+                format!(
+                    "{}[vrpc]\nenable = true\n",
+                    OK.replace("sequencing = \"validator\"\n", "")
+                        .replace(
+                            "[publisher]\nenable = true\n",
+                            &format!("[publisher]\npubkey = \"{demo_publisher}\"\n"),
+                        )
+                        .replace(
+                            &format!(
+                                "[validator]\nenable = true\nsecret = \"{}\"\n",
+                                "5b".repeat(32)
+                            ),
+                            "",
+                        )
+                ),
+                "[publisher] pubkey is a public demo or test key",
+            ),
+            (
+                "bridge-payouts",
+                format!(
+                    "{OK}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
+                     \"http://127.0.0.1:8160\"\nsecret = \"{}\"\npayout_secret = \"{}\"\n",
+                    "5c".repeat(32),
+                    "5d".repeat(32)
+                ),
+                "[bridge] payout_secret would pay real bitcoin",
+            ),
+            (
+                "demo-bridge-key",
+                format!(
+                    "{OK}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
+                     \"http://127.0.0.1:8160\"\n"
+                ),
+                "[bridge] secret is unset or a public demo or test key",
+            ),
+            (
+                "remote-rpc",
+                OK.replace("127.0.0.1:1", "10.1.2.3:8332"),
+                "[bitcoind] url is not on the loopback interface",
+            ),
+        ] {
+            let refused = run_with(config, name).await;
+            assert!(
+                refused.starts_with("refusing to run on Bitcoin mainnet")
+                    && refused.contains(refusal),
+                "{name}: {refused}"
+            );
+        }
+        let reached = run_with(OK.to_string(), "ok").await;
+        assert!(
+            reached.starts_with("asking bitcoind which chain it follows"),
+            "{reached}"
+        );
+    }
+
+    /// The fee settings default to 1 sat/vB up to 10, estimated for six
+    /// blocks; a floor below 1 sat/vB, a cap below the floor and a target
+    /// bitcoind does not estimate are refused.
+    #[test]
+    fn publisher_fee_settings() {
+        use crate::da::fees::{FeePolicy, FeeRate};
+        let fees = |config: &str| {
+            let file: Config = toml::from_str(&format!("[publisher]\n{config}")).unwrap();
+            publisher_fees(&file.publisher).map_err(|e| e.to_string())
+        };
+        let rate = FeeRate::from_sat_per_kvb;
+        assert_eq!(
+            fees(""),
+            Ok(FeePolicy {
+                floor: rate(1_000),
+                cap: rate(10_000),
+                target_blocks: 6,
+                bump_after: 0,
+            })
+        );
+        assert_eq!(
+            fees("fee_floor = 2.5\nfee_cap = 50\nfee_target_blocks = 3\nfee_bump_blocks = 3\n"),
+            Ok(FeePolicy {
+                floor: rate(2_500),
+                cap: rate(50_000),
+                target_blocks: 3,
+                bump_after: 3,
+            })
+        );
+        assert_eq!(fees("fee_floor = 20\n").unwrap().cap, rate(20_000));
+        for (bad, refusal) in [
+            ("fee_floor = 0.5", "fee_floor must be at least 1 sat/vB"),
+            ("fee_floor = -1", "fee_floor must be a positive rate"),
+            ("fee_cap = 0.5", "fee_cap must be at least fee_floor"),
+            (
+                "fee_floor = 5\nfee_cap = 4",
+                "fee_cap must be at least fee_floor",
+            ),
+            ("fee_target_blocks = 0", "between 1 and 1008"),
+            ("fee_target_blocks = 1009", "between 1 and 1008"),
+        ] {
+            let refused = fees(bad).unwrap_err();
+            assert!(refused.contains(refusal), "{bad}: {refused}");
         }
     }
 
@@ -3672,6 +4233,8 @@ payout_secret = "{}"
         cap: Arc<std::sync::atomic::AtomicUsize>,
         /// Whether `known` fails, as a backend that cannot be reached.
         deaf: Arc<std::sync::atomic::AtomicBool>,
+        /// Every scope a fee pass was given, in order.
+        scopes: Arc<std::sync::Mutex<Vec<crate::da::FeeScope>>>,
     }
     struct CappedScanner(crate::da::memory::MemoryScanner);
     impl crate::da::NullifierScanner for CappedScanner {
@@ -3714,6 +4277,86 @@ payout_secret = "{}"
         fn scanner(&self, from: u32) -> Self::Scanner {
             CappedScanner(self.inner.scanner(from))
         }
+        async fn bump_fees(&self, scope: &crate::da::FeeScope) {
+            self.scopes.lock().unwrap().push(scope.clone());
+        }
+    }
+
+    /// A fee pass may spend only on bundles the round found live: with more
+    /// expired bundles in flight than a round looks at, the one past the
+    /// page is in neither list, so it gets no new fee either. A live bundle
+    /// is named with the generation it is published for. Both flush paths
+    /// behave the same.
+    #[tokio::test]
+    async fn a_fee_pass_spends_only_on_bundles_found_live() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        const BUNDLES: u32 = 33;
+        for through_node_loop in [true, false] {
+            let da = CappedDa {
+                inner: MemoryDa::default(),
+                cap: Arc::new(usize::MAX.into()),
+                deaf: Arc::new(false.into()),
+                scopes: Arc::default(),
+            };
+            let mut publisher = Publisher::new(
+                da.clone(),
+                PublisherConfig {
+                    max_bundle_size: 1,
+                    max_queue: 64,
+                    uniqueness_window: 64,
+                    max_anchor_age: 40,
+                },
+                test_publisher(),
+            );
+            for i in 1..=u128::from(BUNDLES) {
+                publisher.submit(sigil(i)).unwrap();
+            }
+            assert_eq!(publisher.flush().await.unwrap().len(), BUNDLES as usize);
+            let sent: Vec<Vec<u8>> = (0..BUNDLES)
+                .flat_map(|height| da.inner.payloads(height).unwrap())
+                .collect();
+            assert_eq!(sent.len(), BUNDLES as usize);
+            let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
+            let flush = async |publisher: &SharedPublisher<CappedDa, Pruned>| {
+                if through_node_loop {
+                    flush_round(publisher, &da).await
+                } else {
+                    publisher.lock().await.flush().await.map(|_| ())
+                }
+            };
+
+            // Live: those the round looks at are named, each with its
+            // generation; the one past the page is not.
+            flush(&publisher).await.unwrap();
+            let scope = da.scopes.lock().unwrap().pop().unwrap();
+            assert!(scope.dead.is_empty());
+            assert!(scope.live.len() < sent.len(), "one is past the page");
+            let held = publisher.lock().await;
+            for (bytes, generation) in &scope.live {
+                assert!(sent.contains(bytes));
+                let bid = glass_core::hash::hash(glass_core::hash::Untagged, &[bytes]);
+                assert_eq!(*generation, held.generation(bid));
+            }
+            drop(held);
+
+            // Expired: none is live, and the one past the page is not
+            // named dead either, nor spent on.
+            {
+                let mut held = publisher.lock().await;
+                for height in 1..=41 {
+                    let root = held.validator().lock().unwrap().root();
+                    let filler = sigil_anchored(1_000 + height, root);
+                    held.ingest_block(height as u32, [bundle(&[filler])]);
+                }
+                assert_eq!(held.in_flight_bundles().len(), BUNDLES as usize);
+                assert!(sent.iter().all(|bytes| held.is_dead_payload(bytes)));
+            }
+            flush(&publisher).await.unwrap();
+            let scope = da.scopes.lock().unwrap().pop().unwrap();
+            assert!(scope.live.is_empty(), "{} live", scope.live.len());
+            assert!(scope.dead.len() < sent.len(), "one is past the page");
+            assert!(scope.dead.iter().all(|bytes| sent.contains(bytes)));
+        }
     }
 
     /// A bundle whose sigils have all expired is still retried, but a DA
@@ -3729,6 +4372,7 @@ payout_secret = "{}"
                 inner: MemoryDa::default(),
                 cap: Arc::new(usize::MAX.into()),
                 deaf: Arc::new(false.into()),
+                scopes: Arc::default(),
             };
             let mut publisher = Publisher::new(
                 da.clone(),
@@ -3852,6 +4496,7 @@ payout_secret = "{}"
             inner: MemoryDa::default(),
             cap: Arc::new(usize::MAX.into()),
             deaf: Arc::new(false.into()),
+            scopes: Arc::default(),
         };
         da.inner.mine(vec![]);
         let mut publisher = Publisher::new(
@@ -3998,7 +4643,7 @@ payout_secret = "{}"
     #[test]
     fn settings_the_configuration_ignores_are_reported() {
         let ignored = |config: &str, sequencing| {
-            ignored_settings(&toml::from_str(config).unwrap(), sequencing)
+            ignored_settings(&toml::from_str(config).unwrap(), sequencing, "regtest")
         };
         let both = "[vrpc]\nenable = true\nretention = 400\n[archive]\nenable = true\n\
                     [validator]\nenable = true\nblock_time_ms = 500\n";
@@ -4030,6 +4675,20 @@ payout_secret = "{}"
         ] {
             assert!(ignored(used, Sequencing::L1).is_empty(), "{used}");
         }
+
+        // Only a bitcoind backend estimates fees; the floor is paid on
+        // Mutinynet too, and nothing on the in-memory DA.
+        let fees = "[publisher]\nfee_floor = 2\nfee_cap = 50\nfee_target_blocks = 3\n\
+                    fee_bump_blocks = 3\n";
+        assert!(ignored(fees, Sequencing::L1).is_empty());
+        let on = |da| ignored_settings(&toml::from_str(fees).unwrap(), Sequencing::L1, da);
+        assert!(on(MAINNET_DA).is_empty());
+        let reported = on("mutinynet");
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert!(reported[0].contains("[publisher] fee_cap is not used on da = \"mutinynet\""));
+        assert!(reported[1].contains("[publisher] fee_target_blocks"));
+        assert!(reported[2].contains("[publisher] fee_bump_blocks"));
+        assert_eq!(on("memory").len(), 4);
     }
 
     #[test]
@@ -4063,6 +4722,7 @@ payout_secret = "{}"
                 bundle: 8,
                 max_queue: 8,
                 interval: 1,
+                fees: crate::da::fees::FeePolicy::FIXED_MIN_RELAY,
                 data_dir: dir("publisher"),
                 key: Some(test_publisher()),
                 sequencing: None,
@@ -4091,6 +4751,32 @@ payout_secret = "{}"
         assert_eq!(shared_data_dir(&settings), dir("archive"));
         settings.publisher.as_mut().unwrap().data_dir = None;
         assert_eq!(shared_data_dir(&settings), dir("archive"));
+    }
+
+    /// The height a pruned node's check compares is where the scan reads
+    /// next: a fresh ledger's explicit origin, nothing below the tip for
+    /// one seeded from it, and once started the block after its cursor.
+    #[tokio::test]
+    async fn the_next_scan_height_is_where_the_scan_reads() {
+        let da = MemoryDa::default();
+        for _ in 0..12 {
+            da.mine(vec![]);
+        }
+        let tip = da.tip_height().await.unwrap().unwrap();
+        for (origin, fresh, started) in [(Some(3), Some(3), Some(3)), (None, None, Some(tip + 1))] {
+            let mut settings = vrpc_only_settings(Consensus::new(100, 200), None);
+            settings.scan_start_height = origin;
+            let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
+            assert_eq!(next_scan_height(&services).await, fresh, "{origin:?}");
+            start_scan(&services, &da).await.unwrap();
+            assert_eq!(next_scan_height(&services).await, started, "{origin:?}");
+            catch_up(&services, &da).await.unwrap();
+            assert_eq!(
+                next_scan_height(&services).await,
+                Some(tip + 1),
+                "{origin:?}"
+            );
+        }
     }
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.
@@ -4167,6 +4853,8 @@ payout_secret = "{}"
         inner: MemoryDa,
         mode: Arc<std::sync::atomic::AtomicU8>,
         fail_block_hash: Arc<std::sync::atomic::AtomicBool>,
+        /// Its scanner answers every block pruned.
+        pruned: Arc<std::sync::atomic::AtomicBool>,
     }
     impl ReorgingHeaderDa {
         fn new() -> Self {
@@ -4174,12 +4862,16 @@ payout_secret = "{}"
                 inner: MemoryDa::default(),
                 mode: Arc::new(DISARMED.into()),
                 fail_block_hash: Arc::new(false.into()),
+                pruned: Arc::new(false.into()),
             }
         }
     }
     /// [`ReorgingHeaderDa`]'s scanner: a [`MemoryDa`] scanner under its
     /// error type.
-    struct ReorgingHeaderScanner(crate::da::memory::MemoryScanner);
+    struct ReorgingHeaderScanner(
+        crate::da::memory::MemoryScanner,
+        Arc<std::sync::atomic::AtomicBool>,
+    );
     impl NullifierScanner for ReorgingHeaderScanner {
         type Error = &'static str;
         type Block = crate::da::memory::MemoryBlock;
@@ -4187,6 +4879,9 @@ payout_secret = "{}"
             Ok(self.0.next_block().await.unwrap())
         }
         async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("pruned");
+            }
             Ok(self.0.try_next_block().await.unwrap())
         }
     }
@@ -4239,7 +4934,10 @@ payout_secret = "{}"
             Ok(self.inner.block_hash(height).await.unwrap())
         }
         fn scanner(&self, from: u32) -> Self::Scanner {
-            ReorgingHeaderScanner(self.inner.scanner(from))
+            ReorgingHeaderScanner(self.inner.scanner(from), self.pruned.clone())
+        }
+        fn pruned_height(error: &Self::Error) -> Option<u32> {
+            (*error == "pruned").then_some(7)
         }
     }
 
@@ -4278,6 +4976,28 @@ payout_secret = "{}"
         );
         assert_eq!(da.mode.load(std::sync::atomic::Ordering::SeqCst), DISARMED);
         assert!(!services.index.dated_at(2));
+    }
+
+    /// A block the backend has pruned stops the scan with the reason, rather
+    /// than asking for it again and again: here a reorganisation under the
+    /// saved cursor sends the scan back below it.
+    #[tokio::test]
+    async fn a_pruned_block_stops_the_scan() {
+        let (da, services) = restarted_at_the_tip().await;
+        da.inner.reorg(1);
+        da.inner.mine(vec![]);
+        da.inner.mine(vec![]);
+        da.pruned.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = tokio::time::timeout(Duration::from_secs(30), catch_up(&services, &da))
+            .await
+            .expect("the scan stops")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer has the block at height 7"),
+            "{error:#}"
+        );
     }
 
     /// A restart whose saved cursor is the DA tip dates it by its header

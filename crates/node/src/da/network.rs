@@ -11,6 +11,14 @@
 //!   `ssh -N -L 38332:localhost:38332 my-node`, then
 //!   `RpcConfig::new("http://127.0.0.1:38332")`.
 //! - [`BitcoinNetwork::Regtest`]: a local `bitcoind -regtest`.
+//! - [`BitcoinNetwork::Mainnet`]: a Bitcoin mainnet `bitcoind`, pruned or
+//!   not, over the same JSON-RPC interface. There is no mainnet esplora
+//!   path: the node needs its own view of the chain, and a pruned node is
+//!   enough because every lookup it makes is either through its watch-only
+//!   wallet or qualified by the block hash (see [`transaction`]), so it needs
+//!   no `txindex`. It must keep every block from the network's
+//!   `scan_start_height` on, which a scan from that height (a fresh data
+//!   directory, or one reset after a format change) reads again.
 //!
 //! # Watch-only wallet (RPC backends)
 //!
@@ -27,16 +35,18 @@
 //! funds received after the import are visible; set [`RpcConfig::rescan`]
 //! ([`ImportRescan`]) when pointing at an address with existing history —
 //! `Since(timestamp)` also works on pruned nodes as long as the range lies
-//! within the retained blocks, while `Full` does not.
+//! within the retained blocks, while `Full` does not, and is refused on
+//! mainnet.
 //!
 //! [`AnnexDa`]: super::annex::AnnexDa
+//! [`transaction`]: BitcoinNetwork::transaction
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ::bitcoin::{
-    Address, BlockHash, CompactTarget, Network, OutPoint, Transaction, TxMerkleNode, Txid, Wtxid,
-    block, hashes::Hash,
+    Address, Amount, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction,
+    TxMerkleNode, TxOut, Txid, Wtxid, block, hashes::Hash,
 };
 pub use bitcoincore_rpc::Auth as RpcAuth;
 use bitcoincore_rpc::{
@@ -47,6 +57,7 @@ use esplora_client::{AsyncClient, Builder as EsploraBuilder, api, r#async::Defau
 use tokio::sync::OnceCell;
 
 use super::annex::DaError;
+use super::fees::{FeeRate, MempoolFees};
 
 /// The hosted Mutinynet esplora endpoint.
 pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
@@ -67,10 +78,11 @@ pub enum ImportRescan {
     #[default]
     None,
     /// Rescan from a unix timestamp. Works on pruned nodes as long as the
-    /// range lies within the retained blocks.
+    /// range lies within the retained blocks. `Since(0)` is a full rescan.
     Since(u64),
     /// Rescan the whole chain. Instant on a fresh regtest, expensive on a
-    /// synced Mutinynet node, and **fails on pruned nodes**.
+    /// synced Mutinynet node, and **fails on pruned nodes**: refused by
+    /// [`BitcoinNetwork::mainnet`].
     Full,
 }
 
@@ -124,6 +136,19 @@ pub enum BitcoinNetwork {
     MutinynetRpc(RpcBackend),
     /// A local `bitcoind -regtest` via JSON-RPC.
     Regtest(RpcBackend),
+    /// A Bitcoin mainnet `bitcoind` via JSON-RPC, which may be pruned.
+    Mainnet(RpcBackend),
+}
+
+/// What `getblockchaininfo` says of the chain a node follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainInfo {
+    /// Bitcoin Core's name for its chain: `main`, `test`, `testnet4`,
+    /// `signet` or `regtest`.
+    pub chain: String,
+    /// The lowest height whose block the node still has, when it prunes;
+    /// `None` on a node that keeps every block.
+    pub prune_height: Option<u32>,
 }
 
 /// One address-mempool snapshot shared by payout recovery and input selection.
@@ -160,6 +185,22 @@ impl BitcoinNetwork {
         Self::Regtest(RpcBackend::new(config))
     }
 
+    /// A Bitcoin mainnet `bitcoind`. A full rescan is refused: it fails on a
+    /// pruned node, and on an unpruned one reads the whole chain for an
+    /// address that held nothing before this network existed. So is a
+    /// rescan from time 0, which the import asks for in the same words.
+    pub fn mainnet(config: RpcConfig) -> Result<Self, DaError> {
+        if matches!(config.rescan, ImportRescan::Full | ImportRescan::Since(0)) {
+            return Err(DaError::WalletSetup(
+                "a full rescan, or one from time 0, is refused on mainnet: it fails on a \
+                 pruned node; fund the address after the node first imports it, or rescan \
+                 from a later time"
+                    .to_string(),
+            ));
+        }
+        Ok(Self::Mainnet(RpcBackend::new(config)))
+    }
+
     /// The same chain through a watch-only wallet of its own, named `wallet`
     /// on RPC backends (esplora has none). An RPC backend's wallet is set up
     /// once, for one descriptor, and `listunspent` on it is the outputs of
@@ -174,6 +215,9 @@ impl BitcoinNetwork {
             Self::Regtest(rpc) => {
                 Self::Regtest(RpcBackend::new(rpc.config.clone().with_wallet(wallet)))
             }
+            Self::Mainnet(rpc) => {
+                Self::Mainnet(RpcBackend::new(rpc.config.clone().with_wallet(wallet)))
+            }
         }
     }
 
@@ -182,6 +226,146 @@ impl BitcoinNetwork {
         match self {
             Self::MutinynetEsplora(_) | Self::MutinynetRpc(_) => Network::Signet,
             Self::Regtest(_) => Network::Regtest,
+            Self::Mainnet(_) => Network::Bitcoin,
+        }
+    }
+
+    /// The chain an RPC backend's node must report (`getblockchaininfo`'s
+    /// `chain`); `None` for esplora, which is not asked.
+    pub fn expected_chain(&self) -> Option<&'static str> {
+        match self {
+            Self::MutinynetEsplora(_) => None,
+            Self::MutinynetRpc(_) => Some("signet"),
+            Self::Regtest(_) => Some("regtest"),
+            Self::Mainnet(_) => Some("main"),
+        }
+    }
+
+    /// The chain an RPC backend's node follows and how far it has pruned
+    /// (`getblockchaininfo`); `None` for esplora. Read as JSON, so a chain
+    /// name this crate's types do not know (`testnet4`) is still reported.
+    pub async fn chain_info(&self) -> Result<Option<ChainInfo>, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let info: serde_json::Value = node.call("getblockchaininfo", &[])?;
+            let chain = info["chain"].as_str().ok_or_else(|| {
+                DaError::WalletSetup("getblockchaininfo named no chain".to_string())
+            })?;
+            let prune_height = match info["pruned"].as_bool() {
+                Some(true) => Some(
+                    (info["pruneheight"].as_u64())
+                        .and_then(|height| u32::try_from(height).ok())
+                        .unwrap_or(0),
+                ),
+                _ => None,
+            };
+            Ok(Some(ChainInfo {
+                chain: chain.to_string(),
+                prune_height,
+            }))
+        })
+        .await
+    }
+
+    /// `estimatesmartfee`'s rate for `target_blocks`, read as JSON: `None`
+    /// when it has none (as on a chain with too little history, such as a
+    /// fresh regtest). Esplora is not asked and says nothing: its
+    /// publications pay the floor (see [`super::fees`]).
+    pub async fn fee_estimate(&self, target_blocks: u16) -> Result<Option<FeeRate>, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let smart: serde_json::Value =
+                node.call("estimatesmartfee", &[serde_json::json!(target_blocks)])?;
+            // Without data Core answers with `errors` and no `feerate`.
+            Ok(btc_per_kvb(&smart["feerate"]).filter(|rate| rate.sat_per_kvb() > 0))
+        })
+        .await
+    }
+
+    /// What the node's mempool takes now (`getmempoolinfo`, read as JSON),
+    /// asked apart from [`fee_estimate`](Self::fee_estimate) so that a
+    /// policy that asks for no estimate, or an estimate that fails, still
+    /// learns it. Esplora is not asked and says nothing.
+    pub async fn mempool_fees(&self) -> Result<MempoolFees, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(MempoolFees::default()),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let pool: serde_json::Value = node.call("getmempoolinfo", &[])?;
+            Ok(MempoolFees {
+                mempool_min: btc_per_kvb(&pool["mempoolminfee"]),
+                incremental: btc_per_kvb(&pool["incrementalrelayfee"]),
+            })
+        })
+        .await
+    }
+
+    /// What an RPC backend's mempool has of `txid` (`getmempoolentry`, read
+    /// as JSON): `None` when it does not have it, and always on esplora,
+    /// whose publications are not fee-bumped.
+    pub async fn mempool_entry(&self, txid: Txid) -> Result<Option<MempoolEntry>, DaError> {
+        let rpc = match self {
+            Self::MutinynetEsplora(_) => return Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => rpc,
+        };
+        let node = rpc.node().await?;
+        blocking(move || {
+            let entry: serde_json::Value =
+                match node.call("getmempoolentry", &[serde_json::json!(txid)]) {
+                    Ok(entry) => entry,
+                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            let bad = || DaError::WalletSetup(format!("a malformed mempool entry for {txid}"));
+            let number = |value: &serde_json::Value| value.as_u64().ok_or_else(bad);
+            let sats = |value: &serde_json::Value| {
+                (value.as_f64())
+                    .and_then(|btc| Amount::from_btc(btc).ok())
+                    .map(Amount::to_sat)
+                    .ok_or_else(bad)
+            };
+            let spent_by = (entry["spentby"].as_array().ok_or_else(bad)?.iter())
+                .map(|txid| {
+                    txid.as_str()
+                        .and_then(|txid| txid.parse().ok())
+                        .ok_or_else(bad)
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Some(MempoolEntry {
+                vsize: number(&entry["vsize"])?,
+                height: u32::try_from(number(&entry["height"])?).map_err(|_| bad())?,
+                fee: sats(&entry["fees"]["base"])?,
+                ancestor_vsize: number(&entry["ancestorsize"])?,
+                ancestor_fees: sats(&entry["fees"]["ancestor"])?,
+                descendant_count: number(&entry["descendantcount"])?,
+                spent_by,
+            }))
+        })
+        .await
+    }
+
+    /// Set up an RPC backend's watch-only wallet for `address` now, rather
+    /// than on its first use: the import without a rescan sees only what the
+    /// address receives from then on, so it must come before the address is
+    /// funded. Nothing on esplora.
+    pub async fn watch(&self, address: &Address, descriptor: &str) -> Result<(), DaError> {
+        match self {
+            Self::MutinynetEsplora(_) => Ok(()),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
+                rpc.wallet(descriptor, address).await.map(|_| ())
+            }
         }
     }
 
@@ -189,7 +373,7 @@ impl BitcoinNetwork {
     pub async fn tip_height(&self) -> Result<u32, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_height().await?),
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 blocking(move || Ok(node.get_block_count()? as u32)).await
             }
@@ -211,7 +395,7 @@ impl BitcoinNetwork {
     ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => esplora.spendable_utxos(address).await,
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let wallet = rpc.wallet(descriptor, address).await?;
                 let address = address.clone();
                 blocking(move || {
@@ -237,7 +421,7 @@ impl BitcoinNetwork {
     pub async fn broadcast(&self, tx: &Transaction) -> Result<(), DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.broadcast(tx).await?),
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let tx = tx.clone();
                 blocking(move || {
@@ -270,7 +454,7 @@ impl BitcoinNetwork {
                 let _ = address;
                 esplora_live(&esplora.client, txid).await
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let wallet = rpc.wallet(descriptor, address).await?;
                 blocking(move || {
@@ -345,7 +529,7 @@ impl BitcoinNetwork {
                     _ => Ok(Spend::Unknown),
                 }
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let wallet = rpc.wallet(descriptor, address).await?;
                 let ours = ours.to_vec();
@@ -411,13 +595,46 @@ impl BitcoinNetwork {
                     Confirmation::Active(_)
                 ) && self.spent_among(&[outpoint]).await?.is_empty())
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 // With the mempool included, Core has no output a pending
                 // transaction spends; a pending output has no confirmations.
                 blocking(move || {
                     let out = node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?;
                     Ok(out.is_some_and(|out| out.confirmations > 0))
+                })
+                .await
+            }
+        }
+    }
+
+    /// What `outpoint` holds, and whether it is confirmed on the best chain,
+    /// if it is there, spendable (a coinbase output mature), and spent by
+    /// nothing pending or confirmed, as an RPC backend's node itself answers
+    /// (`gettxout` with its mempool): an output of a pending transaction is
+    /// answered unconfirmed. Its watch-only wallet can keep counting an
+    /// output spent by a transaction of ours the mempool evicted, and leave
+    /// it out of [`spendable_utxos`](Self::spendable_utxos), where this
+    /// still finds it. Esplora answers `None`: its listing is no wallet's.
+    pub async fn unspent_output(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<(TxOut, bool)>, DaError> {
+        match self {
+            Self::MutinynetEsplora(_) => Ok(None),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
+                let node = rpc.node().await?;
+                blocking(move || {
+                    let out = node.get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?;
+                    Ok(out
+                        .filter(|out| !out.coinbase || out.confirmations >= COINBASE_MATURITY)
+                        .map(|out| {
+                            let txout = TxOut {
+                                value: out.value,
+                                script_pubkey: ScriptBuf::from_bytes(out.script_pub_key.hex),
+                            };
+                            (txout, out.confirmations > 0)
+                        }))
                 })
                 .await
             }
@@ -437,7 +654,7 @@ impl BitcoinNetwork {
             Self::MutinynetEsplora(esplora) => {
                 esplora.confirmations(txid, tx.compute_wtxid()).await
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let wallet = rpc.wallet(descriptor, address).await?;
                 blocking(move || match wallet.get_transaction(&txid, Some(true)) {
                     Ok(held) => Ok(held.info.confirmations.max(0) as u32),
@@ -493,7 +710,7 @@ impl BitcoinNetwork {
                 }
                 Ok(spent)
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let outpoints = outpoints.to_vec();
                 blocking(move || {
@@ -572,7 +789,7 @@ impl BitcoinNetwork {
                     .filter(|(outpoint, _, _)| !pool.spent.contains(outpoint))
                     .collect())
             }
-            Self::MutinynetRpc(_) | Self::Regtest(_) => {
+            Self::MutinynetRpc(_) | Self::Regtest(_) | Self::Mainnet(_) => {
                 self.spendable_utxos(address, descriptor).await
             }
         }
@@ -609,7 +826,7 @@ impl BitcoinNetwork {
                     Err(error) => Err(error.into()),
                 }
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let wallet = rpc.wallet(descriptor, address).await?;
                 blocking(move || {
@@ -638,7 +855,7 @@ impl BitcoinNetwork {
     pub async fn block_hash(&self, height: u32) -> Result<BlockHash, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_hash(height).await?),
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 blocking(move || Ok(node.get_block_hash(height as u64)?)).await
             }
@@ -660,7 +877,7 @@ impl BitcoinNetwork {
                     Some(info.mediantime),
                 ))
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let hash = *hash;
                 blocking(move || {
@@ -679,7 +896,7 @@ impl BitcoinNetwork {
     pub async fn block_txids(&self, hash: &BlockHash) -> Result<Vec<Txid>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_txids(hash).await?),
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let hash = *hash;
                 blocking(move || Ok(node.get_block_info(&hash)?.tx)).await
@@ -702,7 +919,7 @@ impl BitcoinNetwork {
                 Some(hash) => esplora.block_transaction(txid, hash).await?,
                 None => esplora.client.get_tx(&txid).await?,
             },
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let block_hash = block_hash.copied();
                 blocking(
@@ -783,7 +1000,7 @@ impl BitcoinNetwork {
                     }
                 }
             }
-            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
                 let node = rpc.node().await?;
                 let pending = blocking(move || match node.get_mempool_entry(&txid) {
                     Ok(_) => Ok(true),
@@ -826,9 +1043,32 @@ impl BitcoinNetwork {
     ) -> Result<Option<::bitcoin::Block>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => esplora.verified_block(hash).await,
-            Self::MutinynetRpc(_) | Self::Regtest(_) => Ok(None),
+            Self::MutinynetRpc(_) | Self::Regtest(_) | Self::Mainnet(_) => Ok(None),
         }
     }
+}
+
+/// What a node's mempool has of one transaction (see
+/// [`BitcoinNetwork::mempool_entry`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MempoolEntry {
+    /// Its virtual size.
+    pub vsize: u64,
+    /// The chain's height when it entered the mempool: it has waited the
+    /// blocks since. A restart of `bitcoind` reloads its mempool at the
+    /// tip, so the count starts again there.
+    pub height: u32,
+    /// Its own fee, in sats.
+    pub fee: u64,
+    /// The virtual size of it and every unconfirmed transaction it depends
+    /// on.
+    pub ancestor_vsize: u64,
+    /// The fees of it and every unconfirmed transaction it depends on.
+    pub ancestor_fees: u64,
+    /// It and every pending transaction that depends on it.
+    pub descendant_count: u64,
+    /// The pending transactions that spend its outputs.
+    pub spent_by: Vec<Txid>,
 }
 
 /// A transaction as the backend has it, and whether its witnesses are
@@ -1144,10 +1384,14 @@ impl std::fmt::Debug for RpcBackend {
 }
 
 /// `RPC_WALLET_NOT_FOUND`: `loadwallet` on a wallet that does not exist.
+/// Confirmations a coinbase output needs before it may be spent.
+const COINBASE_MATURITY: u32 = 100;
+
 const RPC_WALLET_NOT_FOUND: i32 = -18;
 /// `RPC_WALLET_ALREADY_LOADED` (and `-4` on some versions): `loadwallet` on
 /// an already-loaded wallet.
 const RPC_WALLET_ALREADY_LOADED: i32 = -35;
+
 /// `RPC_INVALID_ADDRESS_OR_KEY`: also "no such mempool or blockchain tx".
 const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
 
@@ -1396,6 +1640,11 @@ pub(super) fn test_header_page(headers: &[block::Header], start: u32) -> Vec<ser
             })
         })
         .collect()
+}
+
+/// A rate Bitcoin Core reports in BTC/kvB, as JSON.
+fn btc_per_kvb(value: &serde_json::Value) -> Option<FeeRate> {
+    value.as_f64().and_then(FeeRate::from_btc_per_kvb)
 }
 
 /// Run a blocking bitcoincore-rpc call on tokio's blocking pool.
@@ -1806,6 +2055,26 @@ mod tests {
             "an unconfirmed status alone does not make an unknown transaction ingested"
         );
         server.abort();
+    }
+
+    /// A mainnet backend encodes mainnet addresses and asks its node to be
+    /// on the `main` chain; it refuses a full rescan, which a pruned node
+    /// cannot do, also when asked as one from time 0, and takes one from a
+    /// later time.
+    #[test]
+    fn mainnet_addresses_and_rescans() {
+        let config = || RpcConfig::new("http://127.0.0.1:8332");
+        for full in [ImportRescan::Full, ImportRescan::Since(0)] {
+            let refused = BitcoinNetwork::mainnet(config().with_rescan(full));
+            assert!(matches!(refused, Err(DaError::WalletSetup(_))), "{full:?}");
+        }
+        let since = BitcoinNetwork::mainnet(config().with_rescan(ImportRescan::Since(1))).unwrap();
+        let backend = BitcoinNetwork::mainnet(config()).unwrap();
+        for backend in [since, backend.with_watch_wallet("other")] {
+            assert_eq!(backend.network(), Network::Bitcoin);
+            assert_eq!(backend.expected_chain(), Some("main"));
+            assert!(matches!(backend, BitcoinNetwork::Mainnet(_)));
+        }
     }
 
     /// A transaction other than the one asked for is refused; the one asked

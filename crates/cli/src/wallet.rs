@@ -183,6 +183,7 @@ impl NetworkArgs {
             backup: courier.clone(),
             courier,
             chain: match file.da.as_deref() {
+                Some("bitcoin") => Chain::Main,
                 Some("mutinynet" | "regtest") => Chain::Test,
                 _ => Chain::Local,
             },
@@ -3139,6 +3140,42 @@ mod tests {
         assert!(same_bridge("http://a:1//", "http://a:1"));
         assert!(!same_bridge("http://a:1", "http://a:2"));
         assert!(!same_bridge("http://a:1/x", "http://a:1"));
+    }
+
+    /// A wallet on the network of a `da = "bitcoin"` config writes and
+    /// reads mainnet requests (`scsv1…`), as the node's mainnet clients do,
+    /// and checks mainnet addresses.
+    #[test]
+    fn bitcoin_uses_mainnet_requests_and_addresses() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            network: NetworkArgs,
+        }
+        let args = <Args as clap::Parser>::try_parse_from(["wallet"]).unwrap();
+        let file = Config {
+            da: Some("bitcoin".into()),
+            ..Config::default()
+        };
+        let network = args.network.network(&file).unwrap();
+        assert_eq!(network.chain, Chain::Main);
+        let seed = glass_core::resource::id::IDSeed([0x11; 32]);
+        let opening = glass_core::resource::id::MailboxOpening {
+            key: seed.mailbox_key(0).derive_pubkey(),
+            binding: [0x22; 32],
+        };
+        let request = PaymentRequest::new(network.chain, network.id(), opening, [0; 16])
+            .signed(&seed.mailbox_key(0))
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(request.starts_with("scsv1"), "{request}");
+        assert!(PaymentRequest::parse(&request, Chain::Main, network.id()).is_ok());
+        assert!(PaymentRequest::parse(&request, Chain::Local, network.id()).is_err());
+        assert_eq!(
+            withdrawal_network(file.da.as_deref(), network.chain),
+            Some(L1Network::Bitcoin)
+        );
     }
 
     #[test]

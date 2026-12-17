@@ -73,7 +73,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ::bitcoin::Txid;
+use ::bitcoin::{BlockHash, Txid, hashes::Hash};
+use hex::FromHex;
 
 use axum::{
     Json, Router,
@@ -472,11 +473,14 @@ pub fn bundles_from_memory(da: MemoryDa) -> BundleSource {
 /// The publication in a transaction, read from the DA chain: its carrier and
 /// bytes are what was mined, whoever published it and whatever this node's
 /// `da_publish` is. A txid without the marker is answered without a lookup;
-/// the rest go through [`ChainLookups`].
-pub fn bundles_from_chain(da: &'static AnnexDa) -> BundleSource {
+/// the rest go through [`ChainLookups`]. A transaction `index` holds is
+/// looked for in the blocks it was scanned in, which a node without a
+/// transaction index needs to find it once confirmed (see
+/// [`AnnexDa::carried`]).
+pub fn bundles_from_chain(da: &'static AnnexDa, index: PublicationIndex) -> BundleSource {
     let lookups = Arc::new(Mutex::new(ChainLookups::new(Instant::now())));
     Arc::new(move |txid| {
-        let lookups = lookups.clone();
+        let (lookups, index) = (lookups.clone(), index.clone());
         Box::pin(async move {
             let Ok(txid) = txid.parse::<Txid>() else {
                 return Ok(None);
@@ -484,7 +488,16 @@ pub fn bundles_from_chain(da: &'static AnnexDa) -> BundleSource {
             if !da.has_marker(&txid) {
                 return Ok(None);
             }
-            let fetch = async { da.carried(txid).await.map_err(|e| e.to_string()) };
+            let fetch = async {
+                let held = reading(move || index.carrier_blocks(&txid.to_string())).await;
+                // The index keeps a block hash's bytes as the scan gave them,
+                // in internal order.
+                let blocks: Vec<BlockHash> = (held.iter())
+                    .filter_map(|hash| <[u8; 32]>::from_hex(hash).ok())
+                    .map(BlockHash::from_byte_array)
+                    .collect();
+                da.carried(txid, &blocks).await.map_err(|e| e.to_string())
+            };
             rationed(&lookups, txid, fetch).await
         })
     })

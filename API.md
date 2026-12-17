@@ -221,7 +221,10 @@ block or lower its confirmations. Under L1 sequencing `/blocks` and
 
 On a Bitcoin DA `/bundle/{txid}` reads the transaction through the backend client
 the scanner also depends on, and anyone can ask for any 64-hex string with the
-marker. The node therefore remembers its answers (a publication for 5 minutes, in a cache
+marker. On a `bitcoind` backend it asks for a transaction the publication index holds
+in each block the scan found it in, then in the mempool: a node without `txindex`, as
+on mainnet, finds a confirmed transaction only in its block, so there one the scan has
+not indexed is found only while pending. The node therefore remembers its answers (a publication for 5 minutes, in a cache
 bounded by entries and by the bytes they hold, payload and framing; an
 answer larger than that bound is served but not kept; an absence for 30 seconds) and rations the lookups that reach the
 backend across all callers: a burst of 10, then one per second. Beyond that a txid
@@ -727,7 +730,7 @@ URL's path prefix followed by the route. A proxy that strips the prefix
 receiving the bare route, so it verifies over the prefix plus the path and query
 it received, and over prefix `/list` for the batch route. The URL is never taken
 from the request's `Host`. List envelopes use the
-network prefix of `da`: `rscsv` for `memory`, `tscsv` otherwise.
+network prefix of `da`: `rscsv` for `memory`, `scsv` for `bitcoin`, `tscsv` otherwise.
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,

@@ -273,6 +273,9 @@ Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).
 [Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
 perform real external operations; running tests does not authorize either.
+`da = "bitcoin"` publishes on Bitcoin mainnet and pays its fees in real bitcoin from the
+DA funding key; no test runs it, and only a task that authorizes mainnet publication
+may.
 `da = "regtest"` runs against a local `bitcoind -regtest` instead (`[bitcoind]`
 in the config). One ignored test starts its own `bitcoind` (it must be on the
 `PATH`) and takes a withdrawal through to a mined payout transaction:

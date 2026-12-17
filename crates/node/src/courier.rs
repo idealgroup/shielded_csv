@@ -703,9 +703,14 @@ pub fn router(store: Arc<CourierStore>, url: PublicUrl, hrp: &'static str) -> Ro
 }
 
 /// The request prefix of the network a node's `da` backend is: `rscsv` for
-/// the in-memory ledger, `tscsv` for the test chains.
+/// the in-memory ledger, `scsv` for Bitcoin mainnet, `tscsv` for the test
+/// chains. Wallets name their network by the same prefix (`Chain::hrp`).
 pub fn hrp_for_da(da: &str) -> &'static str {
-    if da == "memory" { "rscsv" } else { "tscsv" }
+    match da {
+        "memory" => "rscsv",
+        "bitcoin" => "scsv",
+        _ => "tscsv",
+    }
 }
 
 /// Serve the courier on `addr`.
@@ -2113,5 +2118,13 @@ mod tests {
         let status = |body| server.status("POST", "/list", None, body);
         assert_eq!(status(body("/courier/list")).await, 200);
         assert_eq!(status(body("/list")).await, 401);
+    }
+
+    #[test]
+    fn each_da_has_its_networks_request_prefix() {
+        assert_eq!(hrp_for_da("memory"), "rscsv");
+        assert_eq!(hrp_for_da("mutinynet"), "tscsv");
+        assert_eq!(hrp_for_da("regtest"), "tscsv");
+        assert_eq!(hrp_for_da("bitcoin"), "scsv");
     }
 }
