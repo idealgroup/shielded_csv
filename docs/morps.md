@@ -11,16 +11,17 @@ prover's interface and adapter (§8).
 
 ## 1. Sources
 
-Paths are in the MORPS repository. Its Shielded CSV documents are not yet on
-its main branch.
+MORPS is the public repository `idealgroup/MORPS`. Its Shielded CSV
+documents and crates are in this repository; the other paths are in MORPS.
 
-| Short name | MORPS path | Covers |
+| Short name | Path | Covers |
 | --- | --- | --- |
 | hash doc | `docs/hash-function.md` | the fresh-sponge format; the domain table (§5) |
-| design doc | `docs/shielded-csv.md` | the application hash (§1.2), kind words and depths (§1.3), trees (§1.4), the block leaf (§3.1), capacities (§3.2), prefix proofs (§3.4), gap trees (§4.3), the received set (§7.1) |
-| compat doc | `docs/shielded-csv-compatibility.md` | records (§3.1–§3.9) and transitions (§4.1–§4.9) against shielded_csv |
-| multi-proof doc | `docs/multi-proof-architecture.md` | the account and prepare proofs (§0–§2) and their costs (§7) |
-| `morps-scsv` | crate `morps-scsv` | the gadgets, record layouts (`object`) and fixtures (`testing`) |
+| design doc | [`docs/shielded-csv.md`](shielded-csv.md) | the application hash (§1.2), kind words and depths (§1.3), trees (§1.4), the block leaf (§3.1), capacities (§3.2), prefix proofs (§3.4), gap trees (§4.3), the received set (§7.1) |
+| compat doc | [`docs/shielded-csv-compatibility.md`](shielded-csv-compatibility.md) | records (§3.1–§3.9) and transitions (§4.1–§4.9) against shielded_csv |
+| multi-proof doc | `docs/multi-proof-architecture.md` (not in public MORPS) | the account and prepare proofs (§0–§2) and their costs (§7) |
+| family doc | [`docs/shielded-csv-family.md`](shielded-csv-family.md) | the account and prepare proofs as the family `{A, P}` |
+| `morps-scsv` | `crates/morps-scsv` | the gadgets, record layouts (`object`) and fixtures (`testing`) |
 | reference hash | `python/morpsa/sponge.py` | the fresh-sponge hash in Python |
 
 ## 2. Hash
@@ -138,10 +139,13 @@ who moves.
 
 - Documents only: the withdrawal commitment in the compat doc §3.9 is the
   unproven `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)`, its payload prefixed
-  by `len_le64` like every unproven string; the sigil leaf's `sd` is the
-  sigil's BIP340 public nonce, not `hash_bytes(vk ‖ sig)` (compat doc §3.5,
-  `object::sigil::SD`); the block leaf's `daHeight` is the block's ordinal
-  under validator sequencing. No constraint reads any of them.
+  by `len_le64` like every unproven string; the sigil-tree leaf
+  `H_SIGIL(ξ ‖ sd ‖ publisher)` is the deposit sigil's alone, its `sd` and
+  publisher zero, and a published sigil's is `H_PUBL(auth ‖ publisher ‖
+  head)` (`0x46`, `object::publ`, whose head the landing reads), not
+  `hash_bytes(vk ‖ sig)` (compat doc §3.5, `object::sigil::SD`); the block
+  leaf's `daHeight` is the block's ordinal under validator sequencing. No
+  constraint reads the withdrawal commitment, `sd` or `daHeight`.
 - Reserve or drop `coin_stmt` (`0x0D`) and `coin` (`0x18`): shielded_csv has
   no coin proof. The deposit objects stay live: `coin_id::DEP` (`0x12`),
   `dep_nf` (`0x16`) and `ReceiveDeposit` are the spec's deposit construction
@@ -176,9 +180,10 @@ anchor `ℓ`), whose seed the circuit reads as given.
 
 ## 8. The prover
 
-MORPS proves the two proofs as one family `{A, P}`, in crates `morps` (the
-public interface: `Family`, `KeyDir`, `Prover`, `Verifier`, `morps::app`) and
-`morps-scsv` (the relations), on MORPS's master.
+MORPS proves the two proofs as one family `{A, P}`: crate `morps` (the
+public interface: `Family`, `KeyDir`, `Prover`, `Verifier`, `morps::app`), a
+git dependency pinned to a commit of MORPS's main branch, and `morps-scsv`
+(the relations, `crates/morps-scsv`), written over `morps::app` alone.
 
 | Proof | Mode | Children | Hash class | Statement |
 | --- | --- | --- | --- | --- |
@@ -186,9 +191,8 @@ public interface: `Family`, `KeyDir`, `Prover`, `Verifier`, `morps::app`) and
 | `P` | padded (zero knowledge) | 1 | 32 | `key ‖ σ`, `σ` the prepare digest |
 
 Only `P` leaves its owner, inside a coin; `A` never does, so it need not be
-zero knowledge. MORPS fixes `B` in the key, and `B` is to be one global
-constant, so one key serves every network; the networks here still configure
-it (`Consensus`), and each must use that constant. The key
+zero knowledge. `B` is a network parameter, not part of the key, so one
+key serves every network, each at the window its `Consensus` sets. The key
 arrives as bytes (`KeyDir::decode`; `for_verifier` keeps the verifier's part),
 the library does no IO, and each prove call takes a 32-byte `ProverSeed`.
 Proofs are opaque bytes. A coin is a [`SentCoin`](relations.md), not MORPS's
@@ -196,22 +200,60 @@ coin file (`morps_scsv::coin`), which also carried the family key: a receiver
 decides a coin's `P` under the key it has loaded, and a coin made under
 another key fails as an invalid proof.
 
-A MORPS `AccountProver` lives in this repository, since MORPS cannot depend on
-it, and uses only public API. It:
+The MORPS `AccountProver` is `glass_morps::MorpsProver` (`crates/morps`),
+over MORPS's public API alone. It:
 
-- wraps the proof bytes in serialisable types, and MORPS's `Prover` and
-  `Verifier` in a `Clone + Eq` prover;
+- is built from a key directory and the window `B`
+  (`MorpsProver::new(KeyDir, B)`), MORPS's trusting setup, which reads the
+  circuit from the key and builds none. `B` is the family's one network
+  parameter (`morps_scsv::Network`): one key directory serves every
+  window, and the setup binds the provers, the verifier and every step it
+  fills to this one. Two provers are equal when their family keys and
+  windows are;
+- carries each proof as its proof file's bytes (`glass_morps::Proof`);
 - decides each predecessor itself, as the trait requires (MORPS's prove
-  decides no child), and maps MORPS's errors to `RelationError`;
-- checks `B` against the key (`Family::check` at `Params::new(B)`);
-- draws output blinds from the seed;
-- supplies Genesis with the claimed state's digests and the salt for
-  `H_ID`, as specified in [Genesis](spec.md#genesis);
-- converts witnesses: a path's three siblings and own child into four
-  children a level; `Chain` into a bit and a prefix path; `Publication` into a
-  sighting; and an empty publication for a coin with `f = true`, which MORPS's
-  one Receive takes for both kinds of coin.
+  decides no child), checks the step and proves it, and refuses Mint;
+- opens each output by its input's blind, as `Mock` does;
+- supplies Genesis with the claimed state's ledger, first key slot
+  `(nf, C)` and next slot's digest, from which MORPS computes `H_ID`
+  ([MAC sigils](shielded-csv-sigil-mac.md) §6.1);
+- converts each witness to MORPS's MAC layout (`glass_morps::step`): the
+  account's keys, coins, history, blind, excluded point, ledger state and
+  mode, its current key slot, Disprove's slots padded to its 56, and a
+  prepared statement with its `Landing`, from the siblings glass-core's
+  paths and frontiers hold; and refuses a step by the rule its witness
+  breaks, or where MORPS's `σ` is not the statement glass-core computes for
+  the claimed output; a finalised Prepare opens the current key slot but
+  no MAC key, so its key is zero.
 
-Not yet known: whether `morps` builds for `wasm32-unknown-unknown`, its prove
-time and memory there, and whether its `Prover` and `Verifier` are
-`Send + Sync`, which the node's bridge needs.
+Its tests build three histories with glass-core's ledger and test helpers
+(`tests/history`): uncontested, the sender then re-delivering an old
+coin under a prepare proof of its finalisation, spam under the sender's nullifier in an
+earlier block, and spam ahead of her sigil in its own block
+([MAC sigils](shielded-csv-sigil-mac.md) §7). `tests/steps.rs` fills every
+transition of each as a step against `Mock`, with no key: the step fills
+exactly where `Mock` accepts, and a one-edit tamper is refused by both.
+`tests/pins.rs` rebuilds each record of morps-scsv's worked history with
+glass-core's functions. `tests/end_to_end.rs`, run by name, proves and
+decides the three histories over a key it generates, and holds the
+uncontested payees to the proofs the sender made, of her sigil and of its
+finalisation.
+
+A network names its proof system in its consensus (`ProofSystem`, the
+config's `morps_key`; [consensus](consensus.md)): Mock, or MORPS under a
+family key. Every binary proves and decides with
+`glass_morps::network::NetworkProver`, built from the consensus and the key
+directory file (`NetworkProver::new`), which is Mock or a `MorpsProver` and
+refuses a directory whose family key is not the network's. Its proofs carry
+their system, and a prover of one refuses the other's. The node and the CLI
+read the file `morps_keys` names; the browser wallet is handed the file the
+site serves at `/morps-keys.bin` (`GlassWallet.set_morps_keys`) and builds
+its prover once a page. Every network configured here is still Mock's.
+
+`glass-morps` builds for `wasm32-unknown-unknown`. MORPS's `Setup`,
+`Prover` and `Verifier` are `Send + Sync`.
+
+In the browser the wallet's module makes its proofs itself, on the page's
+thread and on one thread: the module is built without wasm threads, so
+MORPS's rayon runs its work on the caller. The page does not respond while
+a proof is being made.

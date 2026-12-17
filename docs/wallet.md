@@ -398,7 +398,8 @@ a `Prepared` whose statement names the sigil by its nullifier digest,
 commitment and anchor, and the pending tree `(R, N)` it finalises.
 `AccountProver::prepare` decides the account proof, opens its commitment, and
 requires the account caught up, `anchor = ledger_state`; `Wallet::finalise`
-then signs the sigil at the signed root of that anchor. Ratchet opens the
+then signs the sigil over the signed root of that anchor, which the sigil
+names by its leaf count alone. Ratchet opens the
 input state against the sigil the prepare proof names and checks its
 publication. A payee uses the prepare proof and the publication to complete a
 pending coin.
@@ -439,7 +440,7 @@ families in [hashing](protocol.md#hashing)):
 | address | `H_ADDRESS(identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
 | mailbox | `H(0x04 ‖ Q_i ‖ address_i)` | the courier mailbox of an address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key; `accumulator` is the signed root of the ID's ledger (`ID::ledger_accumulator`) |
-| sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
+| sigil message | `H(0x06 ‖ cm(σ) ‖ anchor ‖ t)` | what a sigil's signature is over: `anchor` the signed root at the sigil's anchor count, which the sigil does not carry |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
 | backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
 | backup message | `H_bak(len ‖ origin ‖ H(previous) ‖ H(backup))` | what a backup upload's signature is over: the BIP340 tagged SHA-256 hash (tag `scsv/backup`) of the courier's origin and the SHA-256 digests of the backup it replaces and the new one ([Backup and restore](#backup-and-restore)) |
@@ -656,11 +657,11 @@ check first: the receipt verifies under the network's publisher key
 the validator under validator sequencing), the coin is addressed to an issued
 address (the mailbox's own, from a courier) and is new, it opens under the
 pending tree its prepare proof states, and the prepare proof verifies and names
-the sigil (`PendingCoin::verify`). The sigil's anchor must be attested: by the
+the sigil (`PendingCoin::verify`), its anchor ledger at the sigil's anchor
+count: the statement gives the payee the root the sigil carries only the
+count of, with no request for it. That root must be attested: by the
 validator, or, if it is out or does not have the root, by its signature a
-service relays with its opening of the root. The prepare proof names the
-anchor as a ledger pair whose signed root is the sigil's anchor, so the
-anchor's block count needs no separate check. A pruned vRPC no longer opens a
+service relays with its opening of the root. A pruned vRPC no longer opens a
 root once it has left the current window, and the validator may be out, so
 when the anchor is neither attested nor opened the wallet asks whether the
 sigil has landed. If it has, the coin is completed from the publication, which
@@ -720,28 +721,48 @@ and mark it seen, while node-supplied proof failures remain retryable.
 These are local resource limits, not proof of a pending payment's validity. Authenticated but unavailable history still
 leaves retained candidates pending; an archive is needed beyond retention.
 `WalletService::complete_incoming`, run at the end of every courier pull,
-publication refresh and ledger-state update, looks each pending sigil up;
-once it has landed
-the wallet fetches the publication proof under a root the validator attests
-and the prefix proof from the sigil's anchor to it, completes each coin
+publication refresh and ledger-state update, looks each pending sigil up by
+its pair `(d, t)` strictly after the sigil's anchor (`Proofs::locate`,
+`GET /landing`); once it has landed
+the wallet verifies the published record's path in its block's sigil tree,
+the block the newest of a root the validator attests, fetches the prefix
+proof from the excluded anchor each candidate's prepare proof states to that
+root, completes each coin
 (`PendingCoin::complete`, then `SentCoin::check`, the spec's account coin) and
 credits it as a coin handed over whole — the payer need not have ratcheted,
-nor be online. Inclusion lookup starts strictly after the sigil's anchor.
-The wallet authenticates the publication root and checks its append-only
-extension from the anchor. Only a same-key publication in the next
-`A` history blocks can complete or supersede the candidate; the wallet asks
-for that extension proof bounded to `A` blocks, so a later occurrence of the
-key is set aside without fetching a proof as long as the gap. To expire an
-unpublished candidate, it verifies canonical absence from every block after
-the sigil's anchor through the last admissible one, using historical evidence
-even if the tip has moved on; the proof counts those blocks from the two
-roots, so a vRPC that has pruned the anchor's own block still serves it.
-Absence from more blocks than those, in a proof ending at a later tip, expires
-the candidate too. When no usable publication is found the wallet still asks
-for the expiry proof before deferring, and drops the coins only on verified
-coverage. If the vRPC retains only a later recurrence, an archive can
-recover an earlier publication or prove absence over the admissible interval.
-Without either proof the candidate stays pending across reloads.
+nor be online. Another entry under the key is never taken for the sigil, so
+it neither completes nor supersedes the candidate. To expire an
+unpublished candidate, it verifies the expiry evidence
+(`docs/shielded-csv-sigil-mac.md` §10 item 12, `docs/consensus.md`) under an
+attested root: at a block `m` between the sigil's last admissible block
+`D = a + A` and `a + B`, the nullifier's window leaf is a gap, or the
+nullifier's list links to its head there from a start at or before `a`
+through its blocks of `(a, m]`, those of `(a, D]` entry by entry and none
+the sigil's `(d, t)`. Spam under the nullifier does not keep the coin
+pending. The evidence exists once the tip reaches `D`, and a node serves it
+from its tip's window until the tip passes `a + B`, while it retains the
+blocks of `(a, m]` and those that give the starting link; after that an
+archive serves it. When no usable publication is found the
+wallet still asks for the evidence before deferring, and drops the coins
+only on it. A coin whose sigil landed but whose prepare proof does not
+complete against the landing at `next` (other entries ahead of it under its
+nullifier after the point the proof excluded to) fails
+(`Wallet::fail_incoming_coin`): its candidate, with the prepare proof and the
+sigil, is deleted and counted rejected, and the wallet keeps only the coin's
+code (identifier, the address it pays and its amount) in
+`Wallet::failed_incoming`, one a coin, the newest 50 (`INCOMING_KEPT`), which
+`glass wallet receive` lists as failed and the browser wallet
+(`GlassWallet::failed_incoming`) shows in Activity. A sender cannot make the
+payee store payment data without limit by publishing a conflicting entry
+first. The
+sender hands the coin over again whole with a newer prepare proof for the
+same sigil (`Wallet::contest`, `docs/shielded-csv-sigil-mac.md` §7): it is
+taken as a fresh arrival and completes once the sigil has landed, and
+crediting the coin removes its failed record. The old handoff sent again is
+taken and fails again, leaving one record. A sigil not landed yet, a service
+that is out, an unattested answer or a missing prefix proof still defer the
+coin. Without either the publication or the evidence the
+candidate stays pending across reloads.
 Crediting a landed coin needs no second attestation: the publication
 root's attestation, verified when the publication was found, is carried into
 crediting, and the wallet ties its own root to that one, advancing onto it or
@@ -800,7 +821,10 @@ caller that stops waiting leaves the wallet as its keyfile has it.
 receiver's, gets its proofs through one layer (`Proofs`, in
 `crates/wallet/src/service/proofs.rs`), which asks the vRPC and then the
 archive, if one is configured, for each kind of evidence: a current root, a
-prefix proof, a range proof, a publication, an expiry proof. No flow
+prefix proof, a range proof, a publication, a landing (the sigil's
+published record in its block's sigil tree, asked for by its pair `(d, t)`),
+the watcher's list (the nullifier's list and the window leaf at the block of
+the account's first tagged entry), an expiry proof. No flow
 names a service. Each proof is verified by the wallet under a root the
 validator attests, so its source never bears on whether it is believed; the
 layer decides only what a service without a usable answer means, by one rule
@@ -4037,21 +4061,30 @@ The first three are a bounded addition; the last is new light-client
 machinery or a protocol change, and is why the wallet stops at the bridge's
 word. Users can check the payout in their own Bitcoin wallet.
 An **expired** outcome requires evidence covering the full admissible interval
-under the bridge's own canonical ledger. The bridge verifies a window proof
-or checks the retained sigil records against the history commitments for those
-blocks. A **rejected** outcome means a verified competing publication used the
-key in that interval or the associated coin failed its check. A pruned
-or unreadable publication leaves the claim acknowledged until the bridge can
+under the bridge's own canonical ledger: the sigil's expiry evidence
+(`vrpc::candidate_expiry`), made from that ledger and verified against the
+sigil's entry `(d, t)`. A **rejected** outcome means the sigil landed but the coin failed its
+check. One whose sigil landed behind another entry under its nullifier, so
+that its prepare proof does not complete against the landing at `next`, is
+rejected with a reason saying so rather than left waiting, as a payee fails
+such a payment: a sender must not make the bridge hold payment data without
+limit by publishing a conflicting sigil first, and only the sender can tell
+spam from its own sigil. The bridge no longer weighs a rejected claim, and the
+sender hands over a newer prepare proof for the same sigil, which replaces it
+(below); behind the sender's own other sigil there is none, and the claim
+stays rejected. A sigil not landed yet, or a pruned
+or unreadable publication, leaves the claim acknowledged until the bridge can
 verify the original publication or receives a completed coin. See
 [bridge settlement](../API.md#payout-transactions).
 
 An unpaid pending claim, including an acknowledged or rejected one, may be
-replaced by a verified pending handoff whose sigil has a later anchor, or a
-completed coin of the same leaf. The bridge opens the sigil's anchor in its own
+replaced by a verified pending handoff whose prepare proof excludes through a
+later anchor (of the same sigil prepared again, or of a sigil signed over a
+later root), or a completed coin of the same leaf. The bridge opens the sigil's anchor in its own
 ledger (`ledger_ref_of`) and refuses a pending claim if the ledger has never
 had that root; the prepare proof names the anchor's block count, so no ordinal
-is stated or compared. A later handoff takes a sigil signed over a later root
-and its receipt. A held completed
+is stated or compared. A later handoff of another sigil takes one signed over
+a later root and its receipt. A held completed
 coin may be replaced by a different verified completed coin only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
@@ -4175,7 +4208,10 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 49, which keeps the requests introductions carried that it paid once
+format 53, which keeps the coins of failed incoming payments, on format 52,
+which keeps a pending sigil's receipt in its sequencing mode's form, on
+format 51, which holds the MAC-authenticated account, on format 50, whose
+proofs carry their proof system. Format 49 keeps the requests introductions carried that it paid once
 their introduction is dismissed as settled, the payment that paid each
 signed request, and the contact who told it it paid each coin, on
 format 48, which records the contacts removed (see Removing a contact), on
@@ -4611,9 +4647,8 @@ faucet is set up in this order:
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
-   same address. It reads the current keyfile and formats 47 and 48 without
-   writing any of them. It leaves older unsupported formats and other networks' keyfiles
-   in place. For a new network, move `<data_dir>/wallet` aside deliberately
+   same address. It reads the current keyfile format without writing it. It
+   leaves older formats and other networks' keyfiles in place. For a new network, move `<data_dir>/wallet` aside deliberately
    first. It takes the faucet's lock, so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
    every node and the faucet.
@@ -4666,10 +4701,9 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. Its format 47 and 48 readers preserve the
-wallet's seed, instance, balances and pending signed state. Its next normal
-wallet save uses format 49. An older binary needs its original reader until
-that save, and further operation after the save requires a format 49 reader.
+wallet and keeps its data in place. It reads the current format, 53, only:
+formats 47 to 49 belong to consensus version 24 and its networks, and a
+network of a later version is a new network with a new faucet wallet and genesis deposit.
 A faucet configured without a genesis deposit can set an older wallet's
 directory aside and start empty, under its `faucet.lock`.
 Only the keyfile's leading format tells older from corrupt: corruption that
@@ -5444,20 +5478,24 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 53 keeps the coins of failed incoming
+payments (`Wallet::failed_incoming`), without their proofs or sigils; it
+belongs to consensus version 28, and no earlier format is read.
+
+Wallet keyfile and backup format 50 holds proofs that carry their proof
+system; it belongs to consensus version 25.
+
 Wallet keyfile and backup format 49 keeps the requests introductions carried
 that the wallet paid, recorded as each introduction is dismissed as settled,
 the history id of the payment that paid each signed request, and, by coin
 identifier, the contact whose card key authenticated each coin's handoff
-(see Contacts). Its history entries keep format 48's layout. Ordinary wallet opens and encrypted backup restores refuse
-format 48; the faucet's address check and genesis-backed startup read it, as
-they read format 47, to retain the wallet the existing network funded.
+(see Contacts). Its history entries keep format 48's layout. Wallet opens and encrypted backup restores refuse
+format 48, the faucet's included.
 
 Wallet keyfile and backup format 48 adds the contacts removed, each with the
 mailboxes it was given and the couriers they are still collected at, and lets
-a request's record name a removed contact. Ordinary wallet opens and
-encrypted backup restores refuse format 47. The faucet's address check and
-genesis-backed startup read and validate that keyfile format to retain the
-wallet the existing network funded.
+a request's record name a removed contact. Wallet opens and
+encrypted backup restores refuse format 47, the faucet's included.
 
 Wallet keyfile and backup format 46 keeps, with each withdrawal, the address
 and key of the bridge it was made for ([withdrawals](#withdrawals)); a format 45
@@ -5536,7 +5574,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 49, which keeps the paid introduced requests.
+record and require format 53.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

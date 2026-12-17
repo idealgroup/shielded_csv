@@ -52,7 +52,7 @@ the newest leaf of (`BlockCommitment::ledger`).
 A path has three siblings a level and the tree's full depth, so its size is
 fixed whatever the tree holds: 1,536 bytes in the history and 768 in a sigil
 tree, with 1,440 more for a window tile's gap path. A sigil's inclusion
-response is 2,570 bytes (pinned in `vrpc` tests) and a window tile about 3 KB,
+response is 2,587 bytes (pinned in `vrpc` tests) and a window tile about 3 KB,
 the same for a near-empty ledger as for a full one; binary paths over a full
 ledger and full blocks would come to about 1.5 KB.
 
@@ -60,11 +60,31 @@ Three structures hang off that one root:
 
 1. **Per-block sigil tree** (`BlockSigils`, depth 8) — a tree over the block's
    accepted sigils in accepted order, its root in that block's history leaf.
-   The leaf is the spec's `(sigil, publisher)` tuple, the proven record
-   `H_SIGIL(ξd ‖ nonce ‖ publisher)` (`claim::sigil::inclusion_leaf`), with
-   `ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)` the sigil digest, which
-   ingest computes with the anchor opened against its own history
-   (`SigilRecord::digest`). A path is a position's index and three siblings a
+   A published sigil's leaf binds the spec's `(sigil, publisher)` tuple and
+   the head of its nullifier's list after the block, in one record; the
+   deposit sigil's leaf is its digest and two zero slots:
+
+   ```text
+   published = H_PUBL(H_AUTH(d ‖ t) ‖ publisher ‖ head)   // kind 0x46: 0–31, 32–63, 64–95
+   deposit   = H_SIGIL(d ‖ 0^32 ‖ 0^32)                    // kind 0x03: 0–31, 32–63, 64–95
+   ```
+
+   (`claim::sigil::published_leaf`, `claim::sigil::deposit_leaf`), with
+   `d = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)` the sigil digest, `t` its
+   tag, and `head` the head the block leaves on the nullifier's list
+   (`H_OCC`), the head the window leaf holds after the block. Every published
+   sigil of one nullifier in one block carries the same head. The leaf binds
+   no part of the signature, so two valid signatures over one sigil give one
+   leaf. A `SigilRecord` holds every component, the head included
+   (`SigilRecord::inclusion_leaf`), so a node keeping a block's records
+   rebuilds its sigil root from them.
+
+   **An entry's digest is the node's.** `d` is computed by the node from the
+   record's own nullifier, commitment and anchor, the anchor opened against
+   its own history (`SigilRecord::digest`), and is never read from the wire:
+   a published sigil on the wire carries its key, core, anchor, nonce and
+   tag, and no `d`. The landing, list and expiry relations rely on this. A
+   path is a position's index and three siblings a
    level, so it fixes the sigil's position; the root does not bind the count,
    and positions past it are empty. Answers "was this ever accepted?" →
    **finality**.
@@ -152,8 +172,8 @@ it. The deposit
 is not in the [network identity](#network-identity); a node configured with
 another computes another block 1 and so other roots, refuses the validator's
 blocks (their signed roots do not match), and refuses a data directory
-written under another (the sidecar records it). Its record has a zero nonce
-and no publisher (`SigilRecord::publisher` is `None`), and inclusion lookups
+written under another (the sidecar records it). Its record has no publisher
+(`SigilRecord::publisher` is `None`) and a zero tag and head, and inclusion lookups
 serve it by its nullifier.
 
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
@@ -245,7 +265,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 25; a directory written in an
+rewrites the log. This layout is sidecar format 31; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible root encodings are refused independently of the layout version.
@@ -275,8 +295,10 @@ only the defaults. Shipped networks run `uniqueness_window = 200` and
 refuses a data directory written under other values (exit 65, as above); see
 [Consensus version](#consensus-version).
 
-- **A** (`max_anchor_age`) — anchor freshness. `Ledger::ingest_block` rejects a
-  sigil whose `anchor` is not one of the last A roots of its own history, and
+- **A** (`max_anchor_age`) — anchor freshness. A sigil names its anchor by
+  leaf count. `Ledger::ingest_block` rejects a sigil whose count is not that
+  of one of the last A roots of its own history, checking its signature over
+  its own root at that count, and
   the publisher refuses one whose anchor would age out before its bundle lands.
 - **B** (`uniqueness_window`) — the uniqueness window. A nullifier is admitted
   into nullifier-bearing block `n` only if it is in none of blocks `(n − B, n]`, so one published in block `j` is spendable
@@ -398,7 +420,11 @@ config:
   whose body is out of its unique order or that holds a sigil the rules
   reject. A block's account signatures are covered by its batch's
   aggregate alone, so they can be checked only with the whole batch, and a
-  batch counts only if the pinned validator signed every block in it.
+  batch counts only if the pinned validator signed every block in it. The
+  aggregate reads each sigil's root at its anchor count from the ledger, else
+  from the root a block of the batch reached; a batch whose first block is
+  ahead of the ledger, with a count neither has reached, is deferred on its
+  blocks' signatures alone and its aggregate checked when it is replayed.
   Blocks can be regrouped into another batch by anyone who has their full
   signatures, which the validator's node serves at `/block/{ordinal}` and a
   batch of one sigil shows by itself; the validator's signature binds each
@@ -452,7 +478,10 @@ when its turn comes, and then signs the receipt. The checks run in this
 order, and the first that fails is the answer
 ([`POST /tx`](../API.md#publisher)):
 
-1. **Signature.** An invalid one is refused.
+1. **Anchor known, signature.** A count this ledger has not reached is
+   `behind`; the signature is then checked over this ledger's own root at
+   that count, and an invalid one, as of a sigil signed over another
+   history, is refused.
 2. **Landed.** If a block of the current uniqueness window, the last `B`
    blocks, accepted exactly this sigil, the answer is `in-ledger`
    (`SubmitError::Landed`), whatever the anchor's age and whatever is held
@@ -469,21 +498,20 @@ order, and the first that fails is the answer
    (`Ledger::accepted_between`), and builds no proof.
 3. **The sigils held under its nullifier**, queued or in flight (in a signed
    L1 bundle the ledger has not ingested). A held sigil is *live* until it is
-   *dead*: its anchor is a root this ledger had and is no longer among its
-   last `A`. That is final, since roots only age and the ledger never rolls
+   *dead*: its anchor count is one this ledger reached and its root there is
+   no longer among its last `A`. That is final, since roots only age and the ledger never rolls
    back, so no order in which the outstanding bundles land can make consensus
-   accept a dead sigil. A held sigil whose anchor the ledger does not know is
-   live: a ledger still catching up, as after a rebuild, may not have reached
-   that root. The live sigil sent again gets its receipt again; a different
+   accept a dead sigil. A held sigil whose anchor count the ledger has not
+   reached is live: a ledger still catching up, as after a rebuild, may not
+   have reached it. The live sigil sent again gets its receipt again; a different
    sigil under a live one's nullifier is `conflict`. Dead sigils are passed
    over, so a dead sigil does not block its
    [replacement](spec.md#signing-and-retries) and is no longer answered with
    a receipt.
-4. **Anchor known.** A root this ledger never had is `behind`.
-5. **Spent.** A nullifier another sigil holds against the next block is
+4. **Spent.** A nullifier another sigil holds against the next block is
    `in-ledger` (`SubmitError::Spent`).
-6. **Anchor fresh.** One older than the last `A` roots is `stale`.
-7. **Capacity.** The ephemeral history budget, the admission bound (the
+5. **Anchor fresh.** One older than the last `A` roots is `stale`.
+6. **Capacity.** The ephemeral history budget, the admission bound (the
    blocks that can land ahead of it must leave its anchor among the last `A`)
    and `max_queue`. Only what can still reach the ledger is counted: the
    live queued sigils, and the bundles in flight that hold at least one
@@ -604,14 +632,17 @@ One history under those rules is named by its `NetworkId`
 ```
 network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
                  ‖ len(marker)_le32 ‖ marker
-                 ‖ publisher ‖ sequencer ‖ nonce)
+                 ‖ publisher ‖ sequencer ‖ nonce ‖ proof_system)
 ```
 
 `sequencing` is one byte, `0` for L1 and `1` for validator. `nonce` is the
 network's 32-byte nonce (`Consensus::nonce`, the config's `nonce`, hex; the
 zero nonce when unset), which a new chain draws at random when its config is
 written (`openssl rand -hex 32`), so that two chains of the same rules,
-marker and keys are distinct networks with distinct genesis ledgers. `marker` is the DA
+marker and keys are distinct networks with distinct genesis ledgers.
+`proof_system` is the network's proof system (`Consensus::proof_system`):
+`0x00` for Mock's proofs, or `0x01` and MORPS's 32-byte family key (the
+config's `morps_key`, hex; [morps](morps.md) §8). `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
 for a ledger that pins none, which only tests run. Under validator sequencing
@@ -674,9 +705,9 @@ root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. The
 network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
-require sidecar format 25 and refuse incompatible data directories (exit 65),
+require sidecar format 31 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets write keyfile format 47 and refuse older keyfiles, formats 43 to 46 included, without migration.
+Wallets write keyfile format 55 and refuse older keyfiles, formats 43 to 54 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -900,7 +931,8 @@ sigil under an accepted nullifier is not that publication.
 Individual sigil locations and complete-block availability are separate
 facts. `/publication/{nullifier}` can name a partial carrier. A root-level
 `/publications/{root}` lookup requires the scanned carriers' complete ordered
-sigil set to match the canonical block's sigil-tree commitment. It cannot
+sigil set to match the body digest the canonical block's history opening
+keeps (see `history-openings` below). It cannot
 certify the whole block from one recognised sigil, or combine partial records
 from different DA heights. A wallet links the sender's transaction only when
 that complete-block lookup lists one transaction. Old index entries retain
@@ -912,7 +944,8 @@ introduced.
 
 A reorganisation durably removes index locations above its fork point before
 the ledger's scan trail is rewound. An exact replay can establish a new
-complete location without applying the ledger block again.
+complete location without applying the ledger block again, whether or not
+the node still keeps the block's records (see `history-openings` below).
 
 The scan loop writes public DA inputs to `publication-scan.json` before the
 ledger can checkpoint past them. Index records are synced before that journal
@@ -1060,46 +1093,43 @@ occurrence from a given block by binary search. What remains as long as what
 it describes is memory: those indexes and the root index each hold an entry
 per retained nullifier, logged nullifier or leaf.
 
-The prepared-coin lookup starts strictly after the sigil's anchor, the
-ledger the account's exclusion reached. The vRPC returns the first retained occurrence,
-including when the interval begins before retention. The archive indexes every
-occurrence of a recurring nullifier.
-The in-memory recurrence index is rebuilt from the existing sigil log, including
-after reopen, and follows truncation. Clients verify that an included block
-extends the requested root by one through `A` history leaves before treating
-an occurrence as matching or superseding a candidate. They ask for that
-prefix proof bounded to `A` leaves (`?max_leaves=`), and the service
-refuses a longer one (`422`): an occurrence past the limit could not qualify
-in any case. Expiry proofs cap their
-historical range at that deadline so a later occurrence cannot obscure absence
-during the candidate's admissible interval.
+The prepared-coin lookup (`GET /landing/{nullifier}/{d}/{t}/{after}`,
+`Ledger::landing`) asks for the sigil's own pair `(d, t)` from the block
+strictly after the sigil's anchor, the ledger the account's exclusion
+reached, so another entry under the nullifier is never taken for it. A
+pruned vRPC answers from its retained blocks and refuses (`410`) when a block
+after the anchor has left them; a ledger with a sigil log, an archive's,
+reads the log over the whole history. The in-memory recurrence index is rebuilt from the existing sigil
+log, including after reopen, and follows truncation. Clients check the
+record's path in its block's sigil tree, the block as the newest of the
+attested root the response names, and the prefix proof from the prepare
+proof's excluded anchor to that root; `next` refuses a landing more than `B`
+blocks after that anchor.
 
-An expiry proof (`CandidateExpiryResponse`, `vrpc::candidate_expiry`) covers
-the strict interval `(t, t+A]` after the candidate's anchor at ordinal
-`t`, which is exactly the blocks the candidate could be published in; the
-account's anchor invariant already covers block `t` and those before it. It
-carries window tiles ending at the deadline root's newest leaf and a prefix
-proof from the anchor to the deadline root. The prefix proof fixes the
-anchor's leaf count and the last tile the deadline root's, so
-together they authenticate both ends of the interval without opening block
-`t`. A pruned vRPC has dropped that block by the deadline when `retention`
-is close to `A` (at `A = B = retention` always), and still serves the proof
-while it can make the tiles: the tip tile alone covers the interval at the
-deadline, since `A ≤ B`. After the deadline the tile there is a window to
-rebuild, which needs blocks back to `t+A−B+1`. A service that has pruned them
-answers from its tip instead while the tip is within `B` blocks of `t`: the
-tip's window then still holds every admissible block, and the proof covers
-`(t, tip]`. Absence from that superset expires the candidate just the same, so
-a wallet accepts any proof covering `A` blocks or more. The deadline proof is
-tried first because a nullifier that recurs after the deadline sits in the
-tip's window without having been published in time. Both are settled in one
-hold of the ledger, which also reads what each tile is made from (the tip's
-tile, a cached snapshot, or the window's nullifiers to rebuild it), so a block
-landing meanwhile, and what it prunes, cannot leave the request without a
-proof it was in time for. Once the tip is more than `B` blocks
-past `t` only the deadline proof remains. A pruned vRPC serves it for as long
-as it retains the deadline's window, blocks `t+A−B+1` through `t+A`, which a
-`retention` above `B` extends by a block each; after that the archive does.
+Expiry evidence (`CandidateExpiryResponse`, `vrpc::candidate_expiry`;
+`docs/shielded-csv-sigil-mac.md` §10 item 12) shows that a sigil `(d, t)`
+anchored at ordinal `a`, under nullifier `nf`, can no longer land, its last
+admissible block `D = a + A`. It opens the window leaf for `nf` at a block
+`m` with `D ≤ m ≤ a + B`, every opening under one root (the server's is the
+root right after `m`, the tip's while the tip is at most `a + B`, and block
+`a + B` after that), and a prefix proof from the anchor's root to it fixes
+`a`. The leaf is a gap, or it is present with head `H` and the blocks of
+`(a, m]` with entries under `nf`, in increasing ordinal, link to `H` over a
+start: those of `(a, D]` entry by entry, none of their entries `(d, t)`, and
+those of `(D, m]` by their segment alone or entry by entry. The start is the
+empty head (the list began after `a`, or restarted after `nf` left the
+window), or a link whose preimage `(prev, s, n0)` is given with `n0 ≤ a`, so
+it commits to no block after `a`. Spam under `nf` does not defeat it. It is
+sound while `A ≤ B`: an entry landed in `(a, D]` is at most `B` blocks before
+`m`, so the list did not drop after it and `H` commits to it. While the tip
+is before `D` the evidence does not exist yet. It can be made while the
+ledger retains every block of `(a, m]` and the window at `m`, and, when the
+list goes on from before `a`, the nullifier's blocks that give the starting
+link: its newest at or before `a`, which is in `(a − B, a]`, and the head
+before that one, from the `B` blocks under it. The tip's window is always at
+hand, so a pruned vRPC at `retention = B` serves a list that began after `a`
+from its tip at any tip in `[D, a + B]`; past `a + B` the window at `a + B`
+must be rebuilt, and an archive serves it.
 
 **Built:** `RangeNonInclusion { anchor_block: BlockCommitment, tiles:
 Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the window tiles of a
@@ -1662,13 +1692,39 @@ index containing only active batches, and carrier lookups use a unique serialize
 handle index. Startup reconciliation uses indexed landing-height metadata; none
 of these routine lookups scans finalized batch history.
 
-All ledger shapes also keep a 68-byte opening per history leaf in
-`history-openings`: height, post-block window root and sigil root. Indexing
-checks each opening against the permanent history tree before using its sigil
-root. This allows pruned nodes to index complete L2 batches larger than
-retention, including after a crash/reopen, without retaining their sigils.
+All ledger shapes also keep a 100-byte opening per history leaf in
+`history-openings`: height, post-block window root, sigil root and the
+block's body digest, written when the block is applied (at ingest or, on
+the validator's own node, when it sequences the block). The body digest is
+`SigilRecord::block_digest`, an untagged hash of the block's accepted
+records in leaf order, each its nullifier, commitment, anchor (root and
+leaf count), publisher and tag, without the list head; it is local storage,
+not a protocol hash. It is zero for genesis. Each ledger block's records
+are found by their body digest, among the ordinals all their anchors were
+fresh at; no record of the block is read, so a pruned node confirms a block
+whatever its retention. A carried validator-sequenced block is confirmed
+canonical when it reaches the root the history tree holds at its ordinal,
+its sigils, as the records ingest makes of them with the validator as
+publisher, are found at that ordinal, and the pinned validator signed it;
+the index also checks the batch's aggregate, as ingest does. A validator
+signature alone does not confirm a copy. A copy with a sigil removed,
+added, reordered or changed is not confirmed; one differing only in a
+sigil's nonce, which no record holds, is. A pruned node so confirms a
+catch-up batch larger than retention, the validator's blocks sequenced
+before their batch landed, a re-post after a reorganisation, and a
+journalled DA block re-indexed after a crash. Under L1 sequencing a ledger
+block is the sigils accepted from all of a DA block's bundles. The index
+places a scanned sigil under the retained block that accepted it; the
+sigils of a DA block that no retained block accepted are taken together as
+a copy of one block, found by their body digest. A block is complete when
+the sigils placed under it have its body digest, so a copy with a sigil
+removed, reordered, changed or attributed to another publisher is not
+complete. A sigil no block accepted is placed under none while its DA
+block's other sigils are in retained blocks, and does not stop a block
+being complete; past retention it is among the sigils taken together, so a
+copy with such a sigil added is not complete.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. The sidecar uses layout 24 and refuses
+truncates uncheckpointed tails. The sidecar uses format 31 and refuses
 checkpoints of any other consensus version. Version 16 introduced compact BIP 458 publication bundles and
 anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
@@ -1715,6 +1771,21 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 28 makes a published sigil's leaf `H_PUBL`, kind `0x46`,
+over its pair, its publisher and its nullifier's list head after its block.
+Ledger sidecar format 29 holds each sigil record's head in place of its
+nonce, in the sigil log and the retained blocks, format 30 each block's body
+digest in its history opening, and wallet keyfile format 53 the coins of
+failed incoming payments. It also carries a sigil's anchor as its leaf
+count, 8 bytes, in place of its root, and its tag `t` in 16 bytes, the
+first 16 of `H_TAG(d ‖ K)`: the standalone sigil is 152 bytes, an anchor
+group's header 9 and each of its entries 112. Wallet keyfile format 55,
+bridge store version 12 (staging data directory `bridge-v12`), publisher index format 14 and ledger sidecar
+format 31 hold sigils in that form.
+Consensus version 25 names the network's proof system and hashes it into the
+identity. Ledger sidecar format 26 records that consensus, bridge store
+format 8 (staging data directory `bridge-v8`) and wallet keyfile and backup
+format 50 hold proofs that carry their proof system.
 Consensus version 24 keys the window, the sigil log and every lookup by
 nullifier digest, adds the genesis deposit in block 1 and hashes the network
 nonce into the identity. Ledger sidecar

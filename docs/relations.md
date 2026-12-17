@@ -119,15 +119,18 @@ the same anchor as sender recovery. `PendingCoin::verify` checks that the
 prepare proof names the handed-over sigil: its nullifier's digest, its
 commitment and the signed root of its anchor.
 
-The publication check opens the sigil's leaf at its digest `ξd`, with the
-public nonce and publisher as free witness. It reads no signature. Every caller
-that matches a publication to a signed sigil first matches the signed sigil to
-it, BIP340 signature included (`InclusionResponse::matches_sigil`), so a
-different response scalar cannot open the same leaf: `Wallet::ratchet`,
+The publication check (`relations::landing::next`, the landing a
+`Landing` carries) opens a published sigil's leaf
+`H_PUBL(H_AUTH(d ‖ t) ‖ publisher ‖ head)` in its block's sigil tree and
+reads only its head: the leaf's pair and publisher are free witness, and the
+sigil's own entry enters through the head, which must link the sigil's
+segment over the excluded point's head at the block's ordinal
+(`docs/shielded-csv-sigil-mac.md` §5). It reads no signature, and the leaf
+binds none, so two valid signatures over one sigil give one leaf.
 `PendingCoin::complete` (so every pending-coin completion, the wallet
-service's and the bridge's included) and the bridge's settlement.
-`PendingCoin::complete` verifies the newest block opening under the response's
-root before deriving the publication ledger from that opening.
+service's and the bridge's included) runs it after checking that the prepare
+statement names the signed sigil, and `next` checks that the block is the
+newest of the landing's ledger `published_at`.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every ledger checked by a
