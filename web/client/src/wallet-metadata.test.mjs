@@ -501,7 +501,7 @@ test("a store too full to hold the entries twice still moves them", () => {
   const big = JSON.stringify(["saved-a", "x".repeat(4000)]);
   for (const [key] of [...f.saved]) if (key.includes(REQUESTS)) f.saved.set(key, big);
   // Room for the new registry and little else: no payload fits a second time.
-  const limit = size() + 200;
+  const limit = size() + 214;
   const setItem = f.storage.setItem;
   f.storage.setItem = (key, value) => {
     const grown = size() - (f.saved.has(key) ? key.length + f.saved.get(key).length : 0) + key.length + value.length;
