@@ -109,7 +109,7 @@ use crate::rpc::{Caller, parse_hex};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
-use glass_core::claim::sigil::{Signature, verify_receipt};
+use glass_core::claim::sigil::{ReceiptKey, Signature};
 use glass_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WindowShut, WithdrawalClaim, WithdrawalPolicy,
     WithdrawalWindow,
@@ -121,7 +121,6 @@ use glass_core::relations::coin::SentCoin;
 use glass_core::relations::landing::{Landing, next};
 use glass_core::relations::prepare::PrepareStatement;
 use glass_core::relations::{AccountProver, Mock};
-use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, VrpcService};
 use std::collections::{BTreeMap, HashSet};
 
@@ -153,6 +152,8 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// proof system.
 /// Version 9 holds sigils with their tag `t`
 /// (`docs/shielded-csv-sigil-mac.md` §3.2).
+/// Version 10 holds a pending coin's receipt by sequencing mode, the
+/// validator's a service signature (idealgroup/shielded_csv#318, "Receipt").
 /// Version 11 holds sigils anchored by their anchor's leaf count.
 /// Version 12 holds sigils with a 16-byte tag.
 const STORE_FORMAT: u32 = 12;
@@ -189,9 +190,10 @@ pub struct BridgeConfig {
     /// half.
     pub key: BridgeKey,
     /// The key receipts are signed with on this network: the publisher's
-    /// under L1 sequencing, the validator's under validator sequencing. A
-    /// pending coin's receipt is checked against it, as a payee checks it.
-    pub receipt_key: PublicKey,
+    /// under L1 sequencing, the validator's service key under validator
+    /// sequencing. A pending coin's receipt is checked against it, as a payee
+    /// checks it.
+    pub receipt_key: ReceiptKey,
     /// `D`: how many confirmations the DA block carrying a sigil's block
     /// needs before the sigil's withdrawals are paid. At least 1.
     pub depth: u32,
@@ -1406,20 +1408,26 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         };
         match &claim.handoff {
             CoinHandoff::Pending(pending) => {
-                if !verify_receipt(&self.config.receipt_key, &pending.sigil, &pending.receipt) {
-                    return Err(SubmitError::BadReceipt);
-                }
                 // Replacement and expiry are counted from the anchor's
                 // block, so the ledger the prepare proof states for the
-                // sigil's anchor has to be this ledger's at its count.
+                // sigil's anchor has to be this ledger's at its count; the
+                // receipt is checked at that ledger.
                 let stated = match pending.coin.prepared.statement {
                     PrepareStatement::Sigil { sigil_anchor, .. } => Some(sigil_anchor),
                     PrepareStatement::Finalised(_) => None,
                 };
                 let at = (self.ledger.lock().await.ledger().lock().unwrap())
-                    .ledger_ref_at(pending.sigil.anchor);
-                if at.is_none_or(|at| Some(at) != stated) {
+                    .ledger_ref_at(pending.sigil.anchor)
+                    .filter(|at| Some(*at) == stated);
+                let Some(at) = at else {
                     return Err(SubmitError::UnknownEnd);
+                };
+                if !self
+                    .config
+                    .receipt_key
+                    .verify(&pending.sigil, &at, &pending.receipt)
+                {
+                    return Err(SubmitError::BadReceipt);
                 }
             }
             CoinHandoff::Coin(coin) => match coin.time() {
@@ -2868,7 +2876,7 @@ mod tests {
     use glass_core::account::ExcludedPoint;
     use glass_core::claim::coin::Coin;
     use glass_core::claim::sigil::Nullifier;
-    use glass_core::claim::sigil::{PublisherKey, Sigil};
+    use glass_core::claim::sigil::{PublisherKey, Receipt, Sigil};
     use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
     use glass_core::ledger::LedgerRef;
     use glass_core::ledger::accumulator::{
@@ -3111,7 +3119,7 @@ mod tests {
     fn config(depth: u32) -> BridgeConfig {
         BridgeConfig {
             key: bridge_key(),
-            receipt_key: publisher().public(),
+            receipt_key: ReceiptKey::L1(publisher().public()),
             depth,
             policy: WithdrawalPolicy::default(),
             lightning: LIGHTNING_URL.into(),
@@ -4608,7 +4616,7 @@ mod tests {
         let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
         let (vrpc, mut pending, sigil_bundle) = sender(&[coin], 0);
         pending.sigil = glass_core::testing::with_bad_response(pending.sigil);
-        pending.receipt = publisher().receipt(&pending.sigil);
+        pending.receipt = Receipt::L1(publisher().receipt(&pending.sigil));
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
@@ -4908,8 +4916,10 @@ mod tests {
             }
             let mut bad_receipt = claim.clone();
             if let CoinHandoff::Pending(pending) = &mut bad_receipt.handoff {
-                pending.receipt = PublisherKey::new(SecretKey::from_slice(&[8; 32]).unwrap())
-                    .receipt(&pending.sigil);
+                pending.receipt = Receipt::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[8; 32]).unwrap())
+                        .receipt(&pending.sigil),
+                );
             }
             assert_eq!(
                 bridge.submit(bad_receipt).await,
@@ -5233,8 +5243,9 @@ mod tests {
 
         // Someone else's receipt.
         let mut forged = pending.clone();
-        forged.receipt =
-            PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).receipt(&pending.sigil);
+        forged.receipt = Receipt::L1(
+            PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).receipt(&pending.sigil),
+        );
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(forged)),
             opening: opening.clone(),

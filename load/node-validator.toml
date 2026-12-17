@@ -3,7 +3,7 @@
 # sigils into ledger blocks every block_time_ms and posting them to the
 # memory DA in batches (docs/consensus.md, Sequencing modes). The validator
 # is the publisher, so [publisher] names no key: the node signs receipts and
-# blocks with [validator] secret. Run it
+# blocks with its validator service key. Run it
 # from the run directory: the courier keeps its files in ./courier.
 da = "memory"
 uniqueness_window = 200
@@ -29,11 +29,17 @@ addr = "127.0.0.1:18100"
 [validator]
 enable = true
 addr = "127.0.0.1:18120"
-pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
-# The public demo key behind that pubkey: the node refuses validator
-# sequencing without an explicit secret. Anyone with the repository can sign
-# with it, which is acceptable only for this memory-DA load fixture.
-secret = "1111111111111111111111111111111111111111111111111111111111111111"
+# The validator's one key, an XMSS service key (hex, 49 bytes): it signs
+# roots, blocks and receipts, and wallets pin it. PLACEHOLDER, as in
+# load/node.toml: generate one with `glass node keygen` (docs/consensus.md,
+# The validator key) and put the 98 hex digits it prints here; until then
+# the node refuses to run the validator.
+service_key = "VALIDATOR_SERVICE_KEY"
+# The key file keygen wrote, the leaves it was generated over, and the
+# duties' leaf stores.
+service_key_file = "validator.key"
+service_leaves = [0, 65536]
+data_dir = "validator"
 # The minimum time between ledger blocks, T_L2, as deployed.
 block_time_ms = 2000
 

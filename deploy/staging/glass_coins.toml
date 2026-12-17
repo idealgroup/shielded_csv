@@ -15,8 +15,9 @@
 # workflow's env) in place of FAUCET_HOST.
 #
 # No key is in this file. The node reads GLASS_DA_SECRET (a funded Mutinynet
-# key), GLASS_VALIDATOR_SECRET and GLASS_BRIDGE_PAYOUT_SECRET from
-# /etc/glass-faucet-test/node.env, and the faucet its OAuth client secrets
+# key) and GLASS_BRIDGE_PAYOUT_SECRET from /etc/glass-faucet-test/node.env,
+# and the validator's service key from its key file ([validator]
+# service_key_file), and the faucet its OAuth client secrets
 # from /etc/glass-faucet-test/faucet.env. Both files are made on the host by
 # hand and no deploy reads or writes them.
 #
@@ -89,10 +90,23 @@ persist_snapshots = true
 [validator]
 enable = true
 addr = "127.0.0.1:9520"
-# This network's own root-signing key, which signs its blocks and receipts
-# and which the app's network.json pins; its secret is GLASS_VALIDATOR_SECRET
-# in node.env.
-pubkey = "aaaff9bc1f2f24d8b71ff2a10a3c1b0843b1f55debdadb65a72ab66423aed30d"
+# The validator's one key, an XMSS service key (hex, 49 bytes): it signs
+# roots, blocks and receipts (under validator sequencing it is the
+# publisher), and wallets pin it. PLACEHOLDER: no key exists for this network
+# yet. Generate one offline with `glass node keygen --data-dir <data_dir>`
+# (docs/consensus.md, The validator key) and put the 98 hex digits it prints
+# here;
+# until then the node refuses to run the validator, and an app built from
+# this file stops at the build.
+service_key = "STAGING_VALIDATOR_SERVICE_KEY"
+# The key file keygen wrote, on this host alone (mode 600), the leaves it was
+# generated over, and the duties' leaf stores, which must outlive every
+# deploy and never be copied with the key file to another host. data_dir
+# also holds the bottom-subtree caches keygen --data-dir leaves (subtree-*,
+# public, rebuilt in about a minute when missing).
+service_key_file = "/etc/glass-faucet-test/validator-service.key"
+service_leaves = [0, 65536]
+data_dir = "/var/lib/glass-faucet-test/validator"
 # The minimum time between ledger blocks, T_L2.
 block_time_ms = 2000
 

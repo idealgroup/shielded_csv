@@ -12,12 +12,14 @@
 # directory reset, and a pruned node cannot serve them twice.
 #
 # The workflow renders this file once (deploy/mainnet/render.py),
-# putting the validator's key in place of the L2_VALIDATOR_PUBKEY
-# placeholder and the REQUIRED scan start height in place of 0. Both secrets
-# (GLASS_VALIDATOR_SECRET and GLASS_DA_SECRET) are installed in
-# /etc/glasscoins/node-mainnet.env and nowhere else. Never put a secret in
-# this file, and never use a demo or test key here: the node refuses every
-# public one on mainnet.
+# putting the validator's public service key in place of the
+# L2_VALIDATOR_SERVICE_KEY placeholder and the REQUIRED scan start height in
+# place of 0. The one secret the workflow carries, GLASS_DA_SECRET, is
+# installed in /etc/glasscoins/node-mainnet.env and nowhere else; the
+# validator's secret key file is made on the host by `glass node keygen`
+# and never leaves it ([validator] below). Never put a secret in this file,
+# and never use a demo or test key here: the node refuses every public one
+# on mainnet.
 
 da = "bitcoin"
 # Carry each batch in a commit-reveal witness envelope: an annex is
@@ -101,9 +103,29 @@ persist_snapshots = true
 [validator]
 enable = true
 addr = "127.0.0.3:9520"
-# This network's root-signing key, which signs its blocks and receipts. It
-# is also the network's publisher identity.
-pubkey = "L2_VALIDATOR_PUBKEY"
+# The validator's one key, an XMSS service key (hex, 49 bytes): it signs
+# roots, blocks and receipts, it is the network's publisher identity, and
+# wallets pin it. The workflow puts MAINNET_VALIDATOR_SERVICE_KEY in place of
+# the placeholder; the key is generated on this host with `glass node keygen
+# --data-dir <data_dir>` (deploy/mainnet/README.md; docs/consensus.md, The
+# validator key).
+service_key = "L2_VALIDATOR_SERVICE_KEY"
+# The key file keygen wrote, on this host alone (mode 600, owned by the
+# node's user), the leaves it was generated over, and the duties' leaf
+# stores, which must outlive every deploy and never be copied with the key
+# file to another host. data_dir also holds the bottom-subtree caches keygen
+# --data-dir leaves (subtree-*, public, rebuilt in about a minute when
+# missing). The node writes validator.key.used beside the key file before
+# it first signs. Both are outside the node's directory; the installer checks
+# them against service_key before it stops a service
+# (deploy/check-validator-key.py).
+service_key_file = "/var/lib/glasscoins/mainnet-validator-key/validator.key"
+# PLACEHOLDER DECISION: the key's leaves are the network's lifetime, and
+# [0, 65536] gives blocks 16,384 leaves, about 9.1 hours of continuous
+# 2-second blocks. Size it before keygen (deploy/mainnet/README.md, Leaf
+# budget).
+service_leaves = [0, 65536]
+data_dir = "/var/lib/glasscoins/validator-mainnet"
 # The minimum time between ledger blocks, T_L2. A payment's preconfirmation
 # waits on average half of it. Each non-empty block costs some 100 witness
 # bytes (about 25 vB) on L1, and the validator makes a block only when

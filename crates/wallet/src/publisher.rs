@@ -3,7 +3,7 @@
 
 use crate::rpc::HttpClient;
 use crate::transport::{SharedTransport, TransportError};
-use glass_core::claim::sigil::Signature;
+use glass_core::claim::sigil::Receipt;
 use glass_core::transaction::Transaction;
 
 /// The most a publisher may answer with: a receipt signature or a short JSON
@@ -153,11 +153,11 @@ impl PublisherClient {
     }
 
     /// Submit a transaction to the publisher's `POST /tx` endpoint, returning
-    /// its receipt: a signature promising the sigil will be ingested, by the
-    /// publisher under L1 sequencing and the validator under validator
-    /// sequencing. The caller verifies it against
+    /// its receipt ([`Receipt::from_bytes`]): a signature promising the
+    /// sigil will be ingested, by the publisher under L1 sequencing and the
+    /// validator's service key under validator sequencing. The caller verifies it against
     /// [`Network::pinned_publisher`](crate::service::Network::pinned_publisher).
-    pub async fn submit(&self, tx: &Transaction) -> Result<Signature, ClientError> {
+    pub async fn submit(&self, tx: &Transaction) -> Result<Receipt, ClientError> {
         let res = self
             .http
             .transport()
@@ -169,9 +169,7 @@ impl PublisherClient {
             )
             .await?;
         if res.is_success() {
-            secp256k1::schnorr::Signature::from_slice(&res.body)
-                .map(Signature)
-                .map_err(|_| ClientError::Malformed)
+            Receipt::from_bytes(&res.body).ok_or(ClientError::Malformed)
         } else {
             Err(rejected(&res))
         }

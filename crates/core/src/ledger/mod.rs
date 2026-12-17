@@ -60,6 +60,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::deposit::GenesisDeposit;
 use crate::claim::sigil::Nullifier;
+use crate::claim::sigil::PublisherId;
 use crate::claim::sigil::Sigil;
 use crate::claim::sigil::list::{self, Entry, ListBlock, Tag};
 use crate::claim::sigil::{
@@ -76,8 +77,8 @@ use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore};
 use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
-use crate::validator::ValidatorKey;
-use secp256k1::XOnlyPublicKey;
+use crate::validator::{DutyError, ValidatorKey};
+use crate::xmss;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
 
@@ -130,11 +131,11 @@ pub struct LedgerConfig {
     /// rely on. Ignored under [`Sequencing::Validator`], where the publisher
     /// is the validator ([`Self::pinned_publisher`]).
     pub publisher: Option<PublicKey>,
-    /// The validator whose signed roots a carried block must reproduce,
-    /// under [`Sequencing::Validator`]; a ledger that sequences blocks
-    /// itself signs with this key, and the ledger leaves attribute every
-    /// sigil to it. Unused under L1 sequencing.
-    pub validator: Option<XOnlyPublicKey>,
+    /// The validator's service key, under [`Sequencing::Validator`]: what a
+    /// carried block's signature verifies under, what a ledger that
+    /// sequences blocks itself signs with, and whose service ID the ledger
+    /// leaves attribute every sigil to. Unused under L1 sequencing.
+    pub validator: Option<xmss::PublicKey>,
     /// The network's genesis deposit, if it has one: the deposit sigil that
     /// leads block 1 ([`Ledger::block_one_deposit`]). Consensus
     /// configuration outside the network identity ([`GenesisDeposit`]);
@@ -200,10 +201,10 @@ impl LedgerConfig {
     /// The publisher this ledger attributes its sigils to: the pinned
     /// [`Self::publisher`] under L1 sequencing, and the pinned validator
     /// under validator sequencing, where the validator is the publisher.
-    pub fn pinned_publisher(&self) -> Option<PublicKey> {
+    pub fn pinned_publisher(&self) -> Option<PublisherId> {
         match self.consensus.sequencing {
-            Sequencing::L1 => self.publisher,
-            Sequencing::Validator => self.validator.map(PublicKey),
+            Sequencing::L1 => self.publisher.map(PublisherId::from),
+            Sequencing::Validator => self.validator.as_ref().map(PublisherId::from),
         }
     }
 
@@ -358,7 +359,7 @@ pub struct BlockOutcome {
     /// The distinct publishers whose bundles contributed an accepted sigil, in
     /// first-seen order — cryptographically attributed, since every bundle's
     /// signature was checked under the key it names.
-    pub publishers: Vec<PublicKey>,
+    pub publishers: Vec<PublisherId>,
     pub root: StateRoot,
 }
 
@@ -570,6 +571,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// sigil log and the grid snapshots by nullifier digest, and records the
 /// genesis deposit. Format 26 records a consensus that names its proof
 /// system. Format 27 keeps each sigil's tag and each block's list heads.
+/// Format 28 records the 49-byte validator key and the 32-byte publisher ID.
 /// Format 29 keeps each sigil record's head in place of its nonce.
 /// Format 30 keeps each block's body digest in its history opening.
 /// Format 31 keeps each sigil's tag in 16 bytes.
@@ -806,10 +808,10 @@ struct Sidecar {
     /// history built under one publisher reopened under another would keep
     /// blocks the configured one would never accept; [`Ledger::open`] rejects
     /// a mismatch. Meaningful only once `consensus` is set.
-    publisher: Option<PublicKey>,
+    publisher: Option<PublisherId>,
     /// The pinned validator this checkpoint was written under
     /// ([`LedgerConfig::validator`]); [`Ledger::open`] rejects a mismatch.
-    validator: Option<XOnlyPublicKey>,
+    validator: Option<xmss::PublicKey>,
     /// The genesis deposit this checkpoint was written under
     /// ([`LedgerConfig::genesis_deposit`]); [`Ledger::open`] rejects a
     /// mismatch.
@@ -1897,7 +1899,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| Some(key.into()) != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return None;
         }
@@ -1919,7 +1921,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| Some(key.into()) != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return false;
         }
@@ -2035,7 +2037,7 @@ impl<I: SigilStore> Ledger<I> {
                 bundle
                     .sigils
                     .into_iter()
-                    .map(|sigil| (sigil, bundle.publisher)),
+                    .map(|sigil| (sigil, PublisherId::from(bundle.publisher))),
             );
         }
         let accepted = self.accept(&candidates, |sigil| *sigil);
@@ -2070,7 +2072,7 @@ impl<I: SigilStore> Ledger<I> {
     /// against the history as it stands entering the block.
     fn accept<S: Copy>(
         &self,
-        candidates: &[(S, PublicKey)],
+        candidates: &[(S, PublisherId)],
         published: impl Fn(&S) -> PublishedSigil,
     ) -> Accepted<S> {
         // The nullifiers and pairs this block takes; the staying blocks'
@@ -2319,19 +2321,28 @@ impl<I: SigilStore> Ledger<I> {
     /// Under validator sequencing, order `sigils` into the next ledger
     /// block and sign it with `key` (its network, ordinal, body and root):
     /// the validator's side of [`Self::apply_block`]. The validator is the
-    /// publisher, so the ledger leaves attribute the sigils to `key`. The
-    /// sigils the rules accept, in publication order (by anchor, then
-    /// nullifier), form the block; `None` if none does. The block's height, the height
-    /// component of its history leaf, is its ordinal: under this mode the
-    /// ledger's clock is its own block count, not the DA layer's.
+    /// publisher, so the ledger leaves attribute the sigils to its service
+    /// ID. The sigils the rules accept, in publication order (by anchor,
+    /// then nullifier), form the block; `Ok(None)` if none does. The block's
+    /// height, the height component of its history leaf, is its ordinal:
+    /// under this mode the ledger's clock is its own block count, not the
+    /// DA layer's.
     ///
-    /// The block is appended in memory only. The caller records it durably
-    /// and then [`checkpoint`](Self::checkpoint)s while still holding the
-    /// ledger, so no service shows a root that a crash could take back.
+    /// The block is signed before it is appended, and appended in memory
+    /// only once signed: a refusal ([`ValidatorKey::sign_block`]) leaves the
+    /// ledger as it was. The caller records the block durably and then
+    /// [`checkpoint`](Self::checkpoint)s while still holding the ledger, so
+    /// no service shows a root that a crash could take back; the signer
+    /// signs only that block at its ordinal, after a restart too (#318,
+    /// "Signing state").
     ///
     /// # Panics
     /// Under L1 sequencing, or if `key` is not the pinned validator.
-    pub fn sequence_block(&mut self, sigils: &[Sigil], key: &ValidatorKey) -> Option<L2Block> {
+    pub fn sequence_block(
+        &mut self,
+        sigils: &[Sigil],
+        key: &ValidatorKey,
+    ) -> Result<Option<L2Block>, DutyError> {
         assert_eq!(
             self.config.consensus.sequencing,
             Sequencing::Validator,
@@ -2339,11 +2350,11 @@ impl<I: SigilStore> Ledger<I> {
         );
         assert_eq!(
             self.config.validator,
-            Some(key.public()),
+            Some(key.service_key()),
             "blocks are signed by the pinned validator"
         );
-        let publisher = PublicKey(key.public());
-        let mut candidates: Vec<(Sigil, PublicKey)> = sigils
+        let publisher = PublisherId::from(&key.service_key());
+        let mut candidates: Vec<(Sigil, PublisherId)> = sigils
             .iter()
             .filter(|sigil| {
                 (self.root_at(sigil.anchor)).is_some_and(|anchor| sigil.verify(&anchor))
@@ -2353,20 +2364,29 @@ impl<I: SigilStore> Ledger<I> {
         candidates.sort_by_key(|(sigil, _)| publication_order(sigil));
         let mut accepted = self.accept(&candidates, Sigil::published);
         if accepted.records.is_empty() {
-            return None;
+            return Ok(None);
         }
         let ordinal = self.history_leaf_count();
         let built = self.build_block(&mut accepted.records);
-        self.append_block(block_height(ordinal), built, accepted.records);
-        let root = self.root();
+        let leaf = history_leaf(block_height(ordinal), &built.smt_root, &built.sigil_root);
+        let root = StateRoot(
+            self.window
+                .history()
+                .frontier()
+                .append(&leaf)
+                .expect("the history has room")
+                .root(),
+        );
         let published: Vec<_> = accepted.sigils.iter().map(Sigil::published).collect();
-        let signature = key.sign_block(&self.network, ordinal, &published, &root);
-        Some(L2Block {
+        let signature = key.sign_block(&self.network, ordinal, &published, &root)?;
+        self.append_block(block_height(ordinal), built, accepted.records);
+        debug_assert_eq!(self.root(), root, "the root signed is the root appended");
+        Ok(Some(L2Block {
             ordinal,
             sigils: accepted.sigils,
             root,
             signature,
-        })
+        }))
     }
 
     /// Under validator sequencing, append the validator-sequenced `block`
@@ -2529,7 +2549,7 @@ impl<I: SigilStore> Ledger<I> {
     }
 }
 
-fn note_applied(outcome: &mut BlockOutcome, block: &CarriedBlock, publisher: Option<PublicKey>) {
+fn note_applied(outcome: &mut BlockOutcome, block: &CarriedBlock, publisher: Option<PublisherId>) {
     outcome.accepted += block.sigils.len();
     if let Some(publisher) = publisher
         && !outcome.publishers.contains(&publisher)
@@ -2575,7 +2595,7 @@ fn pair(record: &SigilRecord) -> Option<Pair> {
 struct Accepted<S> {
     records: Vec<SigilRecord>,
     sigils: Vec<S>,
-    publishers: Vec<PublicKey>,
+    publishers: Vec<PublisherId>,
     rejected: usize,
 }
 
@@ -3413,7 +3433,7 @@ mod tests {
             [encode_bundle(&foreign.sign(vec![sigil(1)], &genesis_roots))],
         );
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
-        assert_eq!(outcome.publishers, vec![foreign.public()]);
+        assert_eq!(outcome.publishers, vec![foreign.public().into()]);
     }
 
     /// With a publisher pinned, a correctly signed bundle under any other key
@@ -3452,7 +3472,10 @@ mod tests {
             ],
         );
         assert_eq!(outcome.accepted, 3);
-        assert_eq!(outcome.publishers, vec![alice.public(), bob.public()]);
+        assert_eq!(
+            outcome.publishers,
+            vec![alice.public().into(), bob.public().into()]
+        );
 
         // The attribution is durable: the sigil log records it per sigil, and
         // the block-tree leaf commits to it.
@@ -4703,7 +4726,7 @@ mod tests {
             consensus: Option<Consensus>,
             marker: &'a str,
             scan_start_height: u32,
-            publisher: Option<PublicKey>,
+            publisher: Option<PublisherId>,
         }
         let dir = std::env::temp_dir().join("scsv_previous_scan_start_layout_test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4776,14 +4799,15 @@ mod tests {
     }
 
     /// Under validator sequencing the checkpoint holds the effective
-    /// publisher, the validator. A configuration that leaves `publisher`
-    /// unset and one that names the validator's key are the same network,
-    /// so a directory checkpointed under either reopens under the other.
+    /// publisher, the validator's service ID. A configuration that leaves
+    /// `publisher` unset and one that names an L1 publisher key are the same
+    /// network, so a directory checkpointed under either reopens under the
+    /// other.
     #[test]
     fn a_validator_sequenced_checkpoint_reopens_however_the_publisher_is_spelled() {
         let omitted = sequenced_config(4);
         let explicit = LedgerConfig {
-            publisher: omitted.validator.map(PublicKey),
+            publisher: Some(crate::testing::test_publisher().public()),
             ..omitted
         };
         assert_eq!(omitted.network(), explicit.network());
@@ -4806,7 +4830,7 @@ mod tests {
             assert!(Ledger::<Archival>::open_for_testing(first, dir.clone()).is_ok());
             // Another validator is another network.
             let other = LedgerConfig {
-                validator: Some(crate::testing::validator_key(9).public()),
+                validator: Some(crate::testing::validator_key(9).service_key()),
                 ..omitted
             };
             assert!(Ledger::<Archival>::open_for_testing(other, dir.clone()).is_err());
@@ -4826,7 +4850,7 @@ mod tests {
             ..sequenced_config(8)
         });
         let block = sequence(&mut node, &[sigil(1)]);
-        let validator = PublicKey(test_validator().public());
+        let validator = crate::claim::sigil::PublisherId::from(&test_validator().service_key());
         assert_eq!(
             node.accepted_root(&SigilRecord::of(&sigil(1), LedgerRef::genesis(), validator)),
             Some(block.root)
@@ -4844,7 +4868,7 @@ mod tests {
         LedgerConfig {
             consensus: Consensus::new(MAX_ANCHOR_AGE.min(uniqueness_window), uniqueness_window)
                 .with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(uniqueness_window)
         }
     }
@@ -4853,6 +4877,7 @@ mod tests {
     fn sequence(node: &mut Ledger<Archival>, sigils: &[crate::claim::sigil::Sigil]) -> L2Block {
         use crate::testing::test_validator;
         node.sequence_block(sigils, &test_validator())
+            .unwrap()
             .expect("an admissible block")
     }
 
@@ -4885,7 +4910,8 @@ mod tests {
         assert_eq!(outcome.accepted, 3);
         // The validator is the publisher: its key is what the sigils are
         // attributed to.
-        let validator_key = PublicKey(crate::testing::test_validator().public());
+        let validator_key =
+            crate::claim::sigil::PublisherId::from(&crate::testing::test_validator().service_key());
         assert_eq!(outcome.publishers, vec![validator_key]);
         assert_eq!(validator.config().pinned_publisher(), Some(validator_key));
         assert_eq!(follower.replay_from().unwrap(), Some(5));
@@ -4921,8 +4947,13 @@ mod tests {
             },
         );
         let key = crate::testing::test_validator();
-        assert_eq!(validator.sequence_block(&[beyond, forked], &key), None);
-        let block = (validator.sequence_block(&[beyond, forked, sigil(3)], &key)).unwrap();
+        assert_eq!(
+            validator.sequence_block(&[beyond, forked], &key).unwrap(),
+            None
+        );
+        let block = (validator.sequence_block(&[beyond, forked, sigil(3)], &key))
+            .unwrap()
+            .unwrap();
         assert_eq!(block.sigils, vec![sigil(3)]);
     }
 
@@ -5128,24 +5159,23 @@ mod tests {
         }));
         // The same block signed by another validator.
         let signed = |key: &ValidatorKey, block: &CarriedBlock| CarriedBlock {
-            signature: key.sign_block(
-                &NetworkId::unbound(),
-                block.ordinal,
-                &block.sigils,
-                &block.root,
-            ),
+            signature: key
+                .sign_block(
+                    &NetworkId::unbound(),
+                    block.ordinal,
+                    &block.sigils,
+                    &block.root,
+                )
+                .unwrap(),
             ..block.clone()
         };
         assert!(refused(&signed(&validator_key(6), &good)));
         // The same block signed by the pinned validator for another
         // network: a block of another history under the same key.
         assert!(refused(&CarriedBlock {
-            signature: test_validator().sign_block(
-                &NetworkId([9; 32]),
-                good.ordinal,
-                &good.sigils,
-                &good.root
-            ),
+            signature: test_validator()
+                .sign_block(&NetworkId([9; 32]), good.ordinal, &good.sigils, &good.root)
+                .unwrap(),
             ..good.clone()
         }));
         // Blocks the pinned validator did sign, which still do not count:
@@ -5574,7 +5604,7 @@ mod tests {
         drop(node);
         for other in [
             LedgerConfig {
-                validator: Some(validator_key(6).public()),
+                validator: Some(validator_key(6).service_key()),
                 ..config
             },
             LedgerConfig {

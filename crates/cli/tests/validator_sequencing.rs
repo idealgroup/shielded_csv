@@ -40,8 +40,11 @@ const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B)
     .with_sequencing(Sequencing::Validator);
 
-fn validator_key() -> ValidatorKey {
-    ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap())
+/// The network's validator key: one signer per test, shared by every
+/// service of its node and across the node's restarts, as one machine's
+/// durable stores are.
+fn validator_key() -> Arc<ValidatorKey> {
+    Arc::new(glass_core::testing::validator_key(5))
 }
 
 fn publisher_key() -> PublisherKey {
@@ -52,7 +55,7 @@ fn ledger_config() -> LedgerConfig {
     LedgerConfig {
         consensus: CONSENSUS,
         publisher: Some(publisher_key().public()),
-        validator: Some(validator_key().public()),
+        validator: Some(glass_core::testing::test_service_key(5).public_key()),
         ..LedgerConfig::unbounded_retention(B)
     }
 }
@@ -76,6 +79,7 @@ async fn serve(router: axum::Router) -> (String, JoinHandle<()>) {
 /// over one persisted ledger, with the publication log and index persisted
 /// beside it, so it can be stopped and started again over the same data.
 struct ValidatorNode {
+    key: Arc<ValidatorKey>,
     publisher: Arc<Mutex<Publisher<MemoryDa, Archival>>>,
     ledger: SharedLedger<Archival>,
     index: PublicationIndex,
@@ -87,6 +91,11 @@ struct ValidatorNode {
 
 impl ValidatorNode {
     async fn start(da: &MemoryDa, dir: &Path) -> Self {
+        Self::start_with(da, dir, validator_key()).await
+    }
+
+    /// [`Self::start`] signing with `key`: a restarted node's.
+    async fn start_with(da: &MemoryDa, dir: &Path, key: Arc<ValidatorKey>) -> Self {
         let ledger = share(Ledger::<Archival>::open(ledger_config(), dir.join("ledger")).unwrap());
         let mut publisher = Publisher::with_ledger(
             da.clone(),
@@ -99,7 +108,7 @@ impl ValidatorNode {
             None,
             ledger.clone(),
         )
-        .sequencing_with(validator_key());
+        .sequencing_with(key.clone());
         publisher.persist(&dir.join("publisher")).unwrap();
         let publisher = Arc::new(Mutex::new(publisher));
         let node = Arc::new(Mutex::new(FullVrpc::with_ledger(
@@ -112,7 +121,7 @@ impl ValidatorNode {
         )));
         let index = PublicationIndex::open(&dir.join("index")).unwrap();
         let validators_ledger = ValidatorLedger::Full(ledger.clone());
-        let attestations = || Attestations::local(validator_key(), validators_ledger.clone());
+        let attestations = || Attestations::local(key.clone(), validators_ledger.clone());
         let links_offline = Arc::new(AtomicBool::new(false));
         let link_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let link_availability = |router: axum::Router| {
@@ -165,12 +174,12 @@ impl ValidatorNode {
             courier: None,
             backup: None,
             chain: Chain::Local,
-            validator: Some(validator_key().public()),
+            validator: Some(key.service_key()),
             // Nothing the publisher signs is needed under validator sequencing.
             publisher_key: None,
             validator_url: Some(
                 spawn(glass_node::validator::router(
-                    validator_key(),
+                    key.clone(),
                     validators_ledger.clone(),
                 ))
                 .await,
@@ -183,6 +192,7 @@ impl ValidatorNode {
             names: None,
         };
         Self {
+            key,
             publisher,
             ledger,
             index,
@@ -195,11 +205,13 @@ impl ValidatorNode {
 
     /// Stop the node: its servers end and every handle on its ledger, log
     /// and index is dropped, as a process exit would.
-    async fn stop(self) {
+    /// The key outlives the node, for a restart ([`Self::start_with`]).
+    async fn stop(self) -> Arc<ValidatorKey> {
         for server in self.servers {
             server.abort();
             let _ = server.await;
         }
+        self.key
     }
 
     fn root(&self) -> StateRoot {
@@ -419,8 +431,8 @@ async fn validator_sequencing_end_to_end() {
 
     // --- A restart with both blocks sequenced and unposted ---------------
     drop((alice, bob));
-    node.stop().await;
-    let node = ValidatorNode::start(&da, &dir).await;
+    let key = node.stop().await;
+    let node = ValidatorNode::start_with(&da, &dir, key).await;
     assert_eq!(node.root(), root_after_two, "the ledger resumes");
     assert_eq!(
         node.postings().await,
@@ -691,7 +703,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
         glass_node::vrpc::router(
             vrpc,
             PublicationIndex::default(),
-            Attestations::local(validator_key(), ValidatorLedger::Full(ledger)),
+            Attestations::local(node.key.clone(), ValidatorLedger::Full(ledger)),
         )
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -1034,7 +1046,7 @@ async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen()
     let router = glass_node::vrpc::router(
         vrpc,
         node.index.clone(),
-        Attestations::local(validator_key(), ValidatorLedger::Full(node.ledger.clone())),
+        Attestations::local(node.key.clone(), ValidatorLedger::Full(node.ledger.clone())),
     )
     .layer(axum::middleware::from_fn(
         |request: axum::extract::Request, next: axum::middleware::Next| async move {

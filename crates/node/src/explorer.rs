@@ -889,7 +889,7 @@ impl From<&L2Block> for BlockView {
             count: block.sigils.len(),
             sigils: block.sigils.iter().map(SigilView::from).collect(),
             root: hex::encode(block.root.0),
-            signature: hex::encode(block.signature.serialize()),
+            signature: hex::encode(block.signature.to_bytes()),
         }
     }
 }
@@ -911,7 +911,7 @@ impl From<&CarriedBlock> for CarriedBlockView {
             ordinal: block.ordinal,
             groups: group_views(&block.sigils),
             root: hex::encode(block.root.0),
-            signature: hex::encode(block.signature.serialize()),
+            signature: hex::encode(block.signature.to_bytes()),
         }
     }
 }
@@ -1550,15 +1550,17 @@ mod tests {
         use glass_core::testing::{sigil_anchored, test_validator};
         let cfg = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         };
         let mut ledger = Ledger::<Pruned>::new(cfg);
         let first = ledger
             .sequence_block(&[sigil(1)], &test_validator())
+            .unwrap()
             .unwrap();
         let second = ledger
             .sequence_block(&[sigil_anchored(2, ledger.tip())], &test_validator())
+            .unwrap()
             .unwrap();
         let dir = std::env::temp_dir().join(format!("glass-follower-pages-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1648,16 +1650,18 @@ mod tests {
         use glass_core::testing::test_validator;
         let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         });
         let mut block = ledger
             .sequence_block(&[sigil(1)], &test_validator())
+            .unwrap()
             .unwrap();
         // A genuine signature over another block's root: the route does not
         // check it.
         block.signature = ledger
             .sequence_block(&[sigil(2)], &test_validator())
+            .unwrap()
             .unwrap()
             .signature;
         let payload = Batch::encode_blocks(&[block], &ledger);

@@ -29,9 +29,10 @@ unsafe impl GlobalAlloc for Count {
 #[global_allocator]
 static ALLOC: Count = Count;
 
-// Compact bodies must still exceed the allocation budget in total.
-const HISTORY_BATCHES: u128 = 12;
-const SIGILS_PER_BATCH: u128 = 32;
+// Compact bodies must still exceed the allocation budget in total, and
+// every sigil takes one of the test validator's receipt leaves.
+const HISTORY_BATCHES: u128 = 16;
+const SIGILS_PER_BATCH: u128 = 3;
 const QUEUED: u128 = 150;
 const MAX_PENDING_ALLOCATION: usize = 32 * 1024;
 
@@ -47,11 +48,13 @@ fn config(max_bundle_size: usize) -> PublisherConfig {
 fn sequencer(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
     let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-        validator: Some(test_validator().public()),
+        validator: Some(test_validator().service_key()),
         ..LedgerConfig::new(8)
     }));
     let mut publisher =
-        Publisher::with_ledger(da.clone(), config(SIGILS_PER_BATCH as usize), None, ledger)
+        // Blocks are as large as the queue's admission window needs; each
+        // history block holds the `SIGILS_PER_BATCH` queued before it.
+        Publisher::with_ledger(da.clone(), config(32), None, ledger)
             .sequencing_with(test_validator());
     publisher.persist(dir).unwrap();
     publisher

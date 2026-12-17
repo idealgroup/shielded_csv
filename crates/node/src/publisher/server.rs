@@ -13,7 +13,8 @@
 //! - `GET  /health` — liveness probe.
 //! - `GET  /status` — pending count, the consensus and the DA marker.
 //! - `POST /tx`     — submit a bincode-encoded [`Transaction`]; answers its
-//!   64-byte receipt.
+//!   receipt's bytes ([`glass_core::claim::sigil::Receipt::to_bytes`]): 64
+//!   under L1 sequencing, 1,637 under validator sequencing.
 
 use std::sync::Arc;
 
@@ -151,7 +152,7 @@ where
         Ok(receipt) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
-            receipt.0.serialize().to_vec(),
+            receipt.to_bytes(),
         )
             .into_response(),
         Err(e) => (submit_error_status(e), submit_error_message(e)).into_response(),
@@ -167,6 +168,7 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
         SubmitError::Landed => StatusCode::CONFLICT,
         SubmitError::Backlogged => StatusCode::TOO_MANY_REQUESTS,
         SubmitError::PersistenceRequired => StatusCode::INSUFFICIENT_STORAGE,
+        SubmitError::NoReceipt => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -184,6 +186,10 @@ fn submit_error_message(e: SubmitError) -> &'static str {
         }
         SubmitError::PersistenceRequired => {
             "persistence-required: ephemeral validator signed-history capacity is exhausted; configure durable publisher storage without discarding signed state"
+        }
+        SubmitError::NoReceipt => {
+            "no-receipt: the validator signs no more receipts (its receipt leaves are used up or \
+             their store failed); nothing was queued"
         }
     }
 }
@@ -211,7 +217,7 @@ mod tests {
         .await
         .into_response();
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
+        let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
         (status, body.to_vec())
@@ -227,7 +233,7 @@ mod tests {
         };
         let ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(MAX_ANCHOR_AGE, 200).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(200)
         });
         let mut publisher =
@@ -239,7 +245,7 @@ mod tests {
         let refused = Transaction::new(sigil(2), TxProof);
         let receipt = submit(&shared, &admitted).await;
         assert_eq!(receipt.0, StatusCode::OK);
-        assert_eq!(receipt.1.len(), 64);
+        assert_eq!(receipt.1.len(), glass_core::xmss::Signature::LEN);
         assert_eq!(submit(&shared, &admitted).await, receipt);
         let (status, reason) = submit(&shared, &refused).await;
         assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
@@ -266,6 +272,53 @@ mod tests {
         let (status, reason) = submit(&Arc::new(Mutex::new(transient)), &refused).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(reason.starts_with(b"backlogged:"));
+    }
+
+    /// Under validator sequencing `POST /tx` answers the validator's
+    /// 1,637-byte receipt. Once its receipt leaves are used up, a new pair
+    /// is refused with `no-receipt` and nothing is queued, while a repeated
+    /// pair keeps its receipt and the queued sigils still sequence into a
+    /// signed block.
+    #[tokio::test]
+    async fn receipt_exhaustion_refuses_new_pairs_while_blocks_still_sign() {
+        let config = PublisherConfig {
+            max_bundle_size: 1000,
+            max_queue: 1000,
+            uniqueness_window: 200,
+            max_anchor_age: MAX_ANCHOR_AGE,
+        };
+        let ledger = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(MAX_ANCHOR_AGE, 200).with_sequencing(Sequencing::Validator),
+            validator: Some(test_validator().service_key()),
+            ..LedgerConfig::new(200)
+        });
+        let publisher = Publisher::with_ledger(MemoryDa::default(), config, None, share(ledger))
+            .sequencing_with(test_validator());
+        let shared = Arc::new(Mutex::new(publisher));
+        let duties = test_validator().duties();
+        let leaves = u128::from(duties.receipts.end - duties.receipts.start);
+        let first = submit(&shared, &Transaction::new(sigil(1), TxProof)).await;
+        assert_eq!(first.0, StatusCode::OK);
+        for i in 2..=leaves {
+            let (status, _) = submit(&shared, &Transaction::new(sigil(i), TxProof)).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let over = Transaction::new(sigil(leaves + 1), TxProof);
+        let (status, reason) = submit(&shared, &over).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reason,
+            submit_error_message(SubmitError::NoReceipt).as_bytes()
+        );
+        assert_eq!(
+            submit(&shared, &Transaction::new(sigil(1), TxProof)).await,
+            first
+        );
+        let mut publisher = shared.lock().await;
+        assert!(!publisher.queue.contains(&over.sigil));
+        let block = publisher.sequence().unwrap();
+        assert_eq!(block.sigils.len() as u128, leaves);
+        assert!(!block.sigils.contains(&over.sigil));
     }
 
     /// Admitting a sigil and `/status` wait for the ledger, and write the

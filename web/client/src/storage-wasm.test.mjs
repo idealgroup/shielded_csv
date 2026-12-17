@@ -394,7 +394,7 @@ test("WASM stores one wallet of two creates under one name at once", async () =>
   // service is unreachable, and both go on offline.
   const network = {
     publisher: "http://publisher.invalid", vrpc: "http://vrpc.invalid", validator_url: "http://validator.invalid",
-    validator: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    validator: "b0".repeat(49), // a service key's 49 bytes
     chain: "local", sequencing: "validator", uniqueness_window: 200, max_anchor_age: 100,
   };
   const fetch = globalThis.fetch;

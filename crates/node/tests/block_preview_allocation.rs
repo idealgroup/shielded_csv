@@ -48,12 +48,15 @@ fn validate_one_sigil(live: u128) -> (usize, usize) {
     let validator = test_validator();
     let config = LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-        validator: Some(validator.public()),
+        validator: Some(validator.service_key()),
         ..LedgerConfig::new(16)
     };
     let mut source = Ledger::<Pruned>::new(config);
     let initial: Vec<_> = (1..=live).map(sigil).collect();
-    let first = source.sequence_block(&initial, &validator).unwrap();
+    let first = source
+        .sequence_block(&initial, &validator)
+        .unwrap()
+        .unwrap();
     assert_eq!(first.sigils.len(), live as usize);
     let mut follower = Ledger::<Pruned>::new(config);
     follower.apply_block(&first).unwrap();
@@ -61,6 +64,7 @@ fn validate_one_sigil(live: u128) -> (usize, usize) {
     let anchor = follower.tip();
     let next = source
         .sequence_block(&[sigil_anchored(live + 1, anchor)], &validator)
+        .unwrap()
         .unwrap();
 
     // Copy the authentic next-root signature onto another valid sigil. The

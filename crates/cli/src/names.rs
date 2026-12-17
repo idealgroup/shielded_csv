@@ -4403,12 +4403,7 @@ mod tests {
             delay: Duration::from_millis(350),
             requests: Default::default(),
         });
-        let validator = bitcoin::secp256k1::Keypair::from_secret_key(
-            bitcoin::secp256k1::SECP256K1,
-            &bitcoin::secp256k1::SecretKey::from_slice(&[5; 32]).unwrap(),
-        )
-        .x_only_public_key()
-        .0;
+        let validator = glass_core::testing::validator_key(5).service_key();
         let names = Names::open(
             Network {
                 vrpc: Some("http://127.0.0.1:9".into()),

@@ -24,10 +24,10 @@ max_anchor_age = 100
 # receipts. Under validator the validator orders sigils into blocks itself
 # every [validator] block_time_ms, signs each root at once, signs receipts,
 # and posts the blocks to the DA layer afterwards, one transaction at a time;
-# the validator is then the publisher too ([publisher] secret is not read, and
-# [publisher] pubkey, if set, must be [validator]'s), a node that publishes
-# must run the validator, and one that does not must name it by
-# [validator] pubkey.
+# the validator is then the publisher too ([publisher] secret and pubkey are
+# not read), its service key signs blocks and receipts, and every node names
+# it by [validator] service_key; a node that publishes must run the
+# validator.
 #sequencing = "validator"
 
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
@@ -118,7 +118,7 @@ enable = true
 # key its DA bundles are signed with, which is what accepted sigils are
 # attributed to. Not read under validator sequencing, where the validator is
 # the publisher. Distinct from
-# the DA funding `secret` and from `[validator] secret`. Unset uses the public
+# the DA funding `secret` and from the validator's service key. Unset uses the public
 # demo key, which anyone with the repository can sign with: the node then pins a
 # publisher that is not permissioned, and warns at startup. Instead of the file,
 # the environment variable GLASS_PUBLISHER_SECRET may hold it (the file wins):
@@ -129,7 +129,7 @@ enable = true
 # ledger accepts. Under L1 sequencing it is required on a node that does not
 # publish, and derived from `secret` on one that does, which refuses a
 # mismatch. Under validator sequencing the publisher is the validator: leave it
-# unset, or set it to [validator]'s public key; any other key refuses to start.
+# unset (the node warns that it is not read, and a wallet refuses it).
 # Wallets check the publisher's receipts against it. This is the demo key's.
 pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 # REST API bind address
@@ -207,16 +207,27 @@ persist_snapshots = true
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8120"
-# Validator pubkey (x-only, hex) the wallet pins signed roots to; unset
-# leaves the wallet unverified
-pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
-# Root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above).
-# The `--validator-secret` flag or the environment variable
-# GLASS_VALIDATOR_SECRET may hold it instead (flag, then file, then variable).
-#secret = "1111111111111111111111111111111111111111111111111111111111111111"
+# The validator's one key, an XMSS service key (hex, 49 bytes): it signs
+# roots, and under validator sequencing blocks and receipts (it is then the
+# publisher and part of the network's identity). Wallets pin it (the
+# wallet's `--validator`) and relaying nodes relay only its signatures.
+# PLACEHOLDER: there is no demo service key. Generate one offline with
+#   GLASS_SERVICE_SEED=<64 hex digits> glass node keygen --out <file> --leaves 0 65536 \
+#     --data-dir <data_dir>
+# (docs/consensus.md, The validator key) and put the 98 hex digits it prints
+# here; the node checks the key file against it.
+service_key = "VALIDATOR_SERVICE_KEY"
+# Required to run the validator: the secret key file keygen wrote (mode 600,
+# on this machine alone), the leaves [start, end] it was generated over
+# (whole bottom subtrees of 2^16 leaves; roots sign in the first quarter,
+# blocks in the second, receipts in the second half), and the directory of
+# the duties' leaf stores: never reset, restored or copied with the key file.
+#service_key_file = ".data/validator.key"
+#service_leaves = [0, 65536]
+#data_dir = ".data/validator"
 # For a node that does NOT run the validator (enable = false): the validator
 # whose signatures its vRPC and archive fetch and serve beside their proofs,
-# sparing wallets a round trip. `pubkey` above is then required: the node
+# sparing wallets a round trip. `service_key` above is then required: the node
 # relays only signatures made by that key, and none from a validator on
 # another consensus or marker than its own. A node that runs the validator signs
 # in-process; unset, proofs go out unsigned and wallets ask the validator.

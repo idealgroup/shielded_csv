@@ -12,7 +12,6 @@ use secp256k1::SecretKey;
 
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
@@ -92,8 +91,8 @@ struct Nodes {
 impl Nodes {
     async fn spawn() -> Self {
         let da = MemoryDa::default();
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
-        let validator_hex = hex::encode(validator.public().serialize());
+        let validator = glass_core::testing::validator_key(5);
+        let validator_hex = hex::encode(validator.service_key().to_bytes());
         let vrpc = Arc::new(Mutex::new({
             let config = VrpcConfig {
                 uniqueness_window: WINDOW,

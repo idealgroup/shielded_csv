@@ -298,9 +298,11 @@ pub fn deposit_leaf(d: &Digest) -> Digest {
 }
 
 /// The 32 bytes a ledger leaf attributes a published sigil to (#318,
-/// "Ledger accumulator": the publisher field): the x-only key of the
-/// publisher whose signed [`Bundle`] carried it, under validator sequencing
-/// the validator's, the validator being the publisher.
+/// "Ledger accumulator": the publisher field): under L1 sequencing the
+/// x-only key of the publisher whose signed [`Bundle`] carried it, and under
+/// validator sequencing the validator's service ID
+/// ([`ServicePublicKey::service_id`](crate::xmss::ServicePublicKey::service_id)),
+/// the validator being the publisher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublisherId(pub Digest);
 
@@ -314,6 +316,12 @@ impl PublisherId {
 impl From<PublicKey> for PublisherId {
     fn from(key: PublicKey) -> Self {
         Self(key.to_bytes())
+    }
+}
+
+impl From<&crate::xmss::PublicKey> for PublisherId {
+    fn from(key: &crate::xmss::PublicKey) -> Self {
+        Self(key.service_id())
     }
 }
 
@@ -737,8 +745,9 @@ impl PrivateKey {
 /// receipt must never pass for a bundle's signature: the two messages open
 /// with different tags ([`tag::RECEIPT_MESSAGE`], [`tag::BUNDLE_MESSAGE`]),
 /// so they can only coincide through a hash collision. Under validator
-/// sequencing the publisher is the validator, which signs receipts with its
-/// one key ([`ValidatorKey::receipt`](crate::ledger::ValidatorKey::receipt)).
+/// sequencing the publisher is the validator, whose receipts are service
+/// signatures of another form
+/// ([`crate::validator::ValidatorKey::receipt`]).
 pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
     Message::from_digest(hash(
         tag::RECEIPT_MESSAGE,
@@ -753,15 +762,89 @@ pub fn verify_receipt(publisher: &PublicKey, sigil: &Sigil, receipt: &Signature)
         .is_ok()
 }
 
+/// An inclusion receipt, in the form its sequencing mode issues: an L1
+/// publisher's BIP340 receipt over the sigil ([`verify_receipt`]), or under
+/// validator sequencing the validator's service signature over the pair
+/// `(d, t)` (idealgroup/shielded_csv#318, "Receipt";
+/// [`crate::validator::verify_receipt`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Receipt {
+    L1(Signature),
+    Validator(crate::xmss::Signature),
+}
+
+impl Receipt {
+    /// The receipt's bytes as a publisher answers them: the 64-byte BIP340
+    /// signature, or the 1,637-byte service signature.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::L1(signature) => signature.0.serialize().to_vec(),
+            Self::Validator(signature) => signature.to_bytes(),
+        }
+    }
+
+    /// The receipt [`Self::to_bytes`] wrote, its form told by its length;
+    /// `None` for any other bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() == crate::xmss::Signature::LEN {
+            return crate::xmss::Signature::from_bytes(bytes)
+                .ok()
+                .map(Self::Validator);
+        }
+        schnorr::Signature::from_slice(bytes)
+            .ok()
+            .map(|signature| Self::L1(Signature(signature)))
+    }
+}
+
+/// The key a network's receipts verify under, by sequencing mode: the L1
+/// publisher's, or the validator's service key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptKey {
+    L1(PublicKey),
+    Validator(crate::xmss::PublicKey),
+}
+
+impl ReceiptKey {
+    /// The key's bytes: the 32-byte x-only key, or the 49-byte service key.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::L1(key) => key.to_bytes().to_vec(),
+            Self::Validator(key) => key.to_bytes().to_vec(),
+        }
+    }
+
+    /// Whether `receipt` is this key's for `sigil`, anchored at the ledger
+    /// `anchor`, the verifier's own at the sigil's count: the validator's
+    /// receipt is over the sigil's digest `d`, which `anchor` fixes
+    /// ([`sigil_digest`]). A receipt of the other mode's form, or an
+    /// `anchor` at another count, fails.
+    pub fn verify(&self, sigil: &Sigil, anchor: &LedgerRef, receipt: &Receipt) -> bool {
+        match (self, receipt) {
+            (Self::L1(key), Receipt::L1(signature)) => verify_receipt(key, sigil, signature),
+            (Self::Validator(key), Receipt::Validator(signature)) => {
+                anchor.n == sigil.anchor
+                    && crate::validator::verify_receipt(
+                        key,
+                        &sigil_digest(&sigil.nullifier().0, &sigil.msg, anchor),
+                        &sigil.t,
+                        signature,
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
 /// A publisher's **protocol identity** under L1 sequencing: the BIP340 key
 /// it signs published bundles (see [`Bundle`]) and receipts with.
 ///
 /// Distinct from both of the other keys in play — the DA layer's *funding* key
 /// (which signs the Bitcoin transaction and is pure plumbing) and the
-/// [`ValidatorKey`](crate::ledger::ValidatorKey) (which signs state roots for
-/// clients). A node may hold all three. Under validator sequencing there is
-/// no separate publisher key: the validator is the publisher, its key the
-/// one the ledger leaves attribute sigils to and the one that signs
+/// [`ValidatorKey`](crate::validator::ValidatorKey) (which signs state roots
+/// for clients). A node may hold all three. Under validator sequencing there
+/// is no publisher key: the validator is the publisher, its service ID what
+/// the ledger leaves attribute sigils to and its service key what signs
 /// receipts and blocks.
 #[derive(Clone)]
 pub struct PublisherKey(Keypair);

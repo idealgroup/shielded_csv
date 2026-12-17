@@ -11,15 +11,13 @@
 //! that root, and applying it reproduces the root.
 //!
 //! Under this mode the publisher is the validator: there is no second key,
-//! and the validator's signature is the only one over a block. The ledger
-//! leaves attribute a block's sigils to the validator's key.
+//! and the validator's service signature is the only one over a block. The
+//! ledger leaves attribute a block's sigils to the validator's service ID.
 //!
 //! [`Ledger::sequence_block`]: crate::ledger::Ledger::sequence_block
 //! [`Ledger::ingest_block`]: crate::ledger::Ledger::ingest_block
 
 use std::borrow::Borrow;
-
-use secp256k1::{XOnlyPublicKey, schnorr};
 
 use crate::claim::sigil::{
     AnchorRoots, GROUP_HEADER_BYTES, PublishedSigil, SIGIL_BYTES, Sigil, aggregate_response,
@@ -28,12 +26,16 @@ use crate::claim::sigil::{
 use crate::hash::Digest;
 use crate::ledger::{Ledger, SigilRecord, SigilStore, StateRoot};
 use crate::parameters::{NetworkId, Sequencing};
-use crate::resource::id::PublicKey;
 use crate::validator::verify_block;
+use crate::xmss;
+
+/// Bytes of the validator's signature over a block: a height-32 service
+/// signature ([`xmss::Signature::LEN`]).
+const SIGNATURE: usize = xmss::Signature::LEN;
 
 /// Bytes a block's [`L2Block::encode`] takes besides its sigils: ordinal,
 /// sigil count, root and the validator's signature.
-pub const BLOCK_OVERHEAD: usize = 8 + 2 + 32 + 64;
+pub const BLOCK_OVERHEAD: usize = 8 + 2 + 32 + SIGNATURE;
 
 /// Bytes a [`Batch`] takes besides its blocks: the first block's ordinal and
 /// the batch's aggregate response.
@@ -43,7 +45,7 @@ pub const BATCH_OVERHEAD: usize = 8 + 32;
 /// entries: its body's length, its root, and the validator's signature. No
 /// publisher key or signature: the validator is the publisher. No response:
 /// the batch holds the one aggregate.
-pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64;
+pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + SIGNATURE;
 
 /// The most bytes one sigil adds to a [`Batch`]: its entry (key, core,
 /// nonce, tag), in an anchor group of its own (anchor count, sigil count).
@@ -66,14 +68,14 @@ pub struct L2Block {
     pub root: StateRoot,
     /// The validator's signature over the block: its network, ordinal,
     /// body and root ([`verify_block`]).
-    pub signature: schnorr::Signature,
+    pub signature: xmss::Signature,
 }
 
 impl L2Block {
     /// The block's record in the publisher's log:
     ///
     /// ```text
-    /// ordinal u64 ‖ count u16 ‖ sigil ×count ‖ root 32 ‖ sig 64
+    /// ordinal u64 ‖ count u16 ‖ sigil ×count ‖ root 32 ‖ sig 1637
     /// ```
     ///
     /// with integers little-endian and each sigil in its
@@ -90,7 +92,7 @@ impl L2Block {
             bytes.extend_from_slice(&sigil.canonical_bytes());
         }
         bytes.extend_from_slice(&self.root.0);
-        bytes.extend_from_slice(&self.signature.serialize());
+        bytes.extend_from_slice(&self.signature.to_bytes());
     }
 
     /// The block alone, as [`Self::encode_into`] writes it.
@@ -142,13 +144,13 @@ impl L2Block {
             sigils.push(Sigil::from_canonical_bytes(entry)?);
         }
         let (root, rest) = rest.split_first_chunk::<32>()?;
-        let (signature, rest) = rest.split_first_chunk::<64>()?;
+        let (signature, rest) = rest.split_at_checked(SIGNATURE)?;
         Some((
             Self {
                 ordinal: u64::from_le_bytes(*ordinal),
                 sigils,
                 root: StateRoot(*root),
-                signature: schnorr::Signature::from_slice(signature).ok()?,
+                signature: xmss::Signature::from_bytes(signature).ok()?,
             },
             rest,
         ))
@@ -179,13 +181,13 @@ pub struct CarriedBlock {
     /// The ledger root right after the block, as the validator signed it.
     pub root: StateRoot,
     /// The validator's signature over the block ([`verify_block`]).
-    pub signature: schnorr::Signature,
+    pub signature: xmss::Signature,
 }
 
 impl CarriedBlock {
     /// Whether `validator` signed this block for `network`: these sigils,
     /// reaching this root, at this ordinal.
-    pub fn signed_by(&self, validator: &XOnlyPublicKey, network: &NetworkId) -> bool {
+    pub fn signed_by(&self, validator: &xmss::PublicKey, network: &NetworkId) -> bool {
         verify_block(
             validator,
             network,
@@ -203,7 +205,7 @@ impl From<&L2Block> for CarriedBlock {
             ordinal: block.ordinal,
             sigils: block.published(),
             root: block.root,
-            signature: block.signature,
+            signature: block.signature.clone(),
         }
     }
 }
@@ -229,11 +231,10 @@ impl<I: SigilStore> Ledger<I> {
             return None;
         }
         let validator = self.config.validator?;
-        let publisher = PublicKey(validator);
         let records = (block.sigils.iter())
             .map(|sigil| {
                 let anchor = self.ledger_ref_at(sigil.anchor)?;
-                Some(SigilRecord::published(sigil, anchor, publisher))
+                Some(SigilRecord::published(sigil, anchor, &validator))
             })
             .collect::<Option<Vec<_>>>()?;
         let root = self.root_after(block.ordinal)?;
@@ -316,7 +317,7 @@ impl Batch {
     /// The batch's DA payload:
     ///
     /// ```text
-    /// batch = first_ordinal u64 ‖ response 32 ‖ (len u32 ‖ group+ ‖ root 32 ‖ validator_sig 64)+
+    /// batch = first_ordinal u64 ‖ response 32 ‖ (len u32 ‖ group+ ‖ root 32 ‖ validator_sig 1637)+
     /// ```
     ///
     /// with integers little-endian, each block's body `group+` exactly as
@@ -342,7 +343,7 @@ impl Batch {
             bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
             bytes.extend_from_slice(&body);
             bytes.extend_from_slice(&block.root.0);
-            bytes.extend_from_slice(&block.signature.serialize());
+            bytes.extend_from_slice(&block.signature.to_bytes());
         }
         bytes
     }
@@ -375,12 +376,12 @@ impl Batch {
             let (len, tail) = rest.split_first_chunk::<4>()?;
             let (body, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize)?;
             let (root, tail) = tail.split_first_chunk::<32>()?;
-            let (signature, tail) = tail.split_first_chunk::<64>()?;
+            let (signature, tail) = tail.split_at_checked(SIGNATURE)?;
             blocks.push(CarriedBlock {
                 ordinal: first.checked_add(blocks.len() as u64)?,
                 sigils: decode_block_body(body)?,
                 root: StateRoot(*root),
-                signature: schnorr::Signature::from_slice(signature).ok()?,
+                signature: xmss::Signature::from_bytes(signature).ok()?,
             });
             rest = tail;
         }
@@ -404,7 +405,9 @@ mod tests {
         let mut sigils = sigils;
         sigils.sort_by_key(crate::claim::sigil::publication_order);
         let published: Vec<_> = sigils.iter().map(Sigil::published).collect();
-        let signature = key.sign_block(&NetworkId::unbound(), ordinal, &published, &root);
+        let signature = key
+            .sign_block(&NetworkId::unbound(), ordinal, &published, &root)
+            .unwrap();
         L2Block {
             ordinal,
             sigils,
@@ -526,7 +529,7 @@ mod tests {
                 &(body.len() as u32).to_le_bytes()[..],
                 &body,
                 &block.root.0,
-                &block.signature.serialize(),
+                &block.signature.to_bytes(),
             ]
             .concat()
         };
@@ -566,8 +569,9 @@ mod tests {
             CARRIED_BLOCK_OVERHEAD + CARRIED_SIGIL_BYTES
         );
         assert_eq!(BATCH_OVERHEAD, 40);
-        assert_eq!(CARRIED_BLOCK_OVERHEAD, 100);
-        assert_eq!(BLOCK_OVERHEAD, 106);
+        // #318's 1,673 bytes a block besides its groups ("Sigil bundle").
+        assert_eq!(CARRIED_BLOCK_OVERHEAD, 1673);
+        assert_eq!(BLOCK_OVERHEAD, 1679);
         assert_eq!(blocks[0].encode().len(), BLOCK_OVERHEAD + 3 * SIGIL_BYTES);
         assert_eq!(CARRIED_SIGIL_BYTES, 121);
     }
@@ -637,11 +641,11 @@ mod tests {
     #[test]
     fn a_carried_block_counts_only_as_its_validator_signed_it() {
         let b = block(1, vec![sigil(1)]);
-        let validator = validator_key(5).public();
+        let validator = validator_key(5).service_key();
         let carried = CarriedBlock::from(&b);
         let network = NetworkId::unbound();
         assert!(carried.signed_by(&validator, &network));
-        assert!(!carried.signed_by(&validator_key(6).public(), &network));
+        assert!(!carried.signed_by(&validator_key(6).service_key(), &network));
         // The signature is for one network: it counts on no other.
         assert!(!carried.signed_by(&validator, &NetworkId([3; 32])));
         // Its root, its ordinal and its body are each part of what was
@@ -670,11 +674,12 @@ mod tests {
     fn accepted_block_matching_binds_the_complete_order_and_header() {
         let mut ledger = Ledger::<Archival>::new(LedgerConfig {
             consensus: Consensus::new(1, 1).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(1)
         });
         let block = ledger
             .sequence_block(&[sigil(1), sigil(2)], &test_validator())
+            .unwrap()
             .unwrap();
         let carried = CarriedBlock::from(&block);
         assert_eq!(ledger.carried_block_root(&carried), Some(block.root));
@@ -694,15 +699,20 @@ mod tests {
         assert_eq!(ledger.carried_block_root(&changed), None);
         // The same block signed by another validator does not match.
         let mut changed = carried.clone();
-        changed.signature = validator_key(9).sign_block(
-            &ledger.network(),
-            carried.ordinal,
-            &carried.sigils,
-            &carried.root,
-        );
+        changed.signature = validator_key(9)
+            .sign_block(
+                &ledger.network(),
+                carried.ordinal,
+                &carried.sigils,
+                &carried.root,
+            )
+            .unwrap();
         assert_eq!(ledger.carried_block_root(&changed), None);
         let later = sigil_anchored(3, ledger.tip());
-        ledger.sequence_block(&[later], &test_validator()).unwrap();
+        ledger
+            .sequence_block(&[later], &test_validator())
+            .unwrap()
+            .unwrap();
         // An archival node can authenticate exact old block replays even
         // after their records leave the retained window.
         assert_eq!(ledger.carried_block_root(&carried), Some(block.root));
@@ -716,25 +726,30 @@ mod tests {
     fn a_dropped_block_is_confirmed_only_whole() {
         let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(1, 1).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(1)
         });
         let block = ledger
             .sequence_block(&[sigil(1), sigil(2)], &test_validator())
+            .unwrap()
             .unwrap();
         let later = sigil_anchored(3, ledger.tip());
-        ledger.sequence_block(&[later], &test_validator()).unwrap();
+        ledger
+            .sequence_block(&[later], &test_validator())
+            .unwrap()
+            .unwrap();
         let carried = CarriedBlock::from(&block);
         assert_eq!(ledger.carried_block_root(&carried), Some(block.root));
         let signed = |sigils: Vec<PublishedSigil>| {
-            let signature =
-                test_validator().sign_block(&ledger.network(), block.ordinal, &sigils, &block.root);
+            let signature = test_validator()
+                .sign_block(&ledger.network(), block.ordinal, &sigils, &block.root)
+                .unwrap();
             let copy = CarriedBlock {
                 sigils,
                 signature,
                 ..carried.clone()
             };
-            assert!(copy.signed_by(&test_validator().public(), &ledger.network()));
+            assert!(copy.signed_by(&test_validator().service_key(), &ledger.network()));
             copy
         };
         let removed = signed(carried.sigils[..1].to_vec());

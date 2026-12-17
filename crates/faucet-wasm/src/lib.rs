@@ -24,6 +24,7 @@ struct FaucetNetwork {
     morps_key: Option<String>,
     sequencing: Option<String>,
     publisher_key: Option<String>,
+    /// The validator's service key (hex, 49 bytes).
     validator: Option<String>,
 }
 
@@ -73,21 +74,25 @@ pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
     let marker = config.marker.as_deref().unwrap_or_default();
     check_da_marker(marker).map_err(error)?;
     let publisher = public_key(config.publisher_key.as_deref())?;
-    let validator = public_key(config.validator.as_deref())?;
+    let validator = config
+        .validator
+        .as_deref()
+        .map(|hex| {
+            let bytes = hex::decode(hex.trim()).map_err(error)?;
+            glass_core::xmss::PublicKey::from_bytes(&bytes).map_err(error)
+        })
+        .transpose()?;
     match sequencing {
         Sequencing::L1 if publisher.is_none() => return Err(error("publisher_key is required")),
         Sequencing::Validator if validator.is_none() => return Err(error("validator is required")),
-        Sequencing::Validator if publisher.is_some() && publisher != validator => {
-            return Err(error("publisher_key must equal validator"));
+        Sequencing::Validator if publisher.is_some() => {
+            return Err(error(
+                "publisher_key is not used under validator sequencing: leave it unset",
+            ));
         }
         _ => {}
     }
-    let network = NetworkId::derive(
-        &consensus,
-        marker,
-        publisher.as_ref(),
-        validator.as_ref().map(|key| &key.0),
-    );
+    let network = NetworkId::derive(&consensus, marker, publisher.as_ref(), validator.as_ref());
     let request = PaymentRequest::parse(input, chain, network).map_err(error)?;
     if request.amount.is_some() {
         return Err(error(

@@ -73,7 +73,7 @@ use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::list::Entry;
-use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
+use glass_core::claim::sigil::{Nullifier, ReceiptKey, Sigil};
 use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
 use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use glass_core::ledger::{
@@ -98,6 +98,7 @@ use glass_core::validator::AttestedRoot;
 use glass_core::vrpc::{
     CandidateExpiryResponse, InclusionResponse, InclusionStart, RangeNonInclusionResponse,
 };
+use glass_core::xmss;
 use proofs::{Onto, Proofs, Sought, WatchList};
 
 /// The entry and the excluded point the pending prepare proof states.
@@ -182,11 +183,12 @@ impl<P: AccountProver> DeliveryBatch<P> {
     }
 }
 
-/// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
-/// go together: a proof is fetched from the vRPC, or the archive behind it,
-/// and the root it verifies under is attested by the pinned `validator`:
-/// from the signature the serving node relayed with the proof when it has
-/// one, else at `validator_url`. Without all three, `publish`, `ratchet`,
+/// The services a wallet talks to. `vrpc`, `validator` and
+/// `validator_url` go together: a proof is fetched from the vRPC, or the
+/// archive behind it, and the root it verifies under is attested under the
+/// pinned `validator` service key: from the signature the serving node
+/// relayed with the proof when it has one, else at `validator_url`. Without
+/// all three, `publish`, `ratchet`,
 /// `pay` and `update_ledger_state` refuse, and `receive` and `coin_proof`
 /// work only when no root has to be fetched.
 #[derive(Debug, Clone)]
@@ -209,14 +211,15 @@ pub struct Network {
     pub backup: Option<String>,
     /// The chain family named by payment request prefixes.
     pub chain: Chain,
-    /// The validator whose signed roots proofs are pinned to; under
-    /// validator sequencing also the network's publisher
-    /// ([`Self::pinned_publisher`]).
-    pub validator: Option<XOnlyPublicKey>,
+    /// The validator's service key (XMSS, `[validator] service_key`): the
+    /// only key a signed root is accepted under ([`ValidatorClient`]), and
+    /// under validator sequencing what blocks and receipts verify under, the
+    /// network's publisher ([`Self::pinned_publisher`]) and part of its
+    /// identity ([`Self::id`]).
+    pub validator: Option<xmss::PublicKey>,
     /// The permissioned publisher under L1 sequencing, whose receipts are
     /// checked ([`Self::pinned_publisher`]); required there. Under validator
-    /// sequencing the validator is the publisher, so this may be left
-    /// unset, and if set must equal `validator`.
+    /// sequencing the validator is the publisher, so this is left unset.
     pub publisher_key: Option<XOnlyPublicKey>,
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
@@ -252,6 +255,18 @@ pub struct Network {
 }
 
 impl Network {
+    /// Refuse a public test service key
+    /// ([`glass_core::xmss::PublicKey::is_public_test_key`]) pinned as the
+    /// validator on Bitcoin mainnet, where anyone could sign as it.
+    pub fn refuse_test_key(&self) -> Result<(), &'static str> {
+        match &self.validator {
+            Some(key) if self.chain == Chain::Main && key.is_public_test_key() => {
+                Err("on Bitcoin mainnet the validator's service key is a public test key")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Derive the network identity from the consensus, DA marker and pinned
     /// publishing and sequencing keys. The identity fixes the genesis root
     /// an offline account binds and scopes the validator's signatures.
@@ -262,7 +277,7 @@ impl Network {
             NetworkId::derive(
                 &self.consensus,
                 &self.marker,
-                self.pinned_publisher().map(PublicKey).as_ref(),
+                self.publisher_key.map(PublicKey).as_ref(),
                 self.validator.as_ref(),
             )
         }
@@ -270,31 +285,30 @@ impl Network {
 
     /// The network's one publisher key, resolved from the trusted
     /// configuration: [`Self::publisher_key`] under L1 sequencing, and
-    /// [`Self::validator`] under validator sequencing, where the validator is
-    /// the publisher. It is what the network identity covers, what receipts
-    /// are checked against, and what the ledger leaves attribute sigils to.
-    /// Nothing else in the wallet tells the modes apart for keys.
-    /// [`Self::require_identity`] refuses a configuration where the two
-    /// disagree.
-    pub fn pinned_publisher(&self) -> Option<XOnlyPublicKey> {
+    /// [`Self::validator`]'s service key under validator sequencing, where
+    /// the validator is the publisher. It is what the network identity
+    /// covers, what receipts are checked against, and what the ledger leaves
+    /// attribute sigils to. Nothing else in the wallet tells the modes apart
+    /// for keys.
+    pub fn pinned_publisher(&self) -> Option<ReceiptKey> {
         match self.consensus.sequencing {
-            Sequencing::L1 => self.publisher_key,
-            Sequencing::Validator => self.validator,
+            Sequencing::L1 => self.publisher_key.map(|key| ReceiptKey::L1(PublicKey(key))),
+            Sequencing::Validator => self.validator.map(ReceiptKey::Validator),
         }
     }
 
     /// Require the keys the network's identity covers. Every node pins a
     /// publisher, and under validator sequencing a validator, which is also
-    /// the publisher, and its identity commits to both
+    /// the publisher, and its identity commits to it
     /// ([`NetworkId::derive`]). A wallet configured without one would derive
     /// the identity of a network no node runs: it could make and save an
     /// account there, and then be refused as another network's once the key
     /// is supplied. So a configured network is refused without them, before
     /// anything is made, opened or stored. So is one under validator
-    /// sequencing whose `publisher_key` names another key than its
-    /// validator, and one whose DA marker no node could run under (not whole
-    /// bytes of hex, or longer than a txid), for the same reason. The unbound
-    /// identity of tests needs none of this.
+    /// sequencing that sets `publisher_key`, which names no key there, and
+    /// one whose DA marker no node could run under (not whole bytes of hex,
+    /// or longer than a txid), for the same reason. The unbound identity of
+    /// tests needs none of this.
     pub fn require_identity(&self) -> Result<(), Error> {
         if self.unbound_for_testing {
             return Ok(());
@@ -322,20 +336,16 @@ impl Network {
                 return Err(Error::MissingConfig(
                     "validator is required under validator sequencing: the network's identity \
                      covers the validator that orders its blocks and publishes them \
-                     ([validator] pubkey)",
+                     ([validator] service_key)",
                 ));
             }
-            Sequencing::Validator => {
-                if self
-                    .publisher_key
-                    .is_some_and(|key| Some(key) != self.validator)
-                {
-                    return Err(Error::MissingConfig(
-                        "publisher_key must equal validator under validator sequencing, where \
-                         the validator is the publisher; leave publisher_key unset",
-                    ));
-                }
+            Sequencing::Validator if self.publisher_key.is_some() => {
+                return Err(Error::MissingConfig(
+                    "publisher_key is not used under validator sequencing, where the validator's \
+                     service key signs receipts as the publisher; leave publisher_key unset",
+                ));
             }
+            Sequencing::Validator => {}
         }
         Ok(())
     }
@@ -1357,8 +1367,8 @@ impl std::fmt::Display for Error {
             .fmt(f),
             Error::PendingReceiptRejected => f.write_str(
                 "the pending coin's receipt does not verify under the network's publisher key; \
-                 check publisher_key under L1 sequencing, or validator under validator \
-                 sequencing, where the validator is the publisher",
+                 check publisher_key under L1 sequencing, or the validator's service key under \
+                 validator sequencing, where the validator is the publisher",
             ),
             Error::InvalidProof(what) => f.write_str(what),
             Error::Pruned(what) => f.write_str(what),
@@ -1790,7 +1800,10 @@ pub(crate) enum Submission {
     Only(Option<Digest>),
 }
 
-/// The ledger a prepared sigil anchors at; `None` for a finalisation.
+/// The hash a held sigil is named by: of the whole signed transaction, so a
+/// replacement signed over the same state is another.
+/// The ledger a prepared sigil anchors at, which its receipt is checked at
+/// ([`ReceiptKey::verify`]); `None` for a finalisation, which has no receipt.
 fn sigil_anchor(statement: &PrepareStatement) -> Option<&LedgerRef> {
     match statement {
         PrepareStatement::Sigil { sigil_anchor, .. } => Some(sigil_anchor),
@@ -1798,8 +1811,6 @@ fn sigil_anchor(statement: &PrepareStatement) -> Option<&LedgerRef> {
     }
 }
 
-/// The hash a held sigil is named by: of the whole signed transaction, so a
-/// replacement signed over the same state is another.
 pub(crate) fn sigil_id(tx: &Transaction) -> Digest {
     glass_core::hash::hash(glass_core::hash::Untagged, &[&tx.to_bytes()])
 }
@@ -5825,7 +5836,7 @@ impl<P: AccountProver> WalletService<P> {
         }
     }
 
-    async fn checked_publisher(&mut self) -> Result<(PublisherClient, XOnlyPublicKey), Error> {
+    async fn checked_publisher(&mut self) -> Result<(PublisherClient, ReceiptKey), Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
         // The publisher signs the sigil's receipt: under validator
@@ -6011,7 +6022,12 @@ impl<P: AccountProver> WalletService<P> {
                 // The receipt: the promise that consensus will accept this
                 // sigil, which preconfirms it.
                 Ok(receipt) => {
-                    if !verify_receipt(&PublicKey(receipt_key), &tx.sigil, &receipt) {
+                    let anchor = self
+                        .wallet
+                        .pending_prepared()
+                        .and_then(|prepared| sigil_anchor(&prepared.statement));
+                    if !anchor.is_some_and(|anchor| receipt_key.verify(&tx.sigil, anchor, &receipt))
+                    {
                         return Err(Error::InvalidProof(
                             "the receipt does not verify for this sigil under the pinned key \
                              that signs receipts",
@@ -8508,7 +8524,9 @@ impl<P: AccountProver> WalletService<P> {
             "the network's publisher key, which signs receipts, is required to take a pending \
              coin: publisher_key under L1 sequencing, validator under validator sequencing",
         ))?;
-        if !verify_receipt(&PublicKey(key), &pending.sigil, &pending.receipt) {
+        if !sigil_anchor(&pending.coin.prepared.statement)
+            .is_some_and(|anchor| key.verify(&pending.sigil, anchor, &pending.receipt))
+        {
             return Err(Error::PendingReceiptRejected);
         }
         let noted = self.check_payee(&pending.coin.coin, mailbox, note.as_deref())?;
@@ -9313,7 +9331,8 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<Received, Error> {
         if self.network.validator.is_none() {
             return Err(Error::MissingConfig(
-                "validator is required: a coin is credited only against a proof",
+                "the validator's service key is required: a coin is credited only against a \
+                 proof",
             ));
         }
         if self.wallet.ratchet_pending() {
@@ -9503,9 +9522,9 @@ impl<P: AccountProver> WalletService<P> {
         WalletService::publisher_status(&self.network, self.transport.clone()).await
     }
 
-    /// The proof services, if a vRPC and a validator (its key and its
-    /// endpoint) are all configured; `None` with neither endpoint, whether
-    /// or not the validator key is set. One endpoint without the other, or
+    /// The proof services, if a vRPC and a validator (its service key and
+    /// its endpoint) are all configured; `None` with neither endpoint,
+    /// whether or not the key is set. One endpoint without the other, or
     /// both without the key, is a configuration error.
     fn proofs(&self) -> Result<Option<Proofs>, Error> {
         Self::proofs_for(&self.network, &self.transport)
@@ -9526,12 +9545,12 @@ impl<P: AccountProver> WalletService<P> {
                     transport.clone(),
                 ),
             ))),
-            // No proof service at all. The validator key may still be set:
-            // it is part of the network identity under validator sequencing,
-            // so a wallet working offline names it without any endpoint.
+            // No proof service at all: a wallet working offline needs no
+            // service key.
             (None, _, None) => Ok(None),
             _ => Err(Error::MissingConfig(
-                "vrpc and validator_url must be configured together, with the validator key",
+                "vrpc and validator_url must be configured together, with the validator's \
+                 service key",
             )),
         }
     }

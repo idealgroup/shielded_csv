@@ -7,11 +7,14 @@
 //!
 //! Routes:
 //! - `GET /health`      — liveness probe.
-//! - `GET /status`      — the validator key (JSON).
+//! - `GET /status`      — the validator's service key (JSON).
 //! - `GET /root/{root}` — a [`RootAttestation`]: the
 //!   [`SignedRoot`](glass_core::validator::SignedRoot) over the root given as
 //!   64 hex chars, with this ledger's consensus and DA marker (bincode); 404
-//!   if this ledger has not had it.
+//!   if this ledger has not had it, 503 if the root signer cannot sign.
+//!
+//! The root signer's leaves are recorded in a [`FileLeafStore`] under the
+//! validator's data directory: one leaf a root, never rewound.
 //!
 //! The vRPC and archive relay these signatures inside the proofs they serve
 //! ([`Attestations`]), so a client usually has the root attested without a
@@ -35,8 +38,16 @@ use crate::rpc::{OCTET_STREAM, parse_root, reading};
 use glass_core::hash::Digest;
 use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
 use glass_core::parameters::{Consensus, NetworkId};
-use glass_core::validator::{AttestedResponse, RootAttestation, SignedRoot, ValidatorKey};
-use secp256k1::XOnlyPublicKey;
+use glass_core::validator::{
+    AttestedResponse, RootAttestation, RootError, SignedRoot, ValidatorKey,
+};
+use glass_core::xmss;
+
+mod store;
+pub use store::{
+    FileLeafStore, duty_stores, keep_subtrees, key_file_stores, read_key_file, used_marker,
+    write_key_file, write_subtree,
+};
 
 /// The ledger a validator attests from: whichever one the node runs.
 #[derive(Clone)]
@@ -47,11 +58,15 @@ pub enum ValidatorLedger {
 }
 
 impl ValidatorLedger {
-    async fn attest(&self, key: &ValidatorKey, root: &StateRoot) -> Option<RootAttestation> {
+    async fn attest(
+        &self,
+        key: &Arc<ValidatorKey>,
+        root: &StateRoot,
+    ) -> Result<RootAttestation, RootError> {
         // The shared ledger is read off the async runtime
         // ([`crate::rpc::reading`]); a standalone archive's is behind the
         // archive's own async lock.
-        let (key, root) = (key.clone(), *root);
+        let (key, root) = (Arc::clone(key), *root);
         match self.clone() {
             Self::Pruned(ledger) => {
                 reading(move || attest(&key, &ledger.lock().unwrap(), &root)).await
@@ -68,7 +83,7 @@ fn attest<S: SigilStore>(
     key: &ValidatorKey,
     ledger: &Ledger<S>,
     root: &StateRoot,
-) -> Option<RootAttestation> {
+) -> Result<RootAttestation, RootError> {
     key.attest(ledger, root).map(|signed| RootAttestation {
         signed,
         consensus: ledger.config().consensus,
@@ -87,7 +102,7 @@ pub enum Attestations {
     None,
     /// This node runs the validator: sign in-process.
     Local {
-        key: ValidatorKey,
+        key: Arc<ValidatorKey>,
         ledger: ValidatorLedger,
     },
     /// Fetched from a validator elsewhere, once per root.
@@ -95,8 +110,12 @@ pub enum Attestations {
 }
 
 impl Attestations {
-    pub fn local(key: ValidatorKey, ledger: ValidatorLedger) -> Self {
-        Self::Local { key, ledger }
+    /// Sign in-process with `key`, the process's one [`ValidatorKey`].
+    pub fn local(key: impl Into<Arc<ValidatorKey>>, ledger: ValidatorLedger) -> Self {
+        Self::Local {
+            key: key.into(),
+            ledger,
+        }
     }
 
     /// Relay the signatures of the validator at `url`, e.g.
@@ -107,7 +126,7 @@ impl Attestations {
     /// key signed it.
     pub fn remote(
         url: &str,
-        validator: XOnlyPublicKey,
+        validator: xmss::PublicKey,
         consensus: Consensus,
         marker: &'static str,
         network: NetworkId,
@@ -131,7 +150,7 @@ impl Attestations {
     pub async fn attest(&self, root: &StateRoot) -> Option<SignedRoot> {
         match self {
             Self::None => None,
-            Self::Local { key, ledger } => ledger.attest(key, root).await.map(|a| a.signed),
+            Self::Local { key, ledger } => ledger.attest(key, root).await.ok().map(|a| a.signed),
             Self::Remote(validator) => validator.attest(root).await,
         }
     }
@@ -172,9 +191,9 @@ const CACHE_CAP: usize = 4096;
 /// validator's, signatures it could tell were not.
 pub struct RemoteValidator {
     url: String,
-    /// The validator key this node pins: the only one whose signatures it
-    /// relays.
-    validator: XOnlyPublicKey,
+    /// The validator service key this node pins: the only one whose
+    /// signatures it relays.
+    validator: xmss::PublicKey,
     /// The consensus and DA marker this node's ledger runs, which the
     /// validator's must match.
     consensus: Consensus,
@@ -192,7 +211,7 @@ pub struct RemoteValidator {
 impl RemoteValidator {
     async fn attest(&self, root: &StateRoot) -> Option<SignedRoot> {
         if let Some(signed) = self.cache.lock().unwrap().get(&root.digest()) {
-            return Some(*signed);
+            return Some(signed.clone());
         }
         match self.fetch(root).await {
             // The validator has not had the root yet: expected while it is
@@ -203,7 +222,7 @@ impl RemoteValidator {
                 if cache.len() >= CACHE_CAP {
                     cache.clear();
                 }
-                cache.insert(root.digest(), signed);
+                cache.insert(root.digest(), signed.clone());
                 Some(signed)
             }
             Err(reason) => {
@@ -251,7 +270,8 @@ impl RemoteValidator {
             return Err(format!(
                 "it signs with the key {}, and this node pins the validator {} ([validator] \
                  pubkey)",
-                signed.validator, self.validator
+                hex::encode(signed.validator.to_bytes()),
+                hex::encode(self.validator.to_bytes())
             ));
         }
         if signed.root != *root || signed.attested(&self.validator, &self.network).is_none() {
@@ -267,25 +287,31 @@ impl RemoteValidator {
 
 #[derive(Serialize)]
 struct StatusResponse {
-    /// The validator's x-only public key (hex) — clients pin roots to this.
+    /// The validator's service key (hex, 49 bytes) — clients pin roots to
+    /// this.
     validator: String,
 }
 
-type Shared = Arc<(ValidatorKey, ValidatorLedger)>;
+type Shared = Arc<(Arc<ValidatorKey>, ValidatorLedger)>;
 
-/// Build the validator API router over the node's ledger.
-pub fn router(key: ValidatorKey, ledger: ValidatorLedger) -> Router {
+/// Build the validator API router over the node's ledger, signing with
+/// `key`, the process's one [`ValidatorKey`].
+pub fn router(key: impl Into<Arc<ValidatorKey>>, ledger: ValidatorLedger) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
         .route("/root/{root}", get(root))
-        .with_state(Arc::new((key, ledger)))
+        .with_state(Arc::new((key.into(), ledger)))
         .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the validator API until the process exits.
-pub async fn serve(key: ValidatorKey, ledger: ValidatorLedger, addr: &str) -> std::io::Result<()> {
+pub async fn serve(
+    key: Arc<ValidatorKey>,
+    ledger: ValidatorLedger,
+    addr: &str,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     crate::rpc::serve(listener, router(key, ledger)).await
 }
@@ -296,7 +322,7 @@ async fn health() -> &'static str {
 
 async fn status(State(shared): State<Shared>) -> impl IntoResponse {
     Json(StatusResponse {
-        validator: hex::encode(shared.0.public().serialize()),
+        validator: hex::encode(shared.0.service_key().to_bytes()),
     })
 }
 
@@ -306,14 +332,13 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
         Err(response) => return response,
     };
     match shared.1.attest(&shared.0, &root).await {
-        Some(attestation) => {
-            ([OCTET_STREAM], glass_core::wire::encode(&attestation)).into_response()
-        }
-        None => (
+        Ok(attestation) => ([OCTET_STREAM], glass_core::wire::encode(&attestation)).into_response(),
+        Err(RootError::Unknown) => (
             StatusCode::NOT_FOUND,
             "the root is not in this validator's history; it may not have reached it yet",
         )
             .into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
 }
 
@@ -348,13 +373,13 @@ mod tests {
 
     /// Serve a validator over `ledger`, counting the requests it gets.
     async fn spawn_counted(
-        key: &ValidatorKey,
+        key: &Arc<ValidatorKey>,
         ledger: ValidatorLedger,
     ) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let counted = {
             let hits = hits.clone();
-            router(key.clone(), ledger).layer(axum::middleware::from_fn(
+            router(Arc::clone(key), ledger).layer(axum::middleware::from_fn(
                 move |request: Request, next: Next| {
                     let hits = hits.clone();
                     async move {
@@ -369,9 +394,58 @@ mod tests {
 
     /// A node that runs the validator signs the root of every proof it
     /// serves itself.
+    /// A root served twice through `GET /root` uses one leaf and is the
+    /// same bytes; the next new root takes the next leaf. `/status` names
+    /// the service key.
+    #[tokio::test]
+    async fn the_same_root_served_twice_is_one_leaf_and_the_same_bytes() {
+        let key = Arc::new(validator_key(3));
+        let ledger = share(Ledger::<Pruned>::new(Vrpc::ledger_config(CONFIG)));
+        let genesis = ledger.lock().unwrap().root();
+        ledger
+            .lock()
+            .unwrap()
+            .ingest_block(1, [bundle(&[sigil(1)])]);
+        let tip = ledger.lock().unwrap().root();
+        let base = spawn_router(router(
+            Arc::clone(&key),
+            ValidatorLedger::Pruned(ledger.clone()),
+        ))
+        .await;
+        let get = |root: StateRoot| {
+            let url = format!("{base}/root/{}", hex::encode(root.digest()));
+            async move { reqwest::get(url).await.unwrap().bytes().await.unwrap() }
+        };
+        let (first, again) = (get(tip).await, get(tip).await);
+        assert_eq!(first, again);
+        let attestation: RootAttestation = glass_core::wire::decode_exact(&first).unwrap();
+        assert_eq!(attestation.signed.signature.leaf(), 0);
+        let network = ledger.lock().unwrap().network();
+        assert!(
+            attestation
+                .signed
+                .attested(&key.service_key(), &network)
+                .is_some()
+        );
+        let earlier: RootAttestation = glass_core::wire::decode_exact(&get(genesis).await).unwrap();
+        assert_eq!(earlier.signed.signature.leaf(), 1);
+        let status: serde_json::Value = reqwest::get(format!("{base}/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status["validator"],
+            hex::encode(key.service_key().to_bytes())
+        );
+        // The wire size of one attestation, consensus and marker included.
+        assert!(first.len() > xmss::Signature::LEN + 49, "{}", first.len());
+    }
+
     #[tokio::test]
     async fn a_validator_node_serves_its_proofs_with_the_root_signed() {
-        let key = validator_key(3);
+        let key = Arc::new(validator_key(3));
         let ledger = share(Ledger::<Pruned>::new(Vrpc::ledger_config(CONFIG)));
         let vrpc = Arc::new(tokio::sync::Mutex::new(Vrpc::with_ledger(
             CONFIG,
@@ -381,7 +455,7 @@ mod tests {
         let base = spawn_router(crate::vrpc::router(
             vrpc,
             Default::default(),
-            Attestations::local(key.clone(), ValidatorLedger::Pruned(ledger)),
+            Attestations::local(Arc::clone(&key), ValidatorLedger::Pruned(ledger)),
         ))
         .await;
 
@@ -391,7 +465,7 @@ mod tests {
         let signed = served.attestation.expect("signed in-process");
         assert_eq!(
             signed
-                .attested(&key.public(), &NetworkId::unbound())
+                .attested(&key.service_key(), &NetworkId::unbound())
                 .map(|a| a.root()),
             Some(served.response.root)
         );
@@ -402,7 +476,7 @@ mod tests {
     /// unsigned and asked for again next time.
     #[tokio::test]
     async fn a_keyless_node_relays_and_caches_the_validators_signature() {
-        let key = validator_key(3);
+        let key = Arc::new(validator_key(3));
         let validators_ledger = share(Ledger::<Pruned>::new(Vrpc::ledger_config(CONFIG)));
         validators_ledger
             .lock()
@@ -421,7 +495,7 @@ mod tests {
             Default::default(),
             Attestations::remote(
                 &validator_url,
-                key.public(),
+                key.service_key(),
                 ours.consensus,
                 ours.marker,
                 ours.network(),
@@ -443,7 +517,7 @@ mod tests {
         let signed = served.attestation.expect("relayed from the validator");
         assert_eq!(
             signed
-                .attested(&key.public(), &NetworkId::unbound())
+                .attested(&key.service_key(), &NetworkId::unbound())
                 .map(|a| a.root()),
             Some(served.response.root)
         );
@@ -481,7 +555,7 @@ mod tests {
                 .unwrap()
                 .ingest_block(1, [bundle(&[sigil(1)])]);
             let (validator_url, hits) = spawn_counted(
-                &validator_key(3),
+                &Arc::new(validator_key(3)),
                 ValidatorLedger::Pruned(validators_ledger),
             )
             .await;
@@ -489,7 +563,7 @@ mod tests {
             vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
             let attestations = Attestations::remote(
                 &validator_url,
-                validator_key(3).public(),
+                validator_key(3).service_key(),
                 ours.consensus,
                 ours.marker,
                 ours.network(),
@@ -523,7 +597,7 @@ mod tests {
     /// by a node that pins the key it signs with.
     #[tokio::test]
     async fn a_keyless_node_relays_nothing_signed_by_another_key() {
-        let (pinned, other) = (validator_key(3), validator_key(4));
+        let (pinned, other) = (validator_key(3), Arc::new(validator_key(4)));
         let ours = Vrpc::ledger_config(CONFIG);
         let validators_ledger = share(Ledger::<Pruned>::new(ours));
         validators_ledger
@@ -532,7 +606,7 @@ mod tests {
             .ingest_block(1, [bundle(&[sigil(1)])]);
         let (validator_url, hits) =
             spawn_counted(&other, ValidatorLedger::Pruned(validators_ledger)).await;
-        let node = |validator: XOnlyPublicKey| {
+        let node = |validator: xmss::PublicKey| {
             let mut vrpc = Vrpc::new(CONFIG);
             vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
             let attestations = Attestations::remote(
@@ -553,7 +627,7 @@ mod tests {
             (router, remote)
         };
 
-        let (router, remote) = node(pinned.public());
+        let (router, remote) = node(pinned.service_key());
         let base = spawn_router(router).await;
         for n in [2, 3] {
             let served = probe(&base, n).await;
@@ -566,17 +640,23 @@ mod tests {
         // What it refused is a signature that verifies, under the other key.
         let root = probe(&base, 2).await.response.root;
         let reason = remote.fetch(&root).await.unwrap_err();
-        assert!(reason.contains(&other.public().to_string()), "{reason}");
-        assert!(reason.contains(&pinned.public().to_string()), "{reason}");
+        assert!(
+            reason.contains(&hex::encode(other.service_key().to_bytes())),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&hex::encode(pinned.service_key().to_bytes())),
+            "{reason}"
+        );
 
-        let (router, remote) = node(other.public());
+        let (router, remote) = node(other.service_key());
         let served = probe(&spawn_router(router).await, 2).await;
         let signed = served
             .attestation
             .expect("relayed from the pinned validator");
         assert!(
             signed
-                .attested(&other.public(), &NetworkId::unbound())
+                .attested(&other.service_key(), &NetworkId::unbound())
                 .is_some()
         );
         assert_eq!(remote.cache.lock().unwrap().len(), 1);

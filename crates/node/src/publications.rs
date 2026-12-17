@@ -39,7 +39,7 @@ use hex::FromHex;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::{parse_nullifier, reading};
-use glass_core::claim::sigil::decode_bundle;
+use glass_core::claim::sigil::{PublisherId, decode_bundle};
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock};
 use glass_core::ledger::sigil_log::SigilRecord;
@@ -54,9 +54,9 @@ pub trait PublicationLedger {
         None
     }
     /// The one publisher whose sigils count, if the ledger pins one: the
-    /// pinned publisher under L1 sequencing, the pinned validator under
-    /// validator sequencing, where the validator is the publisher.
-    fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
+    /// pinned publisher under L1 sequencing, the pinned validator's service
+    /// ID under validator sequencing, where the validator is the publisher.
+    fn publisher(&self) -> Option<PublisherId> {
         None
     }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
@@ -81,7 +81,7 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
         self.config().consensus.sequencing
     }
 
-    fn publisher(&self) -> Option<glass_core::resource::id::PublicKey> {
+    fn publisher(&self) -> Option<PublisherId> {
         self.config().pinned_publisher()
     }
 
@@ -169,7 +169,9 @@ impl PublishedBlock {
                     // sigil, so its account signatures are not worth
                     // verifying.
                     let Some(bundle) = decode_bundle(payload).filter(|bundle| {
-                        ledger.publisher().is_none_or(|key| key == bundle.publisher)
+                        ledger
+                            .publisher()
+                            .is_none_or(|key| key == PublisherId::from(bundle.publisher))
                             && bundle
                                 .verify(&|n| ledger.ledger_ref_at(n).map(|at| StateRoot::of(&at)))
                     }) else {
@@ -2014,7 +2016,7 @@ mod tests {
         Ledger::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(sequencing),
             publisher: Some(test_publisher().public()),
-            validator: Some(glass_core::testing::test_validator().public()),
+            validator: Some(glass_core::testing::test_validator().service_key()),
             ..LedgerConfig::new(8)
         })
     }
@@ -2167,6 +2169,7 @@ mod tests {
                 &[sigil(1), sigil(2)],
                 &glass_core::testing::test_validator(),
             )
+            .unwrap()
             .unwrap();
         let partial = Batch::encode_blocks(
             &[glass_core::testing::rebodied(&block, vec![block.sigils[0]])],
@@ -2266,6 +2269,7 @@ mod tests {
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
             .sequence_block(&[sigil(1)], &glass_core::testing::test_validator())
+            .unwrap()
             .unwrap();
         let payload = Batch::encode_blocks(std::slice::from_ref(&block), &ledger);
         let index = PublicationIndex::open(&dir).unwrap();
@@ -2405,14 +2409,19 @@ mod tests {
         use glass_core::testing::{sigil_anchored, test_validator};
         let config = LedgerConfig {
             consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(2)
         };
         let mut source = Ledger::<Pruned>::new(config);
         let mut blocks = Vec::new();
         for i in 1..=8 {
             let sigil = sigil_anchored(i, source.tip());
-            blocks.push(source.sequence_block(&[sigil], &test_validator()).unwrap());
+            blocks.push(
+                source
+                    .sequence_block(&[sigil], &test_validator())
+                    .unwrap()
+                    .unwrap(),
+            );
         }
         let payload = Batch::encode_blocks(&blocks, &source);
         let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
@@ -2459,14 +2468,16 @@ mod tests {
         use glass_core::testing::{sigil_anchored, test_validator};
         let config = LedgerConfig {
             consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(2)
         };
         let mut source = Ledger::<Pruned>::new(config);
         let blocks = (1..=n)
             .map(|i| {
                 let sigil = sigil_anchored(i, source.tip());
-                (source.sequence_block(&[sigil], &test_validator())).unwrap()
+                (source.sequence_block(&[sigil], &test_validator()))
+                    .unwrap()
+                    .unwrap()
             })
             .collect();
         (config, blocks, source)
@@ -2576,7 +2587,9 @@ mod tests {
         let blocks: Vec<_> = (1..=5)
             .map(|i| {
                 let sigil = sigil_anchored(i, validator.tip());
-                (validator.sequence_block(&[sigil], &test_validator())).unwrap()
+                (validator.sequence_block(&[sigil], &test_validator()))
+                    .unwrap()
+                    .unwrap()
             })
             .collect();
         let payload = [Batch::encode_blocks(&blocks, &validator)];

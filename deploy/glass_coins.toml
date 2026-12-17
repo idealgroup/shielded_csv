@@ -86,10 +86,23 @@ persist_snapshots = true
 [validator]
 enable = true
 addr = "127.0.0.1:8120"
-# Likewise no `secret`: the validator signs roots with the public demo key. A
-# private key goes in GLASS_VALIDATOR_SECRET (the repository secret of that
-# name, through node.env), and `pubkey` becomes its public key.
-pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+# The validator's one key, an XMSS service key (hex, 49 bytes): it signs
+# roots, and under validator sequencing blocks and receipts, and wallets pin
+# it. PLACEHOLDER: no key exists for this network yet. Generate one offline
+# with `glass node keygen --data-dir <data_dir>` (docs/consensus.md, The
+# validator key) and put the 98 hex digits it prints here;
+# until then the node refuses to run the validator, and an app built from
+# this file stops at the build.
+service_key = "VALIDATOR_SERVICE_KEY"
+# The key file keygen wrote, on this host alone (mode 600), the leaves it was
+# generated over, and the duties' leaf stores, which must outlive every
+# deploy and never be copied with the key file to another host. data_dir
+# also holds the bottom-subtree caches keygen --data-dir leaves (subtree-*,
+# public, rebuilt in about a minute when missing). Outside the
+# node's directory, which a new network moves aside (deploy/install-node.sh).
+service_key_file = "/etc/glasscoins/node-service.key"
+service_leaves = [0, 65536]
+data_dir = "/var/lib/glasscoins/node-validator"
 
 [courier]
 enable = true

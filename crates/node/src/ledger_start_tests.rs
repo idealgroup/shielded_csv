@@ -47,7 +47,7 @@ fn settings(data_dir: Option<PathBuf>, permit: Option<PathBuf>) -> Settings {
     Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8).with_nonce(NONCE),
-        publisher_key: test_publisher().public(),
+        publisher_key: Some(test_publisher().public()),
         validator_pubkey: None,
         secret: None,
         unbound_for_testing: true,
@@ -66,7 +66,7 @@ fn settings(data_dir: Option<PathBuf>, permit: Option<PathBuf>) -> Settings {
         courier: None,
         validator: Some(ValidatorSettings {
             addr: String::new(),
-            key: validator_key(5),
+            key: std::sync::Arc::new(validator_key(5)),
         }),
         validator_relay: None,
         explorer: None,
