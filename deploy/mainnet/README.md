@@ -166,6 +166,11 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 
 ## Payout services
 
+For the self-hosted providers follow the [private host and rehearsal guide](../payout-host/README.md).
+Prepare the faucet recipient offline before starting the follower. Pin the
+same public recipient in the operator policy as `genesis_recipient`.
+First start verifies the prepared wallet before issuing the permit.
+
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
 paying BTC. The [private Lightning service](private-lightning.md) requires a separate provider policy. The [private bridge](private-bridge.md) is a separate follower.

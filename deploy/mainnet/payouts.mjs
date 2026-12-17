@@ -13,8 +13,17 @@ function requireMatch(ok) {
   if (!ok) throw new Error("Payout configuration does not match the launch network");
 }
 
-function checkConfig(wallet, network, policy) {
+function checkConfig(wallet, network, policy, rehearsal) {
   const origin = new URL(network.courier).origin;
+  if (rehearsal) {
+    requireMatch(/^https:\/\/[a-z0-9-]+\.test$/.test(origin)
+      && policy.mode === "rehearsal" && policy.opens === policy.closes
+      && policy.opens_at === policy.opens + "T08:00:00Z"
+      && policy.bitcoin_budget_sats <= 2000 && policy.lightning_budget_sats <= 110);
+  } else {
+    requireMatch(policy.mode !== "rehearsal" && policy.opens === "2026-12-25"
+      && policy.opens_at === "2026-12-25T08:00:00Z");
+  }
   requireMatch(origin.startsWith("https://") && network.courier === origin + "/courier"
     && network.withdraw === origin + "/bridge" && network.chain === "main"
     && network.sequencing === "validator" && digest.test(network.validator)
@@ -26,7 +35,6 @@ function checkConfig(wallet, network, policy) {
     && /^bc1[qp][ac-hj-np-z02-9]{38}([ac-hj-np-z02-9]{20})?$/.test(policy.address)
     && [policy.bitcoin_budget_sats, policy.lightning_budget_sats].every(
       amount => Number.isSafeInteger(amount) && amount > 0)
-    && policy.opens === "2026-12-25" && policy.opens_at === "2026-12-25T08:00:00Z"
     && policy.epoch === "mainnet-1"
     && typeof wallet.usable_lightning_request === "function");
   if (policy.closes != null) {
@@ -128,8 +136,8 @@ async function provider(fetch, port) {
 
 // Each provider's status, checked for new payouts (`bridge`, `lightning`)
 // and, for the bridge, separately for claim recovery (`recovery`).
-function checkProviders(wallet, network, policy, fetch) {
-  const origin = checkConfig(wallet, network, policy);
+function checkProviders(wallet, network, policy, fetch, rehearsal = false) {
+  const origin = checkConfig(wallet, network, policy, rehearsal);
   return async () => {
     const [bitcoin, lightning] = await Promise.all([provider(fetch, 9560), provider(fetch, 9575)]);
     const open = ({ healthy, status }, check) => healthy && status ? passes(() => {
@@ -179,7 +187,16 @@ export async function preflight(wallet, network, policy, mode, fetch = globalThi
 }
 
 export function payoutServer(wallet, network, policy, fetch = globalThis.fetch, now = Date.now) {
-  const check = checkProviders(wallet, network, policy, fetch);
+  return serveStatus(checkProviders(wallet, network, policy, fetch), policy, now);
+}
+
+// Private test entry point only. Production preflight and server never take
+// a rehearsal flag from configuration or the command line.
+export function rehearsalServer(wallet, network, policy, fetch = globalThis.fetch, now = Date.now) {
+  return serveStatus(checkProviders(wallet, network, policy, fetch, true), policy, now);
+}
+
+function serveStatus(check, policy, now) {
   const opensAt = Date.parse(policy.opens_at);
   let checking;
   return createServer(async (req, res) => {

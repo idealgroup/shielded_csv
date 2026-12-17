@@ -192,6 +192,23 @@ class MainnetInstall(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + self.calls.read_text())
         return result.stderr
 
+    def test_offline_wallet_follows_provider_checks_and_pins(self):
+        prepared = self.host / "var/lib/scsv-prepared"
+        wallet = prepared / "faucet/wallet/wallet.bin"
+        wallet.parent.mkdir(parents=True)
+        wallet.write_text(RECIPIENT)
+        self.policy.write_text(json.dumps({"network_id": NETWORK, "genesis_recipient": RECIPIENT}))
+        (prepared / "pins").write_text(NETWORK + "\nwrong\n")
+        self.deploy(first=True, refuse=True)
+        self.unchanged()
+        (prepared / "pins").write_text(NETWORK + "\n" + RECIPIENT + "\n")
+        self.deploy(first=True, refuse=True, FAIL_PAYOUTS="1")
+        self.unchanged()
+        self.assertTrue(wallet.exists())
+        self.deploy(first=True)
+        self.assertFalse(wallet.exists())
+        self.assertEqual(self.wallet.read_text().strip(), RECIPIENT)
+
     def unchanged(self):
         self.assertNotRegex(self.calls.read_text(), r'(?m)^(stop|start|restart|reload|enable) ')
         self.assertFalse(self.permit.exists())

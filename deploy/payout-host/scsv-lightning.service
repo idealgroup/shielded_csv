@@ -1,0 +1,25 @@
+[Unit]
+Description=Shielded CSV private lightning provider
+After=network-online.target lnd.service
+Wants=network-online.target
+Requires=lnd.service
+
+[Service]
+User=scsv-lightning
+Group=scsv-lightning
+
+StateDirectory=scsv-lightning
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/scsv-payout lightning --config /etc/scsv-payout/lightning.toml
+Restart=on-failure
+RestartSec=30
+LimitNOFILE=65536
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

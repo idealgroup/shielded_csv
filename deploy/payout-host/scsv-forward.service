@@ -1,0 +1,17 @@
+[Unit]
+Description=Private forwarding to Shielded CSV payout providers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=scsv-forward
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/scsv-forward/known_hosts -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i /etc/scsv-forward/id_ed25519 -L 127.0.0.3:9560:127.0.0.1:9560 -L 127.0.0.3:9575:127.0.0.1:9575 scsv-tunnel@payout-private
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
