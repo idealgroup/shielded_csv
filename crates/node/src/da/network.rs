@@ -143,6 +143,8 @@ pub enum BitcoinNetwork {
 /// What `getblockchaininfo` says of the chain a node follows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainInfo {
+    /// Absence of an explicit IBD result is not readiness to pay.
+    pub synced: bool,
     /// Bitcoin Core's name for its chain: `main`, `test`, `testnet4`,
     /// `signet` or `regtest`.
     pub chain: String,
@@ -264,6 +266,7 @@ impl BitcoinNetwork {
                 _ => None,
             };
             Ok(Some(ChainInfo {
+                synced: info["initialblockdownload"].as_bool() == Some(false),
                 chain: chain.to_string(),
                 prune_height,
             }))

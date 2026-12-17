@@ -268,10 +268,11 @@ ledger consensus (a handoff stating another window is refused; a stored claim
 under another window prevents the node starting, with exit status 78, as
 described below), that the opening commits to the coin's
 recipient, that the script's type and the value pass its policy, and that a
-pending coin's receipt is the network's receipt key's; a completed coin's
-time must be a root the node's own ledger has had. The bridge proves nothing:
-it decides the coin's prepare proof with its prover and checks the paths and
-publication natively (`SentCoin::check`), the check a wallet runs before
+pending coin's receipt verifies under the network's receipt key. Under
+validator sequencing, the key is the validator's 49-byte leanXMSS public
+service key. A completed coin's time must be a root the node's own ledger has
+had. The bridge decides the coin's prepare proof with its prover and checks
+the paths and publication natively (`SentCoin::check`), as a wallet does before
 proving Receive. It answers with its
 **acknowledgement**, a BIP340 signature over `H(0x10 ‖ bridge ‖ key)`, where
 `key` is the coin's **withdrawal key**, `H(0x0f ‖ seed ‖ recipient ‖
@@ -301,6 +302,27 @@ time, whose claims (with a token, to `POST /gated-claims`) are judged as
 below, not by the window. Before the first day it refuses a claim for a coin it holds no
 claim for (`422`, "withdrawals open on 2026-12-25 (UTC)"); the wallet keeps
 such a claim and hands it over again until it is admitted.
+
+**Payout provider.** A bridge with `[bridge.provider]` is a mainnet payout
+follower ([deployment](deploy/mainnet/private-bridge.md)), pinned to a network
+ID, a lifetime budget in sats and an opening time. Launch and rehearsal both
+require a running MORPS verifier whose family key and uniqueness window match
+ledger consensus. The same verifier checks incoming claims and stored claims
+on restart. The follower refuses startup with a missing MORPS pin or key
+directory, a Mock backend, or a mismatched family key or uniqueness window.
+It opens at 08:00 UTC on
+`opens`, not at 00:00: before then it issues no new tokens and refuses a claim
+for a coin it holds no claim for (`422`, "withdrawals open at
+2026-12-25T08:00:00Z"). Every admitted claim reserves its coin's face value
+against the budget for good, whether it is paid, pending or expired. A claim
+for a coin the bridge holds no claim for is refused (`422`, "outside the
+payout destination or lifetime budget") when the rest of the budget cannot
+take its value or, in a rehearsal, when its script is not the fixed
+destination; a claim the bridge already holds is taken again as before. Once
+the budget cannot take another withdrawal of `min_value`, `GET /status` says
+`paused`, and `POST /tokens` issues no new batch and `POST /tokens/check`
+answers `422`, both with the same text. A coin made before then can still be
+refused when two wallets race for the last of the budget.
 
 After the close a claim is judged by where its coin was published, not by
 when the claim arrives. Six hours after the end of the last day
@@ -407,8 +429,8 @@ own clock; the bridge decides by its own clock and its own ledger.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, opens?, closes?, closed_at?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, the [withdrawal window](#bridge)'s first and last days (`YYYY-MM-DD`, UTC) when they are set and, on the in-memory backend, its closing ledger point (`closed_at`, a ledger block ordinal) once the close is resolved, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (a repeat of an acknowledged claim, or any claim for a recorded payout, returning the stored acknowledgement and outcome without judging it again, another write or a payout; a repeat of an expired or rejected claim is refused with `422`), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim; and, for a coin the bridge holds no claim for, a claim before the withdrawal window opens, or after its deadline for a coin not published by it (or a pending coin whose publication is not found yet), and the same deadline for the replacements of a claim first admitted after it. `503` for a coin the bridge holds no claim for, after the deadline while the close is not resolved or the coin's publication is not yet dated here: whether it was published by the deadline cannot be told yet, so it is neither admitted nor refused, to be claimed again. `500` the claim could not be durably logged. |
+| `GET /status` | `{ network_id?, budget_sats?, opens_at?, paused?, bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, opens?, closes?, closed_at?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, the [withdrawal window](#bridge)'s first and last days (`YYYY-MM-DD`, UTC) when they are set and, on the in-memory backend, its closing ledger point (`closed_at`, a ledger block ordinal) once the close is resolved, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. Under a [payout provider](#bridge) only: `network_id` (hex) and `budget_sats` it is pinned to, `opens_at` (`YYYY-MM-DDT08:00:00Z`), `paused` (`"lifetime budget reserved"`, present only while the budget cannot take another withdrawal of `min_value`), the gate's `oembed` endpoint, and `fees` at 2 sat/vB, the most a payout deducts, instead of 1 sat/vB. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (a repeat of an acknowledged claim, or any claim for a recorded payout, returning the stored acknowledgement and outcome without judging it again, another write or a payout; a repeat of an expired or rejected claim is refused with `422`), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim; and, for a coin the bridge holds no claim for, a claim before the withdrawal window opens, or after its deadline for a coin not published by it (or a pending coin whose publication is not found yet), and the same deadline for the replacements of a claim first admitted after it; under a [payout provider](#bridge), for a coin the bridge holds no claim for, a claim before 08:00 UTC on the first day, or outside the payout destination or lifetime budget. `503` for a coin the bridge holds no claim for, after the deadline while the close is not resolved or the coin's publication is not yet dated here: whether it was published by the deadline cannot be told yet, so it is neither admitted nor refused, to be claimed again. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` with JSON `{ "error": word, "reason": text }` when the token is not this epoch's (`token_invalid`) or is spent (`token_spent`), and on `POST /claims` when a new coin comes with none (`token_required`): a status of its own, so a wallet knows the claim may be made again with another token, and a word, since a proxy, CDN or firewall in front of the bridge answers `403` too, which says nothing of the token. A wallet takes only a `403` with one of these words for a refusal of its token; any other `403` is an ordinary failure, after which the claim is made again with the token it has (see [refusals for the token](#refusals-for-the-token)). A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests, or the day is outside the withdrawal window and the requests are not the account's batch on record (requests no account has on record are refused before the post is looked up; the account's own are signed again, as at any time, so a restored wallet recovers its tokens after the close); `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with `{ "error", "reason" }` as on `POST /gated-claims` (`token_invalid`, `token_spent`) when it is not this epoch's or is spent; `422` outside the withdrawal window, when no token would admit a new coin, a recovered one included: the claim of a coin made in time is not checked here but sent with its token, and judged by its publication. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
@@ -432,29 +454,17 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store is format 10 (the staging deployment keeps it in
-`bridge-v10`), whose claims carry coins of consensus version 27, each with its
-window-bound prepare proof, and on-chain openings only, whose settlement
-of a pending coin keeps the coin it completed, and which logs the resolution of the withdrawal
-window's close and the deadline each claim first admitted after it is judged
-by. A store of another format is refused, even an empty
-one: a new format starts in a fresh data directory. On every open and before
-paying, the bridge re-decides each stored claim with its prover under its
-consensus window, and for a settled pending coin the completed coin that
-authorised the payout too. A log with any claim its prover does not
-decide, or whose claims or completed coins do not decode under its proof
-encoding, stops the
-node with exit status 78 (`EX_CONFIG`). That has two causes the node cannot
-tell apart: the log was written under another verifier (a different proof
-system, encoding or consensus window), or its claim bytes were corrupted under
-this one. Either way a single such record prevents startup, including a claim
-proved under a window other than the ledger's, and no ledger rebuild changes
-that: an operator restores the log or runs the verifier that wrote it. Stores of any other format are refused with the stale-data
-status 65, including format-4 stores (coin proofs under consensus version
-22), format-3 stores (which could hold Lightning claim state), format-1 and
-format-2 stores (even with no claims) and
-logs created before format 1's typed openings; use a fresh data directory
-rather than deleting individual payment records.
+The bridge store is format 12 (staging uses `bridge-v12`). It holds the claims,
+the completed coins that authorized payouts, and the closing point and cutoff
+times used to judge late claims. On every open and before first
+signing a payout, the bridge verifies the associated proofs under its ledger
+consensus. Replay checks that the stored claim key and recipient opening agree
+with the coin. A claim that fails any of these checks or cannot be decoded
+stops the node with exit status 78 (`EX_CONFIG`) and remains in the log. This
+can indicate a different proof system, encoding or consensus window, or
+corrupt claim bytes. Keep the log and verifier together for recovery.
+Stores of other formats are refused with exit status 65, even if empty. Use a
+fresh data directory for a new format and preserve the old payment records.
 
 ### Post gate
 
@@ -572,14 +582,20 @@ with the following outputs.
 
 | Output | Script | Value |
 |---|---|---|
-| 0 | the withdrawal's script | the coin's value less the size fee (1 sat/vB) |
+| 0 | the withdrawal's script | the coin's value less the size fee |
 | 1 | `OP_RETURN` and the 32-byte withdrawal key | 0 |
-| 2 | the bridge's address | the change, omitted when it would be dust and left to the fee |
+| 2 | the bridge's address | the change, if the transaction has a change output |
 
 The withdrawal pays only the size fee: `paid + fee == value`. `/status.fees`
 gives that fee per script type for a payout with one input and no change; a
-payout that needs more inputs is larger and pays more. Any omitted dust
-change is paid by the bridge in addition, so `transaction_fee` includes both
+payout that needs more inputs is larger and pays more. A
+[payout provider](#bridge) on mainnet uses the highest of Bitcoin Core's
+six-block estimate, its mempool minimum and 1 sat/vB. Above 2 sat/vB, or
+while Core gives no mempool minimum, new payouts wait. Its
+`/status.fees` quotes the single-input, no-change fee at 2 sat/vB. A mainnet
+payout whose change would be dust waits for other inputs. Other backends
+use 1 sat/vB and the bridge pays any omitted dust change in addition,
+so `transaction_fee` includes both
 the withdrawal fee and the bridge's discarded change. The signed log retains
 the total mining fee; the API derives the withdrawal fee from its value and
 the signed output, including for existing logs. A payout consumes the coin's

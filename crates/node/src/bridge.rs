@@ -308,21 +308,18 @@ impl<P: AccountProver> Record<P> {
     }
 }
 
-/// A current-format claim log holding a record this bridge's prover cannot
-/// decode, or does not decide under its consensus window. Either the log was
-/// written under another verifier (proof system, encoding or window) or its
-/// bytes were corrupted under this one; the node cannot tell which, and one
-/// such record prevents startup. No rebuild of the ledger changes that, so a
-/// node reports it apart from a stale data directory; the operator restores
-/// the log or the verifier it was written under, or moves the log aside
-/// knowing it records payouts.
+/// A current-format claim log whose claim data fails validation. The log
+/// may have been written under another verifier (proof system, encoding or
+/// window) or its claim data may be corrupt. No rebuild of the ledger repairs
+/// it, so the node reports it apart from a stale data directory. The operator
+/// restores the log or the verifier it was written under.
 #[derive(Debug)]
 pub struct ClaimLogOfAnotherVerifier;
 
 impl std::fmt::Display for ClaimLogOfAnotherVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "a stored claim or its completed coin proof does not decode or verify under this bridge's prover and consensus window",
+            "a stored claim failed validation: its key, recipient opening, or proof disagrees with its coin or with the bridge's verifier and consensus window",
         )
     }
 }
@@ -549,6 +546,9 @@ impl<P: AccountProver> Store<P> {
                 let claim: WithdrawalClaim<P> = claim
                     .parse()
                     .map_err(|_| io::Error::other(ClaimLogOfAnotherVerifier))?;
+                if key != claim.key() || !claim.opening.opens(&claim.coin().recipient) {
+                    return Err(io::Error::other(ClaimLogOfAnotherVerifier));
+                }
                 let acknowledgement = hex::decode(acknowledgement)
                     .ok()
                     .and_then(|bytes| secp256k1::schnorr::Signature::from_slice(&bytes).ok())
@@ -744,6 +744,11 @@ pub enum SubmitError {
     /// A coin the bridge holds no claim for, before the withdrawal window
     /// opens ([`Bridge::with_window`]); and of tokens, outside it.
     Shut(WindowShut),
+    /// As [`Self::Shut`] before the window opens, under a payout provider:
+    /// withdrawals open at `at`, 08:00 UTC on the first day.
+    OpensAt {
+        at: String,
+    },
     /// After the withdrawal window closed on `closes`: a coin the bridge
     /// holds no claim for, or a replacement of one first admitted after the
     /// deadline, published after it ([`Bridge::closing_point`]).
@@ -773,6 +778,13 @@ pub enum SubmitError {
     PublicationUndated {
         closes: String,
     },
+    /// Under a payout provider ([`crate::provider`]): a coin the bridge
+    /// holds no claim for, whose recipient is not the rehearsal's fixed
+    /// destination or whose value the lifetime budget cannot take. Tokens
+    /// are refused too once the budget cannot take another minimum
+    /// withdrawal ([`Bridge::open_now`]); a coin made before that can still
+    /// be refused here when two wallets race for the last of the budget.
+    ProviderLimit,
 }
 
 impl SubmitError {
@@ -825,6 +837,7 @@ impl std::fmt::Display for SubmitError {
             Self::Claim(e) => e.fmt(f),
             Self::Storage => f.write_str("cannot durably record the claim"),
             Self::BadReceipt => f.write_str("the receipt is not the network's over this sigil"),
+            Self::ProviderLimit => f.write_str("outside the payout destination or lifetime budget"),
             Self::UnknownAnchor => {
                 f.write_str("the proof's anchor is not a root this ledger has had")
             }
@@ -845,6 +858,7 @@ impl std::fmt::Display for SubmitError {
                 "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
             ),
             Self::Shut(shut) => shut.fmt(f),
+            Self::OpensAt { at } => write!(f, "withdrawals open at {at}"),
             Self::PublishedAfterClose { closes } => write!(
                 f,
                 "withdrawals closed on {closes} (UTC): this coin was not published by the close"
@@ -917,6 +931,7 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     index: PublicationIndex,
     store: std::sync::Mutex<Store<P>>,
     /// The L1 key payouts are made from; without one they are recorded only.
+    provider: Option<crate::provider::Provider>,
     payer: Option<Payer>,
     /// The post gate; without one any verified claim is admitted.
     gate: Option<Gate>,
@@ -934,6 +949,9 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
     final_payouts: std::sync::Mutex<HashSet<Digest>>,
     build_reported: std::sync::Mutex<HashSet<Digest>>,
+    /// Whether the wait for a fee rate at or below the ceiling has been
+    /// logged, so it is logged once per spell of waiting.
+    rate_reported: std::sync::atomic::AtomicBool,
     deferred_inputs:
         std::sync::Mutex<std::collections::HashMap<Digest, Vec<(::bitcoin::OutPoint, u64)>>>,
     dust_impossible: std::sync::Mutex<HashSet<Digest>>,
@@ -1004,6 +1022,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             ledger,
             index,
             store: std::sync::Mutex::new(store),
+            provider: None,
             payer: None,
             gate: None,
             window: WithdrawalWindow::default(),
@@ -1012,10 +1031,75 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             verified_proofs: Default::default(),
             final_payouts: Default::default(),
             build_reported: Default::default(),
+            rate_reported: Default::default(),
             deferred_inputs: Default::default(),
             dust_impossible: Default::default(),
             retry_failures: Default::default(),
         })
+    }
+
+    pub(crate) fn with_provider(
+        mut self,
+        provider: Option<crate::provider::Provider>,
+    ) -> io::Result<Self> {
+        if let Some(policy) = &provider {
+            let store = self.store.lock().unwrap();
+            if Self::reserved(&store) > u128::from(policy.budget_sats)
+                || store
+                    .records
+                    .iter()
+                    .any(|r| !Self::allowed(policy, &r.claim))
+            {
+                return Err(io::Error::other("claim log exceeds provider authority"));
+            }
+        }
+        self.provider = provider;
+        Ok(self)
+    }
+
+    // Count every unique admitted withdrawal permanently, including unresolved
+    // claims. A replacement keeps its key and cannot acquire a second reservation.
+    fn reserved(store: &Store<P>) -> u128 {
+        store
+            .records
+            .iter()
+            .map(|r| u128::from(r.claim.coin().amount.0))
+            .sum()
+    }
+
+    /// Whether, under a provider, the lifetime budget cannot take another
+    /// withdrawal of the policy's minimum value: new coins are refused then.
+    fn budget_spent(&self, store: &Store<P>) -> bool {
+        self.provider.as_ref().is_some_and(|p| {
+            Self::reserved(store) + u128::from(self.config.policy.min_value.0)
+                > u128::from(p.budget_sats)
+        })
+    }
+
+    fn allowed(policy: &crate::provider::Provider, claim: &WithdrawalClaim<P>) -> bool {
+        policy
+            .rehearsal_target
+            .as_ref()
+            .is_none_or(|target| *target == hex::encode(claim.opening.onchain_script()))
+    }
+
+    fn check_time(&self, now: u64) -> Result<(), WindowShut> {
+        match &self.provider {
+            Some(p) => p.check(self.window, now),
+            None => self.window.check(now),
+        }
+    }
+
+    /// The refusal for `shut`: under a provider, which opens at 08:00 UTC
+    /// rather than at the start of the day, [`SubmitError::OpensAt`] before
+    /// it opens.
+    fn shut(&self, shut: WindowShut) -> SubmitError {
+        match (&self.provider, shut) {
+            (Some(p), WindowShut::NotYetOpen { .. }) => SubmitError::OpensAt {
+                at: p.opens_at.clone(),
+            },
+            (_, shut) => SubmitError::Shut(shut),
+        }
     }
 
     /// Enable signing and broadcasting from `payer`'s address ([`Bridge::pay`]).
@@ -1074,11 +1158,18 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     }
 
     /// Whether new withdrawals are taken now: [`SubmitError::Shut`] outside
-    /// the window. What tokens are issued and checked by; claims after the
-    /// close are judged by where their coins are on the ledger instead
+    /// the window, and under a provider [`SubmitError::ProviderLimit`] once
+    /// the lifetime budget cannot take another minimum withdrawal. What
+    /// tokens are issued and checked by; claims after the close are judged
+    /// by where their coins are on the ledger instead
     /// ([`Self::closing_point`]).
     pub fn open_now(&self) -> Result<(), SubmitError> {
-        self.window.check((self.clock)()).map_err(SubmitError::Shut)
+        self.check_time((self.clock)())
+            .map_err(|shut| self.shut(shut))?;
+        if self.budget_spent(&self.store.lock().unwrap()) {
+            return Err(SubmitError::ProviderLimit);
+        }
+        Ok(())
     }
 
     /// How the withdrawal window's close was resolved: `None` with no
@@ -1176,10 +1267,10 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         handoff: &CoinHandoff<P>,
     ) -> Result<Result<Option<u64>, SubmitError>, SubmitError> {
         let now = (self.clock)();
-        match self.window.check(now) {
+        match self.check_time(now) {
             Ok(()) => return Ok(Ok(None)),
             Err(shut @ WindowShut::NotYetOpen { .. }) => {
-                return Ok(Err(SubmitError::Shut(shut)));
+                return Ok(Err(self.shut(shut)));
             }
             Err(WindowShut::Closed { .. }) => {}
         }
@@ -1473,6 +1564,15 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             && store.find(&key).is_none()
         {
             return Err(error);
+        }
+        // Under the same mutex as the durable claim and token spend.
+        if let Some(provider) = &self.provider
+            && store.find(&key).is_none()
+            && (!Self::allowed(provider, &claim)
+                || Self::reserved(&store) + u128::from(claim.coin().amount.0)
+                    > u128::from(provider.budget_sats))
+        {
+            return Err(SubmitError::ProviderLimit);
         }
         let spend = if self.gate.is_some() && store.find(&key).is_none() {
             let nonce = nonce
@@ -2000,38 +2100,57 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 .filter(|(outpoint, _)| !reserved.contains(outpoint))
                 .collect::<Vec<_>>()
         };
+        if unsigned.is_empty() {
+            return Ok(sent);
+        }
+        let Some(rate) = payer.rate().await? else {
+            if !self
+                .rate_reported
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!(
+                    "bridge: payouts wait: the fee rate is above the ceiling, or Bitcoin Core gave no mempool minimum"
+                );
+            }
+            return Ok(sent);
+        };
+        self.rate_reported
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         for record in unsigned {
             utxos.sort_unstable();
-            if self.deferred_inputs.lock().unwrap().get(&record.key) == Some(&utxos) {
+            if self.provider.is_none()
+                && self.deferred_inputs.lock().unwrap().get(&record.key) == Some(&utxos)
+            {
                 continue;
             }
-            let signed = match payer.build(&utxos, &record.script, record.value, &record.key) {
-                Ok(signed) => signed,
-                Err(e @ (PayoutError::BelowDust { .. } | PayoutError::TooHeavy { .. })) => {
-                    self.deferred_inputs
-                        .lock()
-                        .unwrap()
-                        .insert(record.key, utxos.clone());
-                    if self.build_reported.lock().unwrap().insert(record.key) {
-                        eprintln!(
-                            "bridge: withdrawal {} has no payout: {e}",
-                            hex::encode(record.key)
-                        );
+            let signed =
+                match payer.build_at(&utxos, &record.script, record.value, &record.key, rate) {
+                    Ok(signed) => signed,
+                    Err(e @ (PayoutError::BelowDust { .. } | PayoutError::TooHeavy { .. })) => {
+                        self.deferred_inputs
+                            .lock()
+                            .unwrap()
+                            .insert(record.key, utxos.clone());
+                        if self.build_reported.lock().unwrap().insert(record.key) {
+                            eprintln!(
+                                "bridge: withdrawal {} has no payout: {e}",
+                                hex::encode(record.key)
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(e @ PayoutError::InsufficientFunds { .. }) => {
-                    // Not cached: any new funding may cover it next pass.
-                    if self.build_reported.lock().unwrap().insert(record.key) {
-                        eprintln!(
-                            "bridge: withdrawal {} waits for funds: {e}",
-                            hex::encode(record.key)
-                        );
+                    Err(e @ PayoutError::InsufficientFunds { .. }) => {
+                        // Not cached: any new funding may cover it next pass.
+                        if self.build_reported.lock().unwrap().insert(record.key) {
+                            eprintln!(
+                                "bridge: withdrawal {} waits for funds: {e}",
+                                hex::encode(record.key)
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+                    Err(e) => return Err(e),
+                };
             let txid = signed.txid();
             {
                 let mut store = self.store.lock().unwrap();
@@ -2312,6 +2431,14 @@ enum Outcome<P: AccountProver> {
 
 #[derive(Serialize)]
 struct StatusResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_sats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opens_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<&'static str>,
     /// The bridge's x-only key, hex: what a wallet checks acknowledgements
     /// against, and keeps with each withdrawal it makes.
     bridge: String,
@@ -2357,6 +2484,8 @@ struct StatusResponse {
 
 #[derive(Serialize)]
 struct GateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oembed: Option<String>,
     /// The name withdrawal tokens are bound to.
     issuer: String,
     epoch: String,
@@ -2631,7 +2760,14 @@ where
         .iter()
         .filter(|record| matches!(record.state, ClaimState::Recorded { .. }))
         .count();
+    let provider = bridge.provider.as_ref();
     Json(StatusResponse {
+        network_id: provider.map(|p| p.network_id.clone()),
+        budget_sats: provider.map(|p| p.budget_sats),
+        opens_at: provider.map(|p| p.opens_at.clone()),
+        paused: bridge
+            .budget_spent(&store)
+            .then_some("lifetime budget reserved"),
         bridge: hex::encode(config.key.public().to_bytes()),
         lightning: config.lightning.clone(),
         receipt_key: hex::encode(config.receipt_key.to_bytes()),
@@ -2647,10 +2783,18 @@ where
             .policy
             .scripts
             .iter()
-            .map(|s| (ScriptType::name(*s), Payer::minimum_fee_of(*s)))
+            .map(|s| {
+                let fee = match provider {
+                    // Quote one input and no change at the capped rate.
+                    Some(_) => Payer::minimum_fee_of_at(*s, crate::payout::MAINNET_FEE_CEILING),
+                    None => Payer::minimum_fee_of(*s),
+                };
+                (ScriptType::name(*s), fee)
+            })
             .collect(),
         max_value: config.policy.max_value.map(|max| max.0),
         gate: bridge.gate.as_ref().map(|gate| GateResponse {
+            oembed: provider.map(|_| gate.config().oembed.clone()),
             issuer: gate.config().issuer.clone(),
             epoch: gate.config().epoch.clone(),
             key: hex::encode(gate.public_key()),
@@ -6269,6 +6413,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(record.status().as_u16(), 200, "still served");
+    }
+
+    /// Under a provider, each admitted claim reserves its value for good:
+    /// nothing opens before 08:00 UTC, a new coin past the lifetime budget
+    /// is refused, and so are tokens once it is reserved, across restarts,
+    /// while the admitted claim is still taken again.
+    #[tokio::test]
+    async fn provider_claim_budget_survives_restart_and_recovers_duplicates() {
+        let mut ledger = range_vrpc();
+        ledger.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let claim = |n: u8| {
+            let (opening, coin) = withdrawal(p2wpkh(42), n, 2000, n);
+            let pending = pending_at(&ledger, IDSeed([n; 32]), &[coin], 0, B);
+            WithdrawalClaim {
+                opening,
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+            }
+        };
+        let first = claim(5);
+        let second = claim(6);
+        let vrpc = Arc::new(Mutex::new(ledger));
+        let dir = temp_dir("provider-budget");
+        let window = WithdrawalWindow::parse(Some("2026-12-25"), Some("2026-12-25")).unwrap();
+        let policy = crate::provider::Provider {
+            network_id: "ab".repeat(32),
+            budget_sats: 2000,
+            opens_at: "2026-12-25T08:00:00Z".into(),
+            rehearsal_target: Some(hex::encode(p2wpkh(42))),
+        };
+        let at = 20812 * 86400 + 28800;
+        for pass in 0..3 {
+            let bridge = Bridge::open(
+                config(1),
+                vrpc.clone(),
+                PublicationIndex::default(),
+                Some(&dir),
+            )
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_provider(Some(policy.clone()))
+            .unwrap()
+            .with_clock(move || if pass == 0 { at - 1 } else { at });
+            if pass == 0 {
+                let shut = bridge.submit(first.clone()).await.unwrap_err();
+                assert_eq!(shut.to_string(), "withdrawals open at 2026-12-25T08:00:00Z");
+                assert_eq!(bridge.open_now(), Err(shut));
+                continue;
+            }
+            assert_eq!(bridge.open_now().is_ok(), pass == 1);
+            assert_eq!(bridge.submit(first.clone()).await.unwrap().new, pass == 1);
+            // The budget is reserved: no more tokens are issued or checked.
+            assert_eq!(bridge.open_now(), Err(SubmitError::ProviderLimit));
+            assert!(matches!(
+                bridge.submit(second.clone()).await,
+                Err(SubmitError::ProviderLimit)
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Each refusal for the token is `403` with its word beside its reason,

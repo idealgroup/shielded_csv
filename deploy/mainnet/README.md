@@ -252,9 +252,12 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
-paying BTC. The bundled `glass lightning` refuses mainnet too. **This
-release includes no mainnet payout signer.** Operators must independently
-supply both compatible services, including their own dedicated funds,
+paying BTC. The bundled `glass lightning` refuses mainnet too. The
+[private bridge](private-bridge.md) is a separate follower. A funded follower,
+including a rehearsal, requires the actual MORPS backend to match the
+network's family key and uniqueness window. The same verifier checks incoming
+claims and replays the claim log. Operators must independently supply both
+compatible services, including their own dedicated funds,
 persistent state and recovery. A staging binary or recording bridge cannot
 satisfy the checks. Without both, deployment stops before ledger creation.
 
@@ -271,9 +274,9 @@ caller bypasses the wallet or reuses a previous status.
   API](../../API.md#bridge) including signed acknowledgements, claim
   recovery, post tokens and broadcast payouts. Verify against this ledger
   and its validator, including the carrier's Bitcoin confirmations. Its
-  `/status` must report the validator's service key as `receipt_key` (98
-  hex digits); a bridge built for a 32-byte validator key is refused. Keep
-  claims, issuance records and the gate signing key together across restarts.
+  `/status` must report the validator's 49-byte public service key as
+  `receipt_key` (98 hex digits). Keep the provider binding, claims, issuance
+  records and gate signing key together across restarts.
   The launch policy uses depth 1, native P2WPKH/P2WSH/P2TR, positive fees
   and 800–20,000 sats. Check posts directly at
   `https://publish.x.com/oembed`, requiring the wallet code and

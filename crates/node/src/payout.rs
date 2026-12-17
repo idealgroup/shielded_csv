@@ -18,7 +18,7 @@
 //!
 //! So a payout takes exactly the coin's value out of the bridge's balance
 //! (plus a dust-sized remainder when there is no change output). The fee is
-//! 1 sat/vB, as the DA publisher pays.
+//! 1 sat/vB on test chains. Mainnet checks Core before signing and waits above 2 sat/vB.
 //!
 //! Building is pure ([`Payer::build`]); the bridge logs the signed
 //! transaction before broadcasting it, and broadcasts that same transaction
@@ -36,6 +36,7 @@ use ::bitcoin::{
 };
 
 use crate::da::annex::{DaError, KEY_SPEND_WITNESS_WEIGHT, taproot_key_spend_sign};
+use crate::da::fees::FeeRate;
 use crate::da::network::{BitcoinNetwork, PayoutMempool};
 use glass_core::claim::withdrawal::{ScriptType, WithdrawalPolicy};
 use glass_core::hash::Digest;
@@ -43,6 +44,10 @@ use glass_core::hash::Digest;
 /// The watch-only wallet an RPC backend keeps for the bridge's address,
 /// apart from the publisher's.
 pub const WATCH_WALLET: &str = "glass-coins-bridge";
+
+/// The highest fee rate, 2 sat/vB, a mainnet payout is signed at
+/// (`Payer::rate`); above it new payouts wait.
+pub const MAINNET_FEE_CEILING: FeeRate = FeeRate::from_sat_per_kvb(2000);
 
 /// How often, and how many times, a broadcast payout is looked for before
 /// the pass gives up on it: the next payout's inputs are chosen only once
@@ -105,8 +110,7 @@ impl From<DaError> for PayoutError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedPayout {
     pub tx: Transaction,
-    /// Satoshis of fee the transaction pays: the 1 sat/vB taken from the
-    /// withdrawal's value, plus any change too small for an output.
+    /// Fee deducted from the withdrawal, plus any dust change on test chains.
     pub fee: u64,
 }
 
@@ -186,6 +190,11 @@ impl Payer {
     /// Minimum fee with one input, no change, and the mandatory key output.
     /// No input selection can make a smaller standard payout at our fee rate.
     pub fn minimum_fee(script: &[u8]) -> u64 {
+        Self::minimum_fee_at(script, FeeRate::from_sat_per_kvb(1000))
+    }
+
+    /// [`Self::minimum_fee`] at `rate` instead of 1 sat/vB.
+    pub fn minimum_fee_at(script: &[u8], rate: FeeRate) -> u64 {
         let tx = Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
@@ -206,7 +215,7 @@ impl Payer {
                 },
             ],
         };
-        (tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu()).div_ceil(4)
+        rate.fee_for_weight(tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu())
     }
 
     /// The least coin a payout to `script` can carry: [`Self::minimum_fee`]
@@ -229,6 +238,12 @@ impl Payer {
     /// fee a payout to that type pays when one input covers it.
     pub fn minimum_fee_of(kind: ScriptType) -> u64 {
         Self::minimum_fee(&Self::script_of(kind))
+    }
+
+    /// [`Self::minimum_fee_of`] at `rate` instead of 1 sat/vB. Providers
+    /// quote this single-input, no-change fee at [`MAINNET_FEE_CEILING`].
+    pub fn minimum_fee_of_at(kind: ScriptType, rate: FeeRate) -> u64 {
+        Self::minimum_fee_at(&Self::script_of(kind), rate)
     }
 
     /// A script of type `kind`, over zeroes.
@@ -272,6 +287,32 @@ impl Payer {
         value: u64,
         key: &Digest,
     ) -> Result<SignedPayout, PayoutError> {
+        self.build_at(utxos, script, value, key, FeeRate::from_sat_per_kvb(1000))
+    }
+
+    // Wait above the ceiling. Only new transactions may choose a rate.
+    // Recovery always broadcasts exactly the logged bytes.
+    pub(crate) async fn rate(&self) -> Result<Option<FeeRate>, PayoutError> {
+        let floor = FeeRate::from_sat_per_kvb(1000);
+        if !matches!(self.backend, BitcoinNetwork::Mainnet(_)) {
+            return Ok(Some(floor));
+        }
+        let Some(minimum) = self.backend.mempool_fees().await?.mempool_min else {
+            return Ok(None);
+        };
+        let estimate = self.backend.fee_estimate(6).await?.unwrap_or(floor);
+        let rate = minimum.max(estimate).max(floor);
+        Ok((rate <= MAINNET_FEE_CEILING).then_some(rate))
+    }
+
+    pub(crate) fn build_at(
+        &self,
+        utxos: &[(OutPoint, u64)],
+        script: &[u8],
+        value: u64,
+        key: &Digest,
+        rate: FeeRate,
+    ) -> Result<SignedPayout, PayoutError> {
         let have: u64 = utxos.iter().map(|(_, sats)| sats).sum();
         let mut sorted = utxos.to_vec();
         sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -303,6 +344,14 @@ impl Payer {
         ];
         // Change too small to relay as an output is left to the fee.
         let keeps_change = change >= own_script.minimal_non_dust().to_sat();
+        // A mainnet lifetime reservation includes the fee. Never spend a
+        // dust remainder on top of it. Wait for different inputs instead.
+        if matches!(self.backend, BitcoinNetwork::Mainnet(_)) && !keeps_change && change > 0 {
+            return Err(PayoutError::BelowDust {
+                value: change,
+                fee: 0,
+            });
+        }
         if keeps_change {
             output.push(TxOut {
                 value: Amount::from_sat(change),
@@ -323,14 +372,14 @@ impl Payer {
                 .collect(),
             output,
         };
-        // 1 sat/vB: the weight without witnesses, the segwit marker and
+        // The weight without witnesses, the segwit marker and
         // flag, and a key-path witness per input.
         let weight =
             tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64;
         if weight > u64::from(::bitcoin::policy::MAX_STANDARD_TX_WEIGHT) {
             return Err(PayoutError::TooHeavy { weight });
         }
-        let fee = weight.div_ceil(4);
+        let fee = rate.fee_for_weight(weight);
         let paid = value.saturating_sub(fee);
         if paid < payout_script.minimal_non_dust().to_sat() {
             return Err(PayoutError::BelowDust { value, fee });
@@ -402,6 +451,24 @@ mod tests {
 
     fn utxo(n: u8, sats: u64) -> (OutPoint, u64) {
         (OutPoint::new(Txid::from_byte_array([n; 32]), 0), sats)
+    }
+
+    #[test]
+    fn bounded_rate_is_deducted_from_recipient() {
+        let p = payer();
+        let inputs = [utxo(1, 5000)];
+        let slow = p.build(&inputs, &p2wpkh(), 2000, &[0; 32]).unwrap();
+        let fast = p
+            .build_at(
+                &inputs,
+                &p2wpkh(),
+                2000,
+                &[0; 32],
+                FeeRate::from_sat_per_kvb(2000),
+            )
+            .unwrap();
+        assert_eq!(fast.fee, slow.fee * 2);
+        assert_eq!(fast.paid() + fast.fee, 2000);
     }
 
     fn p2wpkh() -> Vec<u8> {
