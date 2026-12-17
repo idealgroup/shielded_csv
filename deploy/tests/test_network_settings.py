@@ -275,6 +275,24 @@ class Generators(unittest.TestCase):
                                                                f'sequencing = {bad}'))
                     self.assertNotEqual(result.returncode, 0)
 
+    def test_the_morps_key_follows_the_config_and_is_absent_for_mock(self):
+        self.assertNotIn('morps_key', LOCAL)
+        key = 'E5' * 32
+        for name, config in GENERATORS.items():
+            for value, expected in [(None, None), (f'"{key}"', key.lower())]:
+                edited = without(config, '', 'morps_key')
+                if value:
+                    edited = in_section(edited, '', f'morps_key = {value}')
+                with self.subTest(generator=name, morps_key=value):
+                    result, network = run_generator(name, edited)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(network.get('morps_key'), expected)
+            for bad in ['"e5"', '""', 'true']:
+                with self.subTest(generator=name, morps_key=bad):
+                    result, _ = run_generator(name, in_section(without(config, '', 'morps_key'), '',
+                                                               f'morps_key = {bad}'))
+                    self.assertNotEqual(result.returncode, 0)
+
     def test_a_publisher_key_the_node_does_not_parse_stops_the_build(self):
         for name, config in GENERATORS.items():
             for broken in ['ff' * 32, 'd0' * 32, '00' * 32]:
