@@ -2076,8 +2076,10 @@ impl<I: SigilStore> Ledger<I> {
         // The nullifiers and pairs this block takes; the staying blocks'
         // are read through the live index.
         let mut pairs: HashSet<Pair> = HashSet::new();
-        // Block 1's deposit leads the block: its nullifier is taken and its
-        // leaf filled.
+        // Block 1's deposit leads the block: it fills a leaf and its
+        // nullifier holds a window key. It adds no pair, so a published
+        // sigil under that nullifier is admitted as any other is
+        // (`docs/shielded-csv-sigil-mac.md` §4).
         let deposit = self.block_one_deposit().map(|record| record.nullifier);
         let mut keys: HashSet<Nullifier> = deposit.into_iter().collect();
         let (sigil_room, key_room) = self.room(self.staying_keys() + keys.len());
