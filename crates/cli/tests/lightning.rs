@@ -27,10 +27,12 @@ use glass_core::claim::withdrawal::L1Network;
 use glass_core::hash::Digest;
 use glass_core::lightning::{lnurl_metadata_hash, parse_lightning_invoice};
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use glass_core::relations::Mock;
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
+use glass_morps::network::NetworkProver;
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
@@ -47,6 +49,10 @@ use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{LightningDestination, LightningState, Network, WalletService};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
+/// The prover of every network here: Mock, as `Consensus::new` names.
+const PROVER: NetworkProver = NetworkProver::Mock(Mock {
+    uniqueness_window: WINDOW,
+});
 /// The clock the service runs on, moved by hand.
 const START: u64 = 1_800_000_000;
 
@@ -137,11 +143,12 @@ impl Nodes {
     }
 }
 
-async fn wallet(network: &Network) -> WalletService {
-    WalletService::create(
+async fn wallet(network: &Network) -> WalletService<NetworkProver> {
+    WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -418,10 +425,11 @@ async fn setup(name: &str, policy: Policy) -> Setup {
         age: AtomicU64::new(0),
     });
     let storage = Shared::default();
-    let receiving = WalletService::create(
+    let receiving = WalletService::create_with_prover(
         nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -439,11 +447,12 @@ async fn setup(name: &str, policy: Policy) -> Setup {
 }
 
 /// The service's wallet as `storage` holds it now, on `network`.
-async fn own_wallet(storage: &Shared, network: Network) -> WalletService {
-    WalletService::open(
+async fn own_wallet(storage: &Shared, network: Network) -> WalletService<NetworkProver> {
+    WalletService::open_with_prover(
         network,
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -455,7 +464,7 @@ async fn open(
     pay: &Arc<Pay>,
     clock: &Arc<AtomicU64>,
     policy: Policy,
-    wallet: WalletService,
+    wallet: WalletService<NetworkProver>,
 ) -> Arc<Payouts> {
     let time = clock.clone();
     Arc::new(
@@ -476,7 +485,7 @@ async fn open(
 /// hands over the coin pending, as the app does.
 async fn pay_with(
     payouts: &Payouts,
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     amount: u64,
     note: Option<Vec<u8>>,
 ) {
@@ -487,7 +496,7 @@ async fn pay_with(
 /// `wallet` pays `amount` to `request`, with `note`, and hands over the
 /// coin pending.
 async fn pay_request(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     request: PaymentRequest,
     amount: u64,
     note: Option<Vec<u8>>,
@@ -533,7 +542,12 @@ fn instructions(to: &str, amount: u64, refund: &str) -> Instructions {
 
 /// `wallet` withdraws `amount` sats to `to` through `payouts`: a coin to its
 /// standing request with the instructions. Returns the withdrawal.
-async fn withdraw(payouts: &Payouts, wallet: &mut WalletService, to: &str, amount: u64) -> String {
+async fn withdraw(
+    payouts: &Payouts,
+    wallet: &mut WalletService<NetworkProver>,
+    to: &str,
+    amount: u64,
+) -> String {
     let refund = refund_request(wallet).await;
     let instructions = instructions(to, amount, &refund);
     pay_with(payouts, wallet, amount, Some(instructions.encode())).await;
@@ -541,7 +555,7 @@ async fn withdraw(payouts: &Payouts, wallet: &mut WalletService, to: &str, amoun
 }
 
 /// The last payment of `wallet` lands, and it ratchets on it.
-async fn land(nodes: &mut Nodes, wallet: &mut WalletService) {
+async fn land(nodes: &mut Nodes, wallet: &mut WalletService<NetworkProver>) {
     nodes.flush_and_scan().await;
     wallet.ratchet().await.unwrap();
 }
@@ -555,7 +569,7 @@ async fn pay_out(payouts: &Arc<Payouts>) {
     }
 }
 
-async fn refund_request(wallet: &mut WalletService) -> String {
+async fn refund_request(wallet: &mut WalletService<NetworkProver>) -> String {
     wallet
         .new_request(None, None)
         .await
@@ -741,7 +755,7 @@ async fn instructions_are_checked_on_receipt() {
     // Pays `coin` sats with `instructions`; the coin is returned for
     // `reason`, or pays if none.
     let check = async |s: &mut Setup,
-                       alice: &mut WalletService,
+                       alice: &mut WalletService<NetworkProver>,
                        coin,
                        instructions: Instructions,
                        reason: Option<&str>| {
@@ -969,10 +983,11 @@ async fn a_coin_paid_to_the_standing_address_is_no_payout() {
     alice.mint(Value(50_000)).await.unwrap();
     // A plain request on the standing request's address, signed by the
     // service's wallet: it pays that address, whatever note comes with it.
-    let plain = WalletService::open(
+    let plain = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -1145,10 +1160,11 @@ async fn an_older_payout_log_than_its_wallet_refuses_to_start() {
     // The log as it was before the payout, the wallet as it is now.
     std::fs::write(&log, &received).unwrap();
     let reopen = || async {
-        WalletService::open(
+        WalletService::open_with_prover(
             s.nodes.network.clone(),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
+            PROVER,
         )
         .await
         .unwrap()
@@ -1191,10 +1207,11 @@ async fn restorable(s: &Setup) -> (Arc<Payouts>, Shared) {
 
 /// The service over the wallet `storage` holds now.
 async fn reopened(s: &Setup, storage: &Shared) -> Arc<Payouts> {
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1317,10 +1334,11 @@ async fn a_wallet_not_proven_current_holds_payouts() {
     let mut network = s.nodes.network.clone();
     network.vrpc = Some(empty.clone());
     network.archive = Some(empty);
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         network,
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1404,10 +1422,11 @@ async fn an_archive_behind_the_wallet_does_not_hold_payouts() {
     land(&mut s.nodes, &mut alice).await;
     let dir = s.dir.join("behind");
     std::fs::create_dir_all(&dir).unwrap();
-    let receiving = WalletService::create(
+    let receiving = WalletService::create_with_prover(
         network,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -1559,7 +1578,7 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     if services != Services::Current {
         let lagging = Lagging::default();
         let url = lagging.spawn(vrpc.clone()).await;
-        let early = glass_wallet::Wallet::from_keyfile(&backup.0).unwrap();
+        let early = glass_wallet::Wallet::from_keyfile_with_prover(&backup.0, PROVER).unwrap();
         let path = format!(
             "{url}/non-inclusion-range/{}/{}",
             hex::encode(early.next_nullifier().0),
@@ -1597,10 +1616,11 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     s.pay.down.store(false, Ordering::SeqCst);
     storage.0.save(&backup.0).await.unwrap();
     std::fs::write(&log, &backup.1).unwrap();
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         restored,
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1889,10 +1909,11 @@ async fn a_refund_landing_after_a_restore_pauses_the_service() {
 
     storage.0.save(&backup.0).await.unwrap();
     std::fs::write(&log, &backup.1).unwrap();
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1906,10 +1927,11 @@ async fn a_refund_landing_after_a_restore_pauses_the_service() {
     // Kept in the log: paused again on a restart, whatever the ledger
     // serves by then.
     drop(payouts);
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1997,7 +2019,7 @@ async fn a_payout_log_is_refused_with_another_wallet() {
     let log = s.dir.join(LOG_FILE);
     let written = std::fs::read(&log).unwrap();
     let other = wallet(&s.nodes.network).await;
-    let identity = |wallet: &WalletService| hex::encode(wallet.wallet().identity());
+    let identity = |wallet: &WalletService<NetworkProver>| hex::encode(wallet.wallet().identity());
     let own = identity(&own_wallet(&s.storage, s.nodes.network.clone()).await);
     let mismatch = format!(
         "records the coins of Glass wallet {own}, not {}",
@@ -2085,10 +2107,11 @@ async fn a_paid_wallet_without_its_payout_log_refuses_to_start() {
     drop(payouts);
 
     std::fs::remove_file(s.dir.join(LOG_FILE)).unwrap();
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();
@@ -2388,16 +2411,17 @@ async fn a_payment_refused_as_too_long_issues_no_refund_address() {
 /// back rather than being kept for the operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_pending_coin_waits_for_the_note_a_later_handoff_brings() {
-    use glass_wallet::message::{CourierMessage, seal_message};
+    use glass_wallet::message::{CourierMessage, seal_message_for};
     let mut s = setup("late-note", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     s.payouts = payouts;
     let mut alice = wallet(&s.nodes.network).await;
     alice.mint(Value(50_000)).await.unwrap();
-    let plain = WalletService::open(
+    let plain = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -2422,12 +2446,12 @@ async fn a_bare_pending_coin_waits_for_the_note_a_later_handoff_brings() {
         .await
         .unwrap();
     let pending = alice.handoff_for(0).await.unwrap();
-    let post = |message: CourierMessage| {
+    let post = |message: CourierMessage<NetworkProver>| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let sealed = seal_message(Chain::Local.hrp(), &plain.opening, None, &message).unwrap();
+        let sealed = seal_message_for(Chain::Local.hrp(), &plain.opening, None, &message).unwrap();
         s.nodes
             .courier
             .post(&plain.mailbox(), &sealed, now)
@@ -2469,10 +2493,11 @@ async fn a_wallet_pays_nothing_to_a_service_whose_request_binds_no_coin() {
     let s = setup("unbound-request", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     payouts.reconcile().await;
-    let plain = WalletService::open(
+    let plain = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -2816,10 +2841,11 @@ async fn replacing_an_earlier_backup_keeps_its_lightning_payment_paid() {
     let storage = Shared::default();
     storage.save(&sending).await.unwrap();
     let open_copy = || {
-        WalletService::open(
+        WalletService::open_with_prover(
             network.clone(),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
+            PROVER,
         )
     };
     let mut copy = open_copy().await.unwrap();
@@ -2834,11 +2860,12 @@ async fn replacing_an_earlier_backup_keeps_its_lightning_payment_paid() {
     drop(copy);
     // Saved before the upload: the keyfile holds it too.
     assert_eq!(open_copy().await.unwrap().lightning_payments()[0], paid);
-    let restored = WalletService::restore(
+    let restored = WalletService::restore_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -2960,13 +2987,14 @@ async fn a_signed_payment_whose_answer_was_lost_is_sent_again_and_paid() {
     ))
     .await;
     let storage = Shared::default();
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         Network {
             publisher: silent,
             ..network.clone()
         },
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -3044,10 +3072,11 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
     let mut storages = Vec::new();
     for name in ["moved", "unset"] {
         let storage = Shared::default();
-        let mut payer = WalletService::create(
+        let mut payer = WalletService::create_with_prover(
             at(Some(withdraw_at(&a).await)),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
+            PROVER,
         )
         .await
         .unwrap()
@@ -3071,10 +3100,11 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
     s.payouts.receive().await;
     pay_out(&s.payouts).await;
     let reopen = async |storage: &Shared, withdraw| {
-        WalletService::open(
+        WalletService::open_with_prover(
             at(withdraw),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
+            PROVER,
         )
         .await
         .unwrap()
@@ -3535,10 +3565,14 @@ async fn a_coin_is_timed_before_the_wallet_saves_it() {
         let (storage, network, time) = (storage.clone(), network.clone(), clock.clone());
         let (log, lnd, pay, policy) = (log.clone(), lnd.clone(), pay.clone(), policy.clone());
         async move {
-            let receiving =
-                WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
-                    .await
-                    .unwrap();
+            let receiving = WalletService::open_with_prover(
+                network,
+                ReqwestTransport::shared(),
+                Box::new(storage),
+                PROVER,
+            )
+            .await
+            .unwrap();
             Arc::new(
                 Payouts::new(receiving, Some(&log), lnd, pay, policy)
                     .await
@@ -3698,7 +3732,7 @@ impl glass_wallet::storage::Storage for Committing {
             if self.mode.load(Ordering::SeqCst) == 4 {
                 std::future::pending::<()>().await;
             }
-            let wallet = glass_wallet::Wallet::from_keyfile(bytes).unwrap();
+            let wallet = glass_wallet::Wallet::from_keyfile_with_prover(bytes, PROVER).unwrap();
             let committing = wallet.interrupted_payment().is_none()
                 && wallet
                     .lightning_payments()
@@ -3738,16 +3772,17 @@ async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_un
         mode: Arc::default(),
         sending: Arc::default(),
     };
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
     .0;
     alice.mint(Value(50_000)).await.unwrap();
-    let pay = async |alice: &mut WalletService| {
+    let pay = async |alice: &mut WalletService<NetworkProver>| {
         alice
             .pay_lightning(
                 "bob@pay.test",
@@ -3809,9 +3844,14 @@ async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_un
         2
     );
     alice.new_request(None, None).await.unwrap();
-    WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
-        .await
-        .unwrap();
+    WalletService::open_with_prover(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        PROVER,
+    )
+    .await
+    .unwrap();
 }
 
 /// A payout's state the wallet could not save is not kept as if it were:
@@ -3839,16 +3879,17 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
         mode: Arc::default(),
         sending: Arc::default(),
     };
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
     .0;
     alice.mint(Value(50_000)).await.unwrap();
-    let pay = async |alice: &mut WalletService| {
+    let pay = async |alice: &mut WalletService<NetworkProver>| {
         alice
             .pay_lightning(
                 "bob@pay.test",
@@ -3880,10 +3921,14 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
         }]
     };
     let status = |state: &str| status_with(state, None);
-    let state = |alice: &WalletService| alice.lightning_payments()[0].state.clone();
+    let state = |alice: &WalletService<NetworkProver>| alice.lightning_payments()[0].state.clone();
     let stored = async || {
         use glass_wallet::storage::Storage;
-        glass_wallet::Wallet::from_keyfile(&storage.inner.load().await.unwrap().unwrap()).unwrap()
+        glass_wallet::Wallet::from_keyfile_with_prover(
+            &storage.inner.load().await.unwrap().unwrap(),
+            PROVER,
+        )
+        .unwrap()
     };
     // A save that wrote, then failed, with storage unreadable after: its
     // outcome is not known, and nothing of it is shown. Before the next
@@ -3980,10 +4025,11 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
         assert_eq!(state(&alice), LightningState::Refunding);
     }
     storage.arm(0, 0);
-    let reopened = WalletService::open(
+    let reopened = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4010,9 +4056,14 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
     assert!(kept.revision() > left.revision());
     alice.apply_lightning_statuses(Vec::new()).await.unwrap();
     assert_eq!(state(&alice), LightningState::Refunded);
-    let reopened = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
-        .await
-        .unwrap();
+    let reopened = WalletService::open_with_prover(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        PROVER,
+    )
+    .await
+    .unwrap();
     assert_eq!(state(&reopened), LightningState::Refunded);
 }
 
@@ -4032,16 +4083,17 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
         mode: Arc::default(),
         sending: Arc::default(),
     };
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
     .0;
     alice.mint(Value(50_000)).await.unwrap();
-    let pay = async |alice: &mut WalletService, amount, timeout| {
+    let pay = async |alice: &mut WalletService<NetworkProver>, amount, timeout| {
         alice
             .pay_lightning_with_cap(
                 "bob@pay.test",
@@ -4067,9 +4119,14 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     drop(alice);
     s.nodes.flush_and_scan().await;
 
-    let mut alice = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
-        .await
-        .unwrap();
+    let mut alice = WalletService::open_with_prover(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        PROVER,
+    )
+    .await
+    .unwrap();
     assert_eq!(alice.balance(), Value(48_997));
     let again = pay(&mut alice, 1_000, Duration::from_secs(1))
         .await
@@ -4110,10 +4167,11 @@ async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal()
         ..network.clone()
     };
     let storage = Arc::new(MemoryStorage::new());
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         unpublished,
         ReqwestTransport::shared(),
         Box::new(Shared(storage.clone())),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4137,7 +4195,7 @@ async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal()
     assert!(refused.to_string().contains("at most"), "{refused}");
     assert!(alice.lightning_payments().is_empty());
 
-    let pay = async |alice: &mut WalletService| {
+    let pay = async |alice: &mut WalletService<NetworkProver>| {
         alice
             .pay_lightning(
                 "bob@pay.test",
@@ -4156,10 +4214,11 @@ async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal()
     );
     drop(alice);
 
-    let mut alice = WalletService::open(
+    let mut alice = WalletService::open_with_prover(
         network,
         ReqwestTransport::shared(),
         Box::new(Shared(storage)),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4235,16 +4294,17 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
         ..s.nodes.network.clone()
     };
     let alice_storage = Arc::new(MemoryStorage::new());
-    let mut alice = WalletService::create(
+    let mut alice = WalletService::create_with_prover(
         paying,
         ReqwestTransport::shared(),
         Box::new(Shared(alice_storage.clone())),
+        PROVER,
     )
     .await
     .unwrap()
     .0;
     alice.mint(Value(50_000)).await.unwrap();
-    let pay = async |alice: &mut WalletService| {
+    let pay = async |alice: &mut WalletService<NetworkProver>| {
         alice
             .pay_lightning(
                 "bob@pay.test",
@@ -4265,10 +4325,11 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
 
     // The service restarts over the same wallet: its request is signed anew.
     drop(first);
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4287,10 +4348,11 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
     // A standing request on the same mailbox, signed by its key, that
     // carries another identity would derive another address from the
     // recorded note: the retry is refused, and nothing is paid.
-    let key = WalletService::open(
+    let key = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4317,13 +4379,14 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
         }
     }))
     .await;
-    let mut alice = WalletService::open(
+    let mut alice = WalletService::open_with_prover(
         Network {
             withdraw: Some(withdraw_at(&other_url).await),
             ..s.nodes.network.clone()
         },
         ReqwestTransport::shared(),
         Box::new(Shared(alice_storage.clone())),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4345,13 +4408,14 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
     drop(alice);
 
     *status.lock().unwrap() = second.status();
-    let mut alice = WalletService::open(
+    let mut alice = WalletService::open_with_prover(
         Network {
             withdraw: Some(withdraw_at(&other_url).await),
             ..s.nodes.network.clone()
         },
         ReqwestTransport::shared(),
         Box::new(Shared(alice_storage)),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4465,10 +4529,11 @@ async fn a_reopened_payout_keeps_the_network_accepted_on_receipt() {
     payouts.receive().await;
     drop(payouts);
 
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4546,10 +4611,11 @@ async fn restored_coin(same_withdrawal: bool) {
     // The service's wallet is set back to before the coin: it is lost.
     drop(payouts);
     storage.0.save(&checkpoint).await.unwrap();
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4601,6 +4667,7 @@ async fn open_in(s: &Setup, data_dir: &std::path::Path) -> Arc<Payouts> {
     Arc::new(
         Payouts::open_in(
             s.nodes.network.clone(),
+            PROVER,
             data_dir,
             s.lnd.clone(),
             s.pay.clone(),
@@ -4808,7 +4875,7 @@ async fn a_checkpoint_finishing_after_the_retry_window_does_not_send() {
     let mut s = setup("slow-checkpoint", policy.clone()).await;
     drop(s.payouts);
     let advance = Arc::new(AtomicU64::new(0));
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(SlowSave {
@@ -4816,6 +4883,7 @@ async fn a_checkpoint_finishing_after_the_retry_window_does_not_send() {
             clock: s.clock.clone(),
             advance: advance.clone(),
         }),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4957,7 +5025,7 @@ async fn a_pause_while_the_checkpoint_is_saved_stops_the_send() {
     let lnd = Arc::new(Gated::new(s.lnd.clone()));
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(HeldSave {
@@ -4966,6 +5034,7 @@ async fn a_pause_while_the_checkpoint_is_saved_stops_the_send() {
             saving: lnd.open.clone(),
             go: go.clone(),
         }),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5054,6 +5123,7 @@ async fn open_in_over(
     Ok(Arc::new(
         Payouts::open_in(
             s.nodes.network.clone(),
+            PROVER,
             data_dir,
             payments,
             s.pay.clone(),
@@ -5183,7 +5253,7 @@ async fn the_grace_for_an_unanswered_send_runs_from_the_send() {
     let mut s = setup("grace-from-send", policy.clone()).await;
     drop(s.payouts);
     let advance = Arc::new(AtomicU64::new(0));
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(ClockedSave {
@@ -5191,6 +5261,7 @@ async fn the_grace_for_an_unanswered_send_runs_from_the_send() {
             clock: s.clock.clone(),
             advance: advance.clone(),
         }),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5395,7 +5466,7 @@ async fn a_hold_while_a_refunds_checkpoint_is_saved_stops_the_refund() {
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(HeldSave {
@@ -5404,6 +5475,7 @@ async fn a_hold_while_a_refunds_checkpoint_is_saved_stops_the_refund() {
             saving: saving.clone(),
             go: go.clone(),
         }),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5495,10 +5567,11 @@ async fn a_refund_already_made_is_carried_on_while_lnd_is_slow() {
     let mut s = setup("carry-refunds", Policy::default()).await;
     drop(s.payouts);
     let lnd = Arc::new(Gated::new(s.lnd.clone()));
-    let receiving = WalletService::open(
+    let receiving = WalletService::open_with_prover(
         s.nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(s.storage.clone()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5686,7 +5759,7 @@ async fn a_withdrawal_is_the_same_in_either_letter_case() {
 }
 
 /// A wallet with 50 000 sats on a network whose payout service is `s`'s.
-async fn cli_payer(s: &Setup) -> WalletService {
+async fn cli_payer(s: &Setup) -> WalletService<NetworkProver> {
     let network = Network {
         withdraw: Some(withdraw_at(&served(&s.payouts).await).await),
         ..s.nodes.network.clone()

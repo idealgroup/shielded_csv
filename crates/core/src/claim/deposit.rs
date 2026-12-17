@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    account::AccountRecord,
+    account::{AccountRecord, Mode},
     claim::{
         coin::{Coin, PendingRoot, ReceivedCoinsRoot, deposit_coin_seed},
         sigil::{AccountStateCommitment, Nullifier},
@@ -46,36 +46,45 @@ pub fn nullifier(ledger: &LedgerRef) -> Nullifier {
     Nullifier(hash(kind::DEP_NF, &[&ledger.root, &ledger.n.to_le_bytes()]))
 }
 
-/// The commitment `cm(Σ_dep)` to the deposit account of the deposit tree
-/// `deposits`, anchored at `ledger`: the account `Genesis` would make at
-/// `ledger` under `nf_dep`, salt zero, with `nf_next` zero, `deposits` its
-/// pending tree, and blinding zero (`docs/spec.md`, "Deposit account").
+/// The commitment `ξ_dep` names the deposit account of the deposit tree
+/// `deposits`, anchored at `ledger`, by: its core
+/// (`docs/shielded-csv-sigil-mac.md` §6.6), the account `Genesis` would make
+/// at `ledger` under `nf_dep`, its MAC key commitment and next key slot
+/// zero, `deposits` its pending tree, and blinding zero (`docs/spec.md`,
+/// "Deposit account").
 pub fn commitment(ledger: &LedgerRef, deposits: &PendingRoot) -> AccountStateCommitment {
     let nf = nullifier(ledger).0;
-    AccountRecord {
-        identity: identity(ledger, &nf, &ZERO_DIGEST),
-        nf_cur: nf,
-        nf_next: ZERO_DIGEST,
-        ledger_state: *ledger,
-        anchor: *ledger,
-        finalisations: FinalisationsFrontier::default(),
-        received: ReceivedCoinsRoot::empty(),
-        pending: PendingFrontier::default(),
-        balance: Value(0),
-    }
-    .commit_over(deposits, 0)
+    AccountStateCommitment(
+        AccountRecord {
+            identity: identity(ledger, &nf, &ZERO_DIGEST),
+            nf_cur: nf,
+            c_cur: ZERO_DIGEST,
+            next_slot: ZERO_DIGEST,
+            ledger_state: *ledger,
+            q: ZERO_DIGEST,
+            anchor: *ledger,
+            x: ZERO_DIGEST,
+            mode: Mode::None,
+            finalisations: FinalisationsFrontier::default(),
+            received: ReceivedCoinsRoot::empty(),
+            pending: PendingFrontier::default(),
+            balance: Value(0),
+        }
+        .core_over(deposits, 0),
+    )
 }
 
 /// The deposit sigil's record: nullifier `nf_dep`, the deposit account's
-/// commitment, anchor `ledger`, and zero bytes for the nonce and the absent
-/// publisher. Its [`SigilRecord::digest`] is `ξ_dep`.
+/// commitment, anchor `ledger`, no publisher, and zero bytes for the tag
+/// and the head. Its [`SigilRecord::digest`] is `ξ_dep`.
 pub fn record(ledger: &LedgerRef, deposits: &PendingRoot) -> SigilRecord {
     SigilRecord {
         nullifier: nullifier(ledger),
         commitment: commitment(ledger, deposits),
         anchor: *ledger,
-        nonce: ZERO_DIGEST,
         publisher: None,
+        t: [0; 16],
+        head: ZERO_DIGEST,
     }
 }
 
@@ -145,14 +154,9 @@ mod tests {
 
     /// `ξ_dep` for a fixed ledger (the unbound genesis) and deposit tree
     /// (two coins), pinned with its preimage's layout. MORPS's
-    /// `morps_scsv::transition::deposit_xi` gives the same bytes
-    /// (`docs/morps.md` §6), checked against MORPS commit `e7b48219a`: its
-    /// construction (`id` with a zero salt, the ledger record over an empty
-    /// finalisations tree, the coins record with the empty received set at
-    /// count 1, a zero blinder), at the record layouts of that commit's
-    /// `docs/wallet-integration.md` §5.2, recomputed field by field from
-    /// these inputs with MORPS's reference hash (`python/morpsa/sponge.py`),
-    /// the deposit tree's root included. MORPS itself was not run.
+    /// `morps_scsv::transition::deposit_xi` gives the same bytes at these
+    /// inputs (`docs/shielded-csv-sigil-mac.md` §6.6): its sigil commits to
+    /// the deposit account's core.
     #[test]
     fn the_deposit_sigil_digest_is_pinned() {
         let (ledger, deposits) = two_coins();
@@ -175,7 +179,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(record.digest()),
-            "2ba70d163c67be47770e8271703e2ea0c72bdecb93a9579b87c6151212c5cccc"
+            "63e61a96876aa6d0a2f29018d1d6933f9474cce920bac39ba17b6158620b6e76"
         );
         assert_eq!(
             record.inclusion_leaf(),

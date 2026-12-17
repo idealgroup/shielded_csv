@@ -331,8 +331,8 @@ class StagingSite(unittest.TestCase):
         'node-v12/archive/.hidden': 'old ledger',
         'node-v12/courier/mailbox/1': 'old proof',
         'node-v12/courier/backup/2': 'old backup',
-        'bridge-v7/withdrawals.jsonl': 'old claims',
-        'bridge-v7/gate.key': 'old gate',
+        'bridge-v12/withdrawals.jsonl': 'old claims',
+        'bridge-v12/gate.key': 'old gate',
         f'names/{"ab" * 32}/names.json': 'old names',
         f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
         'faucet/wallet/wallet.bin': 'old faucet wallet',
@@ -341,7 +341,7 @@ class StagingSite(unittest.TestCase):
     # What the reset leaves where it is.
     KEPT = {
         'lightning/lightning.lock': '',
-        'bridge-v6/withdrawals.jsonl': 'an earlier store',
+        'bridge-v7/withdrawals.jsonl': 'an earlier store',
     }
     # The payout service's wallet and log, and one it set aside before.
     PAYOUT = {
@@ -404,7 +404,7 @@ class StagingSite(unittest.TestCase):
             # Nothing of the old network is where a service would read it,
             # and each directory is still there for its service.
             self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
-            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v7', 'names', 'faucet']:
+            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v12', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
             # The new network's genesis deposit pays the faucet's new wallet.
             config = (Path(temporary) / 'first/glass_coins.toml').read_text()
@@ -562,7 +562,7 @@ class StagingSite(unittest.TestCase):
             self.assertIn('data_dir.join(format!("{service}.set-aside"))', source)
             self.assertIn('let name = format!("wallet.bak-{secs}");', source)
             self.assertIn('name.starts_with("wallet.bak-")', source)
-            self.assertIn('crate::own_wallet::open_recording_set_aside(network, data_dir, "lightning")',
+            self.assertIn('crate::own_wallet::open_recording_set_aside(network, prover, data_dir, "lightning")',
                           (ROOT / 'crates/cli/src/lightning/mod.rs').read_text())
             # The record is in place and durable before the wallet moves: a
             # crash never leaves a wallet moved with no record naming it.
@@ -601,7 +601,7 @@ class StagingSite(unittest.TestCase):
     def test_only_the_last_network_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.restart(Path(temporary) / 'first')
-            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v7/gate.key': 'later gate'}
+            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v12/gate.key': 'later gate'}
             host, data, result = self.restart(Path(temporary) / 'second', files=later)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.files(data / 'previous-network'), later)
@@ -635,8 +635,8 @@ class StagingSite(unittest.TestCase):
 
     def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
         outside = [
-            lambda config, data: config.replace(f'{data}/bridge-v7', '/var/lib/another-site/bridge'),
-            lambda config, data: config.replace(f'{data}/bridge-v7', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'{data}/bridge-v12', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v12', f'{data}/../another-site'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),

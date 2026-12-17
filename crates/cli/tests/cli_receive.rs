@@ -6,12 +6,15 @@
 //! is the receiver's command line; its `deliver` runs through the binary
 //! too, so the handoff is the real one.
 
+use glass_morps::network::NetworkProver;
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+
+mod common;
 
 use secp256k1::SecretKey;
 
@@ -28,6 +31,10 @@ use tokio::sync::Mutex;
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+/// The prover the binary runs on these Mock networks.
+const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+    uniqueness_window: WINDOW,
+});
 
 /// The genesis root of the network the `glass wallet` binary is on in these
 /// tests: it is given the window and derives its identity with an empty DA marker. The
@@ -42,10 +49,12 @@ fn genesis() -> glass_core::ledger::StateRoot {
 /// A fresh wallet as the binary would make one offline: bound to the genesis
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
-fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
     let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
-    Wallet::generate_at_with_window(rng, genesis, WINDOW).on_network(network)
+    Wallet::generate_at_with_prover(rng, genesis, PROVER)
+        .unwrap()
+        .on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus
@@ -71,11 +80,20 @@ fn filler(i: u8) -> Sigil {
     bytes[31] = 1;
     glass_core::resource::id::IDSeed(bytes)
         .genesis_privkey(&[0u8; 32])
-        .sign_account_state(&AccountStateCommitment([i; 32]), genesis().digest())
+        .sign_account_state(
+            &AccountStateCommitment([i; 32]),
+            &glass_core::ledger::LedgerRef::genesis_of(
+                &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+            ),
+            [0; 16],
+        )
 }
 
 fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
-    encode_bundle(&PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(sigils))
+    encode_bundle(
+        &PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+            .sign(sigils, &|n: u64| (n == 1).then(genesis)),
+    )
 }
 
 fn validator_key() -> ValidatorKey {
@@ -179,7 +197,7 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
 /// serves for the wallet's key from its anchor to the ledger state it holds,
 /// then `finalise`.
 fn pay(
-    w: &mut Wallet,
+    w: &mut Wallet<NetworkProver>,
     vrpc: &FullVrpc,
     to: MailboxOpening,
     amount: Value,
@@ -208,12 +226,12 @@ fn pay(
     (coin, w.finalise().unwrap())
 }
 
-fn save(path: &Path, wallet: &Wallet) {
+fn save(path: &Path, wallet: &Wallet<NetworkProver>) {
     std::fs::write(path, wallet.to_keyfile()).unwrap();
 }
 
-fn load(path: &Path) -> Wallet {
-    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+fn load(path: &Path) -> Wallet<NetworkProver> {
+    Wallet::from_keyfile_with_prover(&std::fs::read(path).unwrap(), PROVER).unwrap()
 }
 
 /// Alice pays Bob, confirms, then pays again and confirms again: the coin
@@ -250,28 +268,20 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
         for indexed in indexed {
             index.record(indexed).unwrap();
         }
-        let publication = v.inclusion(tx1.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.root)
-            .unwrap();
-        alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
-            .unwrap();
-        publication.root
+        let landing = common::landing(&v.ledger().lock().unwrap(), &alice);
+        let root = StateRoot::of(&landing.published_at);
+        alice.ratchet(&landing, &attest(root)).unwrap();
+        root
     };
     // Payment 2, confirmed at root 2: Alice's anchor moves past the coin's.
     let (_, tx2) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(1));
     let root2 = {
         let mut v = vrpc.lock().await;
         v.ingest_block(2, [bundle(vec![tx2.sigil])]);
-        let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&root1, &publication.root)
-            .unwrap();
-        alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
-            .unwrap();
-        publication.root
+        let landing = common::landing(&v.ledger().lock().unwrap(), &alice);
+        let root = StateRoot::of(&landing.published_at);
+        alice.ratchet(&landing, &attest(root)).unwrap();
+        root
     };
     // And the ledger moves past both.
     let root3 = {
@@ -381,12 +391,9 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
-        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.root)
-            .unwrap();
+        let landing = common::landing(&v.ledger().lock().unwrap(), &alice);
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -447,12 +454,9 @@ async fn a_bare_coin_code_is_refused() {
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
-        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.root)
-            .unwrap();
+        let landing = common::landing(&v.ledger().lock().unwrap(), &alice);
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -527,12 +531,9 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
-        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.root)
-            .unwrap();
+        let landing = common::landing(&v.ledger().lock().unwrap(), &alice);
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
             .unwrap();
     }
     let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
@@ -541,7 +542,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     courier
         .post(
             &bob.opening().mailbox(),
-            &glass_wallet::message::seal_message(
+            &glass_wallet::message::seal_message_for(
                 "rscsv",
                 &bob.opening_at(0),
                 None,
@@ -582,11 +583,8 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     {
         let mut v = vrpc.lock().await;
         v.ingest_block(2, [bundle(vec![own_tx.sigil])]);
-        let publication = v.inclusion(own_tx.sigil.nullifier()).unwrap();
-        let chain = v
-            .root_consistency_between(&bob.ledger_state(), &publication.root)
-            .unwrap();
-        bob.ratchet(&publication, &attest(publication.root), &chain.proof)
+        let landing = common::landing(&v.ledger().lock().unwrap(), &bob);
+        bob.ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
             .unwrap();
     }
     save(&bob_key, &bob);

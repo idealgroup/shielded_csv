@@ -31,11 +31,32 @@
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /non-inclusion-range/{hex}/{anchor}/deadline` — an
 //!   `AttestedResponse<`[`CandidateExpiryResponse`](glass_core::vrpc::CandidateExpiryResponse)`>`:
-//!   absence from the blocks after `anchor` through the last one a candidate
-//!   anchored there could be published in, or the tip while that is earlier.
+//!   the expiry evidence of a sigil anchored at `anchor`
+//!   (`docs/shielded-csv-sigil-mac.md` §10 item 12), under the tip's root
+//!   while the tip is at most `B` blocks past the anchor and the root
+//!   after that block once it is further; 404 while the tip is before the
+//!   last admissible block or once what it takes has left retention.
 //! - `GET /inclusion/{hex}`        — an `AttestedResponse<`[`InclusionResponse`](glass_core::vrpc::InclusionResponse)`>`
 //!   proving the nullifier's sigil was accepted, within the retained blocks
 //!   (bincode); 404 past them (fall back to an archive).
+//! - `GET /window/{hex}/{ordinal}/{end}` — an
+//!   `AttestedResponse<`[`SightingResponse`](glass_core::vrpc::SightingResponse)`>`:
+//!   the window leaf holding the nullifier as of the block at history
+//!   `ordinal`, its path under the root `end` (hex; bincode); 404 if `end`
+//!   is not in this ledger's history, the block is not under it, or its
+//!   window is out of reach.
+//! - `GET /list/{hex}/{first}` — an
+//!   `AttestedResponse<`[`ListResponse`](glass_core::vrpc::ListResponse)`>`:
+//!   the nullifier's list entries in every block from history ordinal
+//!   `first` to the tip, with the tip's window leaf (bincode); 404 unless
+//!   every block from `first` is retained.
+//! - `GET /landing/{hex}/{d}/{t}/{after}` — an
+//!   `AttestedResponse<`[`LandingResponse`](glass_core::vrpc::LandingResponse)`>`:
+//!   where the pair `(d, t)` (hex) first landed under the nullifier after
+//!   the root `after` (hex): the published sigil's record, its path in its
+//!   block's sigil tree, the block as the newest of the root it names, and
+//!   `rest` (bincode); 404 while it has not landed, 410 if a block after
+//!   `after` has left the retained blocks (fall back to an archive).
 //! - `GET /consistency-roots/{from}/{to}` — a
 //!   [`RootConsistencyResponse`](glass_core::vrpc::RootConsistencyResponse) proving
 //!   root `to` an append-only extension of root `from` (both hex; bincode);
@@ -58,7 +79,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{ConsistencyQuery, RangeQuery, parse_nullifier, proving, reading};
+use crate::rpc::{
+    self, ConsistencyQuery, ProofState, RangeQuery, parse_nullifier, proving, reading,
+};
 use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SharedLedger, SigilStore, StateRoot};
@@ -101,16 +124,17 @@ impl<S: SigilStore> Clone for VrpcState<S> {
     }
 }
 
-impl<S: SigilStore + Send + 'static> VrpcState<S> {
-    /// The ledger the service serves from, to make a proof from without
-    /// holding the service.
+impl<S: SigilStore + Send + 'static> ProofState for VrpcState<S> {
+    type Store = S;
+    type Ledger = SharedLedger<S>;
+
+    /// The ledger the service serves from.
     async fn ledger(&self) -> SharedLedger<S> {
         self.vrpc.lock().await.ledger().clone()
     }
 
-    /// `response`, which verifies under `root`, as a proof route's body,
-    /// carrying the consensus the ledger runs ([`Attestations::serve`]).
-    async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+    /// The response, carrying the consensus the ledger runs.
+    async fn serve<T: Serialize + Sync>(&self, response: &T, root: &StateRoot) -> Response {
         let consensus = match self.consensus.get() {
             Some(consensus) => *consensus,
             None => {
@@ -151,6 +175,15 @@ where
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}/deadline",
             get(candidate_expiry::<S>),
+        )
+        .route(
+            "/window/{nullifier}/{ordinal}/{end}",
+            get(rpc::window_sighting::<VrpcState<S>>),
+        )
+        .route("/list/{nullifier}/{first}", get(rpc::list::<VrpcState<S>>))
+        .route(
+            "/landing/{nullifier}/{d}/{t}/{after}",
+            get(rpc::landing::<VrpcState<S>>),
         )
         .route(
             "/consistency-roots/{from}/{to}",
@@ -339,11 +372,7 @@ where
     let response = proving(move || vrpc::candidate_expiry(&ledger, nullifier, &anchor)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
-        None => (
-            StatusCode::NOT_FOUND,
-            "no exclusion proof available through the deadline",
-        )
-            .into_response(),
+        None => (StatusCode::NOT_FOUND, "no expiry evidence available").into_response(),
     }
 }
 
@@ -394,7 +423,9 @@ mod tests {
 
     use super::*;
     use crate::testing::health;
+    use glass_core::ledger::LedgerRef;
     use glass_core::testing::{bundle, sigil, test_vrpc};
+    use glass_core::vrpc::{ListResponse, SightingResponse};
 
     /// `?max_tiles=` on the range to the tip, on the vRPC and the archive:
     /// a range the tip is more tiles away for ends at the ledger right
@@ -482,6 +513,316 @@ mod tests {
         }
     }
 
+    /// Two pairs under one key in block 1 and a third in block 3: the
+    /// window route serves each block's leaf for the key under the root it
+    /// names, and the list route the entries from a block on with the tip's
+    /// leaf; both verify, and a root or a block the ledger lacks is `404`.
+    #[tokio::test]
+    async fn the_window_and_list_routes_serve_a_keys_entries() {
+        use glass_core::claim::sigil::list;
+        use glass_core::ledger::accumulator::Sighting;
+        use glass_core::validator::AttestedResponse;
+        let mut service = test_vrpc();
+        let key = glass_core::resource::id::PrivateKey(
+            secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        let mac = |t: u8| {
+            key.sign_account_state(
+                &glass_core::claim::sigil::AccountStateCommitment([1; 32]),
+                &LedgerRef::genesis(),
+                [t; 16],
+            )
+        };
+        let nullifier = mac(1).nullifier();
+        assert_eq!(
+            service
+                .ingest_block(1, [bundle(&[mac(1), mac(2)])])
+                .accepted,
+            2
+        );
+        service.ingest_block(2, [bundle(&[sigil(1)])]);
+        assert_eq!(
+            service
+                .ingest_block(3, [bundle(&[mac(3), mac(1)])])
+                .accepted,
+            1
+        );
+        let tip = service.ledger().lock().unwrap().root();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let service = Arc::new(Mutex::new(service));
+        tokio::spawn(crate::rpc::serve(
+            listener,
+            router(service, Default::default(), Default::default()),
+        ));
+        let get = |path: String| {
+            let url = format!("{base}{path}");
+            async move {
+                let response = reqwest::get(url).await.unwrap();
+                let status = response.status().as_u16();
+                (status, response.bytes().await.unwrap())
+            }
+        };
+        let hex_nf = hex::encode(nullifier.0);
+
+        let (status, body) = get(format!("/list/{hex_nf}/1")).await;
+        assert_eq!(status, 200);
+        let listed = glass_core::wire::decode_exact::<AttestedResponse<ListResponse>>(&body)
+            .unwrap()
+            .response;
+        assert_eq!(listed.root, tip);
+        assert_eq!(listed.blocks.len(), 2);
+        assert!(listed.verify(&nullifier, &list::EMPTY));
+        let after_first = list::extend(&list::EMPTY, &listed.blocks[..1]);
+        assert_eq!(get(format!("/list/{hex_nf}/9")).await.0, 404);
+
+        let sighting = |ordinal: u64, end: StateRoot| {
+            get(format!(
+                "/window/{hex_nf}/{ordinal}/{}",
+                hex::encode(end.digest())
+            ))
+        };
+        let (status, body) = sighting(1, tip).await;
+        assert_eq!(status, 200);
+        let seen = glass_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+            .unwrap()
+            .response;
+        assert_eq!(
+            seen.verify(&nullifier),
+            Some((1, Sighting::Present { head: after_first }))
+        );
+        let (status, body) = sighting(0, tip).await;
+        assert_eq!(status, 200);
+        let seen = glass_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+            .unwrap()
+            .response;
+        assert_eq!(seen.verify(&nullifier), Some((0, Sighting::Absent)));
+        assert_eq!(sighting(4, tip).await.0, 404);
+        assert_eq!(sighting(1, StateRoot([9; 32])).await.0, 404);
+        assert_eq!(get(format!("/window/{hex_nf}/one/{hex_nf}")).await.0, 400);
+    }
+
+    /// A pair in block 1, then nineteen blocks more: a vRPC retaining one
+    /// window of 8 no longer serves the list from block 1 or the window at
+    /// it, and the archive serves both, by the same routes, under the tip
+    /// and under the root of block 1, where the list verifies.
+    #[tokio::test]
+    async fn the_archive_serves_the_list_and_window_a_pruned_vrpc_has_let_go() {
+        use glass_core::archive::Archive;
+        use glass_core::claim::sigil::list;
+        use glass_core::ledger::accumulator::Sighting;
+        use glass_core::validator::AttestedResponse;
+        let mut pruned = vrpc::Vrpc::new_for_testing(vrpc::VrpcConfig {
+            uniqueness_window: 8,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
+        });
+        let mut archive = Archive::new_for_testing(8);
+        let key = glass_core::resource::id::PrivateKey(
+            secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        let pair = key.sign_account_state(
+            &glass_core::claim::sigil::AccountStateCommitment([1; 32]),
+            &LedgerRef::genesis(),
+            [1; 16],
+        );
+        let nullifier = pair.nullifier();
+        for height in 1..=20u32 {
+            let block = if height == 1 {
+                bundle(&[pair])
+            } else {
+                bundle(&[sigil(height.into())])
+            };
+            assert_eq!(pruned.ingest_block(height, [&block]).accepted, 1);
+            assert_eq!(archive.ingest_block(height, [&block]).accepted, 1);
+        }
+        let (tip, landed) = {
+            let ledger = archive.ledger();
+            (ledger.root(), ledger.root_after(1).unwrap())
+        };
+        assert_eq!(pruned.ledger().lock().unwrap().root(), tip);
+        let serve = |router: Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(crate::rpc::serve(listener, router));
+            url
+        };
+        let pruned = serve(router(
+            Arc::new(Mutex::new(pruned)),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let archive = serve(crate::archive::router(
+            Arc::new(Mutex::new(archive)),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let hex_nf = hex::encode(nullifier.0);
+        let get = |url: String| async move {
+            let response = reqwest::get(url).await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.bytes().await.unwrap())
+        };
+        let list_route = |base: &str| format!("{base}/list/{hex_nf}/1");
+        let window_route = |base: &str, end: StateRoot| {
+            format!("{base}/window/{hex_nf}/1/{}", hex::encode(end.digest()))
+        };
+
+        assert_eq!(get(list_route(&pruned)).await.0, 404);
+        let (status, body) = get(list_route(&archive)).await;
+        assert_eq!(status, 200);
+        let listed = glass_core::wire::decode_exact::<AttestedResponse<ListResponse>>(&body)
+            .unwrap()
+            .response;
+        assert_eq!(listed.root, tip);
+        assert_eq!(listed.blocks.len(), 1);
+        assert_eq!(listed.blocks[0].ordinal, 1);
+        let head = list::extend(&list::EMPTY, &listed.blocks);
+
+        let mut sightings = Vec::new();
+        for end in [tip, landed] {
+            assert_eq!(get(window_route(&pruned, end)).await.0, 404);
+            let (status, body) = get(window_route(&archive, end)).await;
+            assert_eq!(status, 200);
+            let seen = glass_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+                .unwrap()
+                .response;
+            assert_eq!(seen.root, end);
+            assert_eq!(
+                seen.verify(&nullifier),
+                Some((1, Sighting::Present { head }))
+            );
+            sightings.push(seen.proof);
+        }
+        // The list from the archive, its tip the landing block's leaf under
+        // the root of that block: what the wallet checks (`WatchList`).
+        let attested = ListResponse {
+            tip: sightings.pop().unwrap(),
+            root: landed,
+            ..listed
+        };
+        assert!(attested.verify(&nullifier, &list::EMPTY));
+    }
+
+    /// A pair under one key in block 1 and another in block 16, of twenty:
+    /// asked by pair after a root, a vRPC retaining 8 blocks answers for
+    /// block 16 and `410` for block 1, which the archive answers from its
+    /// sigil log, by the same route; a pair that never landed is `404` from
+    /// both, as is a root the ledger never had.
+    #[tokio::test]
+    async fn the_landing_is_served_by_pair_from_a_retained_block_or_the_archive() {
+        use glass_core::archive::Archive;
+        use glass_core::claim::sigil::list::Entry;
+        use glass_core::validator::AttestedResponse;
+        use glass_core::vrpc::LandingResponse;
+        let mut pruned = vrpc::Vrpc::new_for_testing(vrpc::VrpcConfig {
+            uniqueness_window: 8,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
+        });
+        let mut archive = Archive::new_for_testing(8);
+        let key = glass_core::resource::id::PrivateKey(
+            secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+        );
+        let mac = |t: u8, anchor: LedgerRef| {
+            key.sign_account_state(
+                &glass_core::claim::sigil::AccountStateCommitment([1; 32]),
+                &anchor,
+                [t; 16],
+            )
+        };
+        let nullifier = mac(1, LedgerRef::genesis()).nullifier();
+        for height in 1..=20u32 {
+            let block = match height {
+                1 => bundle(&[mac(1, LedgerRef::genesis())]),
+                16 => bundle(&[mac(2, archive.ledger().tip())]),
+                _ => bundle(&[sigil(height.into())]),
+            };
+            assert_eq!(pruned.ingest_block(height, [&block]).accepted, 1);
+            assert_eq!(archive.ingest_block(height, [&block]).accepted, 1);
+        }
+        let ledger = archive.ledger();
+        let entry_at =
+            |ordinal| ledger.list_blocks(&nullifier, ordinal, ordinal).unwrap()[0].entries[0];
+        let (first, second) = (entry_at(1), entry_at(16));
+        let (genesis, kept) = (StateRoot::genesis(), ledger.root_after(14).unwrap());
+        let roots = [
+            ledger.root_after(1).unwrap(),
+            ledger.root_after(16).unwrap(),
+        ];
+        let serve = |router: Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(crate::rpc::serve(listener, router));
+            url
+        };
+        let pruned = serve(router(
+            Arc::new(Mutex::new(pruned)),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let archive = serve(crate::archive::router(
+            Arc::new(Mutex::new(archive)),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let landing = |base: &str, entry: Entry, after: StateRoot| {
+            let url = format!(
+                "{base}/landing/{}/{}/{}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(entry.d),
+                hex::encode(entry.t),
+                hex::encode(after.digest())
+            );
+            async move {
+                let response = reqwest::get(url).await.unwrap();
+                let status = response.status().as_u16();
+                let body = response.bytes().await.unwrap();
+                let landed = (status == 200).then(|| {
+                    glass_core::wire::decode_exact::<AttestedResponse<LandingResponse>>(&body)
+                        .unwrap()
+                        .response
+                });
+                (status, landed)
+            }
+        };
+        let found = |(status, landed): (u16, Option<LandingResponse>), entry, ordinal| {
+            assert_eq!(status, 200);
+            let landed = landed.unwrap();
+            assert!(landed.verify(&nullifier, &entry));
+            assert_eq!(landed.inclusion.block.ordinal, ordinal);
+            assert_eq!(landed.root, roots[usize::from(ordinal == 16)]);
+        };
+        found(landing(&pruned, second, kept).await, second, 16);
+        found(landing(&archive, second, kept).await, second, 16);
+        assert_eq!(landing(&pruned, first, genesis).await.0, 410);
+        found(landing(&archive, first, genesis).await, first, 1);
+        let stranger = Entry {
+            d: [9; 32],
+            t: [9; 16],
+        };
+        assert_eq!(landing(&pruned, stranger, kept).await.0, 404);
+        assert_eq!(landing(&archive, stranger, genesis).await.0, 404);
+        assert_eq!(landing(&archive, first, roots[0]).await.0, 404);
+        assert_eq!(landing(&pruned, second, StateRoot([9; 32])).await.0, 404);
+        // A tag of other than 32 hex characters is refused before any read:
+        // the landed pair's own tag padded to 32 bytes, or cut to 15.
+        let t = hex::encode(second.t);
+        for t in [format!("{t}{}", "00".repeat(16)), t[..30].to_owned()] {
+            let url = format!(
+                "{pruned}/landing/{}/{}/{t}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(second.d),
+                hex::encode(kept.digest())
+            );
+            assert_eq!(reqwest::get(url).await.unwrap().status().as_u16(), 400);
+        }
+    }
+
     /// A route that reads the ledger waits for it, and hashes, off the
     /// runtime's threads. With the ledger held, as it is while a block is
     /// committed, and a single runtime thread, every such route of the
@@ -551,6 +892,8 @@ mod tests {
                     format!("{base}/non-inclusion-range/{fresh}/{genesis}"),
                     format!("{base}/non-inclusion-range/{fresh}/{genesis}/{tip}"),
                     format!("{base}/consistency-roots/{genesis}/{tip}"),
+                    format!("{base}/window/{landed}/12/{tip}"),
+                    format!("{base}/list/{landed}/1"),
                 ]
             })
             .chain([

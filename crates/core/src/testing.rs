@@ -3,10 +3,13 @@
 
 use secp256k1::SecretKey;
 
-use crate::account::{AccountRecord, AccountState};
+use crate::account::{AccountRecord, AccountState, ExcludedPoint};
 use crate::archive::Archive;
 use crate::claim::coin::{Coin, PendingCoin};
-use crate::claim::sigil::{AccountStateCommitment, Nullifier, PublisherKey, Sigil, encode_bundle};
+use crate::claim::sigil::{
+    AccountStateCommitment, AnchorRoots, Nullifier, PublisherKey, Sigil, encode_bundle, list::tag,
+    sigil_digest,
+};
 use crate::hash::ZERO_DIGEST;
 use crate::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use crate::ledger::batch::L2Block;
@@ -15,8 +18,8 @@ use crate::parameters::SEND_SLOTS;
 use crate::relations::{
     AccountProver, Chain, Mock,
     coin::SentCoin,
+    landing::Landing,
     prepare::{PrepareWitness, Prepared},
-    publication::Publication,
     state_transition::Account,
 };
 use crate::resource::id::{ID, IDSeed, PrivateKey};
@@ -148,17 +151,17 @@ fn build_lightning_invoice(
 /// account-state commitment, anchored at the genesis root. The common
 /// fixture across the crate's unit tests.
 pub fn sigil(i: u128) -> Sigil {
-    sigil_anchored(i, StateRoot::genesis())
+    sigil_anchored(i, LedgerRef::genesis())
 }
 
 /// [`sigil`] anchored at `anchor`, for histories longer than `A` blocks,
 /// where the genesis root goes stale.
-pub fn sigil_anchored(i: u128, anchor: StateRoot) -> Sigil {
+pub fn sigil_anchored(i: u128, anchor: LedgerRef) -> Sigil {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(&i.to_le_bytes());
     IDSeed(bytes)
         .genesis_privkey(&ZERO_DIGEST)
-        .sign_account_state(&AccountStateCommitment::dummy(i), anchor.digest())
+        .sign_account_state(&AccountStateCommitment::dummy(i), &anchor, [0; 16])
 }
 
 /// The mock prover at the protocol's consensus window.
@@ -192,7 +195,7 @@ pub fn genesis_account_state() -> AccountRecord {
 pub fn genesis_account_at(seed: IDSeed, ledger: LedgerRef) -> (ID, Account) {
     let (id, state) = genesis_account_state_at(seed, ledger);
     let account = MOCK
-        .genesis(seed.salt(), state, 0, SEED)
+        .genesis(state, 0, SEED)
         .expect("fixture satisfies Genesis");
     (id, account)
 }
@@ -200,6 +203,33 @@ pub fn genesis_account_at(seed: IDSeed, ledger: LedgerRef) -> (ID, Account) {
 /// [`genesis_account_state`] as an [`Account`].
 pub fn genesis_account() -> Account {
     genesis_account_at(IDSeed([6u8; 32]), LedgerRef::genesis()).1
+}
+
+/// The [`ID`] of [`genesis_account`]: its keys, MAC keys included.
+pub fn genesis_id() -> ID {
+    ID {
+        randomness: IDSeed([6u8; 32]),
+        ledger: LedgerRef::genesis(),
+    }
+}
+
+/// The witness of `account`'s sigil at `sigil_anchor`, its MAC key `id`'s
+/// at rotation 0.
+pub fn sigil_witness(id: &ID, sigil_anchor: LedgerRef) -> PrepareWitness {
+    PrepareWitness::Sigil {
+        sigil_anchor,
+        k: id.mac_key(0),
+    }
+}
+
+/// `account`'s sigil at `sigil_anchor`, signed by `id`'s genesis key over
+/// its core and tagged under the MAC key of rotation 0
+/// (`docs/shielded-csv-sigil-mac.md` §3.2).
+pub fn sign_sigil(id: &ID, account: &Account, sigil_anchor: LedgerRef) -> Sigil {
+    let core = AccountStateCommitment(account.state.core(account.blind));
+    let d = sigil_digest(&account.state.nf_cur, &core, &sigil_anchor);
+    id.genesis_privkey()
+        .sign_account_state(&core, &sigil_anchor, tag(&d, &id.mac_key(0)))
 }
 
 /// Refresh the statement of a stub proof after a test sets up a synthetic
@@ -220,7 +250,7 @@ pub fn ledger_ref(vrpc: &FullVrpc, root: &StateRoot) -> LedgerRef {
 
 /// A payment, published: a sender at the genesis ledger that minted and
 /// sent `payments` in one Send, prepared its sigil, signed it and had it
-/// published in block 1 of `vrpc`.
+/// published in block 1 of `vrpc`, where it landed first on an empty list.
 pub struct Payment {
     pub vrpc: FullVrpc,
     pub id: ID,
@@ -231,7 +261,7 @@ pub struct Payment {
     pub coins: [Coin; SEND_SLOTS],
     pub prepared: Prepared,
     pub sigil: Sigil,
-    pub publication: Publication,
+    pub landing: Landing,
 }
 
 /// The [`Payment`] of `payments`, from a sender minted 10,000.
@@ -245,15 +275,15 @@ pub fn payment(payments: &[(Address, Value)]) -> Payment {
     let sender = MOCK
         .send(account, state.record().clone(), &coins, SEED)
         .unwrap();
-    let prepared = MOCK.prepare(&sender, &PrepareWitness::Sigil, SEED).unwrap();
-    let sigil = id
-        .genesis_privkey()
-        .sign_account_state(&sender.proof.commitment, StateRoot::genesis().digest());
+    let prepared = MOCK
+        .prepare(&sender, &sigil_witness(&id, LedgerRef::genesis()), SEED)
+        .unwrap();
+    let sigil = sign_sigil(&id, &sender, LedgerRef::genesis());
     let mut vrpc = range_vrpc();
     vrpc.ingest_block(1, [bundle(&[sigil])]);
     let inclusion = vrpc.inclusion(sigil.nullifier()).expect("published");
     let prefix = vrpc.chain(&StateRoot::genesis(), &inclusion.root);
-    let publication = Publication::new(inclusion.inclusion, prefix);
+    let landing = Landing::new(inclusion.inclusion, ZERO_DIGEST, prefix);
     Payment {
         vrpc,
         id,
@@ -262,7 +292,7 @@ pub fn payment(payments: &[(Address, Value)]) -> Payment {
         coins,
         prepared,
         sigil,
-        publication,
+        landing,
     }
 }
 
@@ -273,7 +303,7 @@ impl Payment {
             prepared: self.prepared.clone(),
             coin: self.coins[slot],
             opening: self.state.sent_opening(slot as u64).expect("sent"),
-            publication: Some(self.publication.clone()),
+            landing: Some(self.landing.clone()),
         }
     }
 
@@ -281,7 +311,7 @@ impl Payment {
     pub fn pending(&self, slot: usize) -> PendingCoin {
         PendingCoin {
             coin: SentCoin {
-                publication: None,
+                landing: None,
                 ..self.coin(slot)
             },
             sigil: self.sigil,
@@ -302,11 +332,26 @@ pub fn pending_coins(
     anchor: LedgerRef,
     publisher: &PublisherKey,
 ) -> Vec<PendingCoin> {
+    pending_coins_over(seed, coins, window, anchor, None, publisher)
+}
+
+/// [`pending_coins`], prepared over `excluded` when given: the same sigil
+/// at `anchor`, its account caught up to `excluded`'s anchor, as a sender
+/// prepares it again after disproving the entries ahead of it
+/// (`docs/shielded-csv-sigil-mac.md` §7).
+pub fn pending_coins_over(
+    seed: IDSeed,
+    coins: &[Coin],
+    window: u32,
+    anchor: LedgerRef,
+    excluded: Option<ExcludedPoint>,
+    publisher: &PublisherKey,
+) -> Vec<PendingCoin> {
     let prover = Mock {
         uniqueness_window: window,
     };
     let (id, state) = genesis_account_state_at(seed, LedgerRef::genesis());
-    let mut account = prover.genesis(seed.salt(), state, 0, SEED).unwrap();
+    let mut account = prover.genesis(state, 0, SEED).unwrap();
     let mut slots = coins.to_vec();
     slots.resize(
         coins.len().div_ceil(SEND_SLOTS) * SEND_SLOTS,
@@ -316,13 +361,15 @@ pub fn pending_coins(
         account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
     }
     (account.state.anchor, account.state.ledger_state) = (anchor, anchor);
+    if let Some(excluded) = excluded {
+        (account.state.q, account.state.x) = (excluded.q, excluded.x);
+        (account.state.anchor, account.state.ledger_state) = (excluded.anchor, excluded.anchor);
+    }
     refresh_account_stub(&mut account);
     let prepared = prover
-        .prepare(&account, &PrepareWitness::Sigil, SEED)
+        .prepare(&account, &sigil_witness(&id, anchor), SEED)
         .unwrap();
-    let sigil = id
-        .genesis_privkey()
-        .sign_account_state(&account.proof.commitment, StateRoot::of(&anchor).digest());
+    let sigil = sign_sigil(&id, &account, anchor);
     let state = AccountState::new(account.state, Vec::new(), slots, Vec::new()).unwrap();
     let receipt = publisher.receipt(&sigil);
     (coins.iter().enumerate())
@@ -331,7 +378,7 @@ pub fn pending_coins(
                 prepared: prepared.clone(),
                 coin: *coin,
                 opening: state.sent_opening(index as u64).expect("sent"),
-                publication: None,
+                landing: None,
             },
             sigil,
             receipt,
@@ -343,7 +390,7 @@ pub fn pending_coins(
 /// at the genesis root — a second transition under a key a wallet already
 /// used, for tests of what a publication has to match.
 pub fn sigil_committing_to_key(key: &PrivateKey, commitment: AccountStateCommitment) -> Sigil {
-    key.sign_account_state(&commitment, StateRoot::genesis().digest())
+    key.sign_account_state(&commitment, &LedgerRef::genesis(), [0; 16])
 }
 
 /// `sigil` with its signature's response scalar changed: the same public
@@ -553,9 +600,24 @@ pub fn rebodied(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
 }
 
 /// A DA payload: `sigils` bundled and signed by [`test_publisher`]. The common
-/// fixture wherever a test feeds a block to a ledger.
+/// fixture wherever a test feeds a block to a ledger. Aggregated over the
+/// unbound genesis root at count 1 ([`genesis_roots`]): right for sigils
+/// anchored there, and for a lone sigil, whose aggregate is its own
+/// response and reads no root. Several sigils anchored elsewhere need the
+/// ingesting ledger's roots ([`bundle_on`]).
 pub fn bundle(sigils: &[Sigil]) -> Vec<u8> {
-    encode_bundle(&test_publisher().sign(sigils.to_vec()))
+    bundle_on(sigils, &genesis_roots)
+}
+
+/// [`bundle`], aggregated over the roots `roots` has at the sigils' counts.
+pub fn bundle_on(sigils: &[Sigil], roots: &impl AnchorRoots) -> Vec<u8> {
+    encode_bundle(&test_publisher().sign(sigils.to_vec(), roots))
+}
+
+/// The unbound test history's root at count 1, its genesis, and no other:
+/// the roots of a ledger that holds no block.
+pub fn genesis_roots(n: u64) -> Option<StateRoot> {
+    (n == 1).then(StateRoot::genesis)
 }
 
 /// A test prover with [`crate::relations::Mock`]'s wire format and proofs,
@@ -594,9 +656,9 @@ mod shim {
     use crate::relations::{
         AccountProver, Chain, Mock, RelationError,
         coin::SentCoin,
+        landing::Landing,
         prepare::{PrepareWitness, Prepared},
-        publication::Publication,
-        state_transition::{Account, AccountValidityProof, exclude::Exclusion},
+        state_transition::{Account, AccountValidityProof, disprove::Disproof, exclude::Exclusion},
     };
 
     fn to_mock(account: &Account<Shim>) -> Account<Mock> {
@@ -638,7 +700,6 @@ mod shim {
 
         fn genesis(
             &self,
-            salt: Digest,
             state: AccountRecord,
             blind: u128,
             seed: [u8; 32],
@@ -646,7 +707,7 @@ mod shim {
             if self.refuses_genesis {
                 return Err(RelationError::Violated("this prover proves no genesis"));
             }
-            Ok(self.output(self.mock.genesis(salt, state, blind, seed)?))
+            Ok(self.output(self.mock.genesis(state, blind, seed)?))
         }
 
         fn mint(
@@ -678,13 +739,23 @@ mod shim {
             Ok(self.output(self.mock.exclude(to_mock(&state), claimed, step, seed)?))
         }
 
+        fn disprove(
+            &self,
+            state: Account<Self>,
+            claimed: AccountRecord,
+            step: &Disproof,
+            seed: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            Ok(self.output(self.mock.disprove(to_mock(&state), claimed, step, seed)?))
+        }
+
         fn ratchet(
             &self,
             prepared: &Prepared<Self>,
             finalised: AccountRecord,
             blind: u128,
             ratcheted: AccountRecord,
-            publication: &Publication,
+            landing: &Landing,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             let account = self.mock.ratchet(
@@ -692,7 +763,7 @@ mod shim {
                 finalised,
                 blind,
                 ratcheted,
-                publication,
+                landing,
                 seed,
             )?;
             Ok(self.output(account))
@@ -717,7 +788,7 @@ mod shim {
                 prepared: prepared_to(&coin.prepared),
                 coin: coin.coin,
                 opening: coin.opening.clone(),
-                publication: coin.publication.clone(),
+                landing: coin.landing.clone(),
             };
             let account =
                 self.mock

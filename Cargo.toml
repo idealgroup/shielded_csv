@@ -13,6 +13,7 @@ rust-version = "1.89"
 glass-core = { path = "crates/core" }
 glass-wallet = { path = "crates/wallet" }
 glass-node = { path = "crates/node" }
+glass-morps = { path = "crates/morps" }
 # MORPS, pinned, and Shielded CSV's relations over it (docs/morps.md).
 morps = { git = "https://github.com/idealgroup/MORPS", rev = "d0f48a960adf61e711a66d33efcdcd5e13c3c57b" }
 morps-bench = { git = "https://github.com/idealgroup/MORPS", rev = "d0f48a960adf61e711a66d33efcdcd5e13c3c57b" }

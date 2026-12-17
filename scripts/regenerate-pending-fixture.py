@@ -22,6 +22,7 @@ use glass_core::{
     parameters::{CONSENSUS_VERSION, Consensus, NetworkId, Sequencing},
     resource::value::Value,
 };
+use glass_morps::network::NetworkProver;
 use glass_wallet::Wallet;
 use rand::SeedableRng;
 
@@ -44,11 +45,13 @@ fn main() {
     let validator = publisher.0;
     let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
     let network = NetworkId::derive(&consensus, "", Some(&publisher), Some(&validator));
-    let mut wallet = Wallet::generate_at_with_window(
+    // Saved as the browser wallet saves it: under the network's prover.
+    let prover = NetworkProver::new(&consensus, None).unwrap();
+    let mut wallet = Wallet::generate_at_with_prover(
         &mut rng,
         LedgerRef::genesis_of(&network),
-        consensus.uniqueness_window,
-    ).on_network(network);
+        prover.clone(),
+    ).unwrap().on_network(network);
     wallet.mint(Value(5)).unwrap();
     // A wallet at genesis is caught up: it prepares its sigil at once.
     wallet.finalise().unwrap();
@@ -57,14 +60,13 @@ fn main() {
     assert!(wallet.pending_receipt().is_none());
     let signed = wallet.pending_transaction().unwrap().to_bytes();
     let bytes = wallet.to_keyfile();
-    let reloaded = Wallet::from_keyfile(&bytes).unwrap();
+    let reloaded = Wallet::from_keyfile_with_prover(&bytes, prover).unwrap();
     assert!(reloaded.history().is_empty());
     assert!(reloaded.ratchet_pending());
     assert!(reloaded.pending_transaction().unwrap().to_bytes() == signed);
-    let (format, _) = bincode::serde::decode_from_slice::<u32, _>(
-        &bytes,
-        bincode::config::standard(),
-    ).unwrap();
+    // The leading format, one byte as a bincode varint below 251.
+    assert!(bytes[0] < 251);
+    let format = bytes[0];
     let metadata = serde_json::json!({
         "keyfile": output.file_name().unwrap().to_str().unwrap(),
         "keyfile_format": format,
@@ -83,7 +85,8 @@ def main():
         raise SystemExit("Cannot identify the wallet fixture API on this branch")
     version = int(format_match[1])
     example_name = f"regenerate_pending_fixture_{os.getpid()}"
-    example = ROOT / "crates/wallet/examples" / f"{example_name}.rs"
+    # In glass-cli, which builds wallets with the network's prover.
+    example = ROOT / "crates/cli/examples" / f"{example_name}.rs"
     example.parent.mkdir(parents=True, exist_ok=True)
     output = FIXTURES / f"pending-format{version}-no-sent.bin"
     manifest = FIXTURES / "pending-current.json"
@@ -93,7 +96,7 @@ def main():
             created = True
             source.write(SOURCE)
         subprocess.run(
-            ["cargo", "run", "--locked", "-p", "glass-wallet", "--example", example_name,
+            ["cargo", "run", "--locked", "-p", "glass-cli", "--example", example_name,
              "--", str(output), str(manifest)],
             cwd=ROOT,
             check=True,

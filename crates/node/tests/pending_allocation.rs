@@ -67,7 +67,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     da.mine(vec![]);
     let mut publisher = sequencer(&da, &dir);
     for batch in 0..HISTORY_BATCHES {
-        let anchor = publisher.validator().lock().unwrap().root();
+        let anchor = publisher.validator().lock().unwrap().tip();
         for offset in 0..SIGILS_PER_BATCH {
             publisher
                 .submit(sigil_anchored(batch * SIGILS_PER_BATCH + offset, anchor))
@@ -85,7 +85,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
             )
             .unwrap();
     }
-    let anchor = publisher.validator().lock().unwrap().root();
+    let anchor = publisher.validator().lock().unwrap().tip();
     let expected: Vec<_> = (0..QUEUED)
         .map(|offset| sigil_anchored(HISTORY_BATCHES * SIGILS_PER_BATCH + offset, anchor))
         .collect();

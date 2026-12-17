@@ -2,6 +2,7 @@
 //! `GET /names/profile/<handle>` and its picture relay, reading profile
 //! pages from a stub standing in for X on a local port.
 
+use glass_morps::network::NetworkProver;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -128,6 +129,7 @@ async fn serve_names(name: &str, profiles: Option<String>) -> String {
     let names = Names::open(
         network(),
         ReqwestTransport::shared(),
+        NetworkProver::new(&network().consensus, None).unwrap(),
         &NamesSection {
             enable: Some(true),
             data_dir: Some(dir.join("names")),

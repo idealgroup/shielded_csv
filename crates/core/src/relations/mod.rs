@@ -20,13 +20,13 @@
 
 pub mod coin;
 
+pub mod landing;
+
 mod mock;
 
 pub use mock::Mock;
 
 pub mod prepare;
-
-pub mod publication;
 
 pub mod state_transition;
 
@@ -47,9 +47,11 @@ use crate::{
 
 use self::{
     coin::SentCoin,
+    landing::Landing,
     prepare::{PrepareWitness, Prepared},
-    publication::Publication,
-    state_transition::{Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion},
+    state_transition::{
+        Account, AccountValidityProof, deposit::DepositCoin, disprove::Disproof, exclude::Exclusion,
+    },
 };
 
 /// The proof system for the account relations (`docs/relations.md`): one
@@ -72,10 +74,9 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     type PrepareProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
 
     /// Genesis ([`state_transition::genesis`]). The claimed state supplies
-    /// both nullifier digests. `salt` opens the identity bound to `nf_cur`.
+    /// both key slots, the current one open and the next as its digest.
     fn genesis(
         &self,
-        salt: Digest,
         state: AccountRecord,
         blind: u128,
         seed: [u8; 32],
@@ -104,15 +105,23 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         step: &Exclusion,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
+    /// Disprove ([`state_transition::disprove`]).
+    fn disprove(
+        &self,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        step: &Disproof,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError>;
     /// Ratchet ([`state_transition::ratchet`]): from the account's own
-    /// prepare proof, the state it prepared opened by `blind`.
+    /// prepare proof, the state whose core it prepared opened by `blind`.
     fn ratchet(
         &self,
         prepared: &Prepared<Self>,
         finalised: AccountRecord,
         blind: u128,
         ratcheted: AccountRecord,
-        publication: &Publication,
+        landing: &Landing,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// Receive ([`state_transition::incoming_coin`]).

@@ -315,7 +315,7 @@ mod tests {
             &receipt
         ));
         let network = NetworkId::unbound();
-        let root = StateRoot(sigil(1).anchor);
+        let root = StateRoot::genesis();
         let signed = key.sign(&network, root);
         assert!(signed.verify(&network));
         let posing = SignedRoot {
@@ -400,14 +400,15 @@ mod tests {
         };
         assert_eq!(a.anchor, b.anchor);
         let mut body_preimage = vec![tag::BLOCK_BODY.0];
-        body_preimage.extend_from_slice(&a.anchor);
+        body_preimage.extend_from_slice(&a.anchor.to_le_bytes());
         body_preimage.push(2);
         for sigil in [a, b] {
             body_preimage.extend_from_slice(&sigil.pubkey.to_bytes());
             body_preimage.extend_from_slice(&sigil.msg.0);
             body_preimage.extend_from_slice(&sigil.nonce);
+            body_preimage.extend_from_slice(&sigil.t);
         }
-        assert_eq!(body_preimage.len(), 1 + 33 + 2 * 96);
+        assert_eq!(body_preimage.len(), 1 + 9 + 2 * 112);
         let body_digest = hash(crate::hash::Untagged, &[&body_preimage]);
         assert_eq!(block_body_digest(&body), body_digest);
 
@@ -421,7 +422,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "d6c526951d2470e98c59843a919e1367a1f4349d105577326a85c1071949f19e"
+            "2ce1a1328dfc6e88eff00582744cd03c5b191c2186e78c40537475d998f1f761"
         );
     }
 
@@ -493,8 +494,9 @@ mod tests {
         assert_eq!(live.root(), StateRoot::genesis_of(&live.network()));
 
         // A genesis-anchored sigil is anchored on one history only.
-        let on_dead = crate::testing::sigil_anchored(1, dead.root());
-        let on_live = crate::testing::sigil_anchored(1, live.root());
+        let on_dead = crate::testing::sigil_anchored(1, dead.tip());
+        let on_live = crate::testing::sigil_anchored(1, live.tip());
+        assert_eq!(on_dead.anchor, on_live.anchor, "both at the genesis count");
         assert_eq!(live.ingest_block(1, [bundle(&[on_dead])]).accepted, 0);
         assert_eq!(dead.ingest_block(1, [bundle(&[on_dead])]).accepted, 1);
         assert_eq!(live.ingest_block(1, [bundle(&[on_live])]).accepted, 1);

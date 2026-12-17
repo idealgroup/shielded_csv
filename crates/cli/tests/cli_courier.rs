@@ -1,5 +1,6 @@
 //! Courier delivery and pulls driven through the wallet binary.
 
+use glass_morps::network::NetworkProver;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,10 @@ use tokio::sync::Mutex;
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+/// The prover the binary runs on these Mock networks.
+const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+    uniqueness_window: WINDOW,
+});
 
 /// What tells the binary which network a wallet is on, with no service to
 /// reach: the settings the network identity derives from. A keyfile is
@@ -44,10 +49,12 @@ fn offline_flags() -> Vec<String> {
 /// A fresh wallet as the binary would make one offline: bound to the genesis
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
-fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
     let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
-    Wallet::generate_at_with_window(rng, genesis, WINDOW).on_network(network)
+    Wallet::generate_at_with_prover(rng, genesis, PROVER)
+        .unwrap()
+        .on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus
@@ -239,13 +246,13 @@ async fn glass(
     .unwrap()
 }
 
-fn load(path: &Path) -> Wallet {
-    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+fn load(path: &Path) -> Wallet<NetworkProver> {
+    Wallet::from_keyfile_with_prover(&std::fs::read(path).unwrap(), PROVER).unwrap()
 }
 
 /// A signed request for `wallet`'s first address naming no courier: what a
 /// payer is given in place of a bare address.
-fn request_to(wallet: &Wallet) -> String {
+fn request_to(wallet: &Wallet<NetworkProver>) -> String {
     wallet
         .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
         .unwrap()
@@ -346,7 +353,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .courier
         .post(
             &bob.opening().mailbox(),
-            &glass_wallet::message::seal_message(
+            &glass_wallet::message::seal_message_for(
                 "rscsv",
                 &bob.opening_at(0),
                 None,

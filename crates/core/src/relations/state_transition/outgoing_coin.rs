@@ -14,7 +14,8 @@
 //! then `claimed` must equal `state` with the balance debited and the
 //! slots' outgoing leaves
 //! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf): seed,
-//! recipient and amount) appended to the pending tree, built by
+//! recipient and amount) appended to the pending tree and the mode none
+//! (`docs/shielded-csv-sigil-mac.md` §6.6), built by
 //! [`AccountRecord::send`] — and nothing else changed. A Send past the
 //! pending tree's capacity is refused.
 //!
@@ -137,6 +138,18 @@ mod tests {
         other.send(&pay(0)).unwrap();
         assert_eq!(
             refused(&state, &other, &coins),
+            violated("claimed state does not match the outgoing-coin update")
+        );
+        // The mode left as it was: a send changes the core.
+        let mut owned = state.clone();
+        owned
+            .state
+            .disprove([1; 32], [2; 32], crate::account::Mode::Own);
+        refresh_account_stub(&mut owned);
+        let mut kept = claimed.clone();
+        kept.disprove([1; 32], [2; 32], crate::account::Mode::Own);
+        assert_eq!(
+            refused(&owned, &kept, &coins),
             violated("claimed state does not match the outgoing-coin update")
         );
         // A full pending tree takes no further Send.

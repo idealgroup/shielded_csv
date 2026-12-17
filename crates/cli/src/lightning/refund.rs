@@ -286,14 +286,17 @@ impl Payouts {
 
     /// Save `wallet` with the payout log's end as its checkpoint, which the
     /// log must reach when the service starts again ([`Checkpoint`]).
-    pub(super) async fn checkpoint(&self, wallet: &mut WalletService) -> anyhow::Result<()> {
+    pub(super) async fn checkpoint(
+        &self,
+        wallet: &mut WalletService<NetworkProver>,
+    ) -> anyhow::Result<()> {
         let at = self.book.lock().unwrap().at;
         let mark = serde_json::to_vec(&WalletMark::new(at))?;
         Ok(wallet.set_app_data(mark).await?)
     }
 
     /// Whether the wallet can make a payment now: its last one landed.
-    pub(super) async fn ready(&self, wallet: &mut WalletService) -> bool {
+    pub(super) async fn ready(&self, wallet: &mut WalletService<NetworkProver>) -> bool {
         if !wallet.ratchet_pending() {
             return true;
         }
@@ -313,7 +316,7 @@ impl Payouts {
     /// its payment pays the refund request and its coin is handed to the
     /// courier, still being made while it is not handed over, and not made
     /// if the history holds no such payment.
-    pub(super) fn check_refunds(&self, wallet: &WalletService) {
+    pub(super) fn check_refunds(&self, wallet: &WalletService<NetworkProver>) {
         let history = wallet.history();
         let mut book = self.book.lock().unwrap();
         let pending: Vec<_> = book

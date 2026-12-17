@@ -67,6 +67,7 @@ use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
+use glass_morps::network::NetworkProver;
 
 #[derive(Args, Debug)]
 pub struct NodeArgs {
@@ -186,6 +187,8 @@ struct BridgeSettings {
     payout_key: Option<SecretKey>,
     /// The post gate, when new coins need a withdrawal token.
     gate: Option<crate::gate::GateConfig>,
+    /// The prover every claim is decided with, for this node's consensus.
+    prover: NetworkProver,
     /// The Lightning payout service's URL, which the status names.
     lightning: String,
     /// The days new withdrawals are taken on.
@@ -587,6 +590,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     let file = Config::load(opts.config.as_deref())?;
     let genesis_deposit = file.genesis_deposit()?;
     let nonce = file.nonce()?;
+    let proof_system = file.proof_system()?;
+    let morps_keys = file.morps_keys()?;
     let sequencing: Sequencing = opts
         .sequencing
         .clone()
@@ -753,7 +758,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
     let consensus = Consensus::new(max_anchor_age, uniqueness_window)
         .with_sequencing(sequencing)
-        .with_nonce(nonce);
+        .with_nonce(nonce)
+        .with_proof_system(proof_system);
     consensus.check_bounds()?;
     // Checked here for every DA backend, the in-memory one too: the marker
     // is in the network identity whichever carries the data, and a wallet
@@ -904,6 +910,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 })
                 .transpose()?,
             gate,
+            prover: NetworkProver::new(&consensus, morps_keys.as_deref())
+                .context("loading the network's prover")?,
             lightning,
             window,
         })
@@ -3052,10 +3060,6 @@ where
             policy: cfg.policy.clone(),
             lightning: cfg.lightning.clone(),
         };
-        // The prover every claim is decided with, for this node's consensus.
-        let prover = glass_core::relations::Mock {
-            uniqueness_window: s.consensus.uniqueness_window,
-        };
         let addr = cfg.addr.clone();
         println!(
             "bridge listening on http://{addr} (pubkey {}, depth {}, {})",
@@ -3089,11 +3093,11 @@ where
         }
         let window = cfg.window;
         fn paying<S: glass_core::ledger::SigilStore>(
-            bridge: Bridge<S>,
+            bridge: Bridge<S, NetworkProver>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
             window: glass_core::claim::withdrawal::WithdrawalWindow,
-        ) -> std::io::Result<Arc<Bridge<S>>> {
+        ) -> std::io::Result<Arc<Bridge<S, NetworkProver>>> {
             let bridge = bridge.with_window(window);
             let bridge = match payer {
                 Some(payer) => bridge.with_payer(payer)?,
@@ -3110,7 +3114,7 @@ where
                     resume(
                         Bridge::open_with_prover(
                             config,
-                            prover,
+                            cfg.prover.clone(),
                             v,
                             services.index.clone(),
                             cfg.data_dir.as_deref(),
@@ -3130,7 +3134,7 @@ where
                     resume(
                         Bridge::open_with_prover(
                             config,
-                            prover,
+                            cfg.prover.clone(),
                             v,
                             services.index.clone(),
                             cfg.data_dir.as_deref(),
@@ -3557,6 +3561,7 @@ mod ledger_start_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glass_core::ledger::LedgerRef;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
 
     #[test]
@@ -4377,7 +4382,7 @@ payout_secret = "{}"
             {
                 let mut held = publisher.lock().await;
                 for height in 1..=41 {
-                    let root = held.validator().lock().unwrap().root();
+                    let root = held.validator().lock().unwrap().tip();
                     let filler = sigil_anchored(1_000 + height, root);
                     held.ingest_block(height as u32, [bundle(&[filler])]);
                 }
@@ -4422,12 +4427,12 @@ payout_secret = "{}"
             publisher.submit(sigil(2)).unwrap();
             let (expired, expired_bytes) = publisher.next_bundle().unwrap();
             for height in 1..=4 {
-                let root = publisher.validator().lock().unwrap().root();
+                let root = publisher.validator().lock().unwrap().tip();
                 let filler = sigil_anchored(1_000 + height, root);
                 publisher.ingest_block(height as u32, [bundle(&[filler])]);
             }
             assert!(publisher.is_dead_payload(&expired_bytes));
-            let root = publisher.validator().lock().unwrap().root();
+            let root = publisher.validator().lock().unwrap().tip();
             let replacement = sigil_anchored(1, root);
             publisher.submit(replacement).unwrap();
             da.cap.store(expired_bytes.len() - 1, Ordering::SeqCst);
@@ -4467,7 +4472,7 @@ payout_secret = "{}"
             assert!(held.in_flight_bundles().is_empty());
             held.reorganised(5);
             assert!(held.watched().iter().any(|(bid, ..)| *bid == expired));
-            let root = held.validator().lock().unwrap().root();
+            let root = held.validator().lock().unwrap().tip();
             let next = sigil_anchored(6, root);
             held.submit(next).unwrap();
             drop(held);
@@ -4478,7 +4483,7 @@ payout_secret = "{}"
             // The DA chain loses the expired bundle's block and the next.
             da.inner.reorg(0);
             da.cap.store(expired_bytes.len() - 1, Ordering::SeqCst);
-            let root = publisher.lock().await.validator().lock().unwrap().root();
+            let root = publisher.lock().await.validator().lock().unwrap().tip();
             publisher
                 .lock()
                 .await
@@ -4500,7 +4505,7 @@ payout_secret = "{}"
 
             // A refused bundle that holds a live sigil ends the round.
             let mut held = publisher.lock().await;
-            let root = held.validator().lock().unwrap().root();
+            let root = held.validator().lock().unwrap().tip();
             held.submit(sigil_anchored(3, root)).unwrap();
             held.submit(sigil_anchored(4, root)).unwrap();
             held.next_bundle().unwrap();
@@ -4548,7 +4553,7 @@ payout_secret = "{}"
         publisher.broadcast(accepted, da.publish(&bytes, generation).await.unwrap());
         assert_eq!(publisher.ingest_block(1, [bytes.clone()]).accepted, 1);
         for height in 2..=5 {
-            let root = publisher.validator().lock().unwrap().root();
+            let root = publisher.validator().lock().unwrap().tip();
             let filler = sigil_anchored(1_000 + height, root);
             publisher.ingest_block(height as u32, [bundle(&[filler])]);
         }
@@ -4557,7 +4562,7 @@ payout_secret = "{}"
         da.inner.reorg(0);
         da.cap.store(bytes.len() - 1, Ordering::SeqCst);
         assert!(!publisher.is_dead_payload(&bytes));
-        let root = publisher.validator().lock().unwrap().root();
+        let root = publisher.validator().lock().unwrap().tip();
         publisher.submit(sigil_anchored(2, root)).unwrap();
         let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
         assert_eq!(flush_round(&publisher, &da).await, Err("payload too large"));
@@ -4649,9 +4654,12 @@ payout_secret = "{}"
         // A validly bundled body the validator signed under the second
         // block's root, which it does not produce.
         let bad = glass_core::testing::rebodied(&second, vec![sigil(99)]);
-        da.mine(vec![Batch::encode_blocks(&[bad])]);
-        da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
-        da.mine(vec![Batch::encode_blocks(&[first])]);
+        da.mine(vec![Batch::encode_blocks(&[bad], &source)]);
+        da.mine(vec![Batch::encode_blocks(
+            std::slice::from_ref(&second),
+            &source,
+        )]);
+        da.mine(vec![Batch::encode_blocks(&[first], &source)]);
         for _ in 0..200 {
             if let Some(landed) = follower.index.publications_at(&second.root)
                 && landed.height == 1
@@ -5069,10 +5077,14 @@ payout_secret = "{}"
     }
 
     fn root(services: &Services<MemoryDa>) -> StateRoot {
+        StateRoot::of(&tip(services))
+    }
+
+    fn tip(services: &Services<MemoryDa>) -> LedgerRef {
         let Some(WindowHandle::Pruned(vrpc)) = &services.vrpc else {
             unreachable!("a pruned vRPC")
         };
-        vrpc.try_lock().unwrap().ledger().lock().unwrap().root()
+        vrpc.try_lock().unwrap().ledger().lock().unwrap().tip()
     }
 
     /// Wait until the node has scanned up to `height` on the current chain.
@@ -5102,6 +5114,7 @@ payout_secret = "{}"
         da.mine(vec![]);
         scanned(&services, &da, 2).await;
         let after = root(&services);
+        let anchor = tip(&services);
         assert_ne!(after, StateRoot::genesis());
 
         da.reorg(0);
@@ -5115,7 +5128,7 @@ payout_secret = "{}"
             "the re-landed bundle appends nothing"
         );
 
-        let next = bundle(&[sigil_anchored(2, after)]);
+        let next = bundle(&[sigil_anchored(2, anchor)]);
         da.mine(vec![next]);
         scanned(&services, &da, 4).await;
         assert_ne!(root(&services), after);
@@ -5246,8 +5259,8 @@ payout_secret = "{}"
     }
 
     /// A bundle re-landed by a reorganisation moves its publication receipt to
-    /// the block carrying it now, but a bundle that only reuses its nullifier
-    /// does not.
+    /// the block carrying it now. Another pair under its nullifier lands as
+    /// its own publication.
     #[tokio::test]
     async fn a_relanded_bundle_moves_its_publication_receipt() {
         let da = MemoryDa::default();
@@ -5279,12 +5292,18 @@ payout_secret = "{}"
             "replaced, not appended"
         );
 
-        // The same nullifier under a different sigil is rejected, and not
-        // the ledger's: the receipt stays.
-        da.mine(vec![bundle(&[sigil_anchored(1, after)])]);
+        // Another pair under the same nullifier is the ledger's too: the
+        // nullifier's latest publication is its, and the first stays the
+        // one under its own root.
+        da.mine(vec![bundle(&[sigil_anchored(1, tip(&services))])]);
         scanned(&services, &da, 3).await;
-        assert_eq!(root(&services), after);
-        assert_eq!(services.index.publication(&nullifier), Some(now));
+        assert_ne!(root(&services), after);
+        assert_eq!(services.index.publication(&nullifier).unwrap().height, 3);
+        let under = services
+            .index
+            .publication_under_root(&after, &nullifier)
+            .unwrap();
+        assert_eq!((under.txid, under.height), (now.txid, now.height));
     }
 
     /// A re-landed bundle moves the root's publications even when its block
@@ -5319,9 +5338,9 @@ payout_secret = "{}"
         );
     }
 
-    /// A block that accepts a new bundle lists only that bundle under its
-    /// root: one reusing an accepted nullifier is rejected and leaves the
-    /// receipt where it was.
+    /// A block lists the bundles it accepted under its root, another pair
+    /// under an accepted nullifier among them: the nullifier's latest
+    /// publication is that one, and the first stays under its own root.
     #[tokio::test]
     async fn an_accepting_block_indexes_only_what_the_ledger_accepted() {
         let da = MemoryDa::default();
@@ -5330,18 +5349,25 @@ payout_secret = "{}"
         da.mine(vec![bundle(&[sigil(1)])]);
         scanned(&services, &da, 1).await;
         let after = root(&services);
+        let anchor = tip(&services);
         let nullifier = sigil(1).nullifier().0;
         let first = services.index.publication(&nullifier).unwrap();
 
         da.mine(vec![]);
         da.mine(vec![
-            bundle(&[sigil_anchored(2, after)]),
-            bundle(&[sigil_anchored(1, after)]),
+            bundle(&[sigil_anchored(2, anchor)]),
+            bundle(&[sigil_anchored(1, anchor)]),
         ]);
         scanned(&services, &da, 3).await;
-        assert_eq!(services.index.publication(&nullifier), Some(first));
+        assert_eq!(services.index.publication(&nullifier).unwrap().height, 3);
+        let under = services
+            .index
+            .publication_under_root(&after, &nullifier)
+            .unwrap();
+        assert_eq!((under.txid, under.height), (first.txid, first.height));
         let at_root = services.index.publications_at(&root(&services)).unwrap();
         assert_eq!(at_root.height, 3);
+        // One handle: the memory DA's names the block it was mined in.
         assert_eq!(at_root.txids.len(), 1);
     }
 

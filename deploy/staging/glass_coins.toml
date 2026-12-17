@@ -133,9 +133,9 @@ scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # day (00:00 UTC) on, with no closing day.
 opens = "2026-12-07"
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 7 starts in bridge-v7; the
-# stores of formats 1 to 6 stay in bridge-v1 to bridge-v6, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v7"
+# another format, even an empty one. Format 12 starts in bridge-v12; the
+# stores of formats 1 to 11 stay in bridge-v1 to bridge-v11, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v12"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs

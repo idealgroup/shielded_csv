@@ -23,15 +23,14 @@ use crate::{
         tree::bound_root,
     },
     relations::{
-        AccountProver, Mock, RelationError, coin::SentCoin, prepare::PrepareStatement,
-        publication::Publication,
+        AccountProver, Mock, RelationError, coin::SentCoin, landing::Landing,
+        prepare::PrepareStatement,
     },
     resource::{
         id::{Address, tag},
         value::Value,
     },
     validator::AttestedRoot,
-    vrpc::InclusionResponse,
 };
 
 /// A coin's ID (a 32-byte digest): what a receiver's set holds it under.
@@ -273,19 +272,19 @@ impl<P: AccountProver> PendingCoin<P> {
         self.coin.opens(prover) && self.names_its_sigil()
     }
 
-    /// Whether the prepare statement is this sigil's: its key, commitment
-    /// and anchor. Decides no proof.
+    /// Whether the prepare statement is this sigil's: its key, core and
+    /// sigil anchor's count. Decides no proof.
     pub fn names_its_sigil(&self) -> bool {
         match &self.coin.prepared.statement {
             PrepareStatement::Sigil {
                 nf,
-                commitment,
-                anchor,
+                core,
+                sigil_anchor,
                 ..
             } => {
                 *nf == self.sigil.nullifier().0
-                    && *commitment == self.sigil.msg
-                    && StateRoot::of(anchor).digest() == self.sigil.anchor
+                    && *core == self.sigil.msg.0
+                    && sigil_anchor.n == self.sigil.anchor
             }
             PrepareStatement::Finalised(_) => false,
         }
@@ -296,33 +295,18 @@ impl<P: AccountProver> PendingCoin<P> {
         self.sigil.nullifier()
     }
 
-    /// Complete the handoff after its sigil lands. The prepare statement and
-    /// publication must name the signed sigil, and the publication's block
-    /// must open as the newest block under the response's root. Then
-    /// [`SentCoin::check`] verifies the coin and the prefix from the sigil's
-    /// anchor to that ledger.
-    pub fn complete(
-        self,
-        publication: InclusionResponse,
-        prefix: HistoryExtension,
-        prover: &P,
-    ) -> Result<SentCoin<P>, RelationError> {
-        if !self.names_its_sigil() || !publication.matches_sigil(&self.sigil) {
+    /// Complete the handoff after its sigil lands: the prepare statement
+    /// must name the signed sigil, and [`SentCoin::check`] verifies the coin
+    /// and that `landing` shows its sigil next after the statement's
+    /// excluded point ([`crate::relations::landing::next`]).
+    pub fn complete(self, landing: Landing, prover: &P) -> Result<SentCoin<P>, RelationError> {
+        if !self.names_its_sigil() {
             return Err(RelationError::Violated(
-                "publication proof does not match the signed sigil",
-            ));
-        }
-        if !publication
-            .inclusion
-            .block
-            .newest(&publication.root.digest())
-        {
-            return Err(RelationError::Violated(
-                "publication block does not open under the response root",
+                "prepare statement does not name the signed sigil",
             ));
         }
         let coin = SentCoin {
-            publication: Some(Publication::new(publication.inclusion, prefix)),
+            landing: Some(landing),
             ..self.coin
         };
         coin.check(prover)?;
@@ -426,18 +410,17 @@ impl<P: AccountProver> std::str::FromStr for PendingCoin<P> {
 mod tests {
     use super::*;
     use crate::resource::{id::Address, value::Value};
-    use crate::testing::{
-        MOCK, Payment, attested, bundle, payment, sigil, validator_key, with_bad_response,
-    };
+    use crate::testing::{MOCK, Payment, attested, bundle, payment, sigil, validator_key};
 
     fn pay() -> Payment {
         payment(&[(Address([2; 32]), Value(5)), (Address([3; 32]), Value(4))])
     }
 
-    /// A pending coin is checked on delivery, and completes into exactly the
-    /// coin the sender would have handed over once published.
+    /// A pending coin is checked on delivery, and a handoff naming another
+    /// sigil, or landed in a block that is not its ledger's newest, does
+    /// not complete.
     #[test]
-    fn a_pending_coin_completes_into_the_published_coin() {
+    fn a_pending_coin_is_checked_on_delivery_and_completion() {
         let pay = pay();
         let pending = pay.pending(1);
         assert!(pending.verify(&MOCK));
@@ -448,50 +431,29 @@ mod tests {
         let mut resigned = pending.clone();
         resigned.sigil = sigil(1);
         assert!(!resigned.verify(&MOCK));
-
-        let response = pay.vrpc.inclusion(pay.sigil.nullifier()).unwrap();
-        let completed = pending
-            .complete(response, pay.publication.prefix.clone(), &MOCK)
-            .unwrap();
-        assert_eq!(completed, pay.coin(1));
-    }
-
-    /// Completion matches the signed sigil, not only its published fields: a
-    /// handoff whose sigil carries an invalid signature does not complete,
-    /// even though the publication proves the same published fields
-    /// (the public nonce included).
-    #[test]
-    fn a_pending_coin_with_an_invalid_signature_does_not_complete() {
-        let pay = pay();
-        let mut forged = pay.pending(0);
-        forged.sigil = with_bad_response(forged.sigil);
-        assert!(forged.verify(&MOCK));
-        let response = pay.vrpc.inclusion(pay.sigil.nullifier()).unwrap();
-        assert!(
-            response
-                .inclusion
-                .matches_published(&forged.sigil.published())
-        );
-        assert!(
-            forged
-                .complete(response, pay.publication.prefix.clone(), &MOCK)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn a_pending_coin_rejects_a_publication_under_the_wrong_response_root() {
-        let pay = pay();
-        let mut response = pay.vrpc.inclusion(pay.sigil.nullifier()).unwrap();
-        response.root = StateRoot::genesis();
-
         assert_eq!(
-            pay.pending(0)
-                .complete(response, pay.publication.prefix, &MOCK),
+            resigned.complete(pay.landing.clone(), &MOCK),
             Err(RelationError::Violated(
-                "publication block does not open under the response root",
-            )),
+                "prepare statement does not name the signed sigil"
+            ))
         );
+        let mut stale = pay.landing.clone();
+        stale.published_at = crate::ledger::LedgerRef::genesis();
+        assert_eq!(
+            pending.complete(stale, &MOCK),
+            Err(RelationError::Violated(
+                "landing block is not the newest of its ledger"
+            ))
+        );
+    }
+
+    /// A pending coin completes into exactly the coin the sender would have
+    /// handed over once landed.
+    #[test]
+    fn a_pending_coin_completes_into_the_landed_coin() {
+        let pay = pay();
+        let completed = pay.pending(1).complete(pay.landing.clone(), &MOCK);
+        assert_eq!(completed, Ok(pay.coin(1)));
     }
 
     /// The two handoffs share one tagged encoding: each round-trips, and
@@ -531,9 +493,9 @@ mod tests {
         let key = validator_key(5);
         let mut pay = pay();
         let coin = pay.coin(0);
-        let at_time = StateRoot::of(&pay.publication.published_at);
-        // The time over itself, from the publication's block.
-        let block = &pay.publication.inclusion.block;
+        let at_time = StateRoot::of(&pay.landing.published_at);
+        // The time over itself, from the landing's block.
+        let block = &pay.landing.inclusion.block;
         let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
         assert!(coin.anchor_is_attested(&attested(&key, at_time), &itself));
         assert!(
@@ -556,7 +518,7 @@ mod tests {
         assert!(!coin.anchor_is_attested(&tip, &itself));
 
         let mut untimed = coin;
-        untimed.publication = None;
+        untimed.landing = None;
         assert!(!untimed.anchor_is_attested(&tip, &consistency.proof));
     }
 

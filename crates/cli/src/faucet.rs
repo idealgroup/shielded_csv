@@ -128,6 +128,7 @@ use glass_core::hash::Digest as MailboxDigest;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
+use glass_morps::network::NetworkProver;
 use glass_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -501,14 +502,14 @@ pub(crate) fn delivers_to(request: &PaymentRequest, courier: &str) -> bool {
 /// Retry state belonging to one explicit recovery request. Preparation
 /// failures have their own bound and never consume the HTTP-upload budget.
 struct RecoveryProgress {
-    batch: DeliveryBatch,
+    batch: DeliveryBatch<NetworkProver>,
     upload_rounds: u8,
     preparation_failures: u8,
     preparation_failed_at: Option<RecoveryInstant>,
 }
 
 impl RecoveryProgress {
-    fn new(batch: DeliveryBatch) -> Self {
+    fn new(batch: DeliveryBatch<NetworkProver>) -> Self {
         Self {
             batch,
             upload_rounds: 0,
@@ -737,7 +738,7 @@ impl Welcomes {
     /// Record the payees of `wallet`'s sent transfers from position `from`.
     /// Only that range is read: a payment made since cannot be Delivered
     /// yet, and older ones change status only through [`undelivered`].
-    fn record_paid(&mut self, wallet: &WalletService, from: usize) {
+    fn record_paid(&mut self, wallet: &WalletService<NetworkProver>, from: usize) {
         for t in &wallet.history()[from..] {
             if let Some(mailbox) = sent_mailbox(t) {
                 self.paid.insert(mailbox);
@@ -766,7 +767,7 @@ fn sent_mailbox(t: &Transfer) -> Option<MailboxDigest> {
 /// The payees of `wallet` still awaiting a first delivery. Built before the
 /// welcome queue's lock is taken, so admission never waits on this scan; the
 /// caller holds the wallet, so no payment is recorded in between.
-fn undelivered(wallet: &WalletService) -> HashSet<MailboxDigest> {
+fn undelivered(wallet: &WalletService<NetworkProver>) -> HashSet<MailboxDigest> {
     wallet
         .history()
         .iter()
@@ -776,7 +777,7 @@ fn undelivered(wallet: &WalletService) -> HashSet<MailboxDigest> {
 }
 
 pub struct Faucet {
-    wallet: Mutex<WalletService>,
+    wallet: Mutex<WalletService<NetworkProver>>,
     /// The balance the wallet has committed to its keyfile, as of its last
     /// payout or background cycle ([`Self::note_balance`]), for `/status`
     /// and welcome admission to read without waiting for a payout under way.
@@ -1071,9 +1072,13 @@ async fn wait_for_delivery(delivery_due: &Notify) {
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
     let network = args.network.network(&file)?;
+    let prover = NetworkProver::new(&network.consensus, file.morps_keys()?.as_deref())?;
     match args.command {
         Some(FaucetCommand::Address) => {
-            println!("{}", hex::encode(address(network, &file.faucet).await?.0));
+            println!(
+                "{}",
+                hex::encode(address(network, prover, &file.faucet).await?.0)
+            );
             return Ok(());
         }
         Some(FaucetCommand::Network) => {
@@ -1099,6 +1104,7 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let faucet = Arc::new(
         Faucet::open_with_names(
             network,
+            prover,
             &file.faucet,
             file.genesis_deposit()?,
             names,
@@ -1198,7 +1204,7 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
 
 /// Credit the genesis deposit, waiting while no proof service holds block 1.
 async fn credit_genesis_deposit(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     deposit: &GenesisDeposit,
 ) -> anyhow::Result<()> {
     loop {
@@ -1240,17 +1246,21 @@ fn data_dir(section: &FaucetSection) -> PathBuf {
 /// the genesis ledger: the network it is made for need not exist yet.
 ///
 /// The address is consensus configuration (`[genesis_deposit] recipient`).
-/// This accepts the current keyfile and format 47, leaves unreadable
+/// This accepts the current keyfile format only, leaves unreadable
 /// wallets in place and never rewrites an existing keyfile. It takes the
 /// faucet's data-directory lock, so it fails while the faucet runs.
-pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Result<Address> {
+pub async fn address(
+    network: Network,
+    prover: NetworkProver,
+    section: &FaucetSection,
+) -> anyhow::Result<Address> {
     let offline = Network {
         vrpc: None,
         archive: None,
         validator_url: None,
         ..network
     };
-    let wallet = crate::own_wallet::open_faucet(offline, &data_dir(section), None).await?;
+    let wallet = crate::own_wallet::open_faucet(offline, prover, &data_dir(section), None).await?;
     Ok(wallet.wallet.address())
 }
 
@@ -1294,15 +1304,17 @@ impl Faucet {
     /// can create a wallet and start empty.
     pub async fn open(
         network: Network,
+        prover: NetworkProver,
         section: &FaucetSection,
         genesis_deposit: Option<GenesisDeposit>,
     ) -> anyhow::Result<Self> {
-        Self::open_with_names(network, section, genesis_deposit, None, &[]).await
+        Self::open_with_names(network, prover, section, genesis_deposit, None, &[]).await
     }
 
     /// [`Self::open`], serving the names service `names` too.
     pub async fn open_with_names(
         network: Network,
+        prover: NetworkProver,
         section: &FaucetSection,
         genesis_deposit: Option<GenesisDeposit>,
         names: Option<&NamesSection>,
@@ -1385,9 +1397,10 @@ impl Faucet {
             ..
         } = match genesis_deposit {
             Some(deposit) => {
-                crate::own_wallet::open_faucet(network, &data_dir, Some(deposit.recipient)).await?
+                crate::own_wallet::open_faucet(network, prover, &data_dir, Some(deposit.recipient))
+                    .await?
             }
-            None => crate::own_wallet::open(network, &data_dir, "faucet").await?,
+            None => crate::own_wallet::open(network, prover, &data_dir, "faucet").await?,
         };
         // Once, into a wallet that never held coins: a crash between its
         // creation and the credit leaves one.
@@ -1430,6 +1443,7 @@ impl Faucet {
                 Names::open_prepared(
                     wallet.network().clone(),
                     ReqwestTransport::shared(),
+                    wallet.wallet().prover().clone(),
                     prepared,
                 )
                 .await?,
@@ -2336,7 +2350,7 @@ impl Faucet {
     /// while the last payout has not landed, to be tried again.
     async fn try_claim(
         &self,
-        wallet: &mut WalletService,
+        wallet: &mut WalletService<NetworkProver>,
         request: &PaymentRequest,
         amount: Value,
         nonce: &Nonce,
@@ -2689,7 +2703,7 @@ impl Faucet {
     /// or the copy as it was while nothing is known committed: called at the
     /// end of every background cycle and after every payout, whatever they
     /// returned, with the wallet held.
-    fn note_balance(&self, wallet: &WalletService) {
+    fn note_balance(&self, wallet: &WalletService<NetworkProver>) {
         if let Some(balance) = wallet.committed_balance() {
             self.balance.store(balance.0, Ordering::Relaxed);
         }
@@ -2790,7 +2804,7 @@ impl Faucet {
                 continue;
             };
             let upload_state = std::sync::Mutex::new((started, false));
-            let failures = WalletService::deliver_shared_observed(
+            let failures = WalletService::<NetworkProver>::deliver_shared_observed(
                 || self.wallet.lock(),
                 &mut progress.batch,
                 || {
@@ -2864,7 +2878,7 @@ impl Faucet {
         let normal_turn = RecoveryInstant::now();
         let recovery_generation = self.recovery_generation.load(Ordering::Relaxed);
         let yield_to_recovery = std::sync::OnceLock::new();
-        for (id, e) in WalletService::deliver_shared_while(
+        for (id, e) in WalletService::<NetworkProver>::deliver_shared_while(
             || self.wallet.lock(),
             &mut normal,
             || {
@@ -3307,7 +3321,8 @@ mod tests {
             campaign_days: Some(2),
             ..Default::default()
         };
-        let faucet = Faucet::open(network, &section, None).await.unwrap();
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let faucet = Faucet::open(network, prover, &section, None).await.unwrap();
         for file in &faucet.token_files[1..] {
             std::fs::write(file, b"{}").unwrap();
         }
@@ -3378,9 +3393,14 @@ mod tests {
             enrolment_cap: Some(1),
             ..Default::default()
         };
-        let faucet = Faucet::open(offline_network(), &section, None)
-            .await
-            .unwrap();
+        let faucet = Faucet::open(
+            offline_network(),
+            NetworkProver::new(&offline_network().consensus, None).unwrap(),
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
         let first = faucet.live(today).await.unwrap();
         assert_eq!(
             first.window,
@@ -3509,9 +3529,14 @@ mod tests {
             campaign_repeat: Some(true),
             ..Default::default()
         };
-        let faucet = Faucet::open(offline_network(), &section, None)
-            .await
-            .unwrap();
+        let faucet = Faucet::open(
+            offline_network(),
+            NetworkProver::new(&offline_network().consensus, None).unwrap(),
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
         faucet.live(today).await.unwrap();
         // Window k + 1 opens; Alice enrols in it and spends her first token.
         let next = faucet.live(today + 2).await.unwrap();
@@ -3589,9 +3614,14 @@ mod tests {
             campaign_repeat: Some(true),
             ..Default::default()
         };
-        let faucet = Faucet::open(offline_network(), &section, None)
-            .await
-            .unwrap();
+        let faucet = Faucet::open(
+            offline_network(),
+            NetworkProver::new(&offline_network().consensus, None).unwrap(),
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
         (faucet, dir, today)
     }
 
@@ -3844,9 +3874,11 @@ mod tests {
             data_dir: Some(dir.join("names")),
             ..Default::default()
         };
-        let faucet = Faucet::open_with_names(network, &section, None, Some(&names_section), &[])
-            .await
-            .unwrap();
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let faucet =
+            Faucet::open_with_names(network, prover, &section, None, Some(&names_section), &[])
+                .await
+                .unwrap();
         let names = faucet.names().unwrap().clone();
         let x = faucet.provider("x").unwrap();
         let account = |id: &str| Account {
@@ -3964,7 +3996,8 @@ mod tests {
             welcome_addr: Some("127.0.0.1:0".into()),
             ..Default::default()
         };
-        let faucet = Arc::new(Faucet::open(network, &section, None).await.unwrap());
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let faucet = Arc::new(Faucet::open(network, prover, &section, None).await.unwrap());
         let listen = || async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             (listener.local_addr().unwrap(), listener)
@@ -4341,7 +4374,10 @@ mod tests {
             welcome_addr: Some("127.0.0.1:0".into()),
             ..Default::default()
         };
-        let faucet = Faucet::open(network.clone(), &section, None).await.unwrap();
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let faucet = Faucet::open(network.clone(), prover.clone(), &section, None)
+            .await
+            .unwrap();
         // Funds for the one welcome: the test's own unbacked issuance, not
         // the faucet's, which a genesis deposit funds.
         faucet.wallet.lock().await.mint(Value(5)).await.unwrap();
@@ -4352,10 +4388,12 @@ mod tests {
     async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
         use glass_wallet::storage::MemoryStorage;
         let (faucet, network) = offline_faucet(dir).await;
-        let (mut recipient, _) = WalletService::create(
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let (mut recipient, _) = WalletService::create_with_prover(
             network,
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
+            prover,
         )
         .await
         .unwrap();

@@ -29,16 +29,18 @@ use serde::{Deserialize, Serialize};
 
 use super::store::FileStore;
 use crate::claim::sigil::Nullifier;
+use crate::claim::sigil::list::{Entry, Tag};
 use crate::claim::sigil::{
-    AccountStateCommitment, PublishedSigil, Sigil, inclusion_leaf, sigil_digest,
+    AccountStateCommitment, PublishedSigil, PublisherId, Sigil, deposit_leaf, published_leaf,
+    sigil_digest,
 };
 use crate::hash::Digest;
-use crate::ledger::{LedgerRef, StateRoot};
-use crate::resource::id::PublicKey;
+use crate::ledger::LedgerRef;
 
-/// nullifier digest ‖ commitment ‖ anchor root ‖ anchor count ‖ public
-/// nonce ‖ publisher, the publisher's bytes zero for the deposit sigil.
-const RECORD_LEN: usize = 5 * 32 + 8;
+/// nullifier digest ‖ core ‖ anchor root ‖ anchor count ‖ publisher ‖ tag ‖
+/// head, the publisher's, the tag's and the head's bytes zero for the deposit
+/// sigil.
+const RECORD_LEN: usize = 32 + 32 + 32 + 8 + 32 + 16 + 32;
 
 /// Bytes per block-meta record: height ‖ post-block window root ‖ cumulative
 /// record count after the block.
@@ -49,54 +51,98 @@ const SIGILS_FILE: &str = "sigils";
 const BLOCKS_FILE: &str = "sigil_blocks";
 
 /// One accepted sigil, as recorded behind a block's sigil tree: everything the
-/// tree leaf's preimage binds ([`inclusion_leaf`] over [`sigil_digest`]).
+/// tree leaf's preimage binds ([`Self::inclusion_leaf`]).
 /// The deposit sigil, which consensus inserts itself, is a record too
-/// ([`crate::claim::deposit::record`]): its nonce is zero and it has
-/// no publisher.
+/// ([`crate::claim::deposit::record`]): it has no publisher, and its tag
+/// and head are zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {
     pub nullifier: Nullifier,
     pub commitment: AccountStateCommitment,
-    /// The ledger the sigil's anchor root names: ingest opens the signed
-    /// root to it ([`StateRoot::of`] it is the sigil's `anchor`).
+    /// The ledger at the sigil's anchor count, as ingest's own ledger has
+    /// it: the root the sigil's signature was checked against is
+    /// [`StateRoot::of`] it.
     pub anchor: LedgerRef,
-    pub nonce: Digest,
-    /// The publisher whose signed bundle carried this sigil onto the DA layer
-    /// — verified at ingest, so this attribution is cryptographic. `None`
-    /// for the deposit sigil, whose leaf holds 32 zero bytes here.
-    pub publisher: Option<PublicKey>,
+    /// The publisher whose signed bundle or block carried this sigil onto
+    /// the DA layer ([`PublisherId`]) — verified at ingest, so this
+    /// attribution is cryptographic. `None` for the deposit sigil, whose leaf
+    /// holds 32 zero bytes here.
+    pub publisher: Option<PublisherId>,
+    /// The sigil's tag ([`Sigil::t`]); zero for the deposit sigil.
+    pub t: Tag,
+    /// The head of the nullifier's list after the sigil's block
+    /// ([`published_leaf`]); zero for the deposit sigil. Set when the block
+    /// is built: a record made from a sigil alone holds zero until then.
+    pub head: Digest,
 }
 
 impl SigilRecord {
     /// `sigil`'s record, `anchor` the ledger its anchor root names.
-    pub fn of(sigil: &Sigil, anchor: LedgerRef, publisher: PublicKey) -> Self {
+    pub fn of(sigil: &Sigil, anchor: LedgerRef, publisher: impl Into<PublisherId>) -> Self {
         Self::published(&sigil.published(), anchor, publisher)
     }
 
     /// As [`Self::of`], from the published fields.
-    pub fn published(sigil: &PublishedSigil, anchor: LedgerRef, publisher: PublicKey) -> Self {
+    pub fn published(
+        sigil: &PublishedSigil,
+        anchor: LedgerRef,
+        publisher: impl Into<PublisherId>,
+    ) -> Self {
         debug_assert_eq!(
-            StateRoot::of(&anchor).digest(),
-            sigil.anchor,
-            "a record's anchor is the ledger its sigil's anchor names"
+            anchor.n, sigil.anchor,
+            "a record's anchor is the ledger at its sigil's anchor count"
         );
         Self {
             nullifier: sigil.nullifier(),
             commitment: sigil.msg,
             anchor,
-            nonce: sigil.nonce,
-            publisher: Some(publisher),
+            publisher: Some(publisher.into()),
+            t: sigil.t,
+            head: [0; 32],
         }
     }
 
-    /// The sigil digest `ξd` this record names ([`sigil_digest`]).
+    /// The sigil digest `d` this record names ([`sigil_digest`]).
     pub fn digest(&self) -> Digest {
         sigil_digest(&self.nullifier.0, &self.commitment, &self.anchor)
     }
 
-    /// The block-tree leaf this record hashes to.
+    /// The list entry `(d, t)` of a published sigil
+    /// (`docs/shielded-csv-sigil-mac.md` §4).
+    pub fn entry(&self) -> Entry {
+        Entry {
+            d: self.digest(),
+            t: self.t,
+        }
+    }
+
+    /// The block-tree leaf this record hashes to: for a published sigil
+    /// [`published_leaf`] over the pair's `H_AUTH(d ‖ t)`, the publisher and
+    /// the head, for the deposit sigil, which has no publisher,
+    /// [`deposit_leaf`] over `d`.
     pub fn inclusion_leaf(&self) -> Digest {
-        inclusion_leaf(&self.digest(), &self.nonce, self.publisher.as_ref())
+        match &self.publisher {
+            Some(publisher) => published_leaf(&self.entry().auth(), publisher, &self.head),
+            None => deposit_leaf(&self.digest()),
+        }
+    }
+
+    /// Whether `other` records the same accepted sigil, whatever either's
+    /// head: a record made from a sigil alone has none yet.
+    pub fn same_sigil(&self, other: &Self) -> bool {
+        Self {
+            head: other.head,
+            ..*self
+        } == *other
+    }
+
+    /// The body digest a block's history opening keeps:
+    /// `records` in leaf order, each as its record bytes without the head,
+    /// hashed [`Untagged`](crate::hash::Untagged). Local storage only.
+    pub fn block_digest(records: &[Self]) -> Digest {
+        let bytes: Vec<_> = records.iter().map(|record| record.to_bytes()).collect();
+        let parts: Vec<&[u8]> = bytes.iter().map(|b| &b[..RECORD_LEN - 32]).collect();
+        crate::hash::hash(crate::hash::Untagged, &parts)
     }
 
     /// Fixed-width serialisation (the on-disk record layout).
@@ -106,22 +152,23 @@ impl SigilRecord {
         bytes[32..64].copy_from_slice(&self.commitment.0);
         bytes[64..96].copy_from_slice(&self.anchor.root);
         bytes[96..104].copy_from_slice(&self.anchor.n.to_le_bytes());
-        bytes[104..136].copy_from_slice(&self.nonce);
         if let Some(publisher) = self.publisher {
-            bytes[136..].copy_from_slice(&publisher.to_bytes());
+            bytes[104..136].copy_from_slice(&publisher.0);
         }
+        bytes[136..152].copy_from_slice(&self.t);
+        bytes[152..].copy_from_slice(&self.head);
         bytes
     }
 
-    /// Parse a record; `None` if the publisher bytes are neither zero nor a
-    /// valid x-only key (a corrupt or foreign file).
+    /// Parse a record: the publisher's 32 bytes are any [`PublisherId`],
+    /// zero for none.
     fn from_bytes(bytes: &[u8; RECORD_LEN]) -> Option<Self> {
         let mut nullifier = [0u8; 32];
         nullifier.copy_from_slice(&bytes[..32]);
         let mut commitment = [0u8; 32];
         commitment.copy_from_slice(&bytes[32..64]);
         let mut publisher = [0u8; 32];
-        publisher.copy_from_slice(&bytes[136..]);
+        publisher.copy_from_slice(&bytes[104..136]);
         Some(Self {
             nullifier: Nullifier(nullifier),
             commitment: AccountStateCommitment(commitment),
@@ -129,12 +176,9 @@ impl SigilRecord {
                 root: bytes[64..96].try_into().expect("32-byte anchor root"),
                 n: u64::from_le_bytes(bytes[96..104].try_into().expect("8-byte count")),
             },
-            nonce: bytes[104..136].try_into().expect("32-byte nonce"),
-            publisher: if publisher == [0; 32] {
-                None
-            } else {
-                Some(PublicKey::from_bytes(publisher).ok()?)
-            },
+            publisher: (publisher != [0; 32]).then_some(PublisherId(publisher)),
+            t: bytes[136..152].try_into().expect("16-byte tag"),
+            head: bytes[152..].try_into().expect("32-byte head"),
         })
     }
 }
@@ -514,6 +558,14 @@ mod tests {
     fn records_round_trip_through_their_fixed_width_encoding() {
         let first = record(1);
         assert_eq!(SigilRecord::from_bytes(&first.to_bytes()), Some(first));
+        // The tag is 16 bytes, at 136, ahead of the head.
+        assert_eq!(RECORD_LEN, 184);
+        assert_eq!(first.to_bytes()[136..152], first.t);
+        let headed = SigilRecord {
+            head: [5; 32],
+            ..first
+        };
+        assert_eq!(SigilRecord::from_bytes(&headed.to_bytes()), Some(headed));
         // Distinct sigils never share a record...
         assert_ne!(record(2), first);
         // ...nor do identical sigils from different publishers.
@@ -521,8 +573,11 @@ mod tests {
             SigilRecord::of(&sigil(1), LedgerRef::genesis(), publisher_key(9).public()),
             first
         );
-        // Bytes that are not a valid x-only publisher key are not a record.
-        assert_eq!(SigilRecord::from_bytes(&[0xffu8; RECORD_LEN]), None);
+        // A publisher is any 32 bytes.
+        assert_eq!(
+            SigilRecord::from_bytes(&[0xffu8; RECORD_LEN]).and_then(|record| record.publisher),
+            Some(PublisherId([0xff; 32]))
+        );
     }
 
     /// Each field of a record moves its leaf on its own: a proof for one
@@ -547,18 +602,75 @@ mod tests {
                 ..a
             },
             SigilRecord {
-                nonce: b.nonce,
+                publisher: Some(publisher_key(9).public().into()),
                 ..a
             },
-            SigilRecord {
-                publisher: Some(publisher_key(9).public()),
-                ..a
-            },
+            SigilRecord { t: [7; 16], ..a },
+            SigilRecord { head: [7; 32], ..a },
             anchor_n,
             anchor_root,
         ] {
             assert_ne!(other.inclusion_leaf(), leaf);
         }
+    }
+
+    /// A published sigil's leaf is `H_PUBL` over `H_AUTH(d ‖ t)`, its
+    /// publisher and its head; the deposit sigil's is `H_SIGIL` over `d` and
+    /// two zero slots, so it is never the published leaf over the same bytes.
+    #[test]
+    fn the_deposit_leaf_is_no_published_leaf() {
+        let published = SigilRecord {
+            head: [7; 32],
+            ..record(1)
+        };
+        assert_eq!(
+            published.inclusion_leaf(),
+            published_leaf(
+                &published.entry().auth(),
+                &published.publisher.expect("published"),
+                &published.head
+            )
+        );
+        let deposit = SigilRecord {
+            publisher: None,
+            head: ZERO_DIGEST,
+            ..published
+        };
+        assert_eq!(deposit.inclusion_leaf(), deposit_leaf(&deposit.digest()));
+        assert_ne!(
+            deposit.inclusion_leaf(),
+            published_leaf(&deposit.digest(), &PublisherId([0; 32]), &ZERO_DIGEST)
+        );
+    }
+
+    /// An entry's `d` is the node's: computed from the record's own
+    /// nullifier, core and anchor, never read from the wire. A bundle on the
+    /// wire carries each sigil's key, core, anchor, nonce and tag, and no
+    /// `d`; a record made from it computes `d` over its nullifier.
+    #[test]
+    fn an_entry_digest_is_computed_from_the_record_never_read() {
+        let a = record(1);
+        assert_eq!(
+            a.entry().d,
+            sigil_digest(&a.nullifier.0, &a.commitment, &a.anchor)
+        );
+        let moved = SigilRecord {
+            nullifier: record(2).nullifier,
+            ..a
+        };
+        assert_ne!(moved.entry().d, a.entry().d);
+
+        let bytes = crate::testing::bundle(&[sigil(1)]);
+        assert!(!bytes.windows(32).any(|window| window == a.digest()));
+        let bundle = crate::claim::sigil::decode_bundle(&bytes).expect("a bundle");
+        assert_eq!(bundle.sigils, [sigil(1).published()]);
+        let read = SigilRecord::published(
+            &bundle.sigils[0],
+            LedgerRef::genesis(),
+            test_publisher().public(),
+        );
+        assert_eq!(read, a);
+        assert_eq!(read.entry().d, a.digest());
     }
 
     #[test]

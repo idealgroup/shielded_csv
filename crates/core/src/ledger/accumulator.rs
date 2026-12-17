@@ -265,11 +265,24 @@ pub type ReceivedCoins = IndexedTree<RECEIVED_DEPTH>;
 /// the insert that receives it.
 pub type ReceivedAbsence = <ReceivedCoins as NonInclusionAccumulator>::InsertProof;
 
-/// The window of the last `B` blocks' nullifiers, as of one block, in the
-/// order they were accepted.
+/// The window as of one block: each nullifier with an entry in its last `B`
+/// blocks, in the order they were accepted, with the head of its list
+/// (`docs/shielded-csv-sigil-mac.md` §4).
 pub type Window = IndexedTree<WINDOW_DEPTH>;
-/// Proof that a nullifier is absent from a [`Window`].
-pub type WindowAbsence = <Window as NonInclusionAccumulator>::NonInclusionProof;
+/// The window leaf that holds a nullifier: the gap it lies in when absent,
+/// its own leaf when present. [`Window::sighting`] reads it under a root;
+/// [`NonInclusionAccumulator::get_non_inclusion_proof`] makes it.
+pub type WindowSighting = <Window as NonInclusionAccumulator>::NonInclusionProof;
+
+/// What a [`WindowSighting`] shows of a nullifier under a window root
+/// (`docs/shielded-csv-sigil-mac.md` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Sighting {
+    /// No leaf has the nullifier as its key.
+    Absent,
+    /// The nullifier's leaf, with the head of its list.
+    Present { head: crate::hash::Digest },
+}
 
 /// One block's sigil records, in accepted order.
 pub type BlockSigils = Tree<SIGIL_DEPTH>;

@@ -84,6 +84,7 @@ use glass_core::claim::withdrawal::{L1Network, ScriptType, address_of_script, sc
 use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::value::Value;
+use glass_morps::network::NetworkProver;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
@@ -192,7 +193,7 @@ impl Store {
         Ok(self
             .get(key)?
             .and_then(|stored| hex::decode(stored).ok())
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
             .map(|wallet| hex::encode(wallet.identity())))
     }
 
@@ -368,7 +369,7 @@ impl BrowserStorage {
     /// for a wallet the storage keeps under another name ([`Self::claim`]).
     fn replace_sync(&self, bytes: &[u8], replace: bool) -> Result<(), StorageError> {
         self.may_replace(replace)?;
-        let wallet = glass_wallet::Wallet::from_keyfile(bytes)
+        let wallet = glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
             .map_err(|e| StorageError::from(e.to_string()))?;
         let identity = hex::encode(wallet.identity());
         self.claim(&identity)?;
@@ -412,8 +413,9 @@ impl BrowserStorage {
         let Some(stored) = self.store.get(&self.key)? else {
             return Ok(());
         };
-        let readable = hex::decode(stored)
-            .is_ok_and(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).is_ok());
+        let readable = hex::decode(stored).is_ok_and(|bytes| {
+            glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).is_ok()
+        });
         if readable {
             let holder = if self.store.host {
                 "storage"
@@ -462,7 +464,7 @@ impl Storage for CreatedStorage {
             if self.claimed.get() {
                 return self.storage.save_sync(bytes);
             }
-            let wallet = glass_wallet::Wallet::from_keyfile(bytes)
+            let wallet = glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
                 .map_err(|e| StorageError::from(e.to_string()))?;
             let identity = hex::encode(wallet.identity());
             // The service found the key empty before it awaited the network,
@@ -567,7 +569,8 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
 /// The keyfile `bytes` as an import stores them: checked to be a wallet
 /// made on `network`, and re-encoded with a fresh instance.
 fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let mut wallet = glass_wallet::Wallet::from_keyfile(bytes).map_err(error)?;
+    let mut wallet =
+        glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover).map_err(error)?;
     network.check(&wallet).map_err(error)?;
     wallet.renew_instance();
     Ok(wallet.to_keyfile())
@@ -704,7 +707,7 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
 /// A gift sweep ready to sign without further network requests.
 #[wasm_bindgen]
 pub struct GlassGiftSweep {
-    prepared: Option<PreparedGiftSweep>,
+    prepared: Option<PreparedGiftSweep<NetworkProver>>,
     chain: Chain,
     network: NetworkId,
 }
@@ -857,6 +860,43 @@ thread_local! {
     static PAGE_LEAVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_PARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The network's MORPS key directory file, as the page fetched it
+    /// ([`GlassWallet::set_morps_keys`]).
+    static MORPS_KEYS: RefCell<Option<Rc<[u8]>>> = const { RefCell::new(None) };
+    /// The last prover built, with the consensus it was built for: a MORPS
+    /// setup is built once a page, not once a call.
+    static PROVER: RefCell<Option<(glass_core::parameters::Consensus, NetworkProver)>> =
+        const { RefCell::new(None) };
+}
+
+/// The prover of `network`'s proof system ([`NetworkProver::new`]), over the
+/// key directory the page handed in.
+fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
+    let consensus = network.consensus;
+    if let Some((built, prover)) = PROVER.with_borrow(Clone::clone)
+        && built == consensus
+    {
+        return Ok(prover);
+    }
+    let keys = MORPS_KEYS.with_borrow(Clone::clone);
+    let prover = NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?;
+    PROVER.set(Some((consensus, prover.clone())));
+    Ok(prover)
+}
+
+/// The prover a keyfile is read with where no network is known: the page's
+/// prover when its window is the keyfile's, else Mock at that window.
+fn keyfile_prover(window: u32) -> NetworkProver {
+    match PROVER.with_borrow(Clone::clone) {
+        Some((_, prover))
+            if glass_core::relations::AccountProver::uniqueness_window(&prover) == window =>
+        {
+            prover
+        }
+        _ => NetworkProver::Mock(glass_core::relations::Mock {
+            uniqueness_window: window,
+        }),
+    }
 }
 
 fn page_is_leaving() -> bool {
@@ -1008,6 +1048,9 @@ struct NetworkConfig {
     /// The network nonce (hex, 32 bytes), part of the network identity; the
     /// zero nonce when unset.
     nonce: Option<String>,
+    /// MORPS's family key (hex, 32 bytes) when the network's account proofs
+    /// are MORPS's; Mock when unset.
+    morps_key: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
     /// Where the wallet withdraws: the bridge, which takes withdrawal
@@ -1069,7 +1112,11 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
                 .map(parse_hash32)
                 .transpose()?
                 .unwrap_or_default(),
-        ),
+        )
+        .with_proof_system(match config.morps_key.as_deref() {
+            Some(key) => glass_core::parameters::ProofSystem::Morps(parse_hash32(key)?),
+            None => glass_core::parameters::ProofSystem::Mock,
+        }),
         marker: config.marker.unwrap_or_default(),
         unbound_for_testing: false,
         explorer: config.explorer,
@@ -1504,14 +1551,14 @@ pub struct GlassWallet {
     /// The JS handle alone owns this token. A detached refresh loses its
     /// permission to write as soon as the handle is freed.
     handle: Rc<()>,
-    service: Rc<RefCell<WalletService>>,
+    service: Rc<RefCell<WalletService<NetworkProver>>>,
     turn: Rc<Mutex<()>>,
     /// The storage the wallet was opened in, which its service saves to.
     storage: BrowserStorage,
 }
 
 impl GlassWallet {
-    fn new(service: WalletService, storage: BrowserStorage) -> Self {
+    fn new(service: WalletService<NetworkProver>, storage: BrowserStorage) -> Self {
         GlassWallet {
             handle: Rc::new(()),
             service: Rc::new(RefCell::new(service)),
@@ -1520,11 +1567,11 @@ impl GlassWallet {
         }
     }
 
-    fn service(&self) -> Result<Ref<'_, WalletService>, JsValue> {
+    fn service(&self) -> Result<Ref<'_, WalletService<NetworkProver>>, JsValue> {
         self.service.try_borrow().map_err(|_| busy())
     }
 
-    fn service_mut(&self) -> Result<RefMut<'_, WalletService>, JsValue> {
+    fn service_mut(&self) -> Result<RefMut<'_, WalletService<NetworkProver>>, JsValue> {
         self.service.try_borrow_mut().map_err(|_| busy())
     }
 
@@ -1549,7 +1596,7 @@ impl GlassWallet {
 /// touches only the state it owns, which the last owner drops.
 #[derive(Clone)]
 struct Shared {
-    service: Rc<RefCell<WalletService>>,
+    service: Rc<RefCell<WalletService<NetworkProver>>>,
     turn: Rc<Mutex<()>>,
     storage: BrowserStorage,
 }
@@ -1695,7 +1742,7 @@ impl Shared {
 /// wallet: even an empty batch can save the keyfile to confirm its
 /// durability after opening it.
 fn may_apply_lightning(
-    service: &WalletService,
+    service: &WalletService<NetworkProver>,
     storage: &BrowserStorage,
     handle: &Weak<()>,
 ) -> bool {
@@ -1709,7 +1756,7 @@ fn may_apply_lightning(
 /// Whether `keyfile` parses as a wallet that `network` refuses as made on
 /// another network.
 fn made_on_other_network(network: &glass_wallet::service::Network, keyfile: &[u8]) -> bool {
-    glass_wallet::Wallet::from_keyfile(keyfile).is_ok_and(|wallet| {
+    glass_wallet::Wallet::from_keyfile_with(keyfile, keyfile_prover).is_ok_and(|wallet| {
         matches!(
             network.check(&wallet),
             Err(glass_wallet::service::Error::OtherNetwork { .. })
@@ -1776,13 +1823,16 @@ impl GlassWallet {
             // The name's record is written before the keyfile is stored
             // ([`CreatedStorage`]): a create that cannot record it stores
             // nothing, and leaves nothing in the way of the next.
-            let (service, created) = WalletService::create(
-                parse_network(network)?,
+            let network = parse_network(network)?;
+            let prover = prover(&network)?;
+            let (service, created) = WalletService::create_with_prover(
+                network,
                 TimeoutTransport::shared(),
                 Box::new(CreatedStorage {
                     storage: storage.clone(),
                     claimed: std::cell::Cell::new(false),
                 }),
+                prover,
             )
             .await
             .map_err(error)?;
@@ -1830,10 +1880,13 @@ impl GlassWallet {
         let storage = BrowserStorage::named(name);
         wasm_bindgen_futures::future_to_promise(async move {
             let storage = storage.map_err(error)?;
-            let service = WalletService::open(
-                parse_network(network)?,
+            let network = parse_network(network)?;
+            let prover = prover(&network)?;
+            let service = WalletService::open_with_prover(
+                network,
                 TimeoutTransport::shared(),
                 Box::new(storage.clone()),
+                prover,
             )
             .await
             .map_err(error)?;
@@ -1874,11 +1927,14 @@ impl GlassWallet {
         let storage = BrowserStorage::named(name);
         wasm_bindgen_futures::future_to_promise(async move {
             let storage = storage.map_err(error)?;
-            let restored = WalletService::restore(
-                parse_network(network)?,
+            let network = parse_network(network)?;
+            let prover = prover(&network)?;
+            let restored = WalletService::restore_with_prover(
+                network,
                 TimeoutTransport::shared(),
                 Box::new(MemoryStorage::new()),
                 &words,
+                prover,
             )
             .await
             .map_err(error)?;
@@ -1906,11 +1962,14 @@ impl GlassWallet {
         let storage = (!replace).then(|| BrowserStorage::named(None));
         wasm_bindgen_futures::future_to_promise(async move {
             let storage = storage.transpose().map_err(error)?;
-            let restored = WalletService::restore(
-                parse_network(network)?,
+            let network = parse_network(network)?;
+            let prover = prover(&network)?;
+            let restored = WalletService::restore_with_prover(
+                network,
                 TimeoutTransport::shared(),
                 Box::new(MemoryStorage::new()),
                 &words,
+                prover,
             )
             .await
             .map_err(error)?;
@@ -1919,6 +1978,13 @@ impl GlassWallet {
             }
             Ok(hex::encode(restored.wallet().to_keyfile()).into())
         })
+    }
+
+    /// Hand in the network's MORPS key directory file, fetched by the page,
+    /// before the first wallet of a MORPS network is made or opened.
+    pub fn set_morps_keys(keys: Vec<u8>) {
+        MORPS_KEYS.set(Some(keys.into()));
+        PROVER.set(None);
     }
 
     /// Keep keyfiles in `storage` instead of the page's `localStorage`, for
@@ -1977,7 +2043,8 @@ impl GlassWallet {
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(None);
         };
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
+        let wallet =
+            glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).map_err(error)?;
         Ok(wallet.mnemonic().map(|m| m.to_string()))
     }
 
@@ -2043,7 +2110,7 @@ impl GlassWallet {
     /// `keyfile_owner` does.
     pub fn keyfile_identity(stored: String) -> Option<String> {
         let bytes = hex::decode(stored).ok()?;
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).ok()?;
+        let wallet = glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()?;
         Some(hex::encode(wallet.identity()))
     }
 
@@ -2060,7 +2127,7 @@ impl GlassWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| hex::encode(wallet.identity())))
     }
@@ -2079,7 +2146,7 @@ impl GlassWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| {
                 (0..wallet.addresses_issued())
@@ -2292,6 +2359,32 @@ impl GlassWallet {
                 address: hex::encode(i.code.recipient),
                 amount: i.code.amount,
                 timestamp: i.posted_at,
+            })
+            .collect();
+        to_js(&views)
+    }
+
+    /// Payments handed to this wallet that failed because their sigil is not
+    /// the first valid entry under its nullifier, oldest first, the last
+    /// [`glass_wallet::INCOMING_KEPT`]: `[{ coin, address, amount }]`, as
+    /// [`Self::incoming`]. The sender can send each again; one credited later
+    /// leaves the list.
+    pub fn failed_incoming(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            coin: String,
+            address: String,
+            amount: u64,
+        }
+        let service = self.service()?;
+        let views: Vec<View> = service
+            .wallet()
+            .failed_incoming()
+            .iter()
+            .map(|code| View {
+                coin: hex::encode(code.identifier),
+                address: hex::encode(code.recipient),
+                amount: code.amount,
             })
             .collect();
         to_js(&views)
@@ -3391,9 +3484,15 @@ impl GlassWallet {
     pub async fn gift_status(network: JsValue, secret: String) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
         let gift = Gift::from_secret(&network, &secret).map_err(error)?;
-        let status = WalletService::gift_status(&network, TimeoutTransport::shared(), &gift)
-            .await
-            .map_err(error)?;
+        let prover = prover(&network)?;
+        let status = WalletService::gift_status_with_prover(
+            &network,
+            TimeoutTransport::shared(),
+            &gift,
+            prover,
+        )
+        .await
+        .map_err(error)?;
         #[derive(Serialize)]
         struct View {
             status: &'static str,
@@ -3430,11 +3529,13 @@ impl GlassWallet {
         let stored = stored_gift(network, &secret);
         wasm_bindgen_futures::future_to_promise(async move {
             let (network, gift, storage) = stored?;
-            let mut account = WalletService::open_gift(
+            let prover = prover(&network)?;
+            let mut account = WalletService::open_gift_with_prover(
                 network,
                 TimeoutTransport::shared(),
                 Box::new(storage.clone()),
                 &gift,
+                prover,
             )
             .await
             .map_err(error)?;
@@ -3475,13 +3576,15 @@ impl GlassWallet {
         let stored = stored_gift(network, &secret);
         wasm_bindgen_futures::future_to_promise(async move {
             let (network, gift, storage) = stored?;
+            let prover = prover(&network)?;
             let chain = network.chain;
             let network_id = network.id();
-            let account = WalletService::open_gift(
+            let account = WalletService::open_gift_with_prover(
                 network,
                 TimeoutTransport::shared(),
                 Box::new(storage.clone()),
                 &gift,
+                prover,
             )
             .await
             .map_err(error)?;

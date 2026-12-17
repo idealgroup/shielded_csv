@@ -9,17 +9,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use glass_core::ledger::serving::ConsistencyRefusal;
-use glass_core::vrpc::{MAX_CONSISTENCY_LEAVES, RootConsistencyResponse};
+use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::list::Entry;
+use glass_core::ledger::serving::{ConsistencyRefusal, WithLedger};
+use glass_core::ledger::{NoLanding, SigilStore, StateRoot};
+use glass_core::vrpc::{self, MAX_CONSISTENCY_LEAVES, RootConsistencyResponse};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service as _, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
@@ -35,28 +39,28 @@ pub const OCTET_STREAM: (header::HeaderName, &str) =
 // just move the allocation and complicate the `return response` callers.
 #[allow(clippy::result_large_err)]
 pub fn parse_nullifier(s: &str) -> Result<[u8; 32], Response> {
-    parse_hex32(s, "nullifier")
+    parse_hex(s, "nullifier")
 }
 
 #[allow(clippy::result_large_err)]
 pub fn parse_root(s: &str) -> Result<[u8; 32], Response> {
-    parse_hex32(s, "root")
+    parse_hex(s, "root")
 }
 
 #[allow(clippy::result_large_err)]
 pub fn parse_address(s: &str) -> Result<[u8; 32], Response> {
-    parse_hex32(s, "address")
+    parse_hex(s, "address")
 }
 
 #[allow(clippy::result_large_err)]
-pub fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
+pub fn parse_hex<const N: usize>(s: &str, what: &str) -> Result<[u8; N], Response> {
     hex::decode(s)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
-                format!("{what} must be 64 hex chars (32 bytes)"),
+                format!("{what} must be {} hex chars ({N} bytes)", 2 * N),
             )
                 .into_response()
         })
@@ -224,6 +228,111 @@ pub async fn proving<T: Send + 'static>(proof: impl FnOnce() -> T + Send + 'stat
         proof()
     })
     .await
+}
+
+/// A proof router's state, as the routes the vRPC and the archive both
+/// serve take it: the ledger a proof is made from off the runtime, and how
+/// a proof that names a root is served.
+pub(crate) trait ProofState: Clone + Send + Sync + 'static {
+    type Store: SigilStore;
+    type Ledger: WithLedger<Self::Store> + Send + 'static;
+
+    /// The ledger, to make a proof from without holding the router's state.
+    fn ledger(&self) -> impl Future<Output = Self::Ledger> + Send;
+
+    /// `response`, which verifies under `root`, as a proof route's body
+    /// ([`Attestations::serve`](crate::validator::Attestations::serve)).
+    fn serve<T: Serialize + Sync>(
+        &self,
+        response: &T,
+        root: &StateRoot,
+    ) -> impl Future<Output = Response> + Send;
+}
+
+/// `GET /window/{hex}/{ordinal}/{end}`: [`vrpc::window_sighting`], `404`
+/// where the ledger has no such block under `end` or cannot reach its
+/// window.
+pub(crate) async fn window_sighting<St: ProofState>(
+    State(state): State<St>,
+    Path((nullifier, ordinal, end)): Path<(String, u64, String)>,
+) -> Response {
+    let (nullifier, end) = match (parse_nullifier(&nullifier), parse_nullifier(&end)) {
+        (Ok(nullifier), Ok(end)) => (Nullifier(nullifier), StateRoot(end)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    let ledger = state.ledger().await;
+    let response = proving(move || vrpc::window_sighting(&ledger, nullifier, ordinal, end)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "the root is not in this ledger's history, the block is not under it, or its window \
+             is not retained",
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /list/{hex}/{first}`: [`vrpc::list`], `404` unless the ledger
+/// retains every block from `first`.
+pub(crate) async fn list<St: ProofState>(
+    State(state): State<St>,
+    Path((nullifier, first)): Path<(String, u64)>,
+) -> Response {
+    let nullifier = match parse_nullifier(&nullifier) {
+        Ok(nullifier) => Nullifier(nullifier),
+        Err(response) => return response,
+    };
+    let ledger = state.ledger().await;
+    let response = reading(move || vrpc::list(&ledger, nullifier, first)).await;
+    match response {
+        Some(response) => state.serve(&response, &response.root).await,
+        None => (
+            StatusCode::NOT_FOUND,
+            "a block from the first asked for is not retained",
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /landing/{hex}/{d}/{t}/{after}`: [`vrpc::landing`], where the
+/// pair `(d, t)` first landed under the nullifier after the root `after`;
+/// `404` while it has not (or the root is not one this ledger has had), and
+/// `410` where a block after `after` has left this ledger (ask an archive).
+pub(crate) async fn landing<St: ProofState>(
+    State(state): State<St>,
+    Path((nullifier, d, t, after)): Path<(String, String, String, String)>,
+) -> Response {
+    let parsed = (
+        parse_nullifier(&nullifier),
+        parse_hex(&d, "d"),
+        parse_hex(&t, "t"),
+        parse_root(&after),
+    );
+    let (nullifier, entry, after) = match parsed {
+        (Ok(nullifier), Ok(d), Ok(t), Ok(after)) => {
+            (Nullifier(nullifier), Entry { d, t }, StateRoot(after))
+        }
+        (Err(response), ..)
+        | (_, Err(response), ..)
+        | (.., Err(response), _)
+        | (.., Err(response)) => return response,
+    };
+    let ledger = state.ledger().await;
+    let response = reading(move || vrpc::landing(&ledger, nullifier, entry, after)).await;
+    match response {
+        Ok(response) => state.serve(&response, &response.root).await,
+        Err(NoLanding::Absent) => (
+            StatusCode::NOT_FOUND,
+            "the pair has not landed after that root here",
+        )
+            .into_response(),
+        Err(NoLanding::NotKept) => (
+            StatusCode::GONE,
+            "a block after that root is not retained here (try an archive)",
+        )
+            .into_response(),
+    }
 }
 
 /// Browser wallets call the services directly from another origin, so every

@@ -1,7 +1,7 @@
 //! Claim tools for the faucet page's direct claims. No wallet or browser storage bindings.
 
 use glass_core::hash::Digest;
-use glass_core::parameters::{Consensus, NetworkId, Sequencing, check_da_marker};
+use glass_core::parameters::{Consensus, NetworkId, ProofSystem, Sequencing, check_da_marker};
 use glass_core::resource::id::PublicKey;
 use glass_wallet::faucet_tokens::{self, DayKey};
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -20,13 +20,15 @@ struct FaucetNetwork {
     marker: Option<String>,
     /// The network nonce (hex), the zero nonce when absent.
     nonce: Option<String>,
+    /// MORPS's family key (hex), Mock's proofs when absent.
+    morps_key: Option<String>,
     sequencing: Option<String>,
     publisher_key: Option<String>,
     validator: Option<String>,
 }
 
-/// The network nonce `hex` names, the zero nonce when absent.
-fn nonce(hex: Option<&str>) -> Result<[u8; 32], JsValue> {
+/// The 32 bytes `hex` names, zeros when absent (the zero nonce).
+fn bytes32(hex: Option<&str>) -> Result<[u8; 32], JsValue> {
     let mut bytes = [0; 32];
     if let Some(hex) = hex {
         hex::decode_to_slice(hex.trim(), &mut bytes).map_err(error)?;
@@ -62,7 +64,11 @@ pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
         .map_err(error)?;
     let consensus = Consensus::new(config.max_anchor_age, config.uniqueness_window)
         .with_sequencing(sequencing)
-        .with_nonce(nonce(config.nonce.as_deref())?);
+        .with_nonce(bytes32(config.nonce.as_deref())?)
+        .with_proof_system(match config.morps_key.as_deref() {
+            Some(key) => ProofSystem::Morps(bytes32(Some(key))?),
+            None => ProofSystem::Mock,
+        });
     consensus.check_bounds().map_err(error)?;
     let marker = config.marker.as_deref().unwrap_or_default();
     check_da_marker(marker).map_err(error)?;

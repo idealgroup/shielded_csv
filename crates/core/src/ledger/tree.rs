@@ -16,12 +16,16 @@
 //!   another by a [`PrefixProof`], and an append needs the tree's
 //!   [`Frontier`], the path of its first free position. It holds fewer than
 //!   `4^D` leaves, so that position always exists.
-//! - An [`IndexedTree`] is a tree of gap leaves `H_GAP(key ‖ next)` over the
-//!   32-byte keys in byte order, with sentinels `0^32` and `1^256`: leaf 0 is
-//!   the sentinel gap, and each insert rewrites the gap holding the key and
-//!   appends the key's own, in arrival order. Absence of `x` is one leaf with
-//!   `key < x < next` ([`GapProof`]); an insert is proven from a root by that
-//!   leaf and the path of the first free position ([`InsertProof`]).
+//! - An [`IndexedTree`] is a tree of gap leaves `H_GAP(key ‖ next ‖ head)`
+//!   over the 32-byte keys in byte order, with sentinels `0^32` and `1^256`:
+//!   leaf 0 is the sentinel gap, and each insert rewrites the gap holding the
+//!   key and appends the key's own, in arrival order. A key's `head` is zero
+//!   until set ([`IndexedTree::set_head`]); the window's carry their
+//!   nullifier's list head (`docs/shielded-csv-sigil-mac.md` §4). Absence of
+//!   `x` is one leaf with `key < x < next`, presence the leaf whose key is `x`
+//!   ([`GapProof`], [`IndexedTree::sighting`]); an insert is proven from a
+//!   root by the gap and the path of the first free position
+//!   ([`InsertProof`]).
 //!
 //! Complete nodes are stored in completion order, in memory or in a flat
 //! file ([`Tree::open`]), so the root and any path as of an earlier leaf
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::accumulator::{
     Accumulator, AppendOnlyAccumulator, InclusionAccumulator, NonInclusionAccumulator,
-    RemovableAccumulator, TruncateError,
+    RemovableAccumulator, Sighting, TruncateError,
 };
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash, kind, node};
@@ -737,25 +741,35 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
     }
 }
 
-/// A gap leaf: `H_GAP(key ‖ next)`, `key` at bytes 0–31 and `next` at 32–63.
-/// **Consensus format.**
-pub fn gap_leaf(key: &Digest, next: &Digest) -> Digest {
-    hash(kind::GAP, &[key, next])
+/// A gap leaf: `H_GAP(key ‖ next ‖ head)`, `key` at bytes 0–31, `next` at
+/// 32–63 and `head`, the head of `key`'s list or zero, at 64–95
+/// (`docs/shielded-csv-sigil-mac.md` §4). **Consensus format.**
+pub fn gap_leaf(key: &Digest, next: &Digest, head: &Digest) -> Digest {
+    hash(kind::GAP, &[key, next, head])
 }
 
 /// The top sentinel key, `1^256`.
 pub const TOP_KEY: Digest = [0xff; 32];
 
-/// The gap holding a key, and where it sits: the key's absence when
-/// `key < x < next`.
+/// The leaf holding a key `x`, and where it sits: `x`'s absence when
+/// `key < x < next`, its presence when `key = x`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GapProof {
     /// The gap's lower key.
     pub key: Digest,
     /// The gap's upper key.
     pub next: Digest,
+    /// The head of `key`'s list; zero outside the window.
+    pub head: Digest,
     /// The leaf's path.
     pub path: Path,
+}
+
+impl GapProof {
+    /// The leaf this proof opens.
+    fn leaf(&self) -> Digest {
+        gap_leaf(&self.key, &self.next, &self.head)
+    }
 }
 
 /// An insert into an [`IndexedTree`], proven from its root: the gap holding
@@ -778,6 +792,8 @@ pub struct IndexedTree<const D: usize> {
     tree: Tree<D>,
     /// Each position's gap `(key, next)`.
     gaps: Vec<(Digest, Digest)>,
+    /// Each position's head; the sentinel's is zero.
+    heads: Vec<Digest>,
     /// Each position's item; the sentinel's is zero.
     items: Vec<Digest>,
     /// Each key's position, the sentinel `0^32` at 0.
@@ -788,10 +804,11 @@ impl<const D: usize> Default for IndexedTree<D> {
     /// The tree holding only the sentinel gap `(0^32, 1^256)`.
     fn default() -> Self {
         let mut tree = Tree::default();
-        tree.append(gap_leaf(&ZERO_DIGEST, &TOP_KEY));
+        tree.append(gap_leaf(&ZERO_DIGEST, &TOP_KEY, &ZERO_DIGEST));
         Self {
             tree,
             gaps: vec![(ZERO_DIGEST, TOP_KEY)],
+            heads: vec![ZERO_DIGEST],
             items: vec![ZERO_DIGEST],
             positions: BTreeMap::from([(ZERO_DIGEST, 0)]),
         }
@@ -828,21 +845,24 @@ impl<const D: usize> IndexedTree<D> {
         &self.items[1..]
     }
 
-    /// The tree's items as snapshot bytes: in arrival order, the order that
-    /// rebuilds it ([`Self::from_snapshot_bytes`]).
+    /// The tree's items with their heads as snapshot bytes: in arrival
+    /// order, the order that rebuilds it ([`Self::from_snapshot_bytes`]).
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
-        crate::wire::encode(&self.items())
+        let items: Vec<(Digest, Digest)> = (1..self.items.len())
+            .map(|at| (self.items[at], self.heads[at]))
+            .collect();
+        crate::wire::encode(&items)
     }
 
     /// The tree [`Self::to_snapshot_bytes`] wrote; `None` if malformed, an
     /// item repeats, or the items overrun the tree.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
-        let items: Vec<Digest> = crate::wire::decode_exact(bytes)?;
+        let items: Vec<(Digest, Digest)> = crate::wire::decode_exact(bytes)?;
         if items.len() > Self::CAPACITY {
             return None;
         }
         let mut tree = Self::default();
-        tree.batch_append(items.iter().copied());
+        tree.insert_all_with_heads(items.iter().map(|&(item, head)| (item, item, head)));
         (tree.len() == items.len()).then_some(tree)
     }
 }
@@ -874,16 +894,33 @@ impl<const D: usize> Accumulator for IndexedTree<D> {
 }
 
 impl<const D: usize> IndexedTree<D> {
-    /// Insert each `(key, item)` in order; a key already held, or a
-    /// sentinel, is skipped.
+    /// Insert each `(key, item)` in order, its head zero; a key already
+    /// held, or a sentinel, is skipped.
     ///
     /// # Panics
     ///
     /// Past [`Self::CAPACITY`]; callers refuse that first.
     pub(crate) fn insert_all(&mut self, entries: impl IntoIterator<Item = (Digest, Digest)>) {
+        self.insert_all_with_heads(
+            entries
+                .into_iter()
+                .map(|(key, item)| (key, item, ZERO_DIGEST)),
+        );
+    }
+
+    /// Insert each `(key, item, head)` in order, the tree's nodes rehashed
+    /// once at the end; a key already held, or a sentinel, is skipped.
+    ///
+    /// # Panics
+    ///
+    /// Past [`Self::CAPACITY`]; callers refuse that first.
+    pub(crate) fn insert_all_with_heads(
+        &mut self,
+        entries: impl IntoIterator<Item = (Digest, Digest, Digest)>,
+    ) {
         let held = self.gaps.len() as u64;
         let mut rewritten = Vec::new();
-        for (key, item) in entries {
+        for (key, item, head) in entries {
             if key == TOP_KEY || self.positions.contains_key(&key) {
                 continue;
             }
@@ -892,6 +929,7 @@ impl<const D: usize> IndexedTree<D> {
             let at = self.gaps.len() as u64;
             let next = std::mem::replace(&mut self.gaps[low as usize].1, key);
             self.gaps.push((key, next));
+            self.heads.push(head);
             self.items.push(item);
             self.positions.insert(key, at);
             if low < held {
@@ -901,26 +939,80 @@ impl<const D: usize> IndexedTree<D> {
         rewritten.sort_unstable();
         rewritten.dedup();
         for at in rewritten {
-            let (key, next) = self.gaps[at as usize];
-            self.tree.set(at, gap_leaf(&key, &next));
+            self.tree.set(at, self.leaf_at(at));
         }
-        for (key, next) in &self.gaps[held as usize..] {
-            self.tree.append(gap_leaf(key, next));
+        for at in held..self.gaps.len() as u64 {
+            self.tree.append(self.leaf_at(at));
         }
     }
 
-    /// The root once each of `items` is appended, the tree unchanged: only
-    /// the gaps the inserts write and their ancestors are computed, so the
-    /// work and the memory are the inserts', not the tree's.
+    /// The leaf at position `at`.
+    fn leaf_at(&self, at: u64) -> Digest {
+        let (key, next) = &self.gaps[at as usize];
+        gap_leaf(key, next, &self.heads[at as usize])
+    }
+
+    /// The head of `key`'s list: zero unless `key` is held with one.
+    pub fn head(&self, key: &Digest) -> Digest {
+        self.positions
+            .get(key)
+            .map_or(ZERO_DIGEST, |&at| self.heads[at as usize])
+    }
+
+    /// Set the head of the held `key`'s list and rewrite its leaf.
     ///
     /// # Panics
     ///
-    /// Past [`Self::CAPACITY`], as [`Accumulator::batch_append`].
-    pub fn root_after_appending(&self, items: impl IntoIterator<Item = Digest>) -> Digest {
+    /// If `key` is not held, or is the sentinel.
+    pub fn set_head(&mut self, key: &Digest, head: &Digest) {
+        let at = *self.positions.get(key).expect("a held key");
+        assert!(at != 0, "the sentinel has no list");
+        self.heads[at as usize] = *head;
+        self.tree.set(at, self.leaf_at(at));
+    }
+
+    /// What `proof` shows of `x` under `root`: the leaf whose key is `x`
+    /// with its head, or the gap that holds `x`. `None` if the proof does
+    /// not open its leaf under `root`, or the leaf neither is nor holds `x`
+    /// (`docs/shielded-csv-sigil-mac.md` §6.2).
+    pub fn sighting(root: &Digest, x: &Digest, proof: &GapProof) -> Option<Sighting> {
+        if !proof.path.verifies::<D>(root, &proof.leaf()) {
+            return None;
+        }
+        if proof.key == *x && *x != ZERO_DIGEST {
+            Some(Sighting::Present { head: proof.head })
+        } else if proof.key < *x && *x < proof.next {
+            Some(Sighting::Absent)
+        } else {
+            None
+        }
+    }
+
+    /// The root once each of `keys` is inserted ([`Self::insert_all`]) and
+    /// then each `(key, head)` of `heads` set ([`Self::set_head`]), the tree
+    /// unchanged: only the gaps these write and their ancestors are
+    /// computed, so the work and the memory are the changes', not the
+    /// tree's.
+    ///
+    /// # Panics
+    ///
+    /// Past [`Self::CAPACITY`], or at a key of `heads` neither held nor
+    /// inserted, as those do.
+    pub fn root_after(
+        &self,
+        keys: impl IntoIterator<Item = Digest>,
+        heads: impl IntoIterator<Item = (Digest, Digest)>,
+    ) -> Digest {
         let held = self.gaps.len() as u64;
-        let mut gaps: BTreeMap<u64, (Digest, Digest)> = BTreeMap::new();
+        let mut gaps: BTreeMap<u64, (Digest, Digest, Digest)> = BTreeMap::new();
         let mut added: BTreeMap<Digest, u64> = BTreeMap::new();
-        for key in items {
+        let gap = |gaps: &BTreeMap<u64, (Digest, Digest, Digest)>, at: u64| {
+            gaps.get(&at).copied().unwrap_or_else(|| {
+                let (key, next) = self.gaps[at as usize];
+                (key, next, self.heads[at as usize])
+            })
+        };
+        for key in keys {
             if key == TOP_KEY || self.positions.contains_key(&key) || added.contains_key(&key) {
                 continue;
             }
@@ -932,23 +1024,29 @@ impl<const D: usize> IndexedTree<D> {
                 Some((newer, &at)) if *newer > self.gaps[held_low as usize].0 => at,
                 _ => held_low,
             };
-            let (low_key, next) = gaps
-                .get(&low)
-                .copied()
-                .unwrap_or_else(|| self.gaps[low as usize]);
-            gaps.insert(low, (low_key, key));
-            gaps.insert(at, (key, next));
+            let (low_key, next, head) = gap(&gaps, low);
+            gaps.insert(low, (low_key, key, head));
+            gaps.insert(at, (key, next, ZERO_DIGEST));
             added.insert(key, at);
+        }
+        for (key, head) in heads {
+            let at = *self
+                .positions
+                .get(&key)
+                .or(added.get(&key))
+                .expect("a held key");
+            assert!(at != 0, "the sentinel has no list");
+            let (key, next, _) = gap(&gaps, at);
+            gaps.insert(at, (key, next, head));
         }
         let n = held + added.len() as u64;
         let mut level: BTreeMap<u64, Digest> = gaps
             .iter()
-            .map(|(&at, (key, next))| (at, gap_leaf(key, next)))
+            .map(|(&at, (key, next, head))| (at, gap_leaf(key, next, head)))
             .collect();
         for k in 0..D {
-            let parents: Vec<u64> = level.keys().map(|j| j >> 2).collect();
             let mut up = BTreeMap::new();
-            for parent in parents {
+            for parent in level.keys().map(|j| j >> 2) {
                 if up.contains_key(&parent) {
                     continue;
                 }
@@ -974,14 +1072,16 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
     type NonInclusionProof = GapProof;
     type InsertProof = InsertProof;
 
-    /// The gap holding `key`: its absence when absent, and a proof that
-    /// fails when it is held.
+    /// The leaf holding `key`: the gap, its absence, when absent; its own
+    /// leaf, which fails as absence and shows it present
+    /// ([`IndexedTree::sighting`]), when held.
     fn get_non_inclusion_proof(&self, key: &Digest) -> GapProof {
         let at = self.low(key);
         let (low, next) = self.gaps[at as usize];
         GapProof {
             key: low,
             next,
+            head: self.heads[at as usize],
             path: self
                 .tree
                 .path_at(at, self.tree.leaf_count())
@@ -990,11 +1090,7 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
     }
 
     fn verify_non_inclusion(root: &Digest, key: &Digest, proof: &GapProof) -> bool {
-        proof.key < *key
-            && *key < proof.next
-            && proof
-                .path
-                .verifies::<D>(root, &gap_leaf(&proof.key, &proof.next))
+        proof.key < *key && *key < proof.next && proof.path.verifies::<D>(root, &proof.leaf())
     }
 
     fn insert(&mut self, key: &Digest, item: &Digest) {
@@ -1011,7 +1107,7 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
         let mut append = self.tree.path_at(n, n)?;
         // The first free position's siblings once the gap holding `key` is
         // rewritten: where the gap's ancestor is one, it changes.
-        let mut rewritten = gap_leaf(&low.key, key);
+        let mut rewritten = gap_leaf(&low.key, key, &low.head);
         let at = low.path.index;
         for level in 0..D {
             let (mine, free) = (at >> (2 * level), n >> (2 * level));
@@ -1031,8 +1127,8 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
         Some(InsertProof { low, append })
     }
 
-    /// The gap `(k, k⁺)` holding `key` becomes `(k, key)`, and `(key, k⁺)`
-    /// fills position `count`, below `4^D − 1`. The root does not bind the
+    /// The gap `(k, k⁺, h)` holding `key` becomes `(k, key, h)`, and
+    /// `(key, k⁺, 0)` fills position `count`, below `4^D − 1`. The root does not bind the
     /// count, so the position is checked against the caller's.
     fn root_after_insert(
         root: &Digest,
@@ -1047,11 +1143,11 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
         {
             return None;
         }
-        let rewritten = low.path.root(&gap_leaf(&low.key, key));
+        let rewritten = low.path.root(&gap_leaf(&low.key, key, &low.head));
         proof
             .append
             .verifies::<D>(&rewritten, &ZERO_DIGEST)
-            .then(|| proof.append.root(&gap_leaf(key, &low.next)))
+            .then(|| proof.append.root(&gap_leaf(key, &low.next, &ZERO_DIGEST)))
     }
 }
 
@@ -1066,6 +1162,7 @@ impl<const D: usize> RemovableAccumulator for IndexedTree<D> {
             "only the newest key is removed"
         );
         let (_, next) = self.gaps.pop().expect("the newest gap");
+        self.heads.pop();
         self.items.pop();
         self.positions.remove(key);
         let low = self.low(key);
@@ -1073,8 +1170,7 @@ impl<const D: usize> RemovableAccumulator for IndexedTree<D> {
         self.tree
             .truncate(newest, completed::<D>(newest))
             .expect("an in-memory tree truncates");
-        let (low_key, _) = self.gaps[low as usize];
-        self.tree.set(low, gap_leaf(&low_key, &next));
+        self.tree.set(low, self.leaf_at(low));
     }
 }
 
@@ -1313,8 +1409,8 @@ mod tests {
         }
     }
 
-    /// A batch builds the tree its inserts one at a time build, and its
-    /// root is the one previewed; the snapshot bytes rebuild it, and
+    /// A batch builds the tree its inserts one at a time build; the
+    /// snapshot bytes rebuild it, heads included, and
     /// removing the newest key returns to the tree before it.
     #[test]
     fn batches_snapshots_and_removal_agree() {
@@ -1327,25 +1423,92 @@ mod tests {
         }
         let mut batched = IndexedTree::<4>::default();
         assert_eq!(
-            batched.root_after_appending(items[..20].iter().copied()),
+            batched.root_after(items[..20].iter().copied(), []),
             roots[20]
         );
         batched.batch_append(items[..20].iter().copied());
-        assert_eq!(
-            batched.root_after_appending(items[20..].iter().copied()),
-            one_by_one.get_root()
-        );
+        assert_eq!(batched.get_root(), roots[20]);
+        let heads = [(items[3], leaf(97)), (items[30], leaf(98))];
+        let previewed = batched.root_after(items[20..].iter().copied(), heads);
         batched.batch_append(items[20..].iter().copied());
         assert_eq!(batched.get_root(), one_by_one.get_root());
+        for (key, head) in heads {
+            batched.set_head(&key, &head);
+        }
+        assert_eq!(batched.get_root(), previewed);
+        for (key, _) in heads {
+            batched.set_head(&key, &ZERO_DIGEST);
+        }
+        batched.set_head(&items[7], &leaf(99));
         let back = IndexedTree::<4>::from_snapshot_bytes(&batched.to_snapshot_bytes()).unwrap();
         assert_eq!(back.get_root(), batched.get_root());
-        let twice = crate::wire::encode(&[items[0], items[0]]);
+        batched.set_head(&items[7], &ZERO_DIGEST);
+        let twice = crate::wire::encode(&[(items[0], ZERO_DIGEST), (items[0], ZERO_DIGEST)]);
         assert!(IndexedTree::<4>::from_snapshot_bytes(&twice).is_none());
         for item in items.iter().rev() {
             roots.pop();
             batched.remove(item);
             assert_eq!(Some(&batched.get_root()), roots.last());
         }
+    }
+
+    /// A key's leaf carries its head: the proof of a held key shows it
+    /// present with its head, of any other key the gap that holds it, and
+    /// a head set or a key inserted moves the root. A head of zero is the
+    /// leaf of the two-field gap.
+    #[test]
+    fn sightings_read_heads_and_gaps() {
+        let mut tree = IndexedTree::<3>::default();
+        let mut two_field = Tree::<3>::default();
+        two_field.append(hash(kind::GAP, &[&ZERO_DIGEST[..], &TOP_KEY[..]]));
+        assert_eq!(tree.get_root(), two_field.root());
+        tree.batch_append([leaf(1), leaf(2), leaf(3)]);
+        let root = tree.get_root();
+        let head = leaf(100);
+        tree.set_head(&leaf(2), &head);
+        assert_ne!(tree.get_root(), root);
+        assert_eq!(tree.head(&leaf(2)), head);
+        assert_eq!(tree.head(&leaf(4)), ZERO_DIGEST);
+        let root = tree.get_root();
+        let sighting =
+            |x: &Digest| IndexedTree::<3>::sighting(&root, x, &tree.get_non_inclusion_proof(x));
+        assert_eq!(sighting(&leaf(2)), Some(Sighting::Present { head }));
+        assert_eq!(
+            sighting(&leaf(1)),
+            Some(Sighting::Present { head: ZERO_DIGEST })
+        );
+        assert_eq!(sighting(&leaf(4)), Some(Sighting::Absent));
+        // The gap below `leaf(2)` holds keys between, and carries its own
+        // key's head.
+        let absent = (5..)
+            .map(leaf)
+            .find(|x| tree.low(x) == tree.positions[&leaf(2)]);
+        let absent = absent.expect("a key in the gap above leaf(2)");
+        let proof = tree.get_non_inclusion_proof(&absent);
+        assert_eq!(proof.head, head);
+        assert_eq!(sighting(&absent), Some(Sighting::Absent));
+        // A proof of another key, a forged head and a stale root fail.
+        let other = tree.get_non_inclusion_proof(&leaf(1));
+        assert_eq!(IndexedTree::<3>::sighting(&root, &leaf(2), &other), None);
+        let forged = GapProof {
+            head: ZERO_DIGEST,
+            ..tree.get_non_inclusion_proof(&leaf(2))
+        };
+        assert_eq!(IndexedTree::<3>::sighting(&root, &leaf(2), &forged), None);
+        tree.set_head(&leaf(2), &leaf(101));
+        assert_eq!(
+            IndexedTree::<3>::sighting(&tree.get_root(), &leaf(2), &forged),
+            None
+        );
+        // Inserting past a gap keeps the low key's head, proven from the
+        // root alone.
+        let key = absent;
+        let proof = tree.get_insert_proof(&key).unwrap();
+        let count = tree.len() as u64 + 1;
+        let after = IndexedTree::<3>::root_after_insert(&tree.get_root(), count, &key, &proof);
+        tree.insert(&key, &key);
+        assert_eq!(after, Some(tree.get_root()));
+        assert_eq!(tree.head(&leaf(2)), leaf(101));
     }
 
     /// The window is built in arrival order: the same keys in another order

@@ -106,6 +106,7 @@ use tokio::sync::Mutex;
 
 use glass_core::parameters::NetworkId;
 use glass_core::relations::coin::SentCoin;
+use glass_morps::network::NetworkProver;
 use glass_node::config::NamesSection;
 use glass_wallet::names::{
     self, Account, Bundles, Claimed, Escrowed, MAX_RECEIVED, NameKey, Received, Registered,
@@ -783,6 +784,8 @@ pub struct Names {
     /// The escrow accounts' network: the faucet's, pulling from `courier`.
     network: Network,
     transport: SharedTransport,
+    /// The faucet's prover, which the escrow accounts prove with.
+    prover: NetworkProver,
     chain: Chain,
     courier: String,
     app: Url,
@@ -919,13 +922,14 @@ impl Names {
     pub async fn open(
         network: Network,
         transport: SharedTransport,
+        prover: NetworkProver,
         section: &NamesSection,
         reserved: &[(&str, &std::path::Path)],
         faucet_app: &Url,
         faucet_courier: &str,
     ) -> anyhow::Result<Self> {
         let prepared = Self::prepare(section, reserved, faucet_app, faucet_courier)?;
-        Self::open_prepared(network, transport, prepared).await
+        Self::open_prepared(network, transport, prover, prepared).await
     }
 
     /// Open the names service a [`Prepared`] configuration names, in the
@@ -943,6 +947,7 @@ impl Names {
     pub async fn open_prepared(
         network: Network,
         transport: SharedTransport,
+        prover: NetworkProver,
         prepared: Prepared,
     ) -> anyhow::Result<Self> {
         let Prepared {
@@ -1072,6 +1077,7 @@ impl Names {
                 ..network
             },
             transport,
+            prover,
             courier,
             app,
             escrow_days,
@@ -1873,14 +1879,19 @@ impl Names {
     }
 
     /// The escrow account `secret` spends, kept in its keyfile.
-    async fn account_for(&self, address: &str, secret: &str) -> Result<WalletService, Error> {
+    async fn account_for(
+        &self,
+        address: &str,
+        secret: &str,
+    ) -> Result<WalletService<NetworkProver>, Error> {
         let gift = Gift::from_secret(&self.network, secret)?;
         let storage = FileStorage::open(self.keyfile(address)).map_err(Error::Io)?;
-        WalletService::open_gift(
+        WalletService::open_gift_with_prover(
             self.network.clone(),
             self.transport.clone(),
             Box::new(storage),
             &gift,
+            self.prover.clone(),
         )
         .await
     }
@@ -1926,7 +1937,7 @@ impl Names {
         let gift = Gift::from_secret(&self.network, secret)
             .map_err(|_| Refused(StatusCode::BAD_REQUEST, "secret"))?;
         let proof = proof
-            .parse::<SentCoin>()
+            .parse::<SentCoin<NetworkProver>>()
             .ok()
             .filter(|p| p.coin.recipient == gift.address)
             .ok_or(Refused(StatusCode::BAD_REQUEST, "proof"))?;
@@ -2144,7 +2155,7 @@ impl Names {
                 if matches!(inspect(&self.keyfile(&address)), Ok(None)) {
                     let _ = std::fs::remove_file(entry.path());
                 }
-            } else if unswept(&entry.path()) {
+            } else if unswept(&entry.path(), &self.prover) {
                 self.remove_keyfile(&address);
             } else if kept.insert(address.clone()) {
                 eprintln!(
@@ -2179,9 +2190,9 @@ impl Names {
         let Custody::Claimed { to, hint, .. } = &record.held else {
             return None;
         };
-        let wallet = std::fs::read(self.keyfile(address))
-            .ok()
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok());
+        let wallet = std::fs::read(self.keyfile(address)).ok().and_then(|bytes| {
+            glass_wallet::Wallet::from_keyfile_with_prover(&bytes, self.prover.clone()).ok()
+        });
         let sent = wallet.as_ref().and_then(|w| {
             w.history()
                 .iter()
@@ -2534,10 +2545,12 @@ impl Names {
 /// record names it (its sender, holding the secret and the tip's proof,
 /// still takes the tip back or uploads it again). One that does not read
 /// is not taken for one.
-fn unswept(path: &std::path::Path) -> bool {
+fn unswept(path: &std::path::Path, prover: &NetworkProver) -> bool {
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+        .and_then(|bytes| {
+            glass_wallet::Wallet::from_keyfile_with_prover(&bytes, prover.clone()).ok()
+        })
         .is_some_and(|wallet| {
             !wallet.ratchet_pending()
                 && wallet.unconfirmed_payments().next().is_none()
@@ -2825,6 +2838,7 @@ mod tests {
         Names::open(
             network(),
             ReqwestTransport::shared(),
+            NetworkProver::new(&network().consensus, None).unwrap(),
             &NamesSection {
                 data_dir: Some(dir.join("names")),
                 ..section
@@ -3144,6 +3158,7 @@ mod tests {
         let opened = Names::open(
             network(),
             ReqwestTransport::shared(),
+            NetworkProver::new(&network().consensus, None).unwrap(),
             &section,
             &[("the faucet's data_dir", &dir.join("faucet"))],
             &Url::parse("https://app.test/").unwrap(),
@@ -4217,6 +4232,7 @@ mod tests {
             let opened = Names::open(
                 network(),
                 ReqwestTransport::shared(),
+                NetworkProver::new(&network().consensus, None).unwrap(),
                 &NamesSection {
                     data_dir: Some(dir.join("names")),
                     ..Default::default()
@@ -4401,6 +4417,7 @@ mod tests {
                 ..network()
             },
             proofs.clone(),
+            NetworkProver::new(&network().consensus, None).unwrap(),
             &NamesSection {
                 data_dir: Some(dir.join("names")),
                 ..Default::default()
@@ -5092,9 +5109,11 @@ mod tests {
     }
 
     async fn open_on(dir: &std::path::Path, network: Network) -> anyhow::Result<Names> {
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
         Names::open(
             network,
             ReqwestTransport::shared(),
+            prover,
             &NamesSection {
                 data_dir: Some(dir.join("names")),
                 ..Default::default()
@@ -5359,6 +5378,7 @@ mod tests {
                 Names::open(
                     network(),
                     ReqwestTransport::shared(),
+                    NetworkProver::new(&network().consensus, None).unwrap(),
                     &NamesSection {
                         data_dir: Some(data_dir),
                         ..Default::default()

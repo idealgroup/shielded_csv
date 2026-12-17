@@ -353,24 +353,30 @@ mod tests {
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         assert!(response.verify(&sigil(1).nullifier()));
         // The response opens the record of the sigil the ledger accepted.
-        assert_eq!(
-            response.inclusion.record,
-            crate::ledger::sigil_log::SigilRecord::of(
-                &sigil(1),
-                crate::ledger::LedgerRef::genesis(),
-                crate::testing::test_publisher().public()
-            )
+        assert!(
+            response
+                .inclusion
+                .record
+                .same_sigil(&crate::ledger::sigil_log::SigilRecord::of(
+                    &sigil(1),
+                    crate::ledger::LedgerRef::genesis(),
+                    crate::testing::test_publisher().public()
+                ))
         );
 
         // A server cannot pair the genuine nullifier + Merkle path with a
-        // different commitment, anchor or public nonce: the leaf it
-        // recomputes no longer matches the one under the root.
+        // different commitment, anchor, tag or head: the leaf it recomputes
+        // no longer matches the one under the root.
         let mut tampered = response.clone();
         tampered.inclusion.record.commitment = sigil(2).msg;
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         let mut tampered = response.clone();
-        tampered.inclusion.record.nonce = sigil(2).published().nonce;
+        tampered.inclusion.record.head = [7; 32];
+        assert!(!tampered.verify(&sigil(1).nullifier()));
+
+        let mut tampered = response.clone();
+        tampered.inclusion.record.t = [7; 16];
         assert!(!tampered.verify(&sigil(1).nullifier()));
 
         // The tampering survives a wire round-trip as a *failure*, not as a

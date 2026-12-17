@@ -12,11 +12,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::list::Entry;
 use glass_core::ledger::StateRoot;
 use glass_core::ledger::accumulator::HistoryExtension;
 use glass_core::parameters::{Consensus, ConsensusMismatch};
 use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::RootConsistencyResponse;
+use glass_core::vrpc::{LandingResponse, ListResponse, RootConsistencyResponse, SightingResponse};
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -29,7 +30,7 @@ pub enum ClientError {
     Malformed,
     /// The RPC serves proofs under another consensus than the wallet's:
     /// they are over another network's history.
-    OtherConsensus(ConsensusMismatch),
+    OtherConsensus(Box<ConsensusMismatch>),
 }
 
 impl std::fmt::Display for ClientError {
@@ -265,6 +266,64 @@ impl HttpClient {
     ) -> Result<Option<BlockPublications>, ClientError> {
         self.get_json_optional(&format!("publications/{}", hex::encode(root.digest())))
             .await
+    }
+
+    /// The window leaf holding `nullifier` as of the block at history
+    /// `ordinal`, the block opened under the root `end`
+    /// (`GET /window/{hex}/{ordinal}/{end}`); `Ok(None)` where the service
+    /// has no such block under `end` (HTTP 404), with the validator's
+    /// signature of `end` if the service relays one. The response verifies
+    /// via [`SightingResponse::verify`].
+    pub async fn window_sighting(
+        &self,
+        nullifier: &Nullifier,
+        ordinal: u64,
+        end: &StateRoot,
+        consensus: &Consensus,
+    ) -> Result<Option<AttestedResponse<SightingResponse>>, ClientError> {
+        let path = format!(
+            "window/{}/{ordinal}/{}",
+            hex::encode(nullifier.0),
+            hex::encode(end.digest())
+        );
+        self.get_attested_optional(&path, consensus).await
+    }
+
+    /// Where the pair `entry` first landed under `nullifier` after the root
+    /// `after` (`GET /landing/{hex}/{d}/{t}/{after}`); `Ok(None)` while it
+    /// has not landed there (HTTP 404), and [`ClientError::Status`] `410`
+    /// where the service no longer keeps a block after `after`. The
+    /// response verifies via [`LandingResponse::verify`].
+    pub async fn landing(
+        &self,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        after: &StateRoot,
+        consensus: &Consensus,
+    ) -> Result<Option<AttestedResponse<LandingResponse>>, ClientError> {
+        let path = format!(
+            "landing/{}/{}/{}/{}",
+            hex::encode(nullifier.0),
+            hex::encode(entry.d),
+            hex::encode(entry.t),
+            hex::encode(after.digest())
+        );
+        self.get_attested_optional(&path, consensus).await
+    }
+
+    /// `nullifier`'s list entries in every block from history `first` to
+    /// the tip (`GET /list/{hex}/{first}`); `Ok(None)` unless the service
+    /// retains every block from `first` (HTTP 404). The response verifies
+    /// via [`ListResponse::verify`] (`docs/shielded-csv-sigil-mac.md` §4).
+    pub async fn list(
+        &self,
+        nullifier: &Nullifier,
+        first: u64,
+        consensus: &Consensus,
+    ) -> Result<Option<ListResponse>, ClientError> {
+        let path = format!("list/{}/{first}", hex::encode(nullifier.0));
+        let attested = self.get_attested_optional(&path, consensus).await?;
+        Ok(attested.map(|attested| attested.response))
     }
 }
 

@@ -126,6 +126,7 @@ use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
+use glass_morps::network::NetworkProver;
 use glass_node::config::{Config, LIGHTNING_ADDR, LightningSection};
 use glass_node::lightning::{Listing, Lnd, LndConfig, Payment, base64_std};
 use glass_node::lnurl::{self, AddressInvoice, Lnurl};
@@ -744,7 +745,7 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// The Lightning payout service.
 pub struct Payouts {
-    wallet: Mutex<WalletService>,
+    wallet: Mutex<WalletService<NetworkProver>>,
     /// Shared with the wallet's receipt hook, which logs each coin's
     /// arrival before the wallet saves it ([`Entry::Arrived`]).
     book: Arc<std::sync::Mutex<Book>>,
@@ -798,7 +799,7 @@ impl Payouts {
     /// The request is checked against the wallet before the service starts
     /// ([`check_standing_request`]).
     pub async fn new(
-        wallet: WalletService,
+        wallet: WalletService<NetworkProver>,
         log: Option<&Path>,
         payments: Arc<dyn Payments>,
         addresses: Arc<dyn Addresses>,
@@ -819,13 +820,15 @@ impl Payouts {
     /// in between (LND unreachable, say) leaves the next start to write it.
     pub async fn open_in(
         network: Network,
+        prover: NetworkProver,
         data_dir: &Path,
         payments: Arc<dyn Payments>,
         addresses: Arc<dyn Addresses>,
         policy: Policy,
     ) -> anyhow::Result<Self> {
         let own =
-            crate::own_wallet::open_recording_set_aside(network, data_dir, "lightning").await?;
+            crate::own_wallet::open_recording_set_aside(network, prover, data_dir, "lightning")
+                .await?;
         let set_aside = own
             .set_aside
             .as_deref()
@@ -848,7 +851,7 @@ impl Payouts {
     /// new log starts at LND's latest payment ([`Entry::Settled`]) and the
     /// record is then removed.
     async fn build(
-        mut wallet: WalletService,
+        mut wallet: WalletService<NetworkProver>,
         log: Option<&Path>,
         payments: Arc<dyn Payments>,
         addresses: Arc<dyn Addresses>,
@@ -1037,8 +1040,10 @@ impl Payouts {
             // together.
             window: file.bridge.window()?,
         };
+        let prover = NetworkProver::new(&network.consensus, file.morps_keys()?.as_deref())?;
         Self::open_in(
             network,
+            prover,
             &data_dir,
             Arc::new(lnd),
             Arc::new(Lnurl::new()),
@@ -1407,7 +1412,7 @@ impl Payouts {
 /// ([`PaymentRequest::address_for`]), must be taken at that mailbox by the
 /// wallet's own rule ([`glass_wallet::Wallet::takes_noted`]).
 fn check_standing_request(
-    wallet: &glass_wallet::Wallet,
+    wallet: &glass_wallet::Wallet<impl glass_core::relations::AccountProver>,
     encoded: &str,
     chain: Chain,
     network: NetworkId,
@@ -1442,7 +1447,7 @@ fn check_standing_request(
 }
 
 /// Every coin `wallet` holds, pending or credited.
-fn held(wallet: &WalletService) -> HashSet<Digest> {
+fn held(wallet: &WalletService<NetworkProver>) -> HashSet<Digest> {
     wallet
         .history()
         .iter()
@@ -1453,7 +1458,7 @@ fn held(wallet: &WalletService) -> HashSet<Digest> {
 }
 
 /// Every coin `wallet` holds credited: its sigil landed.
-fn credited(wallet: &WalletService) -> HashSet<Digest> {
+fn credited(wallet: &WalletService<NetworkProver>) -> HashSet<Digest> {
     wallet
         .history()
         .iter()

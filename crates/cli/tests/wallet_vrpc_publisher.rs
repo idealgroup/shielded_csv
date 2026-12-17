@@ -11,6 +11,8 @@
 //! consistency-proof anchor advance are covered by the `vrpc::client` /
 //! `archive::client` round-trip tests.
 
+mod common;
+
 use secp256k1::SecretKey;
 
 use glass_core::archive::Archive;
@@ -145,12 +147,9 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     assert!(landed.verify(&nullifier));
     // The sender ratchets, which times the coin; only then is there a coin
     // proof to hand over, and only against that is the coin credited.
-    let chain = vrpc
-        .root_consistency_between(&wallet.ledger_state(), &landed.root)
-        .unwrap()
-        .proof;
+    let landing = common::landing(&vrpc.ledger().lock().unwrap(), &wallet);
     let finalised = wallet
-        .ratchet(&landed, &attest(landed.root), &chain)
+        .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
     let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
@@ -228,11 +227,9 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     publish_pending(&mut publisher, &mut vrpc, &mut scanner).await;
     // The publication landed: Alice ratchets on it, which rotates her key.
     let landed = vrpc.inclusion(tx.sigil.nullifier()).unwrap();
-    let chain = vrpc
-        .root_consistency_between(&alice.ledger_state(), &landed.root)
-        .unwrap();
+    let landing = common::landing(&vrpc.ledger().lock().unwrap(), &alice);
     alice
-        .ratchet(&landed, &attest(landed.root), &chain.proof)
+        .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
         .unwrap();
 
     // Two more blocks: the spend is now outside the window B entirely.
@@ -435,11 +432,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // signed root, so Alice ratchets on it and hands Bob the proof.
     let landed = archive.inclusion(nullifier).unwrap();
     assert!(landed.verify(&nullifier));
-    let chain = archive
-        .root_consistency_between(&alice.ledger_state(), &landed.root)
-        .unwrap();
+    let landing = common::landing(archive.ledger(), &alice);
     alice
-        .ratchet(&landed, &attest(landed.root), &chain.proof)
+        .ratchet(&landing, &attest(StateRoot::of(&landing.published_at)))
         .unwrap();
     let proof = alice.coin_proof(&code).unwrap();
     // Bob credits the coin *as Alice recorded it*, moving onto its time by
@@ -495,7 +490,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     // The payload on the wire is a signed bundle naming this publisher.
     let bundle = decode_bundle(&block.payloads[0]).expect("a signed bundle");
     assert_eq!(bundle.publisher, identity);
-    assert!(bundle.verify());
+    assert!(bundle.verify(archive.ledger()));
 
     // Consensus attributes the accepted sigil to it...
     let outcome = archive
@@ -508,10 +503,13 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     // into the history leaf: re-labelling it breaks verification.
     let response = archive.inclusion(nullifier).unwrap();
     assert!(response.verify(&nullifier));
-    assert_eq!(response.inclusion.record.publisher, Some(identity));
+    assert_eq!(response.inclusion.record.publisher, Some(identity.into()));
     let mut relabelled = response.clone();
-    relabelled.inclusion.record.publisher =
-        Some(PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public());
+    relabelled.inclusion.record.publisher = Some(
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap())
+            .public()
+            .into(),
+    );
     assert!(!relabelled.verify(&nullifier));
 
     // A bundle nobody signed for is dropped whole — its sigils never land.

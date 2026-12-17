@@ -27,8 +27,10 @@ const CARRIED_QUERY: &str =
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?1) OR EXISTS(SELECT 1 FROM carriers WHERE scanned>?1)";
 const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL) OR EXISTS(SELECT 1 FROM carriers WHERE scanned IS NOT NULL)";
 
-/// Format 11 keys a sigil's rows by its nullifier digest.
-const INDEX_FORMAT: u32 = 11;
+/// Format 13 holds blocks and batches whose sigils carry their anchor's
+/// leaf count in place of its root. Format 14 holds them with a 16-byte
+/// tag.
+const INDEX_FORMAT: u32 = 14;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -130,6 +132,46 @@ impl Index {
             .0
             .query_row("SELECT offset FROM progress", [], |r| r.get(0)))
     }
+    /// Check the signatures `event` holds, read back from the log, before
+    /// [`Self::apply`] indexes it, each over the root of the logged block
+    /// that reached its sigil's count, else the root `roots` (the ledger)
+    /// has there. Followers check a block only by the aggregate of the batch
+    /// posting it, which other responses with the same weighted sum satisfy
+    /// as well, and the record serves each signature: so each sigil of a
+    /// sequenced block is checked, and a batch's aggregate over its blocks.
+    /// A count neither has a root at is past a ledger behind the log, whose
+    /// replay checks the block (`Ledger::apply_block`); what does not decode
+    /// is left to [`Self::apply`] to refuse.
+    pub fn check_signatures<H>(
+        &self,
+        event: &Event<H>,
+        roots: &impl AnchorRoots,
+    ) -> io::Result<()> {
+        let roots = |n: u64| {
+            (n.checked_sub(1).and_then(|ordinal| self.block(ordinal)))
+                .map(|block| block.root)
+                .or_else(|| roots.root_at(n))
+        };
+        let refusal = match event {
+            Event::Sequenced { block } => (hex::decode(block).ok())
+                .and_then(|bytes| L2Block::decode(&bytes))
+                .is_some_and(|block| {
+                    !(block.sigils.iter())
+                        .all(|sigil| roots(sigil.anchor).is_none_or(|root| sigil.verify(&root)))
+                })
+                .then_some("invalid sigil signature in a sequenced block of the publisher log"),
+            Event::Published { bytes } if self.1 == Sequencing::Validator => (hex::decode(bytes)
+                .ok())
+            .and_then(|bytes| Batch::decode(&bytes))
+            .is_some_and(|batch| batch.has_anchor_roots(&roots) && !batch.verify_accounts(&roots))
+            .then_some("batch missing or conflicting sequenced record"),
+            _ => None,
+        };
+        refusal.map_or(Ok(()), |refusal| {
+            Err(io::Error::new(io::ErrorKind::InvalidData, refusal))
+        })
+    }
+
     pub fn apply<H: Serialize + DeserializeOwned>(
         &mut self,
         event: Event<H>,
@@ -163,16 +205,6 @@ impl Index {
                 let bytes =
                     hex::decode(block).map_err(|_| io::Error::other("bad logged block hex"))?;
                 let block = L2Block::decode(&bytes).ok_or_else(|| unreplayable(UNREADABLE_LOG))?;
-                // Followers check a block only by the aggregate of the
-                // batch posting it, which other responses with the same
-                // weighted sum satisfy as well. The record serves each
-                // signature, so each is checked here.
-                if !block.sigils.iter().all(|sigil| sigil.verify(&sigil.sig)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid sigil signature in a sequenced block of the publisher log",
-                    ));
-                }
                 let held: Option<Vec<u8>> = io(tx
                     .query_row(
                         "SELECT body FROM blocks WHERE ordinal=?",
@@ -205,7 +237,6 @@ impl Index {
                             "batch missing or conflicting sequenced record",
                         )
                     };
-                    let mut logged = Vec::with_capacity(batch.blocks.len());
                     for block in &batch.blocks {
                         let held: Option<Vec<u8>> = io(tx
                             .query_row(
@@ -221,12 +252,6 @@ impl Index {
                         if &CarriedBlock::from(&held) != block {
                             return Err(conflicting());
                         }
-                        logged.push(held);
-                    }
-                    // The batch's one aggregate is over the logged blocks'
-                    // signatures, each checked when its block was logged.
-                    if Batch::from_blocks(&logged).response != batch.response {
-                        return Err(conflicting());
                     }
                     for block in &batch.blocks {
                         io(tx.execute(

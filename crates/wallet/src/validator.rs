@@ -50,7 +50,7 @@ pub enum AttestError {
     },
     /// The validator runs another consensus than the wallet: its signature
     /// is over another network's roots.
-    OtherConsensus(ConsensusMismatch),
+    OtherConsensus(Box<ConsensusMismatch>),
 }
 
 impl std::fmt::Display for AttestError {
@@ -209,9 +209,13 @@ mod tests {
         let dead_network = dead.network();
         let dead_genesis = dead.root();
         let dead = share(dead);
-        dead.lock()
-            .unwrap()
-            .ingest_block(1, [bundle(&[sigil_anchored(1, dead_genesis)])]);
+        dead.lock().unwrap().ingest_block(
+            1,
+            [bundle(&[sigil_anchored(
+                1,
+                glass_core::ledger::LedgerRef::genesis_of(&dead_network),
+            )])],
+        );
         let dead_tip = dead.lock().unwrap().root();
         assert_ne!(dead_tip, dead_genesis);
         let relayed = |root: &StateRoot| key.attest(&dead.lock().unwrap(), root).unwrap();
@@ -302,8 +306,8 @@ mod tests {
             ValidatorClient::new(&base, key.public(), elsewhere, NetworkId::unbound())
                 .attest(&tip)
                 .await,
-            Err(AttestError::OtherConsensus(ConsensusMismatch { ours, theirs }))
-                if ours == elsewhere && theirs == consensus
+            Err(AttestError::OtherConsensus(mismatch))
+                if *mismatch == ConsensusMismatch { ours: elsewhere, theirs: consensus }
         ));
     }
 

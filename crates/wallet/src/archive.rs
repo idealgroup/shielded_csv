@@ -13,11 +13,13 @@ use crate::transport::SharedTransport;
 use std::num::NonZeroU32;
 
 use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::list::Entry;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
-    CandidateExpiryResponse, RangeNonInclusionResponse, RootConsistencyResponse,
+    CandidateExpiryResponse, LandingResponse, ListResponse, RangeNonInclusionResponse,
+    RootConsistencyResponse, SightingResponse,
 };
 use glass_core::vrpc::{InclusionResponse, InclusionStart, TipResponse};
 
@@ -106,8 +108,9 @@ impl ArchiveClient {
             .await
     }
 
-    /// Fetch absence from the blocks after `anchor` through this candidate's
-    /// last admissible block (`GET /non-inclusion-range/{hex}/{anchor}/deadline`).
+    /// Fetch the expiry evidence of a candidate anchored at `anchor`
+    /// ([`glass_core::vrpc::candidate_expiry`],
+    /// `GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
         nullifier: &Nullifier,
@@ -185,6 +188,39 @@ impl ArchiveClient {
                 &self.consensus,
             )
             .await
+    }
+
+    /// [`HttpClient::window_sighting`] from the archive, at any block.
+    pub async fn window_sighting(
+        &self,
+        nullifier: &Nullifier,
+        ordinal: u64,
+        end: &StateRoot,
+    ) -> Result<Option<AttestedResponse<SightingResponse>>, ClientError> {
+        self.http
+            .window_sighting(nullifier, ordinal, end, &self.consensus)
+            .await
+    }
+
+    /// [`HttpClient::landing`] from the archive, from any block.
+    pub async fn landing(
+        &self,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        after: &StateRoot,
+    ) -> Result<Option<AttestedResponse<LandingResponse>>, ClientError> {
+        self.http
+            .landing(nullifier, entry, after, &self.consensus)
+            .await
+    }
+
+    /// [`HttpClient::list`] from the archive, from any block.
+    pub async fn list(
+        &self,
+        nullifier: &Nullifier,
+        first: u64,
+    ) -> Result<Option<ListResponse>, ClientError> {
+        self.http.list(nullifier, first, &self.consensus).await
     }
 
     /// Fetch a root-consistency proof between two roots

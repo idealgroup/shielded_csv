@@ -22,10 +22,12 @@ use tokio::sync::Mutex;
 use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{Ledger, LedgerConfig, share};
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, Sequencing};
+use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use glass_core::relations::Mock;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
+use glass_morps::network::NetworkProver;
 use glass_node::config::{FaucetSection, ProviderSection};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
@@ -35,14 +37,18 @@ use glass_node::testing::spawn_router;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::request::Chain;
 use glass_wallet::service::{Origin, Recipient};
-use glass_wallet::storage::{FileStorage, MemoryStorage};
+use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, Wallet, WalletService};
+use glass_wallet::{Network, WalletService};
 
 use glass_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus};
 use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
+/// The prover of every network here: Mock, as `Consensus::new` names.
+const PROVER: NetworkProver = NetworkProver::Mock(Mock {
+    uniqueness_window: WINDOW,
+});
 /// The most sigils the test publisher puts in a bundle, one bundle a block.
 const BUNDLE: usize = 4;
 const AMOUNT: u64 = 100;
@@ -129,7 +135,7 @@ async fn funded(
         data_dir: Some(data_dir.to_owned()),
         ..Default::default()
     };
-    let recipient = glass_cli::faucet::address(offline_network(), &section)
+    let recipient = glass_cli::faucet::address(offline_network(), PROVER, &section)
         .await
         .unwrap();
     let deposit = GenesisDeposit {
@@ -363,11 +369,11 @@ impl Browser {
 
     /// The token requests `wallet` makes of this faucet for a GitHub
     /// login, in hex.
-    async fn requests(&self, wallet: &WalletService) -> String {
+    async fn requests(&self, wallet: &WalletService<NetworkProver>) -> String {
         self.requests_for(wallet, "github").await
     }
 
-    async fn requests_for(&self, wallet: &WalletService, slot: &str) -> String {
+    async fn requests_for(&self, wallet: &WalletService<NetworkProver>, slot: &str) -> String {
         let (issuer, _, days) = self.keys().await;
         let key = wallet.wallet().faucet_token_key();
         hex::encode(faucet_tokens::requests(&key, &issuer, slot, &days).unwrap())
@@ -424,17 +430,21 @@ impl Browser {
 
     /// Sign in as `user` for `wallet`'s token requests: where the faucet
     /// sends the browser back to.
-    async fn join(&self, wallet: &WalletService, user: u64) -> String {
+    async fn join(&self, wallet: &WalletService<NetworkProver>, user: u64) -> String {
         let (cookie, callback) = self.sign_in(&self.requests(wallet).await, user).await;
         self.finish(&callback, &cookie).await
     }
 
     /// `wallet`'s tokens, if its requests are on record, and today.
-    async fn tokens(&self, wallet: &WalletService) -> Option<(Vec<DayToken>, u32)> {
+    async fn tokens(&self, wallet: &WalletService<NetworkProver>) -> Option<(Vec<DayToken>, u32)> {
         self.tokens_for(wallet, "github").await
     }
 
-    async fn tokens_for(&self, wallet: &WalletService, slot: &str) -> Option<(Vec<DayToken>, u32)> {
+    async fn tokens_for(
+        &self,
+        wallet: &WalletService<NetworkProver>,
+        slot: &str,
+    ) -> Option<(Vec<DayToken>, u32)> {
         let (issuer, today, days) = self.keys().await;
         let (_, _, published) = self.published().await;
         let key = wallet.wallet().faucet_token_key();
@@ -459,7 +469,7 @@ impl Browser {
     }
 
     /// `wallet`'s token for `day`.
-    async fn token(&self, wallet: &WalletService, day: u32) -> String {
+    async fn token(&self, wallet: &WalletService<NetworkProver>, day: u32) -> String {
         let (tokens, _) = self.tokens(wallet).await.unwrap();
         tokens.into_iter().find(|t| t.day == day).unwrap().token
     }
@@ -480,7 +490,12 @@ impl Browser {
 
     /// The whole of a first claim: sign in as `user`, fetch `wallet`'s
     /// tokens and spend the first on `request`.
-    async fn claim(&self, wallet: &WalletService, request: &str, user: u64) -> String {
+    async fn claim(
+        &self,
+        wallet: &WalletService<NetworkProver>,
+        request: &str,
+        user: u64,
+    ) -> String {
         let back = self.join(wallet, user).await;
         assert_eq!(back, "https://app.test/?faucet=issued&provider=github");
         self.redeem(&self.token(wallet, FIRST).await, request)
@@ -500,11 +515,12 @@ fn spent(dir: &std::path::Path) -> usize {
     }
 }
 
-async fn wallet(network: &Network) -> WalletService {
-    WalletService::create(
+async fn wallet(network: &Network) -> WalletService<NetworkProver> {
+    WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -518,7 +534,7 @@ static MAILBOX_KEYS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// A new payment request of `wallet`, whose mailbox `posted_proof` can read.
-async fn request(wallet: &mut WalletService) -> String {
+async fn request(wallet: &mut WalletService<NetworkProver>) -> String {
     let request = wallet.new_request(None, None).await.unwrap();
     let account = wallet.wallet();
     let index = account.addresses_issued() - 1;
@@ -532,9 +548,9 @@ async fn request(wallet: &mut WalletService) -> String {
 
 /// The coin proof a courier post carries, if it is a handoff to a mailbox
 /// `request` issued: the opening, then the sealed message.
-fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin>> {
+fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin<NetworkProver>>> {
     use glass_core::claim::coin::CoinHandoff;
-    use glass_wallet::message::{CourierMessage, open_message};
+    use glass_wallet::message::{CourierMessage, open_message_for};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
     let opening = glass_core::resource::id::MailboxOpening::from_bytes(opening).ok()?;
     let key = *MAILBOX_KEYS
@@ -542,7 +558,7 @@ fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin
         .lock()
         .unwrap()
         .get(&opening.address().0)?;
-    match open_message(Chain::Local.hrp(), &opening, &key, None, envelope)? {
+    match open_message_for::<NetworkProver>(Chain::Local.hrp(), &opening, &key, None, envelope)? {
         CourierMessage::Handoff {
             handoff: CoinHandoff::Coin(proof),
         } => Some(proof),
@@ -580,7 +596,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
         ..Default::default()
     });
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -881,7 +897,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
         ..Default::default()
     });
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -963,7 +979,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
     let serve = |section: FaucetSection| {
         let network = nodes.network.clone();
         async move {
-            let faucet = Arc::new(Faucet::open(network, &section, None).await.unwrap());
+            let faucet = Arc::new(Faucet::open(network, PROVER, &section, None).await.unwrap());
             Browser {
                 http: reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -994,9 +1010,14 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
 
     // A campaign under way keeps its secret and records on disk, all made
     // when it opens.
-    let faucet = Faucet::open(nodes.network.clone(), &section("faucet", today()), None)
-        .await
-        .unwrap();
+    let faucet = Faucet::open(
+        nodes.network.clone(),
+        PROVER,
+        &section("faucet", today()),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(files.iter().all(|file| file.exists()));
     drop(faucet);
     std::fs::write(&files[1], br#"{"accounts":{}}"#).unwrap();
@@ -1030,7 +1051,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
         ..section("none", 0)
     };
     assert!(
-        Faucet::open(nodes.network.clone(), &none, None)
+        Faucet::open(nodes.network.clone(), PROVER, &none, None)
             .await
             .is_err()
     );
@@ -1065,7 +1086,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     let status = |section: FaucetSection| {
         let network = nodes.network.clone();
         async move {
-            let faucet = Arc::new(Faucet::open(network, &section, None).await.unwrap());
+            let faucet = Arc::new(Faucet::open(network, PROVER, &section, None).await.unwrap());
             let browser = Browser {
                 http: reqwest::Client::new(),
                 faucet: spawn_router(glass_cli::faucet::router(faucet)).await,
@@ -1075,7 +1096,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     };
     let open = |section: FaucetSection| {
         let network = nodes.network.clone();
-        async move { drop(Faucet::open(network, &section, None).await.unwrap()) }
+        async move { drop(Faucet::open(network, PROVER, &section, None).await.unwrap()) }
     };
     // Over long ago as one campaign, but repeating: the window under way,
     // the fifth, today its second day.
@@ -1221,7 +1242,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
         ..section("none", 0, Some(true))
     };
     assert!(
-        Faucet::open(nodes.network.clone(), &none, None)
+        Faucet::open(nodes.network.clone(), PROVER, &none, None)
             .await
             .is_err()
     );
@@ -1248,9 +1269,14 @@ async fn welcomes_stop_at_the_days_share_of_their_budget() {
         welcome_budget: Some(budget),
         ..Default::default()
     };
-    let faucet = Faucet::open(nodes.network.clone(), &section(4 * WELCOME), Some(deposit))
-        .await
-        .unwrap();
+    let faucet = Faucet::open(
+        nodes.network.clone(),
+        PROVER,
+        &section(4 * WELCOME),
+        Some(deposit),
+    )
+    .await
+    .unwrap();
     let mut requests = Vec::new();
     for _ in 0..3 {
         let mut payee = wallet(&nodes.network).await;
@@ -1266,17 +1292,27 @@ async fn welcomes_stop_at_the_days_share_of_their_budget() {
     // Paid welcomes still count, across a restart too.
     assert_eq!(faucet.queue_welcome(&requests[2]), Err(Unwelcome::Empty));
     drop(faucet);
-    let faucet = Faucet::open(nodes.network.clone(), &section(4 * WELCOME), Some(deposit))
-        .await
-        .unwrap();
+    let faucet = Faucet::open(
+        nodes.network.clone(),
+        PROVER,
+        &section(4 * WELCOME),
+        Some(deposit),
+    )
+    .await
+    .unwrap();
     assert_eq!(faucet.queue_welcome(&requests[2]), Err(Unwelcome::Empty));
     // One already paid is still let through, to recover its proof.
     assert!(faucet.queue_welcome(&requests[0]).is_ok());
     drop(faucet);
     // A larger budget has room again.
-    let faucet = Faucet::open(nodes.network.clone(), &section(6 * WELCOME), Some(deposit))
-        .await
-        .unwrap();
+    let faucet = Faucet::open(
+        nodes.network.clone(),
+        PROVER,
+        &section(6 * WELCOME),
+        Some(deposit),
+    )
+    .await
+    .unwrap();
     assert_eq!(faucet.queue_welcome(&requests[2]), Ok(1));
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1323,6 +1359,7 @@ async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
     let faucet = Arc::new(
         Faucet::open(
             nodes.network.clone(),
+            PROVER,
             &deployed_section(&dir),
             Some(deposit),
         )
@@ -1385,6 +1422,7 @@ async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
     let faucet = Arc::new(
         Faucet::open(
             nodes.network.clone(),
+            PROVER,
             &deployed_section(&dir),
             Some(deposit),
         )
@@ -1485,7 +1523,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -1582,7 +1620,13 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     // Anyone who reaches the welcome listener is paid, so it binds nothing
     // but a loopback address.
     for addr in ["0.0.0.0:8141", "[::]:8141", "192.0.2.1:8141"] {
-        let refused = Faucet::open(nodes.network.clone(), &section(addr, "faucet"), None).await;
+        let refused = Faucet::open(
+            nodes.network.clone(),
+            PROVER,
+            &section(addr, "faucet"),
+            None,
+        )
+        .await;
         let error = format!("{:#}", refused.err().expect(addr));
         assert!(error.contains("loopback"), "{error}");
     }
@@ -1591,6 +1635,7 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let faucet = Arc::new(
         Faucet::open(
             nodes.network.clone(),
+            PROVER,
             &section("127.0.0.1:0", "faucet"),
             Some(deposit),
         )
@@ -1734,6 +1779,7 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
             courier: nodes.network.courier.clone(),
             ..rich.network.clone()
         },
+        PROVER,
         &section("127.0.0.1:0", "full"),
         Some(rich_deposit),
     )
@@ -1775,10 +1821,10 @@ async fn faucet_address_never_sets_a_wallet_aside() {
         data_dir: Some(data_dir.clone()),
         ..Default::default()
     };
-    let made = glass_cli::faucet::address(network(""), &section)
+    let made = glass_cli::faucet::address(network(""), PROVER, &section)
         .await
         .unwrap();
-    let again = glass_cli::faucet::address(network(""), &section)
+    let again = glass_cli::faucet::address(network(""), PROVER, &section)
         .await
         .unwrap();
     assert_eq!(made, again);
@@ -1795,7 +1841,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let before = entries();
 
     // Another network's: the same keys and settings under another marker.
-    let refused = glass_cli::faucet::address(network("5c06"), &section).await;
+    let refused = glass_cli::faucet::address(network("5c06"), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("another network's wallet"));
     assert!(message.contains("was made on another network"), "{message}");
     assert!(message.contains("genesis deposit pays"), "{message}");
@@ -1807,7 +1853,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let mut newer = saved.clone();
     newer[0] += 1;
     std::fs::write(&keyfile, &newer).unwrap();
-    let refused = glass_cli::faucet::address(network(""), &section).await;
+    let refused = glass_cli::faucet::address(network(""), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("a newer wallet"));
     assert!(
         message.contains("keyfile is not a valid wallet"),
@@ -1820,7 +1866,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let mut older = saved.clone();
     older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
-    let refused = glass_cli::faucet::address(network(""), &section).await;
+    let refused = glass_cli::faucet::address(network(""), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("an older wallet"));
     assert!(
         message.contains("was saved by an older version"),
@@ -1833,161 +1879,11 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     // Restored, it is read again: the same address.
     std::fs::write(&keyfile, &saved).unwrap();
     assert_eq!(
-        glass_cli::faucet::address(network(""), &section)
+        glass_cli::faucet::address(network(""), PROVER, &section)
             .await
             .unwrap(),
         made
     );
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Format 47 can be checked with the candidate binary before replacing the
-/// installed binary, and taken up by the running faucet on the same network.
-#[tokio::test]
-async fn faucet_takes_up_format_47_without_replacing_its_wallet() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-format47-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let wallet_dir = dir.join("wallet");
-    let keyfile = wallet_dir.join("wallet.bin");
-    // The validator and consensus configuration of the public test fixture.
-    let mut one = [0; 32];
-    one[31] = 1;
-    let validator = ValidatorKey::new(SecretKey::from_slice(&one).unwrap()).public();
-    let network = Network {
-        validator: Some(validator),
-        publisher_key: None,
-        consensus: Consensus::new(100, 200).with_sequencing(Sequencing::Validator),
-        unbound_for_testing: false,
-        ..offline_network()
-    };
-    let section = FaucetSection {
-        data_dir: Some(dir.clone()),
-        url: Some("http://127.0.0.1:1".into()),
-        app: Some("https://app.test/".into()),
-        courier: Some("https://courier.test/".into()),
-        welcome_addr: Some("127.0.0.1:0".into()),
-        ..Default::default()
-    };
-    let current = Wallet::from_keyfile(include_bytes!(
-        "../../wallet/tests/fixtures/pending-format49-no-sent.bin"
-    ))
-    .unwrap();
-    let deposit = GenesisDeposit {
-        recipient: current.address(),
-        amount: Value(5),
-    };
-    assert!(
-        Faucet::open(network.clone(), &section, Some(deposit))
-            .await
-            .is_err()
-    );
-    assert!(!keyfile.exists());
-
-    std::fs::create_dir_all(&wallet_dir).unwrap();
-    let old = include_bytes!("../../wallet/tests/fixtures/pending-format47-no-sent.bin");
-    std::fs::write(&keyfile, old).unwrap();
-    let existing = || std::fs::read(&keyfile).unwrap();
-    assert_eq!(
-        glass_cli::faucet::address(network.clone(), &section)
-            .await
-            .unwrap(),
-        deposit.recipient
-    );
-    assert!(existing() == old);
-
-    let wrong_deposit = GenesisDeposit {
-        recipient: Wallet::generate(&mut rand::make_rng()).address(),
-        ..deposit
-    };
-    let wrong = Faucet::open(network.clone(), &section, Some(wrong_deposit)).await;
-    assert!(
-        wrong
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("recipient is not this faucet's address")
-    );
-    assert!(existing() == old);
-    drop(
-        Faucet::open(network.clone(), &section, Some(deposit))
-            .await
-            .unwrap(),
-    );
-    assert!(existing() == old);
-
-    let mut wallet = WalletService::open_faucet(
-        network,
-        ReqwestTransport::shared(),
-        Box::new(FileStorage::open(&keyfile).unwrap()),
-    )
-    .await
-    .unwrap();
-    let blocked_tmp = wallet_dir.join("wallet.bin.tmp");
-    std::fs::create_dir(&blocked_tmp).unwrap();
-    assert!(wallet.set_app_data(vec![1]).await.is_err());
-    assert!(wallet.app_data().is_empty());
-    assert!(existing() == old);
-    std::fs::remove_dir(&blocked_tmp).unwrap();
-
-    wallet.set_app_data(vec![1]).await.unwrap();
-    let saved = Wallet::from_keyfile(&existing()).unwrap();
-    assert_eq!(saved.address(), current.address());
-    assert_eq!(saved.identity(), current.identity());
-    assert_eq!(saved.network(), current.network());
-    assert_eq!(saved.balance(), current.balance());
-    assert_eq!(saved.app_data(), &[1]);
-    assert_eq!(
-        saved.pending_transaction().unwrap().to_bytes(),
-        current.pending_transaction().unwrap().to_bytes()
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// `glass faucet network` prints the identity of the network the main
-/// demo's config names, opening no wallet: the same on every run, and
-/// another under another nonce or marker, as the deploy that compares it
-/// with the host's record needs (deploy/install-node.sh).
-#[test]
-fn faucet_network_prints_the_configs_network_identity() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-network-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let config = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
-    )
-    .unwrap()
-    .replace("/var/lib/glasscoins/", &format!("{}/", dir.display()));
-    let identity = |config: &str| {
-        let path = dir.join("glass_coins.toml");
-        std::fs::write(&path, config).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
-            .args(["faucet", "--config"])
-            .arg(&path)
-            .arg("network")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let printed = String::from_utf8(out.stdout).unwrap();
-        let printed = printed.trim_end().to_string();
-        assert!(printed.len() == 64 && printed.bytes().all(|b| b.is_ascii_hexdigit()));
-        printed
-    };
-    let main = identity(&config);
-    assert_eq!(identity(&config), main);
-    let nonce = config
-        .lines()
-        .find(|line| line.starts_with("nonce = "))
-        .unwrap();
-    let other_nonce = config.replace(nonce, &format!("nonce = \"{}\"", "11".repeat(32)));
-    assert_ne!(identity(&other_nonce), main);
-    let other_marker = config.replace("marker = \"5c07\"", "marker = \"5c08\"");
-    assert_ne!(identity(&other_marker), main);
-    // Nothing was made: no wallet, no faucet directory.
-    assert!(!dir.join("faucet").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2010,7 +1906,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
         welcome_addr: Some("127.0.0.1:0".into()),
         ..Default::default()
     };
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     let keyfile = wallet_dir.join("wallet.bin");
@@ -2036,7 +1932,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
     newer[0] += 1;
     for corrupt in [newer, saved[..saved.len() - 1].to_vec()] {
         std::fs::write(&keyfile, &corrupt).unwrap();
-        let refused = Faucet::open(nodes.network.clone(), &section, Some(deposit)).await;
+        let refused = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit)).await;
         assert!(
             format!("{:#}", refused.err().expect("corrupt keyfile"))
                 .contains("keyfile is not a valid wallet")
@@ -2053,7 +1949,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
         .open(data_dir.join("faucet.lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    let busy = Faucet::open(nodes.network.clone(), &section, Some(deposit)).await;
+    let busy = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit)).await;
     assert!(format!("{:#}", busy.err().expect("locked")).contains("another faucet is starting"));
     drop(lock);
 
@@ -2062,7 +1958,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
     let mut older = saved.clone();
     older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
-    let refused = Faucet::open(nodes.network.clone(), &section, Some(deposit)).await;
+    let refused = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit)).await;
     assert!(
         format!("{:#}", refused.err().expect("unsupported older keyfile"))
             .contains("was saved by an older version")
@@ -2070,7 +1966,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
     assert!(std::fs::read(&keyfile).unwrap() == older);
     assert!(wallet_dir.join("claims.json").exists());
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, None)
+        Faucet::open(nodes.network.clone(), PROVER, &section, None)
             .await
             .unwrap(),
     );
@@ -2136,7 +2032,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     };
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     // Restarting before payout loses only the in-memory queue: retry is safe.
@@ -2146,7 +2042,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     if failed_submit {
         payout_network.publisher = spawn_router(Router::new()).await;
     }
-    let faucet = Faucet::open(payout_network, &section, Some(deposit))
+    let faucet = Faucet::open(payout_network, PROVER, &section, Some(deposit))
         .await
         .unwrap();
     faucet.queue_welcome(&to).unwrap();
@@ -2163,7 +2059,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         .unwrap();
     assert_eq!(pending_coins.len(), 1);
     drop(faucet);
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     let mut changed =
@@ -2259,7 +2155,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
         ..Default::default()
     });
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -2327,19 +2223,19 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
         welcome_amount: Some(WELCOME),
         ..Default::default()
     };
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     drop(faucet);
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile(&saved).unwrap();
+    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     assert_eq!(payer.balance(), Value(3 * WELCOME));
     assert!(matches!(
         payer.received_coins(),
         [glass_core::claim::coin::Received::Deposit(_)]
     ));
     // Opened again, it credits nothing twice.
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     let mut user = wallet(&nodes.network).await;
@@ -2354,7 +2250,7 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
     assert_eq!(user.balance(), Value(WELCOME));
     drop(faucet);
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile(&saved).unwrap();
+    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     assert_eq!(payer.balance(), Value(2 * WELCOME));
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
@@ -2386,7 +2282,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     // The coin proof a stored envelope holds for the recipient.
     let proof_in =
         |envelope: &[u8]| posted_proof(&[&opening.to_bytes()[..], envelope].concat()).unwrap();
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     faucet.queue_welcome(&to).unwrap();
@@ -2423,7 +2319,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
             .is_empty()
     );
     drop(faucet);
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     // There is no balance left for another payment. Admission still succeeds,
@@ -2463,7 +2359,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     assert_eq!(recipient.history()[0].coin, coin);
     // Inspect only public transfer metadata; never print the keyfile.
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile(&saved).unwrap();
+    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     // The genesis deposit, then the one welcome.
     assert_eq!(payer.history().len(), 3);
     assert_eq!(payer.history()[1].coin, coin);
@@ -2524,7 +2420,7 @@ async fn slow_recovery_upload_does_not_block_new_welcomes() {
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -2638,7 +2534,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
         ..Default::default()
     });
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -2752,7 +2648,7 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
         welcome_amount: Some(WELCOME),
         ..Default::default()
     };
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     let mut first = wallet(&nodes.network).await;
@@ -2833,7 +2729,7 @@ async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() 
         welcome_amount: Some(WELCOME),
         ..Default::default()
     };
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     let mut first = wallet(&nodes.network).await;
@@ -2889,7 +2785,7 @@ async fn serving(
         ..Default::default()
     });
     let faucet = Arc::new(
-        Faucet::open(network.clone(), &section, Some(deposit))
+        Faucet::open(network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -2964,7 +2860,7 @@ async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() 
 
     // Restarted, the faucet publishes the coin it had saved, and the claim's
     // retry finds its token spent.
-    let faucet = Faucet::open(nodes.network.clone(), &section, Some(deposit))
+    let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
     faucet.settle().await;
@@ -2988,7 +2884,7 @@ async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() 
     let wallet_dir = dir.join("faucet/wallet");
     let [key, issued, spent_file] =
         ["tokens.key", "issued.json", "spent.json"].map(|name| wallet_dir.join(name));
-    let open = || Faucet::open(nodes.network.clone(), &section, Some(deposit));
+    let open = || Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit));
     for lost in [&spent_file, &issued] {
         let kept = std::fs::read(lost).unwrap();
         std::fs::remove_file(lost).unwrap();
@@ -3095,7 +2991,7 @@ async fn coins_paid_to_the_faucets_own_request_are_received() {
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -3186,7 +3082,7 @@ async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open(network, &section, Some(deposit))
+        Faucet::open(network, PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -3274,7 +3170,7 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &section, Some(deposit))
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
             .await
             .unwrap(),
     );
@@ -3305,7 +3201,9 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
     std::fs::write(&keyfile, &stored).unwrap();
     faucet.settle().await;
     assert_eq!(balance().await, 1_000 - WELCOME);
-    let saved = glass_wallet::Wallet::from_keyfile(&std::fs::read(&keyfile).unwrap()).unwrap();
+    let saved =
+        glass_wallet::Wallet::from_keyfile_with_prover(&std::fs::read(&keyfile).unwrap(), PROVER)
+            .unwrap();
     assert_eq!(saved.balance(), Value(1_000 - WELCOME));
     assert!(saved.ratchet_pending());
 

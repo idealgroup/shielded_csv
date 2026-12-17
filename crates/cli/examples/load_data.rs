@@ -118,7 +118,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
     let network = NetworkArgs::default().network(&file)?;
     network.consensus.check_bounds()?;
     network.require_identity()?;
-    let genesis = StateRoot::of(&network.genesis());
+    let genesis = network.genesis();
     fs::create_dir_all(&out)?;
     let lock = fs::File::options()
         .create(true)
@@ -129,7 +129,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
     let stamp = out.join("genesis");
     let expected = format!(
         "genesis={}\nsigils={sigils}\ncas_keys={cas_keys}\ncas_steps={cas_steps}\nfill_keys={fill_keys}\nseed={seed}\norigin={origin}\n",
-        hex::encode(genesis.digest())
+        hex::encode(StateRoot::of(&genesis).digest())
     );
     // A key's seed is its place under the run's seed.
     let key_of = |n: u64| {
@@ -172,7 +172,7 @@ fn fixtures(
     stamp: &std::path::Path,
     expected: &str,
     origin: &str,
-    genesis: glass_core::ledger::StateRoot,
+    genesis: glass_core::ledger::LedgerRef,
     seed: u64,
     [sigils, cas_keys, cas_steps, fill_keys]: [u64; 4],
     key_of: impl Fn(u64) -> IDSeed,
@@ -458,9 +458,9 @@ mod tests {
             let network = NetworkArgs::default()
                 .network(&Config::load(Some(&config)).unwrap())
                 .unwrap();
-            assert_eq!(tx.sigil.anchor, StateRoot::of(&network.genesis()).digest());
-            assert!(tx.sigil.verify(&tx.sigil.sig));
-            tx.sigil.anchor
+            assert_eq!(tx.sigil.anchor, network.genesis().n);
+            assert!(tx.sigil.verify(&StateRoot::of(&network.genesis())));
+            rows[0][1].clone()
         };
         assert_ne!(generate_one("5c07"), generate_one("5c06"));
         fs::remove_dir_all(out).unwrap();

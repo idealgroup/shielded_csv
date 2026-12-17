@@ -57,6 +57,13 @@ pub struct Config {
     /// ([`Config::nonce`]): drawn at random when a chain is made. Unset is
     /// the zero nonce.
     pub nonce: Option<String>,
+    /// MORPS's family key (hex, 32 bytes) when the network's account proofs
+    /// are MORPS's ([`Config::proof_system`]), a consensus setting like the
+    /// nonce. Unset is Mock.
+    pub morps_key: Option<String>,
+    /// The MORPS key directory file, whose family key must be `morps_key`
+    /// ([`Config::morps_keys`]): local to a machine, not consensus.
+    pub morps_keys: Option<std::path::PathBuf>,
     /// Opt-in replay origin for a fresh ledger, inclusive; 0 means genesis.
     /// Unset starts at the live tip. Persisted ledgers resume their saved
     /// cursor and refuse a changed replay policy or origin.
@@ -597,6 +604,32 @@ impl Config {
                 .and_then(|bytes| bytes.try_into().ok())
                 .context("nonce must be 32 bytes of hex")
         })
+    }
+
+    /// The proof system `morps_key` names: MORPS under that family key, or
+    /// Mock when unset.
+    pub fn proof_system(&self) -> anyhow::Result<glass_core::parameters::ProofSystem> {
+        use glass_core::parameters::ProofSystem;
+        self.morps_key
+            .as_ref()
+            .map_or(Ok(ProofSystem::Mock), |hex| {
+                hex::decode(hex)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(ProofSystem::Morps)
+                    .context("morps_key must be 32 bytes of hex")
+            })
+    }
+
+    /// The bytes of the key directory file `morps_keys` names, if any.
+    pub fn morps_keys(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.morps_keys
+            .as_ref()
+            .map(|path| {
+                std::fs::read(path)
+                    .with_context(|| format!("reading the MORPS keys at {}", path.display()))
+            })
+            .transpose()
     }
 
     /// The genesis deposit `[genesis_deposit]` names, if any.

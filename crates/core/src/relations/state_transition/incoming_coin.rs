@@ -8,8 +8,9 @@
 //! - the account proof verifies and opens to `state`;
 //! - the coin checks ([`SentCoin::check`]): its prepare proof verifies, it
 //!   opens in the pending tree that proof states, and for a prepared sigil
-//!   the sigil was published within `B` blocks of its anchor; the coin's
-//!   time `ℓ_c` is the publication's ledger;
+//!   the sigil landed next after the statement's excluded point
+//!   ([`next`](crate::relations::landing::next)); the coin's time `ℓ_c` is
+//!   the landing's ledger;
 //! - `c.recipient == H_ADDRESS(σ.identity ‖ blind)`: `blind` is supplied
 //!   by the caller, `identity` read from `state`, so knowing another
 //!   account's identity and blinds proves nothing here;
@@ -19,8 +20,8 @@
 //!   gives ([`Chain`]), and `ledgerState :=` the newer;
 //! - `balance + amount ≤ MAX_MONEY`;
 //!
-//! then `claimed` must equal `state` so credited
-//! ([`AccountRecord::receive`]) and nothing else changed. `anchor` carries
+//! then `claimed` must equal `state` so credited, its mode none
+//! ([`AccountRecord::receive`]), and nothing else changed. `anchor` carries
 //! over: a receive that moves the ledger state past it means the next
 //! Exclude reaches the new ledger state. No validator signature is read;
 //! whether `ℓ_c` is a ledger the validator signed is the receiver's own
@@ -115,8 +116,31 @@ mod tests {
         crate::resource::id::Address::open(&account.state.identity, &blind)
     }
 
+    /// `pay`'s coin in `slot` re-delivered under the prepare proof of its
+    /// finalisation, with no landing.
+    fn finalised_coin(pay: &crate::testing::Payment, slot: usize) -> SentCoin {
+        let published = pay.landing.published_at;
+        let mut sender = pay.state.clone();
+        sender
+            .ratchet(([1; 32], [1; 32]), [9; 32], published)
+            .unwrap();
+        let mut finalised = pay.sender.clone();
+        finalised.state = sender.record().clone();
+        crate::testing::refresh_account_stub(&mut finalised);
+        let witness = crate::relations::prepare::PrepareWitness::Finalised {
+            finalisation: sender.finalisations()[0],
+            opening: sender.finalisation_opening(0).unwrap(),
+        };
+        SentCoin {
+            prepared: MOCK.prepare(&finalised, &witness, SEED).unwrap(),
+            coin: pay.coins[slot],
+            opening: sender.sent_opening(slot as u64).unwrap(),
+            landing: None,
+        }
+    }
+
     #[test]
-    fn credits_a_published_coin_and_moves_onto_its_time() {
+    fn credits_a_landed_coin_and_moves_onto_its_time() {
         let pay = payment(&[(address(), Value(5))]);
         let (account, mut state, blind) = receiver();
         let coin = pay.coin(0);
@@ -140,27 +164,19 @@ mod tests {
     }
 
     /// A coin re-delivered under the prepare proof of its finalisation
-    /// carries no publication and is credited at the finalisation's ledger.
+    /// carries no landing and is credited at the finalisation's ledger, the
+    /// mode set to none.
     #[test]
     fn credits_a_finalised_coin() {
         let pay = payment(&[(address(), Value(5))]);
-        let published = pay.publication.published_at;
-        let mut sender = pay.state.clone();
-        sender.ratchet([9; 32], published).unwrap();
-        let mut finalised = pay.sender.clone();
-        finalised.state = sender.record().clone();
-        crate::testing::refresh_account_stub(&mut finalised);
-        let witness = crate::relations::prepare::PrepareWitness::Finalised {
-            finalisation: sender.finalisations()[0],
-            opening: sender.finalisation_opening(0).unwrap(),
-        };
-        let coin = SentCoin {
-            prepared: MOCK.prepare(&finalised, &witness, SEED).unwrap(),
-            coin: pay.coins[0],
-            opening: sender.sent_opening(0).unwrap(),
-            publication: None,
-        };
-        let (account, mut state, blind) = receiver();
+        let published = pay.landing.published_at;
+        let coin = finalised_coin(&pay, 0);
+        let (mut account, mut state, blind) = receiver();
+        account
+            .state
+            .disprove([1; 32], [2; 32], crate::account::Mode::Own);
+        crate::testing::refresh_account_stub(&mut account);
+        state.disprove([1; 32], [2; 32], crate::account::Mode::Own);
         let absence = state.receive(&coin.coin, &blind, published).unwrap();
         let credited = MOCK
             .receive(
@@ -175,6 +191,7 @@ mod tests {
             .unwrap();
         assert_eq!(credited.state.balance, Value(5));
         assert_eq!(credited.state.ledger_state, published);
+        assert_eq!(credited.state.mode, crate::account::Mode::None);
     }
 
     /// Each constraint refuses the witness that breaks it alone.
@@ -182,7 +199,7 @@ mod tests {
     fn refuses_each_violating_witness() {
         let pay = payment(&[(address(), Value(5)), (address(), Value(6))]);
         let (account, state, blind) = receiver();
-        let coin = pay.coin(0);
+        let coin = finalised_coin(&pay, 0);
         let time = coin.check(&MOCK).unwrap();
         let chain = chain_between(&pay.vrpc, &LedgerRef::genesis(), &time);
         let mut credited = state.clone();
@@ -214,11 +231,11 @@ mod tests {
             refused(&stale, &claimed, &coin, &blind, &absence, &chain),
             violated("account validity proof does not verify")
         );
-        let mut unpublished = coin.clone();
-        unpublished.publication = None;
+        let mut unlanded = pay.coin(0);
+        unlanded.landing = None;
         assert_eq!(
-            refused(&account, &claimed, &unpublished, &blind, &absence, &chain),
-            violated("coin's publication is missing")
+            refused(&account, &claimed, &unlanded, &blind, &absence, &chain),
+            violated("coin's landing is missing")
         );
         let mut swapped = coin.clone();
         swapped.coin = pay.coins[1];
@@ -262,6 +279,18 @@ mod tests {
         uncredited.balance = Value(0);
         assert_eq!(
             refused(&account, &uncredited, &coin, &blind, &absence, &chain),
+            violated("claimed state does not match the incoming-coin update")
+        );
+        // The mode left as it was.
+        let mut owned = account.clone();
+        owned
+            .state
+            .disprove([1; 32], [2; 32], crate::account::Mode::Own);
+        crate::testing::refresh_account_stub(&mut owned);
+        let mut kept = claimed.clone();
+        kept.disprove([1; 32], [2; 32], crate::account::Mode::Own);
+        assert_eq!(
+            refused(&owned, &kept, &coin, &blind, &absence, &chain),
             violated("claimed state does not match the incoming-coin update")
         );
     }

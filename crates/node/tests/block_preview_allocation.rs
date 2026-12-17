@@ -58,13 +58,14 @@ fn validate_one_sigil(live: u128) -> (usize, usize) {
     let mut follower = Ledger::<Pruned>::new(config);
     follower.apply_block(&first).unwrap();
     let before = follower.root();
+    let anchor = follower.tip();
     let next = source
-        .sequence_block(&[sigil_anchored(live + 1, before)], &validator)
+        .sequence_block(&[sigil_anchored(live + 1, anchor)], &validator)
         .unwrap();
 
     // Copy the authentic next-root signature onto another valid sigil. The
     // body must be refused without changing the live ledger or copying it.
-    let wrong = rebodied(&next, vec![sigil_anchored(live + 2, before)]);
+    let wrong = rebodied(&next, vec![sigil_anchored(live + 2, anchor)]);
     let (refused, rejected_bytes) = measured(|| follower.apply_block(&wrong));
     assert!(matches!(refused, Err(BlockViolation::WrongRoot(_))));
     assert_eq!(follower.root(), before);

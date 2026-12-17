@@ -1112,6 +1112,7 @@ dependencies = [
  "bitcoincore-rpc",
  "clap",
  "glass-core",
+ "glass-morps",
  "glass-node",
  "glass-wallet",
  "hex",
@@ -1159,6 +1160,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-morps"
+version = "0.1.0"
+dependencies = [
+ "glass-core",
+ "morps",
+ "morps-scsv",
+ "serde",
+]
+
+[[package]]
 name = "glass-node"
 version = "0.1.0"
 dependencies = [
@@ -1171,6 +1182,7 @@ dependencies = [
  "clap",
  "esplora-client",
  "glass-core",
+ "glass-morps",
  "governor",
  "hex",
  "hmac",
@@ -1226,6 +1238,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures-util",
  "glass-core",
+ "glass-morps",
  "glass-wallet",
  "hex",
  "js-sys",

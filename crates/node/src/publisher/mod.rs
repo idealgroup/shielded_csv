@@ -11,10 +11,9 @@
 //!
 //! - **Only its bundles count** (the ledger pins its key), so no one else can
 //!   spend an accepted sigil's nullifier first or advance the ledger.
-//! - **It accepts one live sigil per key.** A sigil queued or in flight stays
-//!   live until its anchor is too old for the next block, which is final:
-//!   roots only age and the ledger never rolls back. Only then is a
-//!   replacement admitted under its key ([`Publisher::submit`]).
+//! - **It admits each pair `(d, t)` once.** Distinct pairs under one key are
+//!   each admitted, as consensus accepts each; an exact repeat of a held or
+//!   landed pair is answered, never queued again ([`Publisher::submit`]).
 //! - **It bounds the ledger clock.** Each L1 bundle can advance the ledger
 //!   once. Admission counts the outstanding bundles that can still add a
 //!   block and the queued bundles ahead of a sigil. Publication also checks that a later bundle landing
@@ -52,7 +51,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::{FeeScope, NullifierDa};
 use glass_core::claim::sigil::{
-    Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
+    AnchorRoots, Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle,
+    encode_bundle,
 };
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -69,9 +69,9 @@ mod index;
 pub mod server;
 
 /// The most sigils a bundle holds by default: as many as always fit one DA
-/// payload. A sigil costs 96 bytes in its bundle plus a 33-byte anchor group
+/// payload. A sigil costs 112 bytes in its bundle plus a 9-byte anchor group
 /// header when its anchor differs from its neighbour's, so the worst case is
-/// 129 bytes each.
+/// 121 bytes each.
 pub const MAX_BUNDLE_SIGILS: usize = 2000;
 
 /// The most sigils the queue holds by default. Accepted sigils enter the
@@ -128,15 +128,9 @@ pub enum SubmitError {
     /// The sigil's anchor is an older root than the last `A` of this
     /// publisher's ledger, so no block will accept it.
     StaleAnchor,
-    /// This exact sigil is already in the ledger, in a block of the current
-    /// uniqueness window: reported whatever its anchor's age.
+    /// This exact pair `(d, t)` is already in the ledger, in a block of the
+    /// current uniqueness window: reported whatever its anchor's age.
     Landed,
-    /// The nullifier is already spent for the next block, by another sigil.
-    Spent,
-    /// A different sigil under the same nullifier is queued or in flight,
-    /// and its anchor is still admissible, or is a root this publisher's
-    /// ledger does not know and so cannot judge.
-    Conflict,
     /// So many bundles are ahead of this sigil's that its anchor would no
     /// longer be admissible when its bundle is ingested, or the queue is
     /// full. Resend later.
@@ -244,9 +238,8 @@ enum Event<H> {
     /// is the evidence, when the ingestion established it, that the ledger
     /// refused every sigil of the bundle for good: the ledger root right
     /// after that block, which the evidence holds for only while the ledger
-    /// has it. Every anchor must have expired at that root. A key spent
-    /// before its sigil's anchor can become spendable while the anchor is
-    /// still fresh. Startup reconciliation and older logs omit the evidence.
+    /// has it. Every anchor must have expired at that root. Startup
+    /// reconciliation and older logs omit the evidence.
     /// `accepted` is the ledger root after a block that accepted a sigil of
     /// the bundle, when this ingestion, or a later copy's, saw one (an event
     /// for a later copy carries only `accepted`): that the bundle contributed,
@@ -280,7 +273,7 @@ struct HeldScan {
 }
 
 /// A publisher backed by the DA layer `D`, over any ledger shape (its
-/// `is_spent` checks only need the window, which every shape carries).
+/// repeat checks only need the retained blocks, which every shape carries).
 /// The default shape is [`Pruned`]; a node sharing one ledger across services
 /// hands in e.g. an [`Archival`](glass_core::ledger::Archival) handle via
 /// [`Publisher::with_ledger`].
@@ -447,7 +440,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 self.queue = glass_core::wire::decode_exact(&bytes).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "undecodable publisher queue")
                 })?;
-                if self.queue.iter().any(|sigil| !sigil.verify(&sigil.sig)) {
+                // A sigil anchored at a count the ledger has not reached is
+                // checked when it is signed into a bundle or sequenced.
+                let ledger = self.validator.lock().unwrap();
+                if (self.queue.iter()).any(|sigil| {
+                    (ledger.root_at(sigil.anchor)).is_some_and(|root| !sigil.verify(&root))
+                }) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid signed sigil in publisher queue",
@@ -494,6 +492,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     complete += line.len() as u64;
                     let event: Event<D::Handle> = serde_json::from_slice(&line)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    index.check_signatures(&event, &*self.validator.lock().unwrap())?;
                     index.apply(event, complete)?;
                     #[cfg(test)]
                     {
@@ -630,7 +629,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             for bundle in self.in_flight_bundles() {
                 let bid = hash(Untagged, &[&bundle.bytes]);
                 let sigils = decode_bundle(&bundle.bytes)
-                    .filter(|bundle| bundle.publisher == self.publisher_pubkey() && bundle.verify())
+                    // A bundle anchored past a ledger still catching up is
+                    // checked once the ledger has its roots, by ingest.
+                    .filter(|bundle| {
+                        bundle.publisher == self.publisher_pubkey()
+                            && ((bundle.sigils.iter())
+                                .any(|sigil| ledger.root_at(sigil.anchor).is_none())
+                                || bundle.verify(&*ledger))
+                    })
                     .ok_or_else(|| invalid("the log holds this publisher's bundles"))?
                     .sigils;
                 // A crash can leave the checkpoint ahead of the ingestion event.
@@ -686,9 +692,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         // A crash between logging a block or bundle and rewriting the queue
         // leaves its sigils in both, and a queue file older than that holds
         // sigils long since ingested. Neither may be published again. A
-        // queued sigil that differs from the outstanding one under its
-        // nullifier is that one's replacement, admitted once it was dead
-        // ([`Self::submit`]), and stays.
+        // queued sigil that differs from the outstanding ones under its
+        // nullifier is another pair ([`Self::submit`]), and stays.
         let before = self.queue.len();
         let mut outstanding: HashMap<Nullifier, Vec<PublishedSigil>> = HashMap::new();
         for sigil in self.in_flight.values().flatten() {
@@ -701,7 +706,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             !outstanding
                 .get(&sigil.nullifier())
                 .is_some_and(|held| held.contains(&sigil.published()))
-                && !ledger.nullifier_is_spent(&sigil.nullifier())
+                && !ledger.is_repeat(&sigil.published())
         });
         drop(ledger);
         // Nor is a sigil that died while it waited ever signed.
@@ -928,27 +933,19 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// and return the receipt promising so
     /// ([`receipt_message`](glass_core::claim::sigil::receipt_message)).
     ///
-    /// Uniqueness is enforced from the publisher's own consensus view, not
-    /// from a client-supplied proof: in the real protocol the nullifier's
-    /// uniqueness is proven inside the client PCD, so nothing about it is
-    /// transported alongside the sigil. The same sigil submitted again is
-    /// accepted again, unchanged, while it is live.
+    /// Admission follows consensus (`docs/shielded-csv-sigil-mac.md` §4):
+    /// every distinct pair `(d, t)` under a nullifier is admitted, and an
+    /// exact repeat of one, whatever its Schnorr nonce, adds nothing. A
+    /// repeat of a live held pair, queued or in flight, is answered with
+    /// the receipt again and not queued; a held sigil is live until it is
+    /// dead ([`Self::is_dead`]), and a repeat of a dead one is stale too
+    /// ([`SubmitError::StaleAnchor`]). A dead queued sigil leaves the queue
+    /// in the next write. A dead sigil in flight stays in its signed bundle,
+    /// which is published again byte for byte until it lands: its aggregate
+    /// covers the dead sigil, and consensus refuses that one sigil for its
+    /// anchor, in whatever order the outstanding bundles land.
     ///
-    /// A held sigil, queued or in flight, is live until it is dead
-    /// ([`Self::is_dead`]). A different sigil under a live one's nullifier is
-    /// refused ([`SubmitError::Conflict`]). A dead one does not stand in the
-    /// way of a replacement, which passes every check below like a first
-    /// submission, and no longer earns its own receipt again: resubmitted, it
-    /// is answered as a sigil never held would be
-    /// ([`SubmitError::StaleAnchor`], or [`SubmitError::Conflict`] once its
-    /// replacement is held). A dead queued sigil leaves the queue
-    /// in the same write that adds its replacement. A dead sigil in flight
-    /// stays in its signed bundle, which is published again byte for byte
-    /// until it lands: its aggregate covers the dead sigil, and consensus
-    /// refuses that one sigil for its anchor, in whatever order the
-    /// outstanding bundles land.
-    ///
-    /// A sigil the ledger holds in its current uniqueness window is reported
+    /// A pair the ledger holds in its current uniqueness window is reported
     /// before anything else is judged, so a wallet resending one whose first
     /// answer was lost learns that it landed ([`SubmitError::Landed`])
     /// however old the anchor.
@@ -958,12 +955,18 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     pub fn submit(&mut self, sigil: Sigil) -> Result<Signature, SubmitError> {
         self.require_configured()
             .expect("configure the validator signing key before admission");
-        if !sigil.verify(&sigil.sig) {
-            return Err(SubmitError::InvalidSignature);
-        }
-        let nullifier = sigil.nullifier();
         let published = sigil.published();
         let validator = self.validator.lock().unwrap();
+        // The sigil is checked over this ledger's own root at its count, so
+        // one signed over another history fails here. A count this ledger
+        // has not reached cannot be judged: the block that reaches it may
+        // simply not have been scanned here yet.
+        let Some(anchor) = validator.ledger_ref_at(sigil.anchor) else {
+            return Err(SubmitError::UnknownAnchor);
+        };
+        if !sigil.verify(&StateRoot::of(&anchor)) {
+            return Err(SubmitError::InvalidSignature);
+        }
         // First of all: a sigil that landed keeps its answer once its anchor
         // is stale, and a wallet told only that would set about proving a
         // published sigil dead.
@@ -975,32 +978,28 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         // not ahead of it.
         let mut ahead = 0;
         let queued = self.queue.iter().map(Sigil::published).inspect(|held| {
-            ahead += usize::from(!self.is_dead(&validator, &held.anchor));
+            ahead += usize::from(!self.is_dead(&validator, held.anchor));
         });
         let in_flight = self.in_flight.values().flatten().copied();
         for held in queued.chain(in_flight) {
-            if held.nullifier() != nullifier || self.is_dead(&validator, &held.anchor) {
-                continue;
+            // The same pair under the same key, whatever its nonce.
+            let repeat = PublishedSigil {
+                nonce: published.nonce,
+                ..held
+            } == published;
+            if repeat && !self.is_dead(&validator, held.anchor) {
+                return Ok(self.receipt(&sigil));
             }
-            return if held == published {
-                Ok(self.receipt(&sigil))
-            } else {
-                Err(SubmitError::Conflict)
-            };
         }
-        // A root this ledger has never had cannot be judged: the block that
-        // produced it may simply not have been scanned here yet.
-        let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
-            return Err(SubmitError::UnknownAnchor);
-        };
-        // Another sigil holds the key against the next block.
-        if validator.nullifier_is_spent(&nullifier) {
-            return Err(SubmitError::Spent);
+        // The pair landed, under another publisher's carrier or in a block
+        // `has_landed` did not read: the next block would suppress it.
+        if validator.is_repeat(&published) {
+            return Err(SubmitError::Landed);
         }
         // Refused up front rather than at ingest: a stale-anchored sigil
         // would occupy a DA slot only to be dropped by every node, and its
         // wallet would wait on a publication that never comes.
-        if !validator.anchor_is_fresh(&sigil.anchor) {
+        if !validator.anchor_is_fresh(sigil.anchor) {
             return Err(SubmitError::StaleAnchor);
         }
         // An ephemeral validator keeps every block it signs in memory:
@@ -1015,12 +1014,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         {
             return Err(SubmitError::PersistenceRequired);
         }
-        if !self.lands_in_time(&validator, ahead, anchor) || ahead >= self.config.max_queue {
+        if !self.lands_in_time(&validator, ahead, anchor.n) || ahead >= self.config.max_queue {
             return Err(SubmitError::Backlogged);
         }
         drop(validator);
-        // In the same write as the sigil: the dead one it replaces, if that
-        // is queued, and every other dead sigil with it.
+        // In the same write as the sigil: every dead queued sigil.
         if ahead < self.queue.len() {
             self.drop_dead_queued();
         }
@@ -1030,11 +1028,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     }
 
     /// Whether a block of the current uniqueness window accepted exactly
-    /// this sigil. The current window is the last `B` blocks, which hold a
-    /// nullifier at most once. It reaches one block further back than
-    /// [`Ledger::nullifier_is_spent`], which answers for the next block and
-    /// so leaves out the oldest of them: a sigil is reported as landed
-    /// through the last block that still holds it, even with `A = B = 1`.
+    /// this sigil. The current window is the last `B` blocks. It reaches one
+    /// block further back than [`Ledger::is_repeat`], which answers for the
+    /// next block and so leaves out the oldest of them: a sigil is reported
+    /// as landed through the last block that still holds it, even with
+    /// `A = B = 1`.
     ///
     /// A sigil whose anchor has leaf count `c` can only be in one of the
     /// `A` blocks `c..c + A`, so only the records of those in the window
@@ -1044,16 +1042,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if !validator.window().is_spent(&sigil.nullifier()) {
             return false;
         }
-        let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
+        let Some(ledger) = validator.ledger_ref_at(sigil.anchor) else {
             return false;
         };
         let consensus = validator.config().consensus;
         let tip = validator.history_leaf_count();
-        let first = anchor.max(tip.saturating_sub(u64::from(consensus.uniqueness_window)));
-        let last = (anchor + u64::from(consensus.max_anchor_age)).min(tip) - 1;
-        let Some(ledger) = validator.ledger_ref_of(&StateRoot(sigil.anchor)) else {
-            return false;
-        };
+        let first = (ledger.n).max(tip.saturating_sub(u64::from(consensus.uniqueness_window)));
+        let last = (ledger.n + u64::from(consensus.max_anchor_age)).min(tip) - 1;
         let record = SigilRecord::of(sigil, ledger, self.publisher_pubkey());
         validator.accepted_between(&record, first, last)
     }
@@ -1084,7 +1079,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .filter(|sigils| {
                 sigils
                     .chunk_by(|a, b| a.anchor == b.anchor)
-                    .any(|group| !self.is_dead(validator, &group[0].anchor))
+                    .any(|group| !self.is_dead(validator, group[0].anchor))
             })
             .count() as u64
     }
@@ -1118,7 +1113,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let validator = self.validator.lock().unwrap();
         let mut anchors = Vec::new();
         for group in bundle.sigils.chunk_by(|a, b| a.anchor == b.anchor) {
-            match validator.history_leaf_count_of(&group[0].anchor) {
+            match validator
+                .ledger_ref_at(group[0].anchor)
+                .map(|anchor| anchor.n)
+            {
                 Some(anchor) if !self.fresh_after(&validator, 0, anchor) => anchors.push(anchor),
                 _ => return false,
             }
@@ -1196,7 +1194,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .into_iter()
             .flatten()
             .filter_map(|sigil| {
-                let anchor = validator.history_leaf_count_of(&sigil.anchor)?;
+                let anchor = validator.ledger_ref_at(sigil.anchor)?.n;
                 (!self.fresh_after(&validator, 0, anchor)).then_some((sigil.nullifier(), anchor))
             })
             .collect()
@@ -1221,7 +1219,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let mut live = self
             .queue
             .iter()
-            .map(|sigil| !self.is_dead(&ledger, &sigil.anchor))
+            .map(|sigil| !self.is_dead(&ledger, sigil.anchor))
             .collect::<Vec<_>>()
             .into_iter();
         drop(ledger);
@@ -1238,18 +1236,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         ahead + age < u64::from(self.config.max_anchor_age)
     }
 
-    /// Whether a held sigil anchored at the root `anchor` is dead: the
-    /// ledger had that root and it is older than its last `A`, so the next
-    /// block refuses the sigil, and so does every later one, since roots
-    /// only age and the ledger never rolls back. No order in which the
-    /// outstanding bundles land can make consensus accept it, so its receipt
-    /// no longer reserves its key. A root the ledger does not know is not
-    /// dead: a ledger still catching up, as after a rebuild, may not have
-    /// reached it.
-    fn is_dead(&self, validator: &Ledger<S>, anchor: &Digest) -> bool {
-        validator
-            .history_leaf_count_of(anchor)
-            .is_some_and(|anchor| !self.fresh_after(validator, 0, anchor))
+    /// Whether a held sigil anchored at leaf count `anchor` is dead: the
+    /// ledger has reached that count and its root there is older than its
+    /// last `A`, so the next block refuses the sigil, and so does every
+    /// later one, since roots only age and the ledger never rolls back. No
+    /// order in which the outstanding bundles land can make consensus
+    /// accept it, so its receipt no longer reserves its key. A count the
+    /// ledger has not reached is not dead: a ledger still catching up, as
+    /// after a rebuild, may not have reached it.
+    fn is_dead(&self, validator: &Ledger<S>, anchor: u64) -> bool {
+        (validator.ledger_ref_at(anchor))
+            .is_some_and(|anchor| !self.fresh_after(validator, 0, anchor.n))
     }
 
     /// How many queued sigils the admission bound no longer covers. Zero
@@ -1268,7 +1265,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.queue
             .iter()
             .filter(|sigil| {
-                let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
+                let Some(anchor) = validator.ledger_ref_at(sigil.anchor).map(|anchor| anchor.n)
+                else {
                     position += 1;
                     return false;
                 };
@@ -1493,19 +1491,36 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 let ahead = self.blocks_in_flight(&ledger);
                 if self.in_flight.values().any(|sigils| {
                     sigils.chunk_by(|a, b| a.anchor == b.anchor).any(|group| {
-                        ledger
-                            .history_leaf_count_of(&group[0].anchor)
-                            .is_none_or(|anchor| {
-                                self.fresh_after(&ledger, 0, anchor)
-                                    && !self.fresh_after(&ledger, ahead, anchor)
-                            })
+                        ledger.ledger_ref_at(group[0].anchor).is_none_or(|anchor| {
+                            self.fresh_after(&ledger, 0, anchor.n)
+                                && !self.fresh_after(&ledger, ahead, anchor.n)
+                        })
                     })
                 }) {
                     return None;
                 }
+                // The bundle is signed over the ledger's roots at its sigils'
+                // counts, so it waits for a ledger still catching up.
+                if (self.queue[..take].iter()).any(|sigil| ledger.root_at(sigil.anchor).is_none()) {
+                    return None;
+                }
+                // A sigil whose signature does not verify over that root is
+                // dropped, never signed into a bundle.
+                let sigils: Vec<_> = (self.queue.drain(..take))
+                    .filter(|sigil| {
+                        ledger
+                            .root_at(sigil.anchor)
+                            .is_some_and(|root| sigil.verify(&root))
+                    })
+                    .collect();
+                if sigils.is_empty() {
+                    drop(ledger);
+                    self.save_queue();
+                    return None;
+                }
+                let take = sigils.len();
+                let bundle = self.l1_key().sign(sigils, &*ledger);
                 drop(ledger);
-                let sigils: Vec<_> = self.queue.drain(..take).collect();
-                let bundle = self.l1_key().sign(sigils);
                 let bytes = encode_bundle(&bundle);
                 self.in_flight
                     .insert(hash(Untagged, &[&bytes]), bundle.sigils);
@@ -1516,7 +1531,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 if blocks.is_empty() {
                     return None;
                 }
-                (Batch::encode_blocks(&blocks), blocks.len())
+                let ledger = self.validator.lock().unwrap();
+                (Batch::encode_blocks(&blocks, &*ledger), blocks.len())
             }
         };
         self.record(Event::Published {
@@ -1797,8 +1813,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Log the acceptance of each of `relanded` by the block just ingested,
     /// `before` the ledger's leaf count before it, if it accepted one of its
     /// records. A bundle's first copy can be refused for a time, its anchor
-    /// not reached yet by a ledger catching up or its key spent until the
-    /// window passes, and a later copy accepted: that bundle contributed.
+    /// not reached yet by a ledger catching up, and a later copy accepted:
+    /// that bundle contributed.
     fn mark_accepted(&mut self, relanded: Vec<(Digest, Vec<SigilRecord>)>, before: u64) {
         for (bid, records) in relanded {
             let accepted = {
@@ -1842,7 +1858,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     }
                     let mut anchors = Vec::new();
                     for group in sigils.chunk_by(|a, b| a.anchor == b.anchor) {
-                        let anchor = ledger.history_leaf_count_of(&group[0].anchor)?;
+                        let anchor = ledger.ledger_ref_at(group[0].anchor)?.n;
                         if self.fresh_after(&ledger, 0, anchor) {
                             return None;
                         }
@@ -1891,7 +1907,7 @@ fn published_records<S: SigilStore>(
     sigils
         .iter()
         .filter_map(|sigil| {
-            let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+            let anchor = ledger.ledger_ref_at(sigil.anchor)?;
             Some(SigilRecord::published(sigil, anchor, publisher))
         })
         .collect()
@@ -2145,10 +2161,11 @@ mod tests {
     use super::*;
     use crate::da::memory::MemoryDa;
     use glass_core::claim::sigil::AccountStateCommitment;
+    use glass_core::ledger::LedgerRef;
     use glass_core::ledger::StateRoot;
     use glass_core::parameters::MAX_ANCHOR_AGE;
     use glass_core::resource::id::IDSeed;
-    use glass_core::testing::{bundle, sigil};
+    use glass_core::testing::{bundle, genesis_roots, sigil};
 
     fn config(max_bundle_size: usize) -> PublisherConfig {
         PublisherConfig {
@@ -2176,7 +2193,8 @@ mod tests {
             .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
             .sign_account_state(
                 &AccountStateCommitment::dummy(i + 1_000_000),
-                StateRoot::genesis().digest(),
+                &LedgerRef::genesis(),
+                [0; 16],
             )
     }
 
@@ -2194,14 +2212,39 @@ mod tests {
         publisher.validator().lock().unwrap().root()
     }
 
-    /// A root the publisher's ledger has never had is neither fresh nor
-    /// stale: the publisher may be behind the block that produced it, so the
-    /// answer is to resend later, not to re-sign.
+    fn tip(publisher: &Publisher<MemoryDa>) -> LedgerRef {
+        publisher.validator().lock().unwrap().tip()
+    }
+
+    /// The ledger at `root`, which `publisher`'s ledger has had.
+    fn at(publisher: &Publisher<MemoryDa>, root: StateRoot) -> LedgerRef {
+        (publisher.validator().lock().unwrap().ledger_ref_of(&root)).expect("a root it had")
+    }
+
+    /// A count the publisher's ledger has not reached is neither fresh nor
+    /// stale: the publisher may be behind the block that reaches it, so the
+    /// answer is to resend later, not to re-sign. A sigil at a count it has
+    /// reached, signed over another root there, is refused for its
+    /// signature.
     #[test]
     fn submit_defers_an_anchor_it_has_not_seen() {
         let mut publisher = publisher(8);
-        let unseen = glass_core::testing::sigil_anchored(9, StateRoot([7u8; 32]));
+        let tip = tip(&publisher);
+        let unseen = LedgerRef {
+            n: tip.n + 1,
+            ..tip
+        };
+        let unseen = glass_core::testing::sigil_anchored(9, unseen);
         assert_eq!(publisher.submit(unseen), Err(SubmitError::UnknownAnchor));
+        let forked = glass_core::testing::sigil_anchored(
+            9,
+            LedgerRef {
+                root: [7; 32],
+                ..tip
+            },
+        );
+        assert_eq!(publisher.submit(forked), Err(SubmitError::InvalidSignature));
+        assert_eq!(publisher.pending(), 0);
         // A root the ledger has had is judged on freshness instead: the
         // genesis root is fresh on a new ledger.
         assert!(publisher.submit(sigil(9)).is_ok());
@@ -2212,22 +2255,23 @@ mod tests {
     #[test]
     fn submit_rejects_a_stale_anchor() {
         let mut publisher = publisher(8);
-        let mut anchor = StateRoot::genesis();
+        let mut anchor = LedgerRef::genesis();
         for i in 1..=u128::from(MAX_ANCHOR_AGE) {
             let filler = glass_core::testing::sigil_anchored(1_000 + i, anchor);
             publisher.ingest_block(i as u32, [bundle(&[filler])]);
-            anchor = root(&publisher);
+            anchor = tip(&publisher);
         }
         assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
         let fresh = glass_core::testing::sigil_anchored(7, anchor);
         assert!(publisher.submit(fresh).is_ok());
     }
 
-    /// One sigil per key: the same sigil again is accepted again, unchanged;
-    /// a different sigil under its nullifier is refused while it is queued
-    /// and while it is in flight.
+    /// Each pair once: the same sigil again is answered with its receipt and
+    /// not queued again; a different sigil under its nullifier is another
+    /// pair, admitted while the first is queued. Both land in one block, and
+    /// an exact repeat of either is then suppressed there.
     #[tokio::test]
-    async fn submit_holds_one_sigil_per_key() {
+    async fn submit_admits_each_pair_under_a_key_once() {
         let mut publisher = publisher(8);
         let receipt = publisher.submit(sigil(1)).unwrap();
         assert!(glass_core::claim::sigil::verify_receipt(
@@ -2237,17 +2281,25 @@ mod tests {
         ));
         assert_eq!(publisher.submit(sigil(1)), Ok(receipt));
         assert_eq!(publisher.pending(), 1);
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
+        let other = publisher.submit(other_sigil(1)).unwrap();
+        assert_eq!(publisher.pending(), 2);
 
         publisher.flush().await.unwrap();
         assert_eq!(publisher.pending(), 0);
-        assert!(publisher.submit(sigil(1)).is_ok());
+        assert_eq!(publisher.submit(sigil(1)), Ok(receipt));
+        assert_eq!(publisher.submit(other_sigil(1)), Ok(other));
         assert_eq!(publisher.pending(), 0, "already in flight");
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
 
-        scan(&mut publisher, 0);
+        assert_eq!(scan(&mut publisher, 0).accepted, 2);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Landed));
+        let ledger = publisher.validator();
+        let mut ledger = ledger.lock().unwrap();
+        assert!(ledger.is_repeat(&sigil(1).published()));
+        let repeat = ledger
+            .commit_block(1, [1; 32], [bundle(&[sigil(1), sigil(2)])])
+            .unwrap();
+        assert_eq!((repeat.accepted, repeat.rejected), (1, 1));
     }
 
     /// `A` = 4 and `B` = 8, so a genesis-anchored sigil is dead four blocks on.
@@ -2268,7 +2320,7 @@ mod tests {
     fn advance(publisher: &mut Publisher<MemoryDa>, height: u32, blocks: u32) {
         for height in height..height + blocks {
             let filler =
-                glass_core::testing::sigil_anchored(1_000 + u128::from(height), root(publisher));
+                glass_core::testing::sigil_anchored(1_000 + u128::from(height), tip(publisher));
             let outcome = publisher
                 .validator()
                 .lock()
@@ -2295,15 +2347,15 @@ mod tests {
                 Publisher::open(MemoryDa::default(), short(8), key(), dir.clone()).unwrap();
             publisher.submit(sigil(1)).unwrap();
             for height in 1..=3 {
-                let filler = glass_core::testing::sigil_anchored(1_000 + height, root(&publisher));
+                let filler = glass_core::testing::sigil_anchored(1_000 + height, tip(&publisher));
                 publisher
                     .commit_block(height as u32, [height as u8; 32], [bundle(&[filler])])
                     .unwrap();
             }
-            let live = glass_core::testing::sigil_anchored(2, root(&publisher));
+            let live = glass_core::testing::sigil_anchored(2, tip(&publisher));
             publisher.submit(live).unwrap();
             assert_eq!(publisher.queue, vec![sigil(1), live]);
-            let filler = glass_core::testing::sigil_anchored(1_004, root(&publisher));
+            let filler = glass_core::testing::sigil_anchored(1_004, tip(&publisher));
             publisher
                 .commit_block(4, [4; 32], [bundle(&[filler])])
                 .unwrap();
@@ -2325,15 +2377,16 @@ mod tests {
     /// ingest applies.
     fn dead(publisher: &Publisher<MemoryDa>, held: &Sigil) -> bool {
         let ledger = publisher.validator().lock().unwrap();
-        assert!(ledger.history_leaf_count_of(&held.anchor).is_some());
-        let dead = publisher.is_dead(&ledger, &held.anchor);
-        assert_eq!(dead, !ledger.anchor_is_fresh(&held.anchor));
+        assert!(ledger.ledger_ref_at(held.anchor).is_some());
+        let dead = publisher.is_dead(&ledger, held.anchor);
+        assert_eq!(dead, !ledger.anchor_is_fresh(held.anchor));
         dead
     }
 
-    /// A queued sigil holds its key while the next block could take it. Once
-    /// its anchor is stale it leaves the queue for the replacement, and is
-    /// itself answered as stale.
+    /// A queued sigil is answered with its receipt while the next block
+    /// could take it. Once its anchor is stale it leaves the queue in the
+    /// write that admits a new sigil under its key, and is itself answered
+    /// as stale.
     #[tokio::test]
     async fn a_dead_queued_sigil_gives_way_to_its_replacement() {
         let mut publisher = Publisher::new(
@@ -2344,8 +2397,6 @@ mod tests {
         let receipt = publisher.submit(sigil(1)).unwrap();
         advance(&mut publisher, 1, 3);
         assert!(!dead(&publisher, &sigil(1)));
-        let early = glass_core::testing::sigil_anchored(1, root(&publisher));
-        assert_eq!(publisher.submit(early), Err(SubmitError::Conflict));
         assert_eq!(publisher.submit(sigil(1)), Ok(receipt));
 
         advance(&mut publisher, 4, 1);
@@ -2354,7 +2405,7 @@ mod tests {
         assert_eq!(publisher.queue, vec![sigil(1)], "a refusal changes nothing");
         // A replacement the bound refuses does not displace it either.
         publisher.config.max_queue = 0;
-        let replacement = glass_core::testing::sigil_anchored(1, root(&publisher));
+        let replacement = glass_core::testing::sigil_anchored(1, tip(&publisher));
         assert_eq!(publisher.submit(replacement), Err(SubmitError::Backlogged));
         assert_eq!(publisher.queue, vec![sigil(1)]);
         publisher.config.max_queue = 1;
@@ -2365,19 +2416,17 @@ mod tests {
             &receipt
         ));
         assert_eq!(publisher.queue, vec![replacement]);
-        // The replacement is the key's live sigil now.
         assert_eq!(publisher.submit(replacement), Ok(receipt));
-        assert_eq!(publisher.submit(early), Err(SubmitError::Conflict));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Conflict));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
 
         let sent = publisher.flush().await.unwrap();
         assert_eq!(scan(&mut publisher, sent[0].height).accepted, 1);
         assert_eq!(publisher.submit(replacement), Err(SubmitError::Landed));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
     }
 
-    /// A sigil in flight holds its key while the next block could take it.
-    /// Once its anchor is stale a replacement is admitted beside the signed
+    /// A sigil in flight is answered with its receipt while the next block
+    /// could take it. Once its anchor is stale a replacement is admitted beside the signed
     /// bundle, which stays as it is. The replacement survives a restart, is
     /// published without waiting for the dead bundle, and lands whichever of
     /// the two bundles comes first; the dead bundle is ingested whole with
@@ -2396,15 +2445,13 @@ mod tests {
             let bytes = da.payloads(0).unwrap();
             advance(&mut publisher, 1, 3);
             assert!(!dead(&publisher, &sigil(1)));
-            let early = glass_core::testing::sigil_anchored(1, root(&publisher));
-            assert_eq!(publisher.submit(early), Err(SubmitError::Conflict));
             assert_eq!(publisher.submit(sigil(1)), Ok(held));
 
             advance(&mut publisher, 4, 1);
             assert!(dead(&publisher, &sigil(1)));
             assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
             assert_eq!(publisher.submit(sigil(2)), Err(SubmitError::StaleAnchor));
-            let replacement = glass_core::testing::sigil_anchored(1, root(&publisher));
+            let replacement = glass_core::testing::sigil_anchored(1, tip(&publisher));
             let receipt = publisher.submit(replacement).unwrap();
             assert_eq!(publisher.queue, vec![replacement]);
             assert_eq!(publisher.in_flight_bundles().len(), 1);
@@ -2426,7 +2473,7 @@ mod tests {
         let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
         assert_eq!(publisher.queue, vec![replacement]);
         assert_eq!(publisher.submit(replacement), Ok(receipt));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Conflict));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
 
         // The dead bundle is still watched, unchanged, and does not hold the
         // replacement's bundle back.
@@ -2447,7 +2494,7 @@ mod tests {
         assert!(publisher.in_flight_bundles().is_empty());
         assert!(publisher.watched().is_empty());
         assert_eq!(publisher.submit(replacement), Err(SubmitError::Landed));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2461,7 +2508,7 @@ mod tests {
         publisher.submit(sigil(1)).unwrap();
         publisher.flush().await.unwrap();
         advance(&mut publisher, 1, 4);
-        let replacement = glass_core::testing::sigil_anchored(1, root(&publisher));
+        let replacement = glass_core::testing::sigil_anchored(1, tip(&publisher));
         publisher.submit(replacement).unwrap();
         let stale = publisher.ingest_block(5, da.payloads(0).unwrap());
         assert_eq!((stale.accepted, stale.rejected), (0, 1));
@@ -2490,7 +2537,7 @@ mod tests {
         // Three blocks old again, behind the same bundle, now dead.
         advance(&mut publisher, 4, 1);
         assert!(dead(&publisher, &sigil(1)));
-        let aged = glass_core::testing::sigil_anchored(3, root(&publisher));
+        let aged = glass_core::testing::sigil_anchored(3, tip(&publisher));
         advance(&mut publisher, 5, 3);
         assert_eq!(publisher.in_flight_bundles().len(), 1);
         assert!(publisher.submit(aged).is_ok());
@@ -2513,7 +2560,7 @@ mod tests {
             publisher.submit(sigil(i)).unwrap();
             assert!(publisher.sequence().is_some());
         }
-        let live = glass_core::testing::sigil_anchored(2, root(&publisher));
+        let live = glass_core::testing::sigil_anchored(2, tip(&publisher));
         publisher.queue = vec![sigil(1), live];
         assert!(dead(&publisher, &sigil(1)));
         assert_eq!(publisher.sequence().unwrap().sigils, vec![live]);
@@ -2693,7 +2740,7 @@ mod tests {
         let bytes = {
             let mut publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
             advance(&mut publisher, 1, 2);
-            let anchor = root(&publisher);
+            let anchor = tip(&publisher);
             publisher.submit(sigil(1)).unwrap();
             publisher.submit(sigil_anchored(2, anchor)).unwrap();
             publisher.flush().await.unwrap();
@@ -2780,76 +2827,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_spent_refusal_during_rebuild_preserves_an_accepted_bundles_retry() {
-        use glass_core::testing::{sigil_anchored, test_publisher};
-        let dir = std::env::temp_dir().join(format!("glass-spent-refusal-{}", std::process::id()));
-        let config = PublisherConfig {
-            uniqueness_window: 2,
-            max_anchor_age: 2,
-            ..short(8)
-        };
-        let earlier = bundle(&[sigil(1)]);
-        let (bytes, filler) = {
-            let mut publisher = Publisher::new(MemoryDa::default(), config, test_publisher());
-            publisher.persist(&dir).unwrap();
-            let anchor = publisher.ingest_block(1, [&earlier]).root;
-            let filler = bundle(&[sigil_anchored(100, anchor)]);
-            assert_eq!(publisher.ingest_block(2, [&filler]).accepted, 1);
-            publisher.submit(sigil_anchored(1, anchor)).unwrap();
-            (publisher.next_bundle().unwrap().1, filler)
-        };
-
-        // Rebuild from the signed log. This time the bundle arrives before
-        // the filler, while the original spend still blocks the key.
-        let mut publisher = Publisher::new(MemoryDa::default(), config, test_publisher());
-        publisher.persist(&dir).unwrap();
-        publisher.commit_block(1, [1; 32], [&earlier]).unwrap();
-        let first = publisher.commit_block(2, [2; 32], [&bytes]).unwrap();
-        assert_eq!((first.accepted, first.rejected), (0, 1));
-        assert_eq!(
-            publisher.index.refused_under(hash(Untagged, &[&bytes])),
-            None
-        );
-
-        publisher.reorganised(1);
-        publisher
-            .validator()
-            .lock()
-            .unwrap()
-            .rewind_trail(1)
-            .unwrap();
-        publisher.commit_block(2, [22; 32], [&filler]).unwrap();
-        assert_eq!(
-            publisher
-                .commit_block(3, [3; 32], [&bytes])
-                .unwrap()
-                .accepted,
-            1
-        );
-        // The first copy marked it ingested; this one's acceptance is logged
-        // all the same, and outlasts the block's pruning.
-        assert!(
-            publisher
-                .index
-                .accepted_under(hash(Untagged, &[&bytes]))
-                .is_some()
-        );
-        publisher.reorganised(2);
-        publisher
-            .validator()
-            .lock()
-            .unwrap()
-            .rewind_trail(2)
-            .unwrap();
-        assert!(
-            !publisher.is_dead_payload(&bytes),
-            "the accepted carrier must be retried first"
-        );
-        drop(publisher);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// A bundle the ledger accepted, whose carrier a reorganisation then
     /// orphaned while the ledger kept its block, is refused in every later
     /// block, its sigils being in the ledger already. Refusal is judged only
@@ -2863,8 +2840,7 @@ mod tests {
         let (bid, bytes) = publisher.next_bundle().unwrap();
         assert_eq!(publisher.ingest_block(1, [&bytes]).accepted, 1);
         for height in 2..=5 {
-            let root = root(&publisher);
-            let filler = bundle(&[sigil_anchored(1_000 + u128::from(height), root)]);
+            let filler = bundle(&[sigil_anchored(1_000 + u128::from(height), tip(&publisher))]);
             assert_eq!(publisher.ingest_block(height, [&filler]).accepted, 1);
         }
         publisher.reorganised(0);
@@ -2873,32 +2849,33 @@ mod tests {
         // The retry lands after its anchor expired, and is refused.
         let again = publisher.ingest_block(6, [&bytes]);
         assert_eq!((again.accepted, again.rejected), (0, 1));
-        assert!(publisher.is_dead(&publisher.validator().lock().unwrap(), &sigil(1).anchor));
+        assert!(publisher.is_dead(&publisher.validator().lock().unwrap(), sigil(1).anchor));
         assert_eq!(publisher.index.refused_under(bid), None);
 
         publisher.reorganised(5);
         assert!(!publisher.is_dead_payload(&bytes));
     }
 
-    /// A ledger still catching up can accept a later copy once it knows
-    /// the anchor.
+    /// A bundle is signed over the ledger's roots at its sigils' counts, so
+    /// a queued sigil anchored at a count a ledger still catching up has not
+    /// reached waits in the queue, and goes out once the ledger reaches it.
     #[tokio::test]
-    async fn a_refusal_for_an_anchor_not_yet_known_is_not_evidence() {
+    async fn a_sigil_anchored_past_the_ledger_waits_in_the_queue() {
         let da = MemoryDa::default();
         let mut publisher =
             Publisher::new(da.clone(), short(8), glass_core::testing::test_publisher());
-        let ahead = glass_core::testing::sigil_anchored(1, StateRoot([9; 32]));
+        let ahead = LedgerRef {
+            n: 2,
+            ..tip(&publisher)
+        };
+        let ahead = glass_core::testing::sigil_anchored(1, ahead);
         publisher.queue.push(ahead);
-        publisher.flush().await.unwrap();
-        let bytes = da.payloads(0).unwrap().remove(0);
-        let outcome = publisher.ingest_block(1, [bytes.clone()]);
-        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
-        assert!(publisher.in_flight_bundles().is_empty());
-        assert_eq!(
-            publisher.index.refused_under(hash(Untagged, &[&bytes])),
-            None
-        );
-        assert!(!publisher.is_dead_payload(&bytes));
+        assert!(publisher.flush().await.unwrap().is_empty());
+        assert_eq!(publisher.queue, vec![ahead]);
+        assert_eq!(publisher.ingest_block(1, [bundle(&[sigil(2)])]).accepted, 1);
+        let reached = glass_core::testing::sigil_anchored(1, tip(&publisher));
+        publisher.queue = vec![reached];
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
     }
 
     /// A replacement is judged from the newest anchor its key was listed
@@ -2913,22 +2890,27 @@ mod tests {
         assert_eq!(starts, expected);
     }
 
-    /// A held sigil whose anchor the ledger does not know cannot be judged
-    /// dead: a ledger still catching up holds its key for it.
+    /// A held sigil whose anchor count the ledger has not reached cannot be
+    /// judged dead: another pair under its key is admitted beside it. Sent
+    /// again, it is `behind`, since its signature cannot be checked there.
     #[test]
-    fn a_held_sigil_with_an_unknown_anchor_keeps_its_key() {
+    fn a_held_sigil_with_an_unknown_anchor_is_still_held() {
         let mut publisher = publisher(8);
-        let unknown = glass_core::testing::sigil_anchored(1, StateRoot([9; 32]));
+        let unknown = LedgerRef {
+            n: 2,
+            ..tip(&publisher)
+        };
+        let unknown = glass_core::testing::sigil_anchored(1, unknown);
         publisher.queue.push(unknown);
-        assert!(!publisher.is_dead(&publisher.validator().lock().unwrap(), &unknown.anchor));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Conflict));
-        assert!(publisher.submit(unknown).is_ok());
+        assert!(!publisher.is_dead(&publisher.validator().lock().unwrap(), unknown.anchor));
+        assert!(publisher.submit(sigil(1)).is_ok());
+        assert_eq!(publisher.submit(unknown), Err(SubmitError::UnknownAnchor));
+        assert_eq!(publisher.queue, vec![unknown, sigil(1)]);
     }
 
     /// A sigil that landed is reported as landed when it is sent again after
     /// its anchor went stale, while its block is in the uniqueness window;
-    /// another sigil under its key is reported as spent, and one that never
-    /// landed as stale.
+    /// another sigil under its key, and one that never landed, as stale.
     #[tokio::test]
     async fn a_landed_sigil_sent_again_after_its_anchor_expired_is_reported_landed() {
         let mut publisher = Publisher::new(
@@ -2942,25 +2924,24 @@ mod tests {
         advance(&mut publisher, 1, 4);
         assert!(dead(&publisher, &sigil(1)));
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Spent));
-        assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
-        // Its block is the oldest of the window: the next block may spend
-        // the key again, so another sigil is judged by its anchor, and the
-        // sigil itself is still reported as landed.
-        advance(&mut publisher, 5, 3);
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
         assert_eq!(
             publisher.submit(other_sigil(1)),
             Err(SubmitError::StaleAnchor)
         );
+        assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
+        // Its block is the oldest of the window: the next block would not
+        // suppress the pair, and the sigil itself is still reported as
+        // landed.
+        advance(&mut publisher, 5, 3);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
         // Once its block has left the window the ledger no longer holds the
-        // key, and only the anchor's age is left to report.
+        // pair, and only the anchor's age is left to report.
         advance(&mut publisher, 8, 1);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
     }
 
     /// With `A = B = 1` a sigil's block is the whole window, and the next
-    /// block may spend its key again. Sent again right after it lands, the
+    /// block would not suppress its pair. Sent again right after it lands, the
     /// sigil is still reported as landed.
     #[tokio::test]
     async fn a_landed_sigil_is_reported_landed_in_a_window_of_one_block() {
@@ -2981,7 +2962,7 @@ mod tests {
                 .validator()
                 .lock()
                 .unwrap()
-                .nullifier_is_spent(&sigil(1).nullifier())
+                .is_repeat(&sigil(1).published())
         );
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Landed));
         advance(&mut publisher, 1, 1);
@@ -2990,8 +2971,8 @@ mod tests {
 
     /// Under validator sequencing a queued sigil goes stale when more blocks
     /// are sequenced ahead of it than its receipt allowed for, as after a
-    /// restart with a smaller block size. Its replacement is refused until
-    /// then, takes its place in the queue after, and is sequenced.
+    /// restart with a smaller block size, and leaves the queue then; a new
+    /// sigil under its key takes its place and is sequenced.
     #[test]
     fn a_dead_queued_sigil_gives_way_under_validator_sequencing() {
         use glass_core::testing::test_validator;
@@ -3012,8 +2993,6 @@ mod tests {
             assert!(publisher.sequence().is_some());
         }
         assert!(!dead(&publisher, &sigil(1)));
-        let early = glass_core::testing::sigil_anchored(1, root(&publisher));
-        assert_eq!(publisher.submit(early), Err(SubmitError::Conflict));
         assert_eq!(publisher.submit(sigil(1)), Ok(held));
 
         // The fourth block leaves the held sigil dead, and the fillers ahead
@@ -3022,7 +3001,7 @@ mod tests {
         assert!(dead(&publisher, &sigil(1)));
         assert_eq!(publisher.pending(), 0);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
-        let replacement = glass_core::testing::sigil_anchored(1, root(&publisher));
+        let replacement = glass_core::testing::sigil_anchored(1, tip(&publisher));
         let receipt = publisher.submit(replacement).unwrap();
         assert!(glass_core::claim::sigil::verify_receipt(
             &publisher.publisher_pubkey(),
@@ -3030,10 +3009,10 @@ mod tests {
             &receipt
         ));
         assert_eq!(publisher.queue, vec![replacement]);
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Conflict));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
         assert_eq!(publisher.sequence().unwrap().sigils, vec![replacement]);
         assert_eq!(publisher.submit(replacement), Err(SubmitError::Landed));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
     }
 
     /// What the explorer shows as unconfirmed: queued sigils, then the
@@ -3134,12 +3113,50 @@ mod tests {
         let saved: Vec<Sigil> =
             glass_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
         assert!(saved.is_empty(), "the queue file lost them too");
-        let fresh = glass_core::testing::sigil_anchored(100, root(&smaller));
+        let fresh = glass_core::testing::sigil_anchored(100, tip(&smaller));
         assert!(smaller.submit(fresh).is_ok());
         let sent = smaller.flush().await.unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(scan(&mut smaller, sent[0].height).accepted, 1);
         assert!(da.payloads(5).is_none(), "five bundles in all");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queued sigil whose signature does not verify over the ledger's
+    /// root at its count, as one loaded from a queue file before the ledger
+    /// reached that count may be, is dropped when its bundle is taken: the
+    /// bundle carries the valid one alone, and the queue file loses both.
+    #[tokio::test]
+    async fn a_bundle_drops_a_queued_sigil_whose_signature_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "glass-publisher-unsigned-queue-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        let mut publisher = Publisher::open(da.clone(), config(8), key(), dir.clone()).unwrap();
+        let forged = Sigil {
+            t: [0xff; 16],
+            ..sigil(2)
+        };
+        assert!(!forged.verify(&root(&publisher)));
+        publisher.queue.extend([sigil(1), forged]);
+        let sent = publisher.flush().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        let bundle = decode_bundle(&da.payloads(sent[0].height).unwrap()[0]).unwrap();
+        assert_eq!(bundle.sigils, vec![sigil(1).published()]);
+        assert_eq!(publisher.pending(), 0);
+        let saved: Vec<Sigil> =
+            glass_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
+        assert!(saved.is_empty());
+        // A queue of the forged sigil alone sends nothing, and keeps nothing.
+        publisher.queue.push(forged);
+        assert!(publisher.flush().await.unwrap().is_empty());
+        assert_eq!(publisher.pending(), 0);
+        let saved: Vec<Sigil> =
+            glass_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
+        assert!(saved.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3194,10 +3211,9 @@ mod tests {
         assert_eq!(handles.len(), 3);
         assert_eq!(publisher.pending(), 0);
         assert!(publisher.flush().await.unwrap().is_empty());
-        // The partial tail lands first. The other bundles still hold their keys.
+        // The partial tail lands first.
         let outcome = publisher.ingest_block(0, publisher.da.payloads(handles[2].height).unwrap());
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
         assert_eq!(publisher.submit(sigil(5)), Err(SubmitError::Landed));
         let together = handles[..2]
             .iter()
@@ -3225,7 +3241,7 @@ mod tests {
         let later = publisher.da.payloads(handles[1].height).unwrap();
         assert_eq!(publisher.ingest_block(0, later).accepted, 1);
         publisher
-            .submit(glass_core::testing::sigil_anchored(3, root(&publisher)))
+            .submit(glass_core::testing::sigil_anchored(3, tip(&publisher)))
             .unwrap();
         assert!(
             publisher.flush().await.unwrap().is_empty(),
@@ -3598,7 +3614,6 @@ mod tests {
         let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
         assert_eq!(publisher.pending(), 0);
         assert_eq!(publisher.in_flight_bundles().len(), 2);
-        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
         assert!(
             publisher.flush().await.unwrap().is_empty(),
             "still in flight"
@@ -3620,7 +3635,6 @@ mod tests {
         let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
         assert!(publisher.replayed_log_events > 0);
         assert_eq!(publisher.in_flight_bundle(), in_flight);
-        assert_eq!(publisher.submit(other_sigil(3)), Err(SubmitError::Conflict));
         assert!(
             publisher.flush().await.unwrap().is_empty(),
             "still in flight"
@@ -3628,9 +3642,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The rules let a nullifier be spent again in the block that pushes its
-    /// last occurrence out of the window, so a bundle in flight can carry a
-    /// nullifier the window still holds. After a restart that old occurrence
+    /// A nullifier takes another pair while the window still holds an
+    /// earlier one, so a bundle in flight can carry a nullifier the window
+    /// still holds. After a restart that old occurrence
     /// must not pass for the bundle having landed: it is still in flight,
     /// watched, and published again if the DA layer never got it.
     #[tokio::test]
@@ -3656,7 +3670,7 @@ mod tests {
             publisher.submit(sigil(1)).unwrap();
             publisher.flush().await.unwrap();
             assert_eq!(commit(&mut publisher, 0).accepted, 1);
-            let second = glass_core::testing::sigil_anchored(2, root(&publisher));
+            let second = glass_core::testing::sigil_anchored(2, tip(&publisher));
             publisher.submit(second).unwrap();
             publisher.flush().await.unwrap();
             assert_eq!(commit(&mut publisher, 1).accepted, 1);
@@ -3668,7 +3682,8 @@ mod tests {
                 .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
                 .sign_account_state(
                     &AccountStateCommitment::dummy(1_000_001),
-                    root(&publisher).digest(),
+                    &tip(&publisher),
+                    [0; 16],
                 );
             assert_eq!(reused.nullifier(), sigil(1).nullifier());
             publisher.submit(reused).unwrap();
@@ -3686,7 +3701,7 @@ mod tests {
         assert_eq!(publisher.flush().await.unwrap().len(), 1, "published again");
         assert_eq!(commit(&mut publisher, 2).accepted, 1);
         let ledger = publisher.validator().lock().unwrap();
-        let anchor = ledger.ledger_ref_of(&StateRoot(reused.anchor)).unwrap();
+        let anchor = ledger.ledger_ref_at(reused.anchor).unwrap();
         let record =
             glass_core::ledger::sigil_log::SigilRecord::of(&reused, anchor, key().public());
         assert!(ledger.accepted_root(&record).is_some());
@@ -3835,7 +3850,9 @@ mod tests {
         let mut publisher = deposit_publisher(&da, &ledger_dir, &log).unwrap();
         assert_eq!(root(&publisher), second.root);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
-        publisher.submit(sigil_anchored(2, second.root)).unwrap();
+        publisher
+            .submit(sigil_anchored(2, at(&publisher, second.root)))
+            .unwrap();
         let third = publisher.sequence().unwrap();
         assert_eq!(third.ordinal, 3);
         assert_eq!(publisher.sequenced_count(), 2);
@@ -3885,10 +3902,9 @@ mod tests {
         plain.submit(sigil(1)).unwrap();
         let plain_first = plain.sequence().unwrap();
         assert_eq!(plain_first.ordinal, 1);
-        let tip = plain_first.root;
-        plain.submit(sigil_anchored(5, tip)).unwrap();
-        let tip = plain.sequence().unwrap().root;
-        plain.submit(sigil_anchored(6, tip)).unwrap();
+        plain.submit(sigil_anchored(5, tip(&plain))).unwrap();
+        plain.sequence().unwrap();
+        plain.submit(sigil_anchored(6, tip(&plain))).unwrap();
         assert_eq!(plain.sequence().unwrap().ordinal, 3);
         drop(plain);
         refused(
@@ -3897,12 +3913,13 @@ mod tests {
         );
         // A logged tip whose root differs from the ledger's: that log's
         // blocks 2 and 3, beside the ledger whose block 3 is the deposit
-        // network's.
+        // network's. Block 2's sigil is read over the ledger's root at its
+        // count, which it was not signed over.
         let other_tip = base.join("other-tip");
         signed_only(&plain_log, &other_tip, &[&plain_first]);
         refused(
             deposit_publisher(&da, &ledger_dir, &other_tip),
-            "publisher log conflicts with ledger history",
+            "invalid sigil signature in a sequenced block of the publisher log",
         );
 
         // A log of another consensus version beside a ledger holding only
@@ -4194,12 +4211,12 @@ mod tests {
                 .commit_block(0, [1; 32], da.payloads(0).unwrap())
                 .unwrap();
             assert_eq!(first.accepted, 1);
-            // Admission would refuse the spent nullifier, so it is queued
-            // directly, beside a sigil the ledger accepts.
-            publisher.queue.push(other_sigil(1));
+            // Admission would answer the landed pair, so its repeat is
+            // queued directly, beside a sigil the ledger accepts.
+            publisher.queue.push(sigil(1));
             publisher
                 .queue
-                .push(glass_core::testing::sigil_anchored(2, root(&publisher)));
+                .push(glass_core::testing::sigil_anchored(2, tip(&publisher)));
             assert_eq!(publisher.flush().await.unwrap().len(), 1);
             // The landing is logged and the block checkpointed; the process
             // dies before the ingestion event.
@@ -4219,7 +4236,7 @@ mod tests {
         assert!(reopened.watched().is_empty());
         // The refused sigil's genesis anchor is now too old to land. A later
         // bundle publishes all the same.
-        let next = glass_core::testing::sigil_anchored(3, root(&reopened));
+        let next = glass_core::testing::sigil_anchored(3, tip(&reopened));
         reopened.submit(next).unwrap();
         assert_eq!(reopened.flush().await.unwrap().len(), 1);
         let third = reopened
@@ -4397,12 +4414,12 @@ mod tests {
             .await
             .expect("bundles did not confirm within the timeout");
 
-            // Every published nullifier is now spent within the window.
+            // Every published pair is now in the window.
             for sigil in &sigils {
                 assert_eq!(
                     publisher.submit(*sigil),
-                    Err(SubmitError::Spent),
-                    "confirmed nullifier must be spent in the window"
+                    Err(SubmitError::Landed),
+                    "a confirmed pair is landed in the window"
                 );
             }
 
@@ -4444,12 +4461,16 @@ mod tests {
         publisher.submit(sigil(1)).unwrap();
         let first = publisher.sequence().unwrap();
         publisher.flush().await.unwrap();
-        publisher.submit(sigil_anchored(2, first.root)).unwrap();
+        publisher
+            .submit(sigil_anchored(2, at(&publisher, first.root)))
+            .unwrap();
         let second = publisher.sequence().unwrap();
         drop(publisher);
         let mut recovered = sequencing_publisher(&da, &base.join("rebuilt"), &base.join("log"));
         assert_eq!(root(&recovered), second.root);
-        recovered.submit(sigil_anchored(3, second.root)).unwrap();
+        recovered
+            .submit(sigil_anchored(3, at(&recovered, second.root)))
+            .unwrap();
         assert_eq!(recovered.sequence().unwrap().ordinal, 3);
         drop(recovered);
         // Losing a prefix of the log must refuse a fresh ledger rather
@@ -4512,8 +4533,9 @@ mod tests {
             sigil.sig = Signature(schnorr::Signature::from_slice(&bytes).unwrap());
         };
         // The aggregate of the batch posting the block on its own.
-        let response =
-            |block: &L2Block| scalar(&Batch::from_blocks(std::slice::from_ref(block)).response);
+        let response = |block: &L2Block| {
+            scalar(&Batch::from_blocks(std::slice::from_ref(block), &genesis_roots).response)
+        };
         // Move the second response, then take what that added to the
         // aggregate back out of the first, whose weight is one.
         let mut forged = block.clone();
@@ -4524,11 +4546,19 @@ mod tests {
         shifted(&mut forged.sigils[0], &tweak(excess.negate()));
         assert_eq!(CarriedBlock::from(&forged), CarriedBlock::from(&block));
         assert_eq!(
-            Batch::encode_blocks(std::slice::from_ref(&forged)),
-            Batch::encode_blocks(std::slice::from_ref(&block))
+            Batch::encode_blocks(std::slice::from_ref(&forged), &genesis_roots),
+            Batch::encode_blocks(std::slice::from_ref(&block), &genesis_roots)
         );
-        assert!(Batch::from_blocks(std::slice::from_ref(&forged)).verify_accounts());
-        assert!(forged.sigils.iter().all(|sigil| !sigil.verify(&sigil.sig)));
+        assert!(
+            Batch::from_blocks(std::slice::from_ref(&forged), &genesis_roots)
+                .verify_accounts(&genesis_roots)
+        );
+        assert!(
+            forged
+                .sigils
+                .iter()
+                .all(|sigil| !sigil.verify(&StateRoot::genesis()))
+        );
 
         let dir = base.join("log");
         let log = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
@@ -4587,7 +4617,7 @@ mod tests {
             )
             .expect("a logged batch");
         let mut batch = Batch::decode(&posted).unwrap();
-        assert!(batch.verify_accounts());
+        assert!(batch.verify_accounts(&genesis_roots));
         batch.response[0] ^= 1;
         let forged_log = log.replace(&hex::encode(&posted), &hex::encode(batch.encode()));
         assert_ne!(forged_log, log);
@@ -4634,9 +4664,11 @@ mod tests {
         let first = publisher.sequence().unwrap();
         publisher.flush().await.unwrap();
         let posted = publisher.watched();
-        publisher.submit(sigil_anchored(2, first.root)).unwrap();
+        publisher
+            .submit(sigil_anchored(2, at(&publisher, first.root)))
+            .unwrap();
         let second = publisher.sequence().unwrap();
-        let pending = sigil_anchored(3, second.root);
+        let pending = sigil_anchored(3, at(&publisher, second.root));
         publisher.submit(pending).unwrap();
         // Crash after a Sequenced event was synced but before its queue
         // rewrite, over a queue file that was stale already.
@@ -4709,9 +4741,11 @@ mod tests {
             publisher.submit(sigil(1)).unwrap();
             let first = publisher.sequence().unwrap();
             let handles = publisher.flush().await.unwrap();
-            publisher.submit(sigil_anchored(2, first.root)).unwrap();
+            publisher
+                .submit(sigil_anchored(2, at(&publisher, first.root)))
+                .unwrap();
             let second = publisher.sequence().unwrap();
-            let pending = sigil_anchored(3, second.root);
+            let pending = sigil_anchored(3, at(&publisher, second.root));
             publisher.submit(pending).unwrap();
             let config = publisher.validator.lock().unwrap().config().to_owned();
             let expected_blocks = publisher.sequenced_blocks(None, 10);
@@ -4870,7 +4904,7 @@ mod tests {
             disk.sequenced_blocks(None, 10)
         );
         assert_eq!(memory.sequence(), disk.sequence());
-        let next = sigil_anchored(4, root(&memory));
+        let next = sigil_anchored(4, tip(&memory));
         assert_eq!(memory.submit(next), disk.submit(next));
         // A fresh ledger has no checkpointed DA cursor. Give the memory
         // representation the same reconciliation event as durable recovery.
@@ -4967,7 +5001,7 @@ mod tests {
         let mut source = Ledger::<Pruned>::new(cfg);
         source.apply_block(&first).unwrap();
         let second = source
-            .sequence_block(&[sigil_anchored(2, first.root)], &test_validator())
+            .sequence_block(&[sigil_anchored(2, source.tip())], &test_validator())
             .unwrap();
         let path = base.join("log").join(LOG_FILE);
         let event: Event<crate::da::memory::MemoryHandle> = Event::Sequenced {
@@ -5016,7 +5050,7 @@ mod tests {
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
         for ordinal in 0..10u128 {
-            let anchor = root(&publisher);
+            let anchor = tip(&publisher);
             for i in 0..400u128 {
                 publisher
                     .queue
@@ -5375,7 +5409,7 @@ mod tests {
         let da = MemoryDa::default();
         let log = base.join("log");
         let mut publisher = l1_publisher(&da, &base.join("ledger"), &log).unwrap();
-        let genesis = root(&publisher);
+        let genesis = tip(&publisher);
         for i in 1..=2 {
             publisher.submit(sigil(i)).unwrap();
             assert_eq!(publish_and_commit(&mut publisher).await.accepted, 1);
@@ -5551,7 +5585,7 @@ mod tests {
     }
 
     /// A queue file older than the log holds sigils the ledger ingested long
-    /// ago: startup drops them, so a resubmission is answered as spent.
+    /// ago: startup drops them, so a resubmission is answered as landed.
     #[tokio::test]
     async fn a_stale_queue_file_loses_what_the_ledger_already_holds() {
         let base = std::env::temp_dir().join(format!("glass-stale-queue-{}", std::process::id()));
@@ -5658,7 +5692,7 @@ mod tests {
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
         for i in 1..=20 {
             publisher
-                .submit(sigil_anchored(i, root(&publisher)))
+                .submit(sigil_anchored(i, tip(&publisher)))
                 .unwrap();
             publisher.sequence().unwrap();
             publisher.flush().await.unwrap();

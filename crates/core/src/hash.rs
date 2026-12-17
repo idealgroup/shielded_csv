@@ -104,21 +104,23 @@ pub mod kind {
     pub const LEDGER: Kind = Kind(0x01);
     /// A ledger leaf: one block ([`history_leaf`](crate::ledger::history_leaf)).
     pub const BLOCK: Kind = Kind(0x02);
-    /// A sigil-tree leaf: a sigil digest, its public nonce and its publisher
-    /// ([`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)).
+    /// The deposit sigil's sigil-tree leaf: its digest and two zero slots
+    /// ([`deposit_leaf`](crate::claim::sigil::deposit_leaf)).
     pub const SIGIL: Kind = Kind(0x03);
-    /// A gap-tree leaf `(key, next)`: the window's and the received set's
+    /// A gap-tree leaf `(key, next, head)`: the window's and the received
+    /// set's, whose heads are zero
     /// ([`gap_leaf`](crate::ledger::tree::gap_leaf)).
     pub const GAP: Kind = Kind(0x04);
-    /// An account commitment: the keys, ledger and coins records' digests
-    /// and the blind
+    /// An account commitment: the core, the excluded point, the ledger state
+    /// and the mode
     /// ([`AccountRecord::commit`](crate::account::AccountRecord::commit)).
     pub const ACCOUNT: Kind = Kind(0x05);
-    /// An account's keys record: its identity and nullifier digests.
+    /// An account's keys record: its identity and its current and next key
+    /// slots.
     pub const KEYS: Kind = Kind(0x06);
-    /// An account's ledger record: its ledger state, anchor and
-    /// finalisations.
-    pub const ACCOUNT_LEDGER: Kind = Kind(0x07);
+    // 0x07 is retired: the account's ledger record, split into the core and
+    // the excluded point (`docs/shielded-csv-sigil-mac.md` §3.1). Never
+    // reuse it.
     /// An account ID ([`identity`](crate::resource::id::identity)).
     pub const ID: Kind = Kind(0x08);
     /// An address: an account ID and a blind
@@ -135,10 +137,11 @@ pub mod kind {
     /// A deposit coin's ID, over its seed
     /// ([`Received::id`](crate::claim::coin::Received::id)).
     pub const DEP: Kind = Kind(0x12);
-    /// A sigil digest: a nullifier digest, a commitment and an anchor
+    /// A sigil digest: a nullifier digest, an account's core and an anchor
     /// ([`sigil_digest`](crate::claim::sigil::sigil_digest)).
     pub const XI: Kind = Kind(0x13);
-    /// A prepared sigil: a sigil digest and the pending tree it finalises
+    /// A prepared sigil: its authorisation, the pending tree it finalises,
+    /// the account's excluded point and the form
     /// ([`PrepareStatement`](crate::relations::prepare::PrepareStatement)).
     pub const PREP: Kind = Kind(0x14);
     /// A deposit account's nullifier, over the ledger it is anchored at
@@ -148,6 +151,29 @@ pub mod kind {
     /// published in
     /// ([`Finalisation::leaf`](crate::account::Finalisation::leaf)).
     pub const FIN: Kind = Kind(0x17);
+    /// A MAC key's commitment ([`key_commit`](crate::claim::sigil::list::key_commit)).
+    pub const KEY_COMMIT: Kind = Kind(0x40);
+    /// A key slot: a nullifier digest and a MAC key's commitment
+    /// ([`key_slot`](crate::claim::sigil::list::key_slot)).
+    pub const KEY_SLOT: Kind = Kind(0x41);
+    /// A sigil's tag, its MAC ([`tag`](crate::claim::sigil::list::tag)).
+    pub const TAG: Kind = Kind(0x42);
+    /// A sigil digest and its tag ([`Entry::auth`](crate::claim::sigil::list::Entry::auth)).
+    pub const AUTH: Kind = Kind(0x43);
+    /// A block's link on a nullifier's list ([`link`](crate::claim::sigil::list::link)).
+    pub const OCC: Kind = Kind(0x45);
+    /// A published sigil's sigil-tree leaf: its `H_AUTH(d ‖ t)`, its
+    /// publisher and the head of its nullifier's list after its block
+    /// ([`published_leaf`](crate::claim::sigil::published_leaf)).
+    pub const PUBL: Kind = Kind(0x46);
+    /// An entry of a block's segment ([`Entry::over`](crate::claim::sigil::list::Entry::over)).
+    pub const ENT: Kind = Kind(0x47);
+    /// An account's core: what a sigil commits to
+    /// ([`AccountRecord::core`](crate::account::AccountRecord::core)).
+    pub const CORE: Kind = Kind(0x48);
+    /// An account's excluded point
+    /// ([`ExcludedPoint::digest`](crate::account::ExcludedPoint::digest)).
+    pub const EXCL: Kind = Kind(0x49);
 }
 
 /// The hash of `parts`, concatenated, under `tag` (see the module docs).
@@ -302,8 +328,8 @@ mod tests {
     /// padding must fail here. The 120-byte string fills one block's payload
     /// exactly, and the 248-byte one two. The proven digests are also the
     /// MORPS prover's (`docs/morps.md` §6), with
-    /// field `i` of each record holding `[i + 1; 32]`, or `1000 + i` for a
-    /// `u64`.
+    /// field `i` of each record holding `[i + 1; 32]`, `1000 + i` for a
+    /// `u64`, or bytes of `i + 1` for a shorter field.
     #[test]
     fn matches_hashlib_vectors() {
         let kat = |digest: Digest, expected_hex: &str| {
@@ -366,26 +392,15 @@ mod tests {
             "f89c28f964b4519eb3a1cbb86e5739bb9e000c44b1ef2642be2f08fefe96e303",
         );
         kat(
-            hash(kind::ACCOUNT, &[&[1; 32], &[2; 32], &[3; 32], &[4; 16]]),
-            "bbb06742449254b72b2ba29fbfc719f5596168bc2e205f36d345c9ce058d0b00",
+            hash(
+                kind::ACCOUNT,
+                &[&[1; 32], &[2; 32], &[3; 32], &1003u64.to_le_bytes(), &[5]],
+            ),
+            "1fbc219b34af11d384458540b667fbb0627bf937def5529143ba2b8f81bc5b62",
         );
         kat(
             hash(kind::KEYS, &[&[1; 32], &[2; 32], &[3; 32]]),
             "b29b4b7341bb1f475157e757422beb4f4b5e628b36dedae4e8b3924a305669d4",
-        );
-        kat(
-            hash(
-                kind::ACCOUNT_LEDGER,
-                &[
-                    &[1; 32],
-                    &[2; 32],
-                    &[3; 32],
-                    &1003u64.to_le_bytes(),
-                    &1004u64.to_le_bytes(),
-                    &1005u64.to_le_bytes(),
-                ],
-            ),
-            "dfce2de931ba4869abe4ba77e6fe736bd0fbd66271311205e1ac43390f3bc0de",
         );
         kat(
             hash(
@@ -419,8 +434,11 @@ mod tests {
             "3c1e399c663a4d13e1efa72defd0ae7159af681d065b187317aabf606f299cf1",
         );
         kat(
-            hash(kind::PREP, &[&[1; 32], &[2; 32], &1002u64.to_le_bytes()]),
-            "92e1e0c74c9c664f27d4125668b9481f65d8339dfc9e2a220d802d24474bcbe2",
+            hash(
+                kind::PREP,
+                &[&[1; 32], &[2; 32], &1002u64.to_le_bytes(), &[4; 32], &[5]],
+            ),
+            "00e83f8c91ee0d41eb9a8958c747b3b8835c26df723e0f1ffa37067d160cf7d9",
         );
         kat(
             hash(
@@ -444,6 +462,50 @@ mod tests {
                 &[&[1; 32], &[2; 32], &[3; 32], &1003u64.to_le_bytes()],
             ),
             "b993a5faeda34b8d47b21acdb5a340f47549f05764178017369f2a9f26bc20e4",
+        );
+        kat(
+            hash(
+                kind::CORE,
+                &[
+                    &[1; 32],
+                    &[2; 32],
+                    &[3; 32],
+                    &1003u64.to_le_bytes(),
+                    &[5; 16],
+                ],
+            ),
+            "62191dff2cabe571c5a37d94615ac624d8bab1ec0270cf5733ab0172e5aaf2f1",
+        );
+        kat(
+            hash(
+                kind::EXCL,
+                &[&[1; 32], &[2; 32], &1002u64.to_le_bytes(), &[4; 32]],
+            ),
+            "882745f10a626417bf9d53453deb252657ca6662a8ad71e50672df3d70e4a746",
+        );
+        kat(
+            hash(kind::KEY_COMMIT, &[&[1; 32]]),
+            "87327d09481366c5fb7bede956ee93e0230cb2358d268708a497bfd860af5f35",
+        );
+        kat(
+            hash(kind::KEY_SLOT, &[&[1; 32], &[2; 32]]),
+            "f32343ae3b10724e27763192939f35657fb93d59fdda7c82a1a227dde462441c",
+        );
+        kat(
+            hash(kind::TAG, &[&[1; 32], &[2; 32]]),
+            "4be4f8d530b5646011021a78caf5c77241737e43e7fa4547f41436385409f7e6",
+        );
+        kat(
+            hash(kind::AUTH, &[&[1; 32], &[2; 32]]),
+            "e49f3135e6a9e509b672d2bbd681e60ed2e1cd596662d45115c84dd6602a2943",
+        );
+        kat(
+            hash(kind::OCC, &[&[1; 32], &[2; 32], &1002u64.to_le_bytes()]),
+            "564817fdbbcfefed664dac4ec11c0fdef8b99b7306b1d7d300ff832bb7c4d286",
+        );
+        kat(
+            hash(kind::ENT, &[&[1; 32], &[2; 32], &[3; 32]]),
+            "686a64366190ff8336bbd6ab568a4e16987a2b0cdd5f525e34d2991f7dc0e02d",
         );
     }
 }
