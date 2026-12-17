@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createWithdrawRails } from "../../web/client/src/withdraw.js";
-import { payoutServer, preflight } from "./payouts.mjs";
+import { payoutServer, preflight, rehearsalServer } from "./payouts.mjs";
 
 const network = {
   chain: "main", sequencing: "validator", validator: "11".repeat(32),
@@ -310,3 +310,28 @@ test("the compiled wallet accepts the adapter's gate and rejects an incomplete s
     assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), false);
     assert.equal(typeof GlassWallet.usable_lightning_request, "function");
   });
+
+test("the operator rehearsal cannot change the public withdrawal window", async t => {
+  const { wallet } = fixture();
+  const fetch = () => { throw new Error("must validate before network I/O"); };
+  const rehearsal = { ...policy, mode: "rehearsal", opens: "2026-12-17", closes: "2026-12-17",
+    opens_at: "2026-12-17T08:00:00Z", bitcoin_budget_sats: 2000, lightning_budget_sats: 110 };
+  const privateNet = { ...network, courier: "https://smoke.test/courier", withdraw: "https://smoke.test/bridge" };
+  assert.throws(() => payoutServer(wallet, privateNet, rehearsal, fetch));
+  await assert.rejects(preflight(wallet, privateNet, rehearsal, "first", fetch));
+  assert.throws(() => rehearsalServer(wallet, network, rehearsal, fetch));
+  assert.throws(() => rehearsalServer(wallet, privateNet, { ...rehearsal, lightning_budget_sats: 111 }, fetch));
+  const calls = [];
+  const server = rehearsalServer(wallet, privateNet, rehearsal, async url => {
+    calls.push(url);
+    return new Response("unavailable", { status: 503 });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  await globalThis.fetch(`http://127.0.0.1:${server.address().port}/bridge/status`);
+  assert.deepEqual(calls.sort(), [
+    "http://127.0.0.4:9560/health", "http://127.0.0.4:9560/status",
+    "http://127.0.0.4:9575/health", "http://127.0.0.4:9575/status",
+  ]);
+});

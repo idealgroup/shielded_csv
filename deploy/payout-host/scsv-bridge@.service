@@ -1,0 +1,27 @@
+[Unit]
+Description=Shielded CSV private bridge provider
+After=network-online.target
+Wants=network-online.target
+
+BindsTo=scsv-core-ready@%i.service
+After=scsv-core-ready@%i.service
+
+[Service]
+User=scsv-bridge-%i
+Group=scsv-bridge-%i
+SupplementaryGroups=bitcoin
+EnvironmentFile=/etc/scsv-payout/%i/bridge.env
+StateDirectory=scsv-bridge-%i
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/lib/scsv-payout/%i/scsv-payout node --config /etc/scsv-payout/%i/bridge.toml
+Restart=no
+LimitNOFILE=65536
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

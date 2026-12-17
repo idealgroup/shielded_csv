@@ -1,0 +1,16 @@
+[Unit]
+Description=Check the shared mainnet Core for %i payouts
+BindsTo=bitcoind.service
+After=bitcoind.service
+
+[Service]
+Type=notify
+User=scsv-bridge-%i
+SupplementaryGroups=bitcoin
+ExecStart=/usr/bin/python3 /usr/local/lib/scsv-payout/%i/core_rpc.py monitor /etc/scsv-payout/%i/bridge.toml
+TimeoutStartSec=20
+WatchdogSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true

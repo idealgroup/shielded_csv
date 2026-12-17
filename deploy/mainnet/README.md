@@ -3,7 +3,7 @@
 The [mainnet workflow](../../.github/workflows/deploy-mainnet.yml) installs
 one validator network, its wallet and SDK, courier and encrypted backups,
 faucet with GitHub and X sign-in, X names and tips, and a read-only check
-of two independent payout services. The DA node publishes witness batches
+of two local payout services. The DA node publishes witness batches
 through Bitcoin Core. **Recursive proofs are stubs. Demo issuance has no
 BTC backing. This software is unaudited and for test funds only.** A network
 check or a post on X cannot secure a real payout pool against unbacked
@@ -166,6 +166,16 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 
 ## Payout services
 
+Run both providers and LND on the existing mainnet VPS using the
+[single-host guide](../payout-host/README.md#one-vps-and-one-core).
+Both rehearsal and launch share the publisher's local pruned Core.
+Install the providers manually under separate accounts. Check combined
+capacity, privileged deployment access and the total funds exposed on
+this host before funding. The public workflow still uses root SSH.
+Prepare the faucet recipient offline before starting the follower. Pin the
+same public recipient in the operator policy as `genesis_recipient`.
+First start verifies the prepared wallet before issuing the permit.
+
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
 paying BTC. The [private Lightning service](private-lightning.md) requires a separate provider policy. The [private bridge](private-bridge.md) is a separate follower.
@@ -174,8 +184,7 @@ supply both compatible services, including their own dedicated funds,
 persistent state and recovery. A staging binary or recording bridge cannot
 satisfy the checks. Without both, deployment stops before ledger creation.
 
-Expose only the following private HTTP listeners on the launch host, via
-authenticated private forwarding if operators run elsewhere. Each must
+Bind the following HTTP listeners directly to launch loopback. Each must
 support `GET /health` returning `200 OK` with body `OK` and `GET /status`
 before launch, including before the withdrawal window. Provision the
 standing request offline against the agreed network. Health before opening

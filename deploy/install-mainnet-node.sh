@@ -44,7 +44,17 @@ done
 deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first")
 network=$(cat "$stage/network-id")
 [[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
+prepared=/var/lib/scsv-prepared
+expected_recipient=
 if [[ $first == true ]]; then
+  expected_recipient=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("genesis_recipient",""))' "$etc/payouts-mainnet.json")
+  if [[ -n $expected_recipient || -e $prepared || -L $prepared ]]; then
+    [[ $expected_recipient =~ ^[0-9a-f]{64}$ && ! -L $prepared &&
+       ! -L $prepared/faucet && ! -L $prepared/faucet/wallet && ! -L $prepared/faucet/wallet/wallet.bin &&
+       -s $prepared/faucet/wallet/wallet.bin &&
+       $(cat "$prepared/pins") == "$(printf '%s\n%s' "$network" "$expected_recipient")" ]] ||
+      fail "Offline faucet pins or wallet missing. No first-start permit issued."
+  fi
   for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$binary" "$units/$node.service"; do
     [[ ! -e $path && ! -L $path ]] || fail "A mainnet installation already exists. No first-start permit issued."
   done
@@ -67,7 +77,7 @@ else
 fi
 
 # A free port is normal. A listener may belong only to the service being
-# replaced. The external bridge and Lightning listeners are never stopped.
+# replaced. The separately managed local payout providers are never stopped.
 for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9540:$faucet 9541:$faucet 9550:$app 9561:$payouts; do
   port=${entry%:*}
   listeners=$(ss -Hltnp "sport = :$port")
@@ -106,6 +116,11 @@ if [[ $first == true ]]; then
   # Names checks for overlapping directories by resolving each service's
   # path. Give the faucet traversal only. Node children stay private (0077).
   install -d -m 710 -o glass-mainnet-node -g "$faucet" "$node_dir"
+  if [[ -n $expected_recipient ]]; then
+    install -d -m 700 -o "$faucet" -g "$faucet" "$faucet_dir"
+    [[ ! -e $faucet_dir/faucet ]] || fail "Faucet directory already present"
+    mv "$prepared/faucet" "$faucet_dir/faucet"
+  fi
   install -d -m 700 -o "$faucet" -g "$faucet" "$faucet_dir/faucet" "$faucet_dir/names"
 fi
 runuser -u "$faucet" -- test -x "$node_dir" || fail "The names service cannot resolve the node's state paths."
@@ -118,6 +133,7 @@ verify_wallet() {
   local recipient
   recipient=$(runuser -u "$faucet" -- "$release/glass" faucet --config "$release/$config" address) || return 1
   [[ $recipient =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ -z $expected_recipient || $recipient == "$expected_recipient" ]] || return 1
   if [[ $first == false ]]; then
     [[ $recipient == "$(tail -1 "$etc/network-mainnet")" ]] || return 1
   fi

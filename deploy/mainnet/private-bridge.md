@@ -1,6 +1,8 @@
 # Private Bitcoin payout follower
 
-Use a separate process on the payout host with its own synced mainnet Core.
+Run the bridge as a separate account and process on the mainnet VPS.
+[Rehearsal and launch](../payout-host/README.md#one-vps-and-one-core)
+share the publisher's local Core and use separate state and loopback listeners.
 Keep the public DA node's bridge disabled. The follower runs only a local
 vRPC and the bridge, with publisher and validator disabled. Match the
 validator pin, genesis, consensus, marker, scan height and network ID to
