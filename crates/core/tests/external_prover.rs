@@ -1,9 +1,9 @@
-//! A prover outside `glass-core` can implement [`AccountProver`] with the
+//! A prover outside `shielded-csv-core` can implement [`AccountProver`] with the
 //! crate's public API alone: this one wraps [`Mock`] in a newtype, converting
 //! each statement to and from Mock's with the public constructors and
 //! accessors a real prover would use.
 
-use glass_core::{
+use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
     hash::Digest,
@@ -210,7 +210,7 @@ impl AccountProver for Wrapped {
 
 #[test]
 fn a_newtype_prover_proves_and_decides_a_genesis_account() {
-    let window = glass_core::parameters::UNIQUENESS_WINDOW;
+    let window = shielded_csv_core::parameters::UNIQUENESS_WINDOW;
     let prover = Wrapped(Mock {
         uniqueness_window: window,
     });

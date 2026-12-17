@@ -1,0 +1,30 @@
+[Unit]
+Description=Shielded CSV public wallet and faucet page
+After=network-online.target shielded-csv-mainnet-faucet.service
+Wants=network-online.target
+
+[Service]
+User=shielded-csv-mainnet-app
+WorkingDirectory=/opt/shielded-csv-mainnet/app
+Environment=HOST=127.0.0.3 PORT=9550 TRUST_PROXY=loopback
+Environment=FAUCET_WELCOME_URL=http://127.0.0.3:9541/welcome
+Environment=METRICS_FILE=/var/lib/shielded-csv-mainnet-app/metrics.json
+Environment=IP_INTEL_FILE=/var/lib/shielded-csv-mainnet-app/ip-intel.txt
+Environment=REPORT_CONTACTS_FILE=/var/lib/shielded-csv-mainnet-app/report-contacts.jsonl
+EnvironmentFile=-/etc/shieldedcsv/app-mainnet.env
+ExecStart=/usr/bin/node server.js
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+StateDirectory=shielded-csv-mainnet-app
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

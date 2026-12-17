@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CALLBACK_KEY, TAB_KEY, callbackChannel, connectFaucetPage, createFaucetTab, faucetPageState, pendingFaucetLogin, relayFaucetCallback } from "./faucet-tab.js";
 
-const protocol = "glass-faucet-page-v1";
+const protocol = "shielded-csv-faucet-page-v1";
 const tick = async () => { await new Promise(resolve => setImmediate(resolve)); };
 let sequence = 0;
 const storage = () => {
@@ -292,7 +292,7 @@ test("a sign-in tab closed before its login began is forgotten", async () => {
     auth.closed = true;
     for (const timer of app.page.timers) timer();
     assert.equal(busy.at(-1), false);
-    assert.equal(app.page.sessionStorage.getItem("glass_faucet_page_login"), null);
+    assert.equal(app.page.sessionStorage.getItem("shielded_csv_faucet_page_login"), null);
   } finally { admit?.(); await tick(); connection.dispose(); app.controller.dispose(); }
 });
 

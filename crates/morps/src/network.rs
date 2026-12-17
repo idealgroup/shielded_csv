@@ -5,7 +5,7 @@
 //! system ([`Kind`]); a prover of one system refuses, and never decides, a
 //! proof of the other.
 
-use glass_core::{
+use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
     hash::Digest,

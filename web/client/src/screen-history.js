@@ -39,7 +39,7 @@
 
 import { useLayoutEffect } from "react";
 
-const KEY = "glassScreen";
+const KEY = "shieldedCsvScreen";
 // How long a move the history was asked for may take before the state it
 // landed on is read without its popstate.
 const LOST_MS = 1000;

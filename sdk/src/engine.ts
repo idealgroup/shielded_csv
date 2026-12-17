@@ -16,11 +16,11 @@ export const DEFAULT_SOURCE = "https://wallet.shieldedcsv.com/sdk/";
  * The Web Lock one open wallet holds, so two tabs never save over each other:
  * one per wallet name. The unnamed wallet of a page's `localStorage` is under
  * the key the wallet app keeps its wallet under, so it takes the app's lock
- * (`glass-wallet`, which the app takes for each of its calls) and holds it
+ * (`shielded-csv-wallet`, which the app takes for each of its calls) and holds it
  * while open: an app tab of the origin then waits for it.
  */
 const lockName = (name: string | undefined, local: boolean) =>
-  name !== undefined ? `shielded-csv-wallet-sdk:${name}` : local ? "glass-wallet" : "shielded-csv-wallet-sdk";
+  name !== undefined ? `shielded-csv-wallet-sdk:${name}` : local ? "shielded-csv-wallet" : "shielded-csv-wallet-sdk";
 
 /**
  * The Web Lock over the whole storage, held only while a call that stores,
@@ -41,7 +41,7 @@ const keptKey = (name: string | undefined) => (name === undefined ? "shielded_cs
 // What the wallet app writes in `localStorage` beside its wallet, and the
 // SDK never does: the count of its saves, and the mark of the wallet it makes
 // ahead of time.
-const APP_KEYS = ["glass_keyfile_seq", "glass_wallet_unused"];
+const APP_KEYS = ["shielded_csv_keyfile_seq", "shielded_csv_wallet_unused"];
 
 /**
  * Refuse the unnamed wallet of this page's `localStorage` where it is the
@@ -1274,7 +1274,7 @@ function inNode(): boolean {
 // holds the directory.
 function giftLocked<T>(gift: string, claim: () => Promise<T>): Promise<T> {
   const locks = globalThis.navigator?.locks;
-  if (locks) return locks.request(`glass-gift-${gift}`, claim);
+  if (locks) return locks.request(`shielded-csv-gift-${gift}`, claim);
   if (inNode()) return claim();
   return Promise.reject(new Error("this browser has no Web Locks: another tab could claim the same gift"));
 }
@@ -1325,7 +1325,7 @@ let storeTurn: Promise<unknown> = Promise.resolve();
  * Run `call` holding the lock over the whole storage, waiting for it.
  *
  * The module records which name a storage keeps each wallet under
- * (`glass_wallet_name_<identity>`) and refuses a wallet it already keeps
+ * (`shielded_csv_wallet_name_<identity>`) and refuses a wallet it already keeps
  * under another, but its check and the writes after it are not one step
  * across tabs or processes, and `open` loads a keyfile before it claims it.
  * So every `create`, `open`, `restore`, `import_keyfile` and `clear_keyfile`
@@ -1446,7 +1446,7 @@ export function pinnedFiles(hash: string): { glue: string; wasm: string } {
     throw new TypeError("options.moduleHash is the 64 hex digits of a wallet module's hash");
   }
   const directory = hash.slice(0, 16);
-  return { glue: `${directory}/glass_wallet.js`, wasm: `${directory}/glass_wallet_bg.wasm` };
+  return { glue: `${directory}/shielded_csv_wallet.js`, wasm: `${directory}/shielded_csv_wallet_bg.wasm` };
 }
 
 async function fetched(url: URL): Promise<Uint8Array> {
@@ -1592,17 +1592,17 @@ type Chosen = ConnectOptions & { storage?: WalletStorage };
 
 // The module loaded for `connect`, checked and given the storage.
 async function checked(module: Raw, network: NetworkConfig | undefined, source: URL, options: Chosen): Promise<Sdk> {
-  const GlassWallet = module.GlassWallet;
+  const ShieldedCsvWallet = module.ShieldedCsvWallet;
   // A module from before named wallets has every call above, but its calls
   // take no name: a named wallet would silently be the unnamed one. Its
   // static calls declare their parameters, and only such a module's
   // `exists` takes none.
-  if (options.name !== undefined && (typeof GlassWallet?.use_storage !== "function" || !(GlassWallet.exists?.length >= 1))) {
+  if (options.name !== undefined && (typeof ShieldedCsvWallet?.use_storage !== "function" || !(ShieldedCsvWallet.exists?.length >= 1))) {
     throw new Error(`the wallet module at ${source.href} keeps one wallet only: it does not take options.name yet`);
   }
   const missing = [
-    ...STATIC_CALLS.filter((name) => typeof GlassWallet?.[name] !== "function"),
-    ...WALLET_CALLS.filter((name) => typeof GlassWallet?.prototype?.[name] !== "function"),
+    ...STATIC_CALLS.filter((name) => typeof ShieldedCsvWallet?.[name] !== "function"),
+    ...WALLET_CALLS.filter((name) => typeof ShieldedCsvWallet?.prototype?.[name] !== "function"),
   ];
   if (missing.length) {
     throw new Error(
@@ -1613,14 +1613,14 @@ async function checked(module: Raw, network: NetworkConfig | undefined, source: 
   if (chosenStorage && chosenStorage.storage !== options.storage) {
     throw new Error("this page already keeps its wallet in another storage: connect with the same one");
   }
-  if (typeof GlassWallet.use_storage === "function") GlassWallet.use_storage(options.storage);
+  if (typeof ShieldedCsvWallet.use_storage === "function") ShieldedCsvWallet.use_storage(options.storage);
   else if (options.storage) throw new Error(`the wallet module at ${source.href} does not take a storage yet`);
   chosenStorage = { storage: options.storage };
   storageInUse = true;
   network ??= (await readManifest(source)).network;
   const walletUrl = options.walletUrl ?? new URL("..", source).href;
   const storage = options.storage ?? globalThis.localStorage;
-  return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, storage, options.name, local(options));
+  return new Sdk(ShieldedCsvWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, storage, options.name, local(options));
 }
 
 /** The loaded wallet module: make, open or restore one wallet of the storage, the one `name` names. */

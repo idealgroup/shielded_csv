@@ -56,17 +56,17 @@ use crate::archive::ArchiveClient;
 use crate::rpc::{self, BoundedConsistency, ClientError};
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
-use glass_core::claim::sigil::Nullifier;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::hash::Digest;
-use glass_core::ledger::{
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::ledger::{
     BlockCommitment, HistoricalNonInclusion, LedgerRef, SigilInclusion, StateRoot,
     accumulator::{AppendOnlyAccumulator, History, HistoryExtension, WindowSighting},
 };
-use glass_core::parameters::{Consensus, EXCLUSION_TILES};
-use glass_core::relations::landing::Landing;
-use glass_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
-use glass_core::vrpc::{
+use shielded_csv_core::parameters::{Consensus, EXCLUSION_TILES};
+use shielded_csv_core::relations::landing::Landing;
+use shielded_csv_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
+use shielded_csv_core::vrpc::{
     CandidateExpiryResponse, InclusionResponse, InclusionStart, LandingResponse, ListResponse,
     NonInclusionResponse, RangeNonInclusionResponse, SightingResponse,
 };

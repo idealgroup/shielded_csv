@@ -25,9 +25,9 @@ at startup would load the detail regardless of the task.
 
 | Task | Optional skill |
 | --- | --- |
-| Ledger, proof service, retention, persistence, publisher acceptance | [glass-consensus](../.agents/skills/glass-consensus/SKILL.md) |
-| Payments, signing retries, keys, keyfiles, CLI/WASM orchestration | [glass-wallet](../.agents/skills/glass-wallet/SKILL.md) |
-| Relation constraints, proof statements, spec conformance | [glass-spec-review](../.agents/skills/glass-spec-review/SKILL.md) |
+| Ledger, proof service, retention, persistence, publisher acceptance | [shielded-csv-consensus](../.agents/skills/shielded-csv-consensus/SKILL.md) |
+| Payments, signing retries, keys, keyfiles, CLI/WASM orchestration | [shielded-csv-wallet](../.agents/skills/shielded-csv-wallet/SKILL.md) |
+| Relation constraints, proof statements, spec conformance | [shielded-csv-spec-review](../.agents/skills/shielded-csv-spec-review/SKILL.md) |
 
 Skill descriptions are deliberately narrow. Routine documentation edits should
 not load all three skills. Skills point to maintained domain guides rather than
@@ -37,8 +37,8 @@ copying their full contents. Use them within the user's task and permissions.
 
 | Harness | Project context | Project skills | Inspect discovery |
 | --- | --- | --- | --- |
-| Codex | `AGENTS.md` | `.agents/skills` | `/skills`; invoke `$glass-consensus` or another listed skill |
-| Claude Code | `CLAUDE.md` symlink | `.claude/skills` aliases | `/context` or `/memory`; `/glass-consensus` in the skill menu |
+| Codex | `AGENTS.md` | `.agents/skills` | `/skills`; invoke `$shielded-csv-consensus` or another listed skill |
+| Claude Code | `CLAUDE.md` symlink | `.claude/skills` aliases | `/context` or `/memory`; `/shielded-csv-consensus` in the skill menu |
 | Gemini CLI | `GEMINI.md` symlink | `.agents/skills` (preferred) or `.gemini/skills` aliases | `/memory show`; `/skills list` |
 | Other agents | Open `AGENTS.md` | Read the selected canonical `SKILL.md` | Check the harness's documented discovery paths before adding an adapter |
 

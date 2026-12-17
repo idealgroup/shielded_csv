@@ -1,5 +1,5 @@
 //! Lightning addresses (LUD-16) resolved through LNURL-pay (LUD-06) by the
-//! Lightning payout service (`glass lightning`): it fetches a fresh invoice from the
+//! Lightning payout service (`shielded_csv lightning`): it fetches a fresh invoice from the
 //! address's service for every payment attempt, so a wallet, a browser one
 //! included, never has to ask the payee's service itself (a browser can read
 //! a service only when its CORS headers are valid, and lnurl.mutinynet.com
@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::Network;
-use glass_core::lightning::parse_lightning_invoice;
-use glass_core::resource::value::Value as Sats;
+use shielded_csv_core::lightning::parse_lightning_invoice;
+use shielded_csv_core::resource::value::Value as Sats;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -601,7 +601,7 @@ mod tests {
         }
     }
 
-    /// Against the live Mutinynet service: `cargo test -p glass-node --lib
+    /// Against the live Mutinynet service: `cargo test -p shielded-csv-node --lib
     /// lnurl -- --ignored`.
     #[tokio::test]
     #[ignore = "reaches lnurl.mutinynet.com"]

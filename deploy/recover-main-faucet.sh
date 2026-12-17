@@ -3,20 +3,20 @@
 # network. The deployment workflow runs this on the main demo host.
 set -euo pipefail
 
-binary=${GLASS_BIN_DIR:-/usr/local/bin}/glass
-config=${GLASS_ETC:-/etc/glasscoins}/glass_coins.toml
-record=${GLASS_RECORD_DIR:-/var/lib/glasscoins-deploy}/network
-faucet_dir=${GLASS_FAUCET_DIR:-/var/lib/glasscoins/faucet}
-user=${GLASS_USER:-glasscoins}
+binary=${SHIELDED_CSV_BIN_DIR:-/usr/local/bin}/shielded_csv
+config=${SHIELDED_CSV_ETC:-/etc/shieldedcsv}/shielded_csv.toml
+record=${SHIELDED_CSV_RECORD_DIR:-/var/lib/shieldedcsv-deploy}/network
+faucet_dir=${SHIELDED_CSV_FAUCET_DIR:-/var/lib/shieldedcsv/faucet}
+user=${SHIELDED_CSV_USER:-shieldedcsv}
 wallet=$faucet_dir/wallet/wallet.bin
-faucet=glasscoins-faucet
+faucet=shieldedcsv-faucet
 
 fail() {
   echo "$*" >&2
   exit 1
 }
 
-systemctl is-active --quiet glasscoins-node || fail "The existing node must be running."
+systemctl is-active --quiet shieldedcsv-node || fail "The existing node must be running."
 configured_dir=$(sed -n '/^\[faucet\]$/,/^\[/s/^data_dir = "\([^"]*\)"$/\1/p' "$config")
 [ "$configured_dir" = "$faucet_dir" ] || fail "The installed config uses an unexpected faucet directory."
 [ -s "$wallet" ] || fail "The existing faucet keyfile is missing or empty."

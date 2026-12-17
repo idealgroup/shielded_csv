@@ -5,22 +5,22 @@ set -euo pipefail
 stage=$1
 first=$2
 [[ $first == true || $first == false ]] || exit 2
-etc=/etc/glasscoins
-config=glass_coins_mainnet.toml
-node=glasscoins-node-mainnet
-faucet=glass-mainnet-faucet
-app=glass-mainnet-app
-payouts=glass-mainnet-payouts
-timer=glass-mainnet-ip-intel.timer
-node_dir=/var/lib/glasscoins/node-mainnet
-faucet_dir=/var/lib/glass-mainnet-faucet
-root=/opt/glass-mainnet
-site=/etc/caddy/conf.d/glass-mainnet.caddy
+etc=/etc/shieldedcsv
+config=shielded_csv_mainnet.toml
+node=shieldedcsv-node-mainnet
+faucet=shielded-csv-mainnet-faucet
+app=shielded-csv-mainnet-app
+payouts=shielded-csv-mainnet-payouts
+timer=shielded-csv-mainnet-ip-intel.timer
+node_dir=/var/lib/shieldedcsv/node-mainnet
+faucet_dir=/var/lib/shielded-csv-mainnet-faucet
+root=/opt/shielded-csv-mainnet
+site=/etc/caddy/conf.d/shielded-csv-mainnet.caddy
 units=/etc/systemd/system
 records=$faucet_dir/faucet/wallet
 campaign_marker=$etc/faucet-mainnet-campaign
-lib=/usr/local/lib/glass-mainnet
-binary=/usr/local/bin/glass-mainnet
+lib=/usr/local/lib/shielded-csv-mainnet
+binary=/usr/local/bin/shielded-csv-mainnet
 fail() { echo "$*" >&2; exit 1; }
 # The faucet's campaign records must be ones it could have left, and once
 # the root marker records that the window opened, all of them. The faucet's
@@ -34,21 +34,21 @@ getent group bitcoin >/dev/null || fail "Set up Bitcoin Core first."
 systemctl is-active --quiet bitcoind
 systemctl is-active --quiet caddy
 grep -Eq '^import /etc/caddy/conf.d/\*\.caddy$' /etc/caddy/Caddyfile || fail "Caddy must import the site's directory."
-for user in glass-mainnet-node "$faucet" "$app" glass-mainnet-status; do
+for user in shielded-csv-mainnet-node "$faucet" "$app" shielded-csv-mainnet-status; do
   id "$user" >/dev/null || fail "Provision the mainnet service accounts first."
 done
 for provider in GITHUB X; do
-  grep -Eq "^GLASS_FAUCET_${provider}_SECRET=.+" "$etc/faucet-mainnet.env" || fail "Missing faucet OAuth credential."
+  grep -Eq "^SHIELDED_CSV_FAUCET_${provider}_SECRET=.+" "$etc/faucet-mainnet.env" || fail "Missing faucet OAuth credential."
 done
 [[ -x /usr/bin/node && -s "$etc/payouts-mainnet.json" ]] || fail "Missing Node.js or the operator payout policy."
 deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first")
-# The validator's key file and leaf stores, made on this host by `glass node
+# The validator's key file and leaf stores, made on this host by `shielded_csv node
 # keygen` and never by a deploy, are in place for the staged config's
 # service key, and outside what the installer replaces. The node's unit
 # runs the same check, installed in $lib, before every start.
-python3 -I "$stage/check-validator-key.py" "$stage/$config" glass-mainnet-node "$node_dir" "$faucet_dir" "$root"
+python3 -I "$stage/check-validator-key.py" "$stage/$config" shielded-csv-mainnet-node "$node_dir" "$faucet_dir" "$root"
 network=$(cat "$stage/network-id")
-[[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
+[[ $("$stage/shielded_csv" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
 if [[ $first == true ]]; then
   for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$binary" "$units/$node.service"; do
     [[ ! -e $path && ! -L $path ]] || fail "A mainnet installation already exists. No first-start permit issued."
@@ -96,7 +96,7 @@ sdk_list=$etc/sdk-mainnet-builds
 sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
 sh "$stage/keep-sdk-builds.sh" save "$root/app" "$release/kept" "$sdk_list"
 sh "$stage/keep-sdk-builds.sh" restore "$release/app" "$release/kept" "$sdk_list" "$sdk_build"
-install -m 755 "$stage/glass" "$release/glass"
+install -m 755 "$stage/shielded_csv" "$release/shielded_csv"
 install -m 644 "$stage/$config" "$release/$config"
 chmod 755 "$release"
 caddy validate --adapter caddyfile --config "$stage/site.caddy"
@@ -105,12 +105,12 @@ caddy validate --adapter caddyfile --config "$stage/site.caddy"
 # A routine upgrade proceeds while a provider is down or paused: discovery
 # then closes new withdrawals and keeps claim recovery where it can.
 if [[ $first == true ]]; then mode=first; else mode=upgrade; fi
-(cd "$release/app" && runuser -u glass-mainnet-status -- /usr/bin/node ./payouts.mjs --check "$mode")
+(cd "$release/app" && runuser -u shielded-csv-mainnet-status -- /usr/bin/node ./payouts.mjs --check "$mode")
 
 if [[ $first == true ]]; then
   # Names checks for overlapping directories by resolving each service's
   # path. Give the faucet traversal only. Node children stay private (0077).
-  install -d -m 710 -o glass-mainnet-node -g "$faucet" "$node_dir"
+  install -d -m 710 -o shielded-csv-mainnet-node -g "$faucet" "$node_dir"
   install -d -m 700 -o "$faucet" -g "$faucet" "$faucet_dir/faucet" "$faucet_dir/names"
 fi
 runuser -u "$faucet" -- test -x "$node_dir" || fail "The names service cannot resolve the node's state paths."
@@ -121,7 +121,7 @@ if [[ $first == false ]]; then
 fi
 verify_wallet() {
   local recipient
-  recipient=$(runuser -u "$faucet" -- "$release/glass" faucet --config "$release/$config" address) || return 1
+  recipient=$(runuser -u "$faucet" -- "$release/shielded_csv" faucet --config "$release/$config" address) || return 1
   [[ $recipient =~ ^[0-9a-f]{64}$ ]] || return 1
   if [[ $first == false ]]; then
     [[ $recipient == "$(tail -1 "$etc/network-mainnet")" ]] || return 1
@@ -140,13 +140,13 @@ if [[ $first == true ]]; then
   install -m 600 "$release/record" "$etc/network-mainnet"
   sed -n 's/^nonce = "\([0-9a-f]*\)"$/\1/p' "$release/$config" > "$release/permit"
   [[ $(wc -c < "$release/permit") -eq 65 ]] || fail "Invalid first-start permit."
-  install -m 600 -o glass-mainnet-node "$release/permit" "$node_dir/first-start"
+  install -m 600 -o shielded-csv-mainnet-node "$release/permit" "$node_dir/first-start"
   sync "$etc/network-mainnet" "$etc" "$node_dir/first-start" "$node_dir"
 else
-  systemctl stop "$timer" glass-mainnet-ip-intel "$app" "$payouts" "$node"
+  systemctl stop "$timer" shielded-csv-mainnet-ip-intel "$app" "$payouts" "$node"
 fi
 
-install -m 755 "$release/glass" "$binary.new"
+install -m 755 "$release/shielded_csv" "$binary.new"
 mv -f "$binary.new" "$binary"
 install -d -m 755 "$lib"
 install -m 644 "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" "$lib/"

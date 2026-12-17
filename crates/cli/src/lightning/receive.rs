@@ -103,7 +103,7 @@ impl Payouts {
     /// What a new coin of `amount` with `note` is for: its instructions read
     /// and checked, and whether it pays its withdrawal or goes back. Only a
     /// coin `derived` from its note, paid to the address its note derives
-    /// under the service's identity ([`glass_wallet::Wallet::derived_from_note`]),
+    /// under the service's identity ([`shielded_csv_wallet::Wallet::derived_from_note`]),
     /// can pay: it is bound to those exact instructions. Any other coin (paid
     /// to the standing request's own address, say) is no payout, whatever
     /// its note says: it is returned to the refund request its note names,

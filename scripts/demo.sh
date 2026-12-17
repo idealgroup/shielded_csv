@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A self-contained Glass Coins demo, laid out as three panes:
+# A self-contained Shielded CSV demo, laid out as three panes:
 #
 #   +----------------------+----------------------+
 #   |  sender (Alice)      |  recipient (Bob)     |
@@ -19,7 +19,7 @@
 #
 # DEMO_PROVER=morps proves every transition with MORPS instead of Mock
 # (docs/morps.md, The prover): the node runs validator sequencing at MORPS's
-# window over a key directory `glass morps keygen` writes (cached in target/),
+# window over a key directory `shielded_csv morps keygen` writes (cached in target/),
 # and Alice, made before the node starts, is funded by the genesis deposit
 # block 1 pays her, since MORPS proves no mint.
 set -euo pipefail
@@ -51,7 +51,7 @@ pause() { [ "$1" = 0 ] || sleep "$1"; }
 # these cannot be function-locals.
 # Unique per run: a fixed name lets a leftover watcher from an earlier demo
 # tear down this one's session.
-SESSION=glass-coins-demo-$$
+SESSION=shielded-csv-demo-$$
 DIR=
 TURN=
 
@@ -112,11 +112,11 @@ sender_pane() {
   local dir=$1
   # Run where the config and the handoff files are, with this build first on
   # PATH, so every command reads on screen exactly as it runs. Working here is
-  # also what lets `--config` go: glass_coins.toml is picked up from the
+  # also what lets `--config` go: shielded_csv.toml is picked up from the
   # working directory.
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  local w="glass wallet --keyfile alice.bin"
+  local w="shielded_csv wallet --keyfile alice.bin"
 
   await_turn 1
   if [ "$PROVER" = morps ]; then
@@ -156,7 +156,7 @@ receiver_pane() {
   local dir=$1
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  local w="glass wallet --keyfile bob.bin"
+  local w="shielded_csv wallet --keyfile bob.bin"
 
   await_turn 2
   run $w init
@@ -187,8 +187,8 @@ node_pane() {
   local dir=$1
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  printf '%s$%s %sglass node%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
-  exec glass node
+  printf '%s$%s %sshielded_csv node%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
+  exec shielded_csv node
 }
 
 # Publish a few unrelated payments before the demo starts, so Alice pays into a
@@ -196,7 +196,7 @@ node_pane() {
 # and the coin proof's exclusion half has nothing to range over.
 warm_ledger() {
   local dir=$1 blocks=$2 wallet addr i
-  wallet="./target/release/glass wallet --config $dir/glass_coins.toml \
+  wallet="./target/release/shielded_csv wallet --config $dir/shielded_csv.toml \
           --keyfile $dir/warmup.bin"
   until $wallet status >/dev/null 2>&1; do sleep 0.2; done
   $wallet init >/dev/null 2>&1
@@ -219,29 +219,29 @@ MORPS_WINDOW=10000
 # no demo service key, so each run makes its own, over one bottom subtree.
 service_key() {
   echo "generating the validator's service key (about a minute)" >&2
-  GLASS_SERVICE_SEED=$(openssl rand -hex 32) ./target/release/glass node keygen \
+  SHIELDED_CSV_SERVICE_SEED=$(openssl rand -hex 32) ./target/release/shielded_csv node keygen \
     --out "$1/validator.key" --leaves 0 65536 --data-dir "$1/validator" \
     > "$1/validator.pub" 2>/dev/null
 }
 
 # The MORPS key directory into $1, and its family key into $1/morps.key.
-# Keygen draws nothing, so the directory in target/ is reused while the glass
+# Keygen draws nothing, so the directory in target/ is reused while the shielded_csv
 # binary that wrote it is the current one.
 morps_keys() {
-  local cache=target/morps-keys.bin glass=./target/release/glass
-  if [ ! -e "$cache" ] || [ "$glass" -nt "$cache" ]; then
+  local cache=target/morps-keys.bin shielded_csv=./target/release/shielded_csv
+  if [ ! -e "$cache" ] || [ "$shielded_csv" -nt "$cache" ]; then
     echo "generating the MORPS key directory (about 20 s)" >&2
-    $glass morps keygen "$cache" >/dev/null
+    $shielded_csv morps keygen "$cache" >/dev/null
   fi
   cp "$cache" "$1/morps-keys.bin"
-  $glass morps key "$1/morps-keys.bin" > "$1/morps.key"
+  $shielded_csv morps key "$1/morps-keys.bin" > "$1/morps.key"
 }
 
 write_config() {
   if [ "$PROVER" = morps ]; then
     # MORPS proves at its own window, and under validator sequencing block 1,
     # with the genesis deposit, is built as the ledger starts.
-    cat > "$1/glass_coins.toml" <<EOF
+    cat > "$1/shielded_csv.toml" <<EOF
 da = "memory"
 uniqueness_window = $MORPS_WINDOW
 max_anchor_age = 100
@@ -269,7 +269,7 @@ service_leaves = [0, 65536]
 data_dir = "$1/validator"
 EOF
   else
-    cat > "$1/glass_coins.toml" <<EOF
+    cat > "$1/shielded_csv.toml" <<EOF
 da = "memory"
 uniqueness_window = 200
 max_anchor_age = 100
@@ -296,7 +296,7 @@ service_leaves = [0, 65536]
 data_dir = "$1/validator"
 EOF
   fi
-  cat >> "$1/glass_coins.toml" <<EOF
+  cat >> "$1/shielded_csv.toml" <<EOF
 
 [archive]
 enable = true
@@ -321,9 +321,9 @@ orchestrate() {
     write_config "$dir"
     # Alice first, offline, then the deposit that pays her address.
     local address
-    address=$(./target/release/glass wallet --config "$dir/glass_coins.toml" \
+    address=$(./target/release/shielded_csv wallet --config "$dir/shielded_csv.toml" \
       --keyfile "$dir/alice.bin" init 2>/dev/null | awk '/address:/ { print $2 }')
-    printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 10\n' "$address" >> "$dir/glass_coins.toml"
+    printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 10\n' "$address" >> "$dir/shielded_csv.toml"
   else
     write_config "$dir"
   fi

@@ -38,9 +38,9 @@ test("a storage file that is not one is refused, and left as it is", async () =>
   const dir = path.join(root, "damaged");
   fs.mkdirSync(dir, { mode: 0o700 });
   const file = path.join(dir, "storage.4.json");
-  fs.writeFileSync(file, '{"generation":4,"data":{"glass_');
+  fs.writeFileSync(file, '{"generation":4,"data":{"shielded_csv_');
   await assert.rejects(ShieldedWallet.exists({ dir, source: served }), new RegExp(`${file} is not a wallet storage file`));
-  assert.equal(fs.readFileSync(file, "utf8"), '{"generation":4,"data":{"glass_');
+  assert.equal(fs.readFileSync(file, "utf8"), '{"generation":4,"data":{"shielded_csv_');
   assert.equal(fs.existsSync(path.join(dir, "lock")), false);
 });
 
@@ -60,7 +60,7 @@ test("the directory is another process's to use once this one let go of its wall
   const options = { dir, source: served, sync: false };
   // Copies of the module an earlier version imported from the directory: removed, never run.
   fs.mkdirSync(path.join(dir, "module"), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(dir, "module", "glass_wallet-0123456789abcdef.mjs"), "globalThis.walletSdkTestPlanted = true;\n");
+  fs.writeFileSync(path.join(dir, "module", "shielded_csv_wallet-0123456789abcdef.mjs"), "globalThis.walletSdkTestPlanted = true;\n");
 
   const { wallet: alice } = await ShieldedWallet.initialize({ options: { ...options, name: "alice" } });
   const identity = await alice.getIdentity();

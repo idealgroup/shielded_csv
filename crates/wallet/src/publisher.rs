@@ -1,10 +1,10 @@
 //! HTTP client the wallet uses to reach a publisher's REST API (see
-//! `glass_node::publisher::server`).
+//! `shielded_csv_node::publisher::server`).
 
 use crate::rpc::HttpClient;
 use crate::transport::{SharedTransport, TransportError};
-use glass_core::claim::sigil::Receipt;
-use glass_core::transaction::Transaction;
+use shielded_csv_core::claim::sigil::Receipt;
+use shielded_csv_core::transaction::Transaction;
 
 /// The most a publisher may answer with: a receipt signature or a short JSON
 /// status.
@@ -32,7 +32,7 @@ pub struct PublisherStatus {
     /// The publisher's sequencing mode; absent from a node that predates
     /// it, which runs L1 sequencing.
     #[serde(default)]
-    pub sequencing: glass_core::parameters::Sequencing,
+    pub sequencing: shielded_csv_core::parameters::Sequencing,
     /// The root of the ledger the publisher admits sigils against, in hex;
     /// absent from a node that predates it. It is the publisher's word, not
     /// evidence: a wallet uses it only to choose among roots it holds
@@ -43,10 +43,10 @@ pub struct PublisherStatus {
 
 impl PublisherStatus {
     /// The root the publisher reports, if it reports a well-formed one.
-    pub fn root(&self) -> Option<glass_core::ledger::StateRoot> {
+    pub fn root(&self) -> Option<shielded_csv_core::ledger::StateRoot> {
         let mut digest = [0u8; 32];
         hex::decode_to_slice(self.root.as_deref()?, &mut digest).ok()?;
-        Some(glass_core::ledger::StateRoot(digest))
+        Some(shielded_csv_core::ledger::StateRoot(digest))
     }
 }
 

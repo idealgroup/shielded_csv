@@ -15,36 +15,36 @@ use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{Archival, Ledger, LedgerConfig, Pruned, SharedLedger, StateRoot, share};
-use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_node::da::NullifierDa;
-use glass_node::da::memory::MemoryDa;
-use glass_node::publications::{PublicationIndex, PublishedBlock};
-use glass_node::publisher::{Posting, Publisher, PublisherConfig};
-use glass_node::validator::{Attestations, ValidatorLedger};
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{Delivered, Destination, Recipient};
-use glass_wallet::storage::FileStorage;
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, WalletService};
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::ledger::{Archival, Ledger, LedgerConfig, Pruned, SharedLedger, StateRoot, share};
+use shielded_csv_core::parameters::{Consensus, Sequencing};
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::validator::ValidatorKey;
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_node::da::NullifierDa;
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::publications::{PublicationIndex, PublishedBlock};
+use shielded_csv_node::publisher::{Posting, Publisher, PublisherConfig};
+use shielded_csv_node::validator::{Attestations, ValidatorLedger};
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{Delivered, Destination, Recipient};
+use shielded_csv_wallet::storage::FileStorage;
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{Direction, Network, Status, WalletService};
 
 /// The consensus window every node runs: the smallest window a network may
 /// configure, the maximum anchor age `A`.
-const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const B: u32 = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
 
 /// The consensus every node and wallet runs: validator sequencing.
-const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B)
+const CONSENSUS: Consensus = Consensus::new(shielded_csv_core::parameters::MAX_ANCHOR_AGE, B)
     .with_sequencing(Sequencing::Validator);
 
 /// The network's validator key: one signer per test, shared by every
 /// service of its node and across the node's restarts, as one machine's
 /// durable stores are.
 fn validator_key() -> Arc<ValidatorKey> {
-    Arc::new(glass_core::testing::validator_key(5))
+    Arc::new(shielded_csv_core::testing::validator_key(5))
 }
 
 fn publisher_key() -> PublisherKey {
@@ -55,7 +55,7 @@ fn ledger_config() -> LedgerConfig {
     LedgerConfig {
         consensus: CONSENSUS,
         publisher: Some(publisher_key().public()),
-        validator: Some(glass_core::testing::test_service_key(5).public_key()),
+        validator: Some(shielded_csv_core::testing::test_service_key(5).public_key()),
         ..LedgerConfig::unbounded_retention(B)
     }
 }
@@ -102,7 +102,7 @@ impl ValidatorNode {
             PublisherConfig {
                 max_bundle_size: 4,
                 uniqueness_window: B,
-                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
                 max_queue: 10_000,
             },
             None,
@@ -114,7 +114,7 @@ impl ValidatorNode {
         let node = Arc::new(Mutex::new(FullVrpc::with_ledger(
             VrpcConfig {
                 uniqueness_window: B,
-                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
                 retention: B,
             },
             ledger.clone(),
@@ -154,9 +154,9 @@ impl ValidatorNode {
             url
         };
         let network = Network {
-            publisher: spawn(glass_node::publisher::server::router(publisher.clone())).await,
+            publisher: spawn(shielded_csv_node::publisher::server::router(publisher.clone())).await,
             vrpc: Some(
-                spawn(link_availability(glass_node::vrpc::router(
+                spawn(link_availability(shielded_csv_node::vrpc::router(
                     node.clone(),
                     index.clone(),
                     attestations(),
@@ -164,7 +164,7 @@ impl ValidatorNode {
                 .await,
             ),
             archive: Some(
-                spawn(link_availability(glass_node::archive::router(
+                spawn(link_availability(shielded_csv_node::archive::router(
                     node.clone(),
                     index.clone(),
                     attestations(),
@@ -178,7 +178,7 @@ impl ValidatorNode {
             // Nothing the publisher signs is needed under validator sequencing.
             publisher_key: None,
             validator_url: Some(
-                spawn(glass_node::validator::router(
+                spawn(shielded_csv_node::validator::router(
                     key.clone(),
                     validators_ledger.clone(),
                 ))
@@ -254,7 +254,7 @@ impl ValidatorNode {
     }
 
     /// Where each sequenced block stands, newest first.
-    async fn postings(&self) -> Vec<(u64, Posting<glass_node::da::memory::MemoryHandle>)> {
+    async fn postings(&self) -> Vec<(u64, Posting<shielded_csv_node::da::memory::MemoryHandle>)> {
         self.publisher
             .lock()
             .await
@@ -339,7 +339,7 @@ async fn pay(
         panic!("the payment's coin is handed back");
     };
     let receipts = payee
-        .receive(glass_wallet::service::Origin::Direct(handoff))
+        .receive(shielded_csv_wallet::service::Origin::Direct(handoff))
         .await
         .unwrap();
     assert_eq!(receipts.received.len(), 1);
@@ -347,7 +347,7 @@ async fn pay(
 }
 
 /// The newest coin `wallet` received.
-fn received_row(wallet: &WalletService) -> &glass_wallet::history::Transfer {
+fn received_row(wallet: &WalletService) -> &shielded_csv_wallet::history::Transfer {
     wallet
         .history()
         .iter()
@@ -358,7 +358,7 @@ fn received_row(wallet: &WalletService) -> &glass_wallet::history::Transfer {
 
 #[tokio::test]
 async fn validator_sequencing_end_to_end() {
-    let dir = std::env::temp_dir().join(format!("glass-validator-e2e-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-validator-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
@@ -382,11 +382,11 @@ async fn validator_sequencing_end_to_end() {
     node.publisher.lock().await.sequence();
     assert!(matches!(
         alice.ratchet().await.unwrap(),
-        glass_wallet::service::RatchetOutcome::Landed(_)
+        shielded_csv_wallet::service::RatchetOutcome::Landed(_)
     ));
     let proof = alice.coin_proof(sent.code).await.unwrap().proof;
-    bob.receive(glass_wallet::service::Origin::Handoff(
-        glass_wallet::service::Handoff::Proof(Box::new(proof)),
+    bob.receive(shielded_csv_wallet::service::Origin::Handoff(
+        shielded_csv_wallet::service::Handoff::Proof(Box::new(proof)),
     ))
     .await
     .unwrap();
@@ -568,8 +568,8 @@ async fn validator_sequencing_end_to_end() {
 
 #[tokio::test]
 async fn unresolved_links_cannot_starve_another_transfer() {
-    use glass_node::publications::PublishedTx;
-    let dir = std::env::temp_dir().join(format!("glass-link-fairness-{}", std::process::id()));
+    use shielded_csv_node::publications::PublishedTx;
+    let dir = std::env::temp_dir().join(format!("shielded-csv-link-fairness-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let da = MemoryDa::default();
@@ -627,7 +627,7 @@ async fn update_across_sessions(
 #[tokio::test]
 async fn unlinked_refresh_finishes_across_reopen_then_stops_saving() {
     let dir =
-        std::env::temp_dir().join(format!("glass-reopen-link-fairness-{}", std::process::id()));
+        std::env::temp_dir().join(format!("shielded-csv-reopen-link-fairness-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     da.mine(vec![]);
@@ -679,7 +679,7 @@ async fn unlinked_refresh_finishes_across_reopen_then_stops_saving() {
 #[tokio::test]
 async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     let dir = std::env::temp_dir().join(format!(
-        "glass-archive-link-fallback-{}",
+        "shielded-csv-archive-link-fallback-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -694,13 +694,13 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
         VrpcConfig {
             uniqueness_window: B,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: B,
         },
         ledger.clone(),
     )));
     let (vrpc_url, task) = serve(
-        glass_node::vrpc::router(
+        shielded_csv_node::vrpc::router(
             vrpc,
             PublicationIndex::default(),
             Attestations::local(node.key.clone(), ValidatorLedger::Full(ledger)),
@@ -796,7 +796,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     assert!(node.index.publication(&nullifier.0).is_some());
     assert!(matches!(
         alice.ratchet().await.unwrap(),
-        glass_wallet::service::RatchetOutcome::Landed(_)
+        shielded_csv_wallet::service::RatchetOutcome::Landed(_)
     ));
     let sent = alice.history().last().unwrap();
     assert!(sent.txid.is_some());
@@ -805,7 +805,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
     else {
         panic!("the payment's proof is handed back");
     };
-    bob.receive(glass_wallet::service::Origin::Direct(proof))
+    bob.receive(shielded_csv_wallet::service::Origin::Direct(proof))
         .await
         .unwrap();
     assert!(bob.history().last().unwrap().txid.is_some());
@@ -816,16 +816,16 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
 
 #[tokio::test]
 async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
-    use glass_node::courier::{CourierLimits, CourierStore};
-    use glass_wallet::courier::CourierClient;
+    use shielded_csv_node::courier::{CourierLimits, CourierStore};
+    use shielded_csv_wallet::courier::CourierClient;
     let dir =
-        std::env::temp_dir().join(format!("glass-cursor-backup-order-{}", std::process::id()));
+        std::env::temp_dir().join(format!("shielded-csv-cursor-backup-order-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let mut node = ValidatorNode::start(&da, &dir).await;
     let store =
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
-    let (listener, router, url) = glass_node::testing::courier_router(store).await;
+    let (listener, router, url) = shielded_csv_node::testing::courier_router(store).await;
     node.servers.push(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap()
     }));
@@ -909,9 +909,9 @@ async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
 #[tokio::test]
 async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
     use axum::response::IntoResponse;
-    use glass_node::courier::{CourierLimits, CourierStore};
-    use glass_wallet::courier::CourierClient;
-    use glass_wallet::storage::{MemoryStorage, Storage};
+    use shielded_csv_node::courier::{CourierLimits, CourierStore};
+    use shielded_csv_wallet::courier::CourierClient;
+    use shielded_csv_wallet::storage::{MemoryStorage, Storage};
 
     async fn snapshot(wallet: &WalletService) -> Box<dyn Storage> {
         let storage = MemoryStorage::new();
@@ -919,7 +919,7 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
         Box::new(storage)
     }
 
-    let dir = std::env::temp_dir().join(format!("glass-tab-backup-reload-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-tab-backup-reload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let mut node = ValidatorNode::start(&da, &dir).await;
@@ -927,7 +927,7 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
     let fail_upload = Arc::new(AtomicBool::new(false));
     let fail = fail_upload.clone();
-    let (listener, router, url) = glass_node::testing::courier_router(store).await;
+    let (listener, router, url) = shielded_csv_node::testing::courier_router(store).await;
     let router = router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let fail = fail.clone();
@@ -1022,7 +1022,7 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
 
 #[tokio::test]
 async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen() {
-    let dir = std::env::temp_dir().join(format!("glass-l2-retry-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-l2-retry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let mut node = ValidatorNode::start(&da, &dir).await;
@@ -1038,12 +1038,12 @@ async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen()
     let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
         VrpcConfig {
             uniqueness_window: B,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: B,
         },
         node.ledger.clone(),
     )));
-    let router = glass_node::vrpc::router(
+    let router = shielded_csv_node::vrpc::router(
         vrpc,
         node.index.clone(),
         Attestations::local(node.key.clone(), ValidatorLedger::Full(node.ledger.clone())),
@@ -1084,9 +1084,9 @@ async fn l2_confirmation_waits_for_authenticated_consistency_even_after_reopen()
 /// ledger roots without delaying fresh linkable payments or giving up forever.
 #[tokio::test]
 async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_outages() {
-    use glass_node::publications::PublishedTx;
+    use shielded_csv_node::publications::PublishedTx;
 
-    let dir = std::env::temp_dir().join(format!("glass-link-budget-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-link-budget-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let node = ValidatorNode::start(&da, &dir).await;
@@ -1261,7 +1261,7 @@ async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_ou
 /// depend on a changed ledger root, and reopening must preserve its deadline.
 #[tokio::test]
 async fn late_da_link_is_retried_after_cooldown_at_an_unchanged_ledger_root() {
-    let dir = std::env::temp_dir().join(format!("glass-late-link-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-late-link-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let node = ValidatorNode::start(&da, &dir).await;

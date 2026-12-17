@@ -10,16 +10,16 @@
 # sign-ins, and the gated bridge and Lightning payout service pay withdrawals.
 #
 # The host holds the keys, and the job never reads or writes them:
-# /etc/glass-faucet-test/node.env (GLASS_DA_SECRET,
-# GLASS_BRIDGE_PAYOUT_SECRET), the validator's key file
-# /var/lib/glass-faucet-test/validator-key/validator-service.key (made
-# offline by `glass node keygen`, mode 600) and its leaf stores in
-# /var/lib/glass-faucet-test/validator and /etc/glass-faucet-test/faucet.env
-# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET), and, for Report an
-# issue, /etc/glass-faucet-test/app.env (REPORT_GITHUB_APP_ID,
+# /etc/shielded-csv-faucet-test/node.env (SHIELDED_CSV_DA_SECRET,
+# SHIELDED_CSV_BRIDGE_PAYOUT_SECRET), the validator's key file
+# /var/lib/shielded-csv-faucet-test/validator-key/validator-service.key (made
+# offline by `shielded_csv node keygen`, mode 600) and its leaf stores in
+# /var/lib/shielded-csv-faucet-test/validator and /etc/shielded-csv-faucet-test/faucet.env
+# (SHIELDED_CSV_FAUCET_GITHUB_SECRET, SHIELDED_CSV_FAUCET_X_SECRET), and, for Report an
+# issue, /etc/shielded-csv-faucet-test/app.env (REPORT_GITHUB_APP_ID,
 # REPORT_GITHUB_INSTALLATION_ID, REPORT_GITHUB_PRIVATE_KEY_B64), which the
 # operator places by hand; without it reports are off. It also expects the
-# `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
+# `shielded-csv-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
 # /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
 #
 # Every explicit reset starts a new network. The job gives the config a DA
@@ -29,14 +29,14 @@
 # deploys to share one, and a wallet of a network that had the same marker
 # would open on this one as if its coins were there; so the host keeps a
 # record of every marker, in a directory of root's own
-# (/var/lib/glass-faucet-test-deploy/network-markers). The job chooses
+# (/var/lib/shielded-csv-faucet-test-deploy/network-markers). The job chooses
 # against it, and before it installs anything the host adds the new marker
 # there, or stops the deploy over a repeat
 # (deploy/staging/reserve-marker.sh): the node unit is enabled, so a config
 # on the host can start its network at any reboot, and its marker has to be
 # on the record first. On the host it then
 # moves the state of the network before to
-# /var/lib/glass-faucet-test/previous-network, in place of the one before
+# /var/lib/shielded-csv-faucet-test/previous-network, in place of the one before
 # that, before it starts the node (deploy/staging/restart-node.sh): the
 # ledger with its signed-block log and queue, the courier's mailboxes and
 # backups, the bridge's claim log and gate, the faucet's wallet and records,
@@ -105,7 +105,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the staging binary
-        run: cargo build --release -p glass-cli
+        run: cargo build --release -p shielded-csv-cli
 
       - name: Build the browser wallet
         env:
@@ -152,49 +152,49 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
-            '[ ! -e /var/lib/glass-faucet-test-deploy/network-markers ] || cat /var/lib/glass-faucet-test-deploy/network-markers' \
+            '[ ! -e /var/lib/shielded-csv-faucet-test-deploy/network-markers ] || cat /var/lib/shielded-csv-faucet-test-deploy/network-markers' \
             > "$RUNNER_TEMP/staging-markers"
           tip=$(curl -fsS --retry 5 --retry-delay 3 --retry-all-errors --max-time 20 https://mutinynet.com/api/blocks/tip/height)
-          python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \
+          python3 deploy/staging/fresh-network.py deploy/staging/shielded_csv.toml \
             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \
-            deploy/glass_coins.toml
+            deploy/shielded_csv.toml
 
       - name: Read the installed staging network
         if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
         run: |
           umask 077
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
-            'cat /opt/glass-faucet-test/glass_coins.toml' > "$RUNNER_TEMP/staging-installed.toml"
+            'cat /opt/shielded-csv-faucet-test/shielded_csv.toml' > "$RUNNER_TEMP/staging-installed.toml"
           sha256sum < "$RUNNER_TEMP/staging-installed.toml" > "$RUNNER_TEMP/staging-config.sha256"
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
-            '/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml network' \
+            '/opt/shielded-csv-faucet-test/shielded_csv faucet --config /opt/shielded-csv-faucet-test/shielded_csv.toml network' \
             > "$RUNNER_TEMP/staging-network-id"
-          python3 deploy/staging/preserve-network.py "$RUNNER_TEMP/staging-installed.toml" deploy/staging/glass_coins.toml
+          python3 deploy/staging/preserve-network.py "$RUNNER_TEMP/staging-installed.toml" deploy/staging/shielded_csv.toml
 
       - name: Build the web app
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
           sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
-            deploy/staging/glass_coins.toml deploy/staging/site.caddy
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json "${GITHUB_SHA::7}"
+            deploy/staging/shielded_csv.toml deploy/staging/site.caddy
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/shielded_csv.toml web/client/network.json "${GITHUB_SHA::7}"
 
       - name: Verify the candidate staging identity
         env:
           RESET_STAGING: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_staging_network && 'true' || 'false' }}
         run: |
-          candidate=$(target/release/glass faucet --config deploy/staging/glass_coins.toml network)
+          candidate=$(target/release/shielded_csv faucet --config deploy/staging/shielded_csv.toml network)
           if [ "$RESET_STAGING" = false ] && [ "$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")" ]; then
             echo "::error::This build changes staging's network identity. For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
             exit 1
           fi
           node --input-type=module - "$candidate" <<'NODE'
           import { readFile } from 'node:fs/promises';
-          import init, { GlassWallet } from './web/client/pkg/glass_wallet.js';
+          import init, { ShieldedCsvWallet } from './web/client/pkg/shielded_csv_wallet.js';
 
           const network = JSON.parse(await readFile('web/client/network.json', 'utf8'));
-          await init({ module_or_path: await readFile('web/client/pkg/glass_wallet_bg.wasm') });
-          if (GlassWallet.network_id(network) !== process.argv[2]) {
+          await init({ module_or_path: await readFile('web/client/pkg/shielded_csv_wallet_bg.wasm') });
+          if (ShieldedCsvWallet.network_id(network) !== process.argv[2]) {
             throw new Error('The staging browser wallet and backend derive different network identities.');
           }
           NODE
@@ -212,16 +212,16 @@ jobs:
       # place or swap a file between the copy and the install.
       - name: Copy the binary, config, units, app and Caddy site
         run: |
-          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d /tmp/glass-staging.XXXXXXXXXX')
-          [[ "$stage" =~ ^/tmp/glass-staging\.[a-zA-Z0-9]+$ ]]
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d /tmp/shielded-csv-staging.XXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/shielded-csv-staging\.[a-zA-Z0-9]+$ ]]
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass app-staging.tar.gz deploy/keep-sdk-builds.sh \
-            deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
-            deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
-            deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
-            deploy/staging/glass-faucet-test-lightning.service \
-            deploy/staging/glass-faucet-test-ip-intel.service deploy/staging/glass-faucet-test-ip-intel.timer \
+            target/release/shielded_csv app-staging.tar.gz deploy/keep-sdk-builds.sh \
+            deploy/staging/shielded_csv.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
+            deploy/staging/shielded-csv-faucet-test-node.service deploy/staging/shielded-csv-faucet-test-faucet.service \
+            deploy/staging/shielded-csv-faucet-test-app.service deploy/staging/shielded-csv-faucet-test-xstandin.service \
+            deploy/staging/shielded-csv-faucet-test-lightning.service \
+            deploy/staging/shielded-csv-faucet-test-ip-intel.service deploy/staging/shielded-csv-faucet-test-ip-intel.timer \
             deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh deploy/staging/upgrade.sh \
             "deploy:$stage/"
 
@@ -240,26 +240,26 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
             stage=$1
-            unit=glass-faucet-test-node
-            id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
-            [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
+            unit=shielded-csv-faucet-test-node
+            id shielded-csv-faucet-test >/dev/null 2>&1 || { echo "the host has no shielded-csv-faucet-test user: set staging up first"; exit 1; }
+            [ -s /etc/shielded-csv-faucet-test/node.env ] || { echo "the host has no /etc/shielded-csv-faucet-test/node.env: set staging up first"; exit 1; }
             for file in bridge.macaroon ca.cert; do
-              runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
+              runuser -u shielded-csv-faucet-test -- test -r "/etc/shielded-csv-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
             done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
             # The marker goes on the record before the config that carries
             # it is installed, as the comment at the top of this file says.
-            bash "$stage/reserve-marker.sh" "$stage/glass_coins.toml"
-            install -d /opt/glass-faucet-test
-            install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
-            install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
+            bash "$stage/reserve-marker.sh" "$stage/shielded_csv.toml"
+            install -d /opt/shielded-csv-faucet-test
+            install -m 755 "$stage/shielded_csv" /opt/shielded-csv-faucet-test/shielded_csv
+            install -m 644 "$stage/shielded_csv.toml" /opt/shielded-csv-faucet-test/shielded_csv.toml
             for name in node faucet app xstandin lightning ip-intel; do
-              install -m 644 "$stage/glass-faucet-test-$name.service" "/etc/systemd/system/glass-faucet-test-$name.service"
+              install -m 644 "$stage/shielded-csv-faucet-test-$name.service" "/etc/systemd/system/shielded-csv-faucet-test-$name.service"
             done
-            install -m 644 "$stage/glass-faucet-test-ip-intel.timer" /etc/systemd/system/glass-faucet-test-ip-intel.timer
+            install -m 644 "$stage/shielded-csv-faucet-test-ip-intel.timer" /etc/systemd/system/shielded-csv-faucet-test-ip-intel.timer
             # The node unit sets its state directory itself; a drop-in that
             # did so before the unit was tracked is no longer needed.
-            rm -rf /etc/systemd/system/glass-faucet-test-node.service.d
+            rm -rf /etc/systemd/system/shielded-csv-faucet-test-node.service.d
             systemctl daemon-reload
             systemctl reset-failed "$unit" 2>/dev/null || true
             systemctl enable "$unit"
@@ -277,29 +277,29 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
             stage=$1
-            rm -rf /opt/glass-faucet-test/app.new
-            install -d /opt/glass-faucet-test/app.new
-            tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/glass-faucet-test/app.new
+            rm -rf /opt/shielded-csv-faucet-test/app.new
+            install -d /opt/shielded-csv-faucet-test/app.new
+            tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/shielded-csv-faucet-test/app.new
             # The wallet module's earlier builds stay beside the new one
             # (dist/sdk/<hash>/), as on main, with the published ones
-            # listed in /etc/glass-faucet-test/sdk-builds, which only root
+            # listed in /etc/shielded-csv-faucet-test/sdk-builds, which only root
             # writes, and the new one read from the release in this stage
             # and recorded once the app is in place (as upgrade.sh does).
             sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-staging.tar.gz")
-            sh "$stage/keep-sdk-builds.sh" save /opt/glass-faucet-test/app "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds
-            sh "$stage/keep-sdk-builds.sh" restore /opt/glass-faucet-test/app.new "$stage/sdk-builds" /etc/glass-faucet-test/sdk-builds "$sdk_build"
-            rm -rf /opt/glass-faucet-test/app
-            mv /opt/glass-faucet-test/app.new /opt/glass-faucet-test/app
-            sh "$stage/keep-sdk-builds.sh" record /etc/glass-faucet-test/sdk-builds "$sdk_build"
-            systemctl enable --now glass-faucet-test-ip-intel.timer
-            systemctl enable glass-faucet-test-app
-            systemctl restart glass-faucet-test-app
+            sh "$stage/keep-sdk-builds.sh" save /opt/shielded-csv-faucet-test/app "$stage/sdk-builds" /etc/shielded-csv-faucet-test/sdk-builds
+            sh "$stage/keep-sdk-builds.sh" restore /opt/shielded-csv-faucet-test/app.new "$stage/sdk-builds" /etc/shielded-csv-faucet-test/sdk-builds "$sdk_build"
+            rm -rf /opt/shielded-csv-faucet-test/app
+            mv /opt/shielded-csv-faucet-test/app.new /opt/shielded-csv-faucet-test/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/shielded-csv-faucet-test/sdk-builds "$sdk_build"
+            systemctl enable --now shielded-csv-faucet-test-ip-intel.timer
+            systemctl enable shielded-csv-faucet-test-app
+            systemctl restart shielded-csv-faucet-test-app
             for _ in $(seq 30); do
-              if systemctl is-active --quiet glass-faucet-test-app && curl -fsS -o /dev/null http://127.0.0.1:9550/network.json; then exit 0; fi
-              systemctl is-failed --quiet glass-faucet-test-app && break
+              if systemctl is-active --quiet shielded-csv-faucet-test-app && curl -fsS -o /dev/null http://127.0.0.1:9550/network.json; then exit 0; fi
+              systemctl is-failed --quiet shielded-csv-faucet-test-app && break
               sleep 1
             done
-            journalctl -u glass-faucet-test-app -n 20 --no-pager
+            journalctl -u shielded-csv-faucet-test-app -n 20 --no-pager
             exit 1
           REMOTE
 
@@ -342,8 +342,8 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
             stage=$1
-            install -m 644 "$stage/x-standin.mjs" /opt/glass-faucet-test/x-standin.mjs
-            systemctl enable glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning
+            install -m 644 "$stage/x-standin.mjs" /opt/shielded-csv-faucet-test/x-standin.mjs
+            systemctl enable shielded-csv-faucet-test-faucet shielded-csv-faucet-test-xstandin shielded-csv-faucet-test-lightning
             since=$(date "+%Y-%m-%d %H:%M:%S")
             # What each service said first, from this restart on: a service
             # that cannot start repeats its last line at every retry, and
@@ -354,12 +354,12 @@ jobs:
             # there is.
             said() {
               for name in "$@"; do
-                echo "glass-faucet-test-$name:"
-                journalctl -u "glass-faucet-test-$name" --since "$since" --no-pager -o cat | grep -v ": Scheduled restart job\|: Deactivated successfully\|^Started \|^Stopped \|^Stopping " | awk "!seen[\$0]++" | head -n 20
+                echo "shielded-csv-faucet-test-$name:"
+                journalctl -u "shielded-csv-faucet-test-$name" --since "$since" --no-pager -o cat | grep -v ": Scheduled restart job\|: Deactivated successfully\|^Started \|^Stopped \|^Stopping " | awk "!seen[\$0]++" | head -n 20
               done
             }
-            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin || { said faucet xstandin; exit 1; }
-            if ! systemctl restart glass-faucet-test-lightning; then
+            systemctl restart shielded-csv-faucet-test-faucet shielded-csv-faucet-test-xstandin || { said faucet xstandin; exit 1; }
+            if ! systemctl restart shielded-csv-faucet-test-lightning; then
               echo "::warning::Could not restart the staging Lightning payout service."
               said lightning
             fi

@@ -1,4 +1,4 @@
-//! The `glass wallet` receive path, driven through the binary against a real
+//! The `shielded_csv wallet` receive path, driven through the binary against a real
 //! vRPC HTTP server: the checks a receiving wallet makes on a coin proof, and
 //! the witnesses the CLI has to fetch for them.
 //!
@@ -6,10 +6,10 @@
 //! is the receiver's command line; its `deliver` runs through the binary
 //! too, so the handoff is the real one.
 
-use glass_morps::network::NetworkProver;
-use glass_node::publications::{PublicationIndex, PublishedBlock};
-use glass_node::validator::{self as validator_server, ValidatorLedger};
-use glass_node::vrpc as server;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::publications::{PublicationIndex, PublishedBlock};
+use shielded_csv_node::validator::{self as validator_server, ValidatorLedger};
+use shielded_csv_node::vrpc as server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,31 +18,31 @@ mod common;
 
 use secp256k1::SecretKey;
 
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
-use glass_core::ledger::StateRoot;
-use glass_core::resource::id::MailboxOpening;
-use glass_core::resource::value::Value;
-use glass_core::validator::{AttestedRoot, ValidatorKey};
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_wallet::{CoinCode, Wallet};
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::resource::id::MailboxOpening;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::validator::{AttestedRoot, ValidatorKey};
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_wallet::{CoinCode, Wallet};
 use tokio::sync::Mutex;
 
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
-const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const WINDOW: u32 = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
 /// The prover the binary runs on these Mock networks.
-const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+const PROVER: NetworkProver = NetworkProver::Mock(shielded_csv_core::relations::Mock {
     uniqueness_window: WINDOW,
 });
 
-/// The genesis root of the network the `glass wallet` binary is on in these
+/// The genesis root of the network the `shielded_csv wallet` binary is on in these
 /// tests: it is given the window and derives its identity with an empty DA marker. The
 /// in-process nodes run the same network ([`on_the_binarys_network`]), and
 /// wallets made here bind its genesis root.
-fn genesis() -> glass_core::ledger::StateRoot {
-    glass_core::ledger::StateRoot::genesis_of(
-        &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+fn genesis() -> shielded_csv_core::ledger::StateRoot {
+    shielded_csv_core::ledger::StateRoot::genesis_of(
+        &on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network(),
     )
 }
 
@@ -50,8 +50,8 @@ fn genesis() -> glass_core::ledger::StateRoot {
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
-    let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
-    let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
+    let network = on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
+    let genesis = shielded_csv_core::ledger::LedgerRef::genesis_of(&network);
     Wallet::generate_at_with_prover(rng, genesis, PROVER)
         .unwrap()
         .on_network(network)
@@ -60,11 +60,11 @@ fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
 /// Configure the binary's network with its pinned publisher, consensus
 /// window and default DA marker.
 fn on_the_binarys_network(
-    config: glass_core::ledger::LedgerConfig,
-) -> glass_core::ledger::LedgerConfig {
-    glass_core::ledger::LedgerConfig {
-        consensus: glass_core::parameters::Consensus::new(
-            glass_core::parameters::MAX_ANCHOR_AGE,
+    config: shielded_csv_core::ledger::LedgerConfig,
+) -> shielded_csv_core::ledger::LedgerConfig {
+    shielded_csv_core::ledger::LedgerConfig {
+        consensus: shielded_csv_core::parameters::Consensus::new(
+            shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             WINDOW,
         ),
         unbound_for_testing: false,
@@ -78,12 +78,12 @@ fn filler(i: u8) -> Sigil {
     let mut bytes = [0u8; 32];
     bytes[0] = i;
     bytes[31] = 1;
-    glass_core::resource::id::IDSeed(bytes)
+    shielded_csv_core::resource::id::IDSeed(bytes)
         .genesis_privkey(&[0u8; 32])
         .sign_account_state(
             &AccountStateCommitment([i; 32]),
-            &glass_core::ledger::LedgerRef::genesis_of(
-                &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
+            &shielded_csv_core::ledger::LedgerRef::genesis_of(
+                &on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network(),
             ),
             [0; 16],
         )
@@ -97,12 +97,12 @@ fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
 }
 
 fn validator_key() -> ValidatorKey {
-    glass_core::testing::validator_key(5)
+    shielded_csv_core::testing::validator_key(5)
 }
 
 /// `root` as the validator attests it.
 fn attest(root: StateRoot) -> AttestedRoot {
-    glass_core::testing::attested(&validator_key(), root)
+    shielded_csv_core::testing::attested(&validator_key(), root)
 }
 
 async fn serve(router: axum::Router) -> String {
@@ -128,12 +128,12 @@ async fn spawn_vrpc() -> (
     let vrpc = Arc::new(Mutex::new({
         let config = VrpcConfig {
             uniqueness_window: WINDOW,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 2 * WINDOW,
         };
         FullVrpc::with_ledger(
             config,
-            glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+            shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
                 FullVrpc::ledger_config(config),
             ))),
         )
@@ -151,22 +151,22 @@ async fn spawn_vrpc() -> (
 }
 
 /// A scratch directory for keyfiles; also the working directory the binary
-/// runs in, so no `glass_coins.toml` from the checkout is picked up.
+/// runs in, so no `shielded_csv.toml` from the checkout is picked up.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("glass-cli-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-cli-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-/// Run `glass wallet --keyfile <keyfile> <args…>` and return
+/// Run `shielded_csv wallet --keyfile <keyfile> <args…>` and return
 /// `(success, stdout, stderr)`.
-async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, String) {
+async fn shielded_csv(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, String) {
     let dir = dir.to_path_buf();
     let keyfile = keyfile.to_path_buf();
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
-        let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+        let output = Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .current_dir(&dir)
             .arg("wallet")
             .arg("--keyfile")
@@ -182,7 +182,7 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
             ])
             .args(&args)
             .output()
-            .expect("the glass binary runs");
+            .expect("the shielded_csv binary runs");
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -202,8 +202,8 @@ fn pay(
     to: MailboxOpening,
     amount: Value,
 ) -> (
-    glass_core::claim::coin::Coin,
-    glass_core::transaction::Transaction,
+    shielded_csv_core::claim::coin::Coin,
+    shielded_csv_core::transaction::Transaction,
 ) {
     let coin = w.send(to.address(), amount).unwrap();
     w.route_transfer(
@@ -215,7 +215,7 @@ fn pay(
         false,
         None,
     );
-    let (to, tiles, chain) = glass_core::testing::catch_up(
+    let (to, tiles, chain) = shielded_csv_core::testing::catch_up(
         vrpc,
         w.next_nullifier(),
         &w.anchor(),
@@ -295,11 +295,11 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
 
     // Alice's handoff of the older coin needs no service: it is a prepare
     // proof of her first finalisation, and the coin is timed there, root 1.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
+    let (ok, proof, err) = shielded_csv(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "deliver failed: {err}");
 
     // Bob receives it cold. Without a vRPC nothing can be attested or placed.
-    let (ok, _, err) = glass(
+    let (ok, _, err) = shielded_csv(
         &dir,
         &bob_key,
         &["--validator", &validator, "receive", &proof],
@@ -309,7 +309,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     assert!(err.contains("vrpc and validator_url are required"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
-    let (ok, out, err) = glass(
+    let (ok, out, err) = shielded_csv(
         &dir,
         &bob_key,
         &[
@@ -349,11 +349,11 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(bob.ledger_state(), root1);
     assert_eq!(bob.history()[0].txid, Some(txid.clone()));
-    let (ok, out, _) = glass(&dir, &bob_key, &["history"]).await;
+    let (ok, out, _) = shielded_csv(&dir, &bob_key, &["history"]).await;
     assert!(ok && out.contains(&txid), "{out}");
 
     // Received once: the same proof again is refused, balance unchanged.
-    let (ok, _, err) = glass(
+    let (ok, _, err) = shielded_csv(
         &dir,
         &bob_key,
         &[
@@ -404,7 +404,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         let mut e = elsewhere.lock().await;
         e.ingest_block(1, [bundle(vec![filler(7)])]);
         let root = e.ledger().lock().unwrap().root();
-        let (to, tiles, chain) = glass_core::testing::catch_up(
+        let (to, tiles, chain) = shielded_csv_core::testing::catch_up(
             &*e,
             bob.next_nullifier(),
             &bob.anchor(),
@@ -415,9 +415,9 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     }
     save(&bob_key, &bob);
 
-    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
+    let (ok, proof, err) = shielded_csv(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
-    let (ok, _, err) = glass(
+    let (ok, _, err) = shielded_csv(
         &dir,
         &bob_key,
         &[
@@ -463,7 +463,7 @@ async fn a_bare_coin_code_is_refused() {
     save(&bob_key, &bob);
 
     let code = CoinCode::new(&coin).to_string();
-    let (ok, _, err) = glass(
+    let (ok, _, err) = shielded_csv(
         &dir,
         &bob_key,
         &[
@@ -486,15 +486,15 @@ async fn a_bare_coin_code_is_refused() {
     let plaintext_file = dir.join("plaintext.proof");
     std::fs::write(&plaintext_file, &plaintext).unwrap();
     for legacy in [&plaintext, plaintext_file.to_str().unwrap()] {
-        let (ok, _, err) = glass(&dir, &bob_key, &["receive", legacy]).await;
+        let (ok, _, err) = shielded_csv(&dir, &bob_key, &["receive", legacy]).await;
         assert!(!ok && err.contains("sealed coin handoff"), "{err}");
         assert_eq!(load(&bob_key).balance(), Value(0));
     }
 
     // The proof it names, on the other hand, is credited.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
+    let (ok, proof, err) = shielded_csv(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
-    let (ok, out, err) = glass(
+    let (ok, out, err) = shielded_csv(
         &dir,
         &bob_key,
         &[
@@ -517,8 +517,8 @@ async fn a_bare_coin_code_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
-    use glass_core::claim::coin::CoinHandoff;
-    use glass_node::courier::{CourierLimits, CourierStore};
+    use shielded_csv_core::claim::coin::CoinHandoff;
+    use shielded_csv_node::courier::{CourierLimits, CourierStore};
     let (vrpc, _, url, validator, validator_url) = spawn_vrpc().await;
     let dir = scratch("receive-pending-ratchet");
     let bob_key = dir.join("bob.bin");
@@ -542,11 +542,11 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
     courier
         .post(
             &bob.opening().mailbox(),
-            &glass_wallet::message::seal_message_for(
+            &shielded_csv_wallet::message::seal_message_for(
                 "rscsv",
                 &bob.opening_at(0),
                 None,
-                &glass_wallet::message::CourierMessage::Handoff {
+                &shielded_csv_wallet::message::CourierMessage::Handoff {
                     handoff: CoinHandoff::Coin(Box::new(proof)),
                 },
             )
@@ -557,7 +557,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
                 .as_secs(),
         )
         .unwrap();
-    let courier_url = glass_node::testing::spawn_courier(courier).await;
+    let courier_url = shielded_csv_node::testing::spawn_courier(courier).await;
     save(&bob_key, &bob);
     let args = [
         "--courier",
@@ -570,10 +570,10 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
         &validator_url,
         "receive",
     ];
-    let (ok, out, err) = glass(&dir, &bob_key, &args).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &args).await;
     assert!(ok, "{err}");
     assert!(err.contains("this wallet's pending sigil"), "{err}");
-    assert!(err.contains("glass wallet ratchet"), "{err}");
+    assert!(err.contains("shielded_csv wallet ratchet"), "{err}");
     assert!(err.contains("deferred 1 entries for a later pull"), "{err}");
     assert!(!err.contains("no proof service"), "{err}");
     assert!(!out.contains("nothing new at the courier"), "{out}");
@@ -588,7 +588,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
             .unwrap();
     }
     save(&bob_key, &bob);
-    let (ok, out, err) = glass(&dir, &bob_key, &args).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &args).await;
     assert!(ok, "{err}");
     assert!(out.contains("received 3; balance is now 3"), "{out}");
     assert!(!err.contains("this wallet's pending sigil"), "{err}");

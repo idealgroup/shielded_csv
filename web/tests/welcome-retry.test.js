@@ -16,7 +16,7 @@ async function app(t, welcomeUrl) {
   await once(reserve, "listening");
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
-  const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-test-"));
+  const cwd = await mkdtemp(path.join(tmpdir(), "shielded-csv-welcome-test-"));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd,
     env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: "welcome-test-key", CAPTCHA_MEMORY: "8" },

@@ -31,7 +31,7 @@ enable = true
 addr = "127.0.0.1:18120"
 # The validator's one key, an XMSS service key (hex, 49 bytes): it signs
 # roots, blocks and receipts, and wallets pin it. PLACEHOLDER, as in
-# load/node.toml: generate one with `glass node keygen` (docs/consensus.md,
+# load/node.toml: generate one with `shielded_csv node keygen` (docs/consensus.md,
 # The validator key) and put the 98 hex digits it prints here; until then
 # the node refuses to run the validator.
 service_key = "VALIDATOR_SERVICE_KEY"

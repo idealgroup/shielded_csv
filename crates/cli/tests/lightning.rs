@@ -19,33 +19,33 @@ use bitcoin::hashes::{Hash, sha256};
 use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 
-use glass_cli::lightning::{
+use shielded_csv_cli::lightning::{
     AddressTerms, Addresses, Destination, LOG_FILE, Payments, Payouts, Policy,
 };
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::claim::withdrawal::L1Network;
-use glass_core::hash::Digest;
-use glass_core::lightning::{lnurl_metadata_hash, parse_lightning_invoice};
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-use glass_core::relations::Mock;
-use glass_core::resource::id::Address;
-use glass_core::resource::value::Value;
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_morps::network::NetworkProver;
-use glass_node::courier::{CourierLimits, CourierStore};
-use glass_node::da::memory::MemoryDa;
-use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::lightning::{Listed, Listing, Payment, base64_std};
-use glass_node::lnurl::AddressInvoice;
-use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_node::testing::spawn_router;
-use glass_node::validator::{self as validator_server, ValidatorLedger};
-use glass_wallet::lightning::Instructions;
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{Origin, Recipient};
-use glass_wallet::storage::MemoryStorage;
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{LightningDestination, LightningState, Network, WalletService};
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::claim::withdrawal::L1Network;
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::lightning::{lnurl_metadata_hash, parse_lightning_invoice};
+use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use shielded_csv_core::relations::Mock;
+use shielded_csv_core::resource::id::Address;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::courier::{CourierLimits, CourierStore};
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+use shielded_csv_node::lightning::{Listed, Listing, Payment, base64_std};
+use shielded_csv_node::lnurl::AddressInvoice;
+use shielded_csv_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use shielded_csv_node::testing::spawn_router;
+use shielded_csv_node::validator::{self as validator_server, ValidatorLedger};
+use shielded_csv_wallet::lightning::Instructions;
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{Origin, Recipient};
+use shielded_csv_wallet::storage::MemoryStorage;
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{LightningDestination, LightningState, Network, WalletService};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 /// The prover of every network here: Mock, as `Consensus::new` names.
@@ -68,7 +68,7 @@ struct Nodes {
 impl Nodes {
     async fn spawn(dir: &std::path::Path) -> Self {
         let da = MemoryDa::default();
-        let validator = glass_core::testing::validator_key(5);
+        let validator = shielded_csv_core::testing::validator_key(5);
         let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
             uniqueness_window: WINDOW,
             max_anchor_age: MAX_ANCHOR_AGE,
@@ -93,7 +93,7 @@ impl Nodes {
         let network = Network {
             publisher: spawn_router(publisher_server::router(publisher.clone())).await,
             vrpc: Some(
-                spawn_router(glass_node::vrpc::router(
+                spawn_router(shielded_csv_node::vrpc::router(
                     vrpc.clone(),
                     Default::default(),
                     Default::default(),
@@ -102,7 +102,7 @@ impl Nodes {
             ),
             archive: None,
             backup: None,
-            courier: Some(glass_node::testing::spawn_courier(courier.clone()).await),
+            courier: Some(shielded_csv_node::testing::spawn_courier(courier.clone()).await),
             chain: Chain::Local,
             validator: Some(pinned),
             publisher_key: Some(publisher_key.public().0),
@@ -156,7 +156,7 @@ async fn wallet(network: &Network) -> WalletService<NetworkProver> {
 
 /// An invoice for `amount_msat` (or none), its hash that of `preimage`.
 fn invoice(preimage: Digest, amount_msat: Option<u64>, expiry: u64) -> String {
-    glass_core::testing::lightning_invoice(
+    shielded_csv_core::testing::lightning_invoice(
         L1Network::Signet,
         preimage,
         START - 10,
@@ -405,7 +405,7 @@ struct Setup {
 }
 
 async fn setup(name: &str, policy: Policy) -> Setup {
-    let dir = std::env::temp_dir().join(format!("glass-lightning-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-lightning-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let nodes = Nodes::spawn(&dir).await;
@@ -790,7 +790,7 @@ async fn instructions_are_checked_on_receipt() {
     )
     .await;
     let mainnet =
-        glass_core::testing::lightning_invoice(L1Network::Bitcoin, [4; 32], START, 3_600, None);
+        shielded_csv_core::testing::lightning_invoice(L1Network::Bitcoin, [4; 32], START, 3_600, None);
     check(
         &mut s,
         &mut alice,
@@ -926,7 +926,7 @@ async fn payout_and_status_answers_are_not_cached() {
     alice.mint(Value(50_000)).await.unwrap();
     let id = withdraw(&s.payouts, &mut alice, "bob@pay.test", 1_000).await;
     s.payouts.receive().await;
-    let url = spawn_router(glass_cli::lightning::router(s.payouts.clone())).await;
+    let url = spawn_router(shielded_csv_cli::lightning::router(s.payouts.clone())).await;
     for (path, status) in [
         (format!("payouts/{id}"), 200),
         ("payouts/unknown".to_owned(), 404),
@@ -1066,13 +1066,13 @@ async fn instructions_without_a_salt_are_not_read_and_the_longest_fit() {
     let longest = Instructions {
         network: "regtest".into(),
         ..instructions(
-            &"l".repeat(glass_wallet::lightning::MAX_INVOICE_CHARS),
+            &"l".repeat(shielded_csv_wallet::lightning::MAX_INVOICE_CHARS),
             u64::MAX,
             &refund,
         )
     };
     assert!(
-        longest.encode().len() <= glass_wallet::message::MAX_NOTE_BYTES,
+        longest.encode().len() <= shielded_csv_wallet::message::MAX_NOTE_BYTES,
         "{} bytes",
         longest.encode().len()
     );
@@ -1233,7 +1233,7 @@ async fn reopened(s: &Setup, storage: &Shared) -> Arc<Payouts> {
 /// `/status` and `/health` say why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_restored_from_a_backup_pauses_payouts_and_refunds() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("restored-backup", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     let mut alice = wallet(&s.nodes.network).await;
@@ -1254,7 +1254,7 @@ async fn a_service_restored_from_a_backup_pauses_payouts_and_refunds() {
     storage.0.save(&backup.0).await.unwrap();
     std::fs::write(&log, &backup.1).unwrap();
     let payouts = reopened(&s, &storage).await;
-    let url = spawn_router(glass_cli::lightning::router(payouts.clone())).await;
+    let url = spawn_router(shielded_csv_cli::lightning::router(payouts.clone())).await;
     let another = withdraw(&payouts, &mut alice, "bob@pay.test", 2_000).await;
     land(&mut s.nodes, &mut alice).await;
     payouts.receive().await;
@@ -1284,7 +1284,7 @@ async fn a_service_restored_from_a_backup_pauses_payouts_and_refunds() {
 /// when the coin is handed over anew.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_early_wallet_without_its_log_pauses_on_the_payout_lnd_holds() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("early-wallet", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     let early = storage.0.load().await.unwrap().unwrap();
@@ -1357,7 +1357,7 @@ async fn a_wallet_not_proven_current_holds_payouts() {
     assert!(hold.contains("current"), "{hold}");
     assert!(payouts.paused().is_none(), "a hold, not a pause");
     // `/health` answers 503 on a hold as on a pause, with the reason.
-    let url = spawn_router(glass_cli::lightning::router(payouts.clone())).await;
+    let url = spawn_router(shielded_csv_cli::lightning::router(payouts.clone())).await;
     let health = reqwest::get(format!("{url}/health")).await.unwrap();
     assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let text = health.text().await.unwrap();
@@ -1458,8 +1458,8 @@ fn tip_probe() -> String {
 
 /// `upstream`'s tip, as an archive answers `/tip`.
 async fn archive_tip(upstream: &str) -> Vec<u8> {
-    use glass_core::validator::AttestedResponse;
-    use glass_core::vrpc::{NonInclusionResponse, TipResponse};
+    use shielded_csv_core::validator::AttestedResponse;
+    use shielded_csv_core::vrpc::{NonInclusionResponse, TipResponse};
     let probe = reqwest::get(format!("{upstream}/{}", tip_probe()))
         .await
         .unwrap()
@@ -1467,8 +1467,8 @@ async fn archive_tip(upstream: &str) -> Vec<u8> {
         .await
         .unwrap();
     let probe: AttestedResponse<NonInclusionResponse> =
-        glass_core::wire::decode_exact(&probe).unwrap();
-    glass_core::wire::encode(&AttestedResponse {
+        shielded_csv_core::wire::decode_exact(&probe).unwrap();
+    shielded_csv_core::wire::encode(&AttestedResponse {
         response: TipResponse {
             root: probe.response.root,
             tip_height: None,
@@ -1554,7 +1554,7 @@ enum Services {
 }
 
 async fn older_than_its_last_refund(name: &str, services: Services) {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     // A short window, so the coin goes back before the address's invoices
     // expire.
     let policy = Policy {
@@ -1577,7 +1577,7 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     if services != Services::Current {
         let lagging = Lagging::default();
         let url = lagging.spawn(vrpc.clone()).await;
-        let early = glass_wallet::Wallet::from_keyfile_with_prover(&backup.0, PROVER).unwrap();
+        let early = shielded_csv_wallet::Wallet::from_keyfile_with_prover(&backup.0, PROVER).unwrap();
         let path = format!(
             "{url}/non-inclusion-range/{}/{}",
             hex::encode(early.next_nullifier().0),
@@ -1638,13 +1638,13 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     let coin = alice
         .history()
         .iter()
-        .find(|t| t.direction == glass_wallet::Direction::Sent)
+        .find(|t| t.direction == shielded_csv_wallet::Direction::Sent)
         .unwrap()
         .id;
     alice
         .deliver(
             coin,
-            glass_wallet::service::Destination::Courier(s.nodes.network.courier.clone().unwrap()),
+            shielded_csv_wallet::service::Destination::Courier(s.nodes.network.courier.clone().unwrap()),
         )
         .await
         .unwrap();
@@ -1678,7 +1678,7 @@ async fn a_failed_look_through_lnd_holds_new_attempts() {
     let held = s.payouts.status().paused.expect("held");
     assert!(held.contains("not yet looked through"), "{held}");
     assert!(s.payouts.hold().is_some());
-    let url = spawn_router(glass_cli::lightning::router(s.payouts.clone())).await;
+    let url = spawn_router(shielded_csv_cli::lightning::router(s.payouts.clone())).await;
     let health = reqwest::get(format!("{url}/health")).await.unwrap();
     assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert!(health.text().await.unwrap().contains(&held));
@@ -1697,7 +1697,7 @@ async fn a_failed_look_through_lnd_holds_new_attempts() {
 /// contradicts the log, and the service pauses rather than refund it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pasted_invoice_paid_after_a_restored_failure_pauses_its_refund() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("retried-invoice", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     let mut alice = wallet(&s.nodes.network).await;
@@ -1794,7 +1794,7 @@ async fn a_payout_at_a_hash_another_coin_failed_at_pauses_payouts() {
 /// and the payment carrying its tag pauses the service instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_paid_on_a_repeated_invoice_after_a_restore_pauses_its_refund() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("repeated-invoice", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     let mut alice = wallet(&s.nodes.network).await;
@@ -1840,7 +1840,7 @@ async fn an_address_paid_on_a_repeated_invoice_after_a_restore_pauses_its_refund
 /// service rather than pay the withdrawal a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_after_a_restore_checks_the_coins_earlier_attempts() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("earlier-attempts", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     let mut alice = wallet(&s.nodes.network).await;
@@ -1880,7 +1880,7 @@ async fn a_retry_after_a_restore_checks_the_coins_earlier_attempts() {
 /// refund lands the service pauses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refund_landing_after_a_restore_pauses_the_service() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let policy = Policy {
         retry_secs: 2,
         ..Policy::default()
@@ -1995,7 +1995,7 @@ async fn a_fresh_start_over_a_settled_lnd_goes_on_once_the_operator_says_so() {
 }
 
 /// A payout log holding a credited coin not yet paid out, opened with
-/// another Glass wallet on the same network and LND node (a fresh one, with
+/// another Shielded CSV wallet on the same network and LND node (a fresh one, with
 /// no checkpoint to hold the log to): refused before anything is signed or
 /// sent, since that wallet holds none of the log's coins, which would go
 /// from `sending` to `lost` and never back to their payers. The log is left
@@ -2021,7 +2021,7 @@ async fn a_payout_log_is_refused_with_another_wallet() {
     let identity = |wallet: &WalletService<NetworkProver>| hex::encode(wallet.wallet().identity());
     let own = identity(&own_wallet(&s.storage, s.nodes.network.clone()).await);
     let mismatch = format!(
-        "records the coins of Glass wallet {own}, not {}",
+        "records the coins of Shielded CSV wallet {own}, not {}",
         identity(&other)
     );
     let refused = Payouts::new(
@@ -2073,7 +2073,7 @@ async fn a_payout_log_is_refused_with_another_wallet() {
     .err()
     .expect("refused with no wallet named");
     assert!(
-        refused.to_string().contains("names no Glass wallet"),
+        refused.to_string().contains("names no Shielded CSV wallet"),
         "{refused}"
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), unbound);
@@ -2316,7 +2316,7 @@ async fn a_payment_of_the_invoice_without_the_coins_tag_does_not_settle_it() {
 /// has not looked yet holds wallets back (`/status`, `paused`).
 async fn served(payouts: &Arc<Payouts>) -> String {
     payouts.reconcile().await;
-    spawn_router(glass_cli::lightning::router(payouts.clone())).await
+    spawn_router(shielded_csv_cli::lightning::router(payouts.clone())).await
 }
 
 /// A wallet's `withdraw` setting for the payout service at `lightning`: a
@@ -2324,7 +2324,7 @@ async fn served(payouts: &Arc<Payouts>) -> String {
 async fn withdraw_at(lightning: &str) -> String {
     let status = serde_json::json!({
         "bridge": hex::encode(
-            glass_core::claim::withdrawal::BridgeKey::new(
+            shielded_csv_core::claim::withdrawal::BridgeKey::new(
                 secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
             )
             .public()
@@ -2369,7 +2369,7 @@ async fn a_payment_refused_as_too_long_issues_no_refund_address() {
         withdraw: Some(withdraw_at(&url).await),
         ..long
     };
-    let invoice = glass_core::testing::lightning_invoice_described(
+    let invoice = shielded_csv_core::testing::lightning_invoice_described(
         L1Network::Signet,
         [3; 32],
         START - 10,
@@ -2378,7 +2378,7 @@ async fn a_payment_refused_as_too_long_issues_no_refund_address() {
         &"d".repeat(460),
     );
     assert!(
-        invoice.len() <= glass_wallet::lightning::MAX_INVOICE_CHARS,
+        invoice.len() <= shielded_csv_wallet::lightning::MAX_INVOICE_CHARS,
         "{}",
         invoice.len()
     );
@@ -2410,7 +2410,7 @@ async fn a_payment_refused_as_too_long_issues_no_refund_address() {
 /// back rather than being kept for the operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_pending_coin_waits_for_the_note_a_later_handoff_brings() {
-    use glass_wallet::message::{CourierMessage, seal_message_for};
+    use shielded_csv_wallet::message::{CourierMessage, seal_message_for};
     let mut s = setup("late-note", Policy::default()).await;
     let (payouts, storage) = restorable(&s).await;
     s.payouts = payouts;
@@ -2805,7 +2805,7 @@ async fn a_wallet_pays_an_address_through_the_service_and_checks_the_preimage() 
 /// it in its own keyfile, and a wallet restored from the words holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replacing_an_earlier_backup_keeps_its_lightning_payment_paid() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let s = setup("takeover", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
@@ -2937,7 +2937,7 @@ async fn an_address_payment_is_kept_at_a_size_independent_of_its_metadata() {
             .await
             .unwrap_err();
         assert!(
-            matches!(other, glass_wallet::service::Error::IntentConflict { .. }),
+            matches!(other, shielded_csv_wallet::service::Error::IntentConflict { .. }),
             "{other}"
         );
     }
@@ -3321,8 +3321,8 @@ async fn coins_past_the_cap_or_extra_are_paid_back_without_lightning() {
 /// paid even once the window has closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coins_received_outside_the_withdrawal_window_are_paid_back() {
-    use glass_core::claim::withdrawal::WithdrawalWindow;
-    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    use shielded_csv_core::claim::withdrawal::WithdrawalWindow;
+    use shielded_csv_core::date::{DAY_SECS, date_of_day, day_of};
     // A window of one day, the day after the clock's start.
     let open = day_of(START) + 1;
     let date = date_of_day(open);
@@ -3399,8 +3399,8 @@ async fn coins_received_outside_the_withdrawal_window_are_paid_back() {
 /// however late after the close it is decided.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_coin_is_judged_by_the_window_when_it_was_taken_in() {
-    use glass_core::claim::withdrawal::WithdrawalWindow;
-    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    use shielded_csv_core::claim::withdrawal::WithdrawalWindow;
+    use shielded_csv_core::date::{DAY_SECS, date_of_day, day_of};
     // Open until the end of the clock's first day.
     let date = date_of_day(day_of(START));
     let close = (u64::from(day_of(START)) + 1) * DAY_SECS;
@@ -3511,19 +3511,19 @@ struct Failing {
     failing: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl glass_wallet::storage::Storage for Failing {
+impl shielded_csv_wallet::storage::Storage for Failing {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         self.inner.load()
     }
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
     {
         if self.failing.load(Ordering::SeqCst) {
             return Box::pin(async { Err("the wallet's save stopped".into()) });
@@ -3542,8 +3542,8 @@ impl glass_wallet::storage::Storage for Failing {
 /// the close: paid, not sent back as received after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_coin_is_timed_before_the_wallet_saves_it() {
-    use glass_core::claim::withdrawal::WithdrawalWindow;
-    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    use shielded_csv_core::claim::withdrawal::WithdrawalWindow;
+    use shielded_csv_core::date::{DAY_SECS, date_of_day, day_of};
     use std::sync::atomic::AtomicBool;
     let date = date_of_day(day_of(START));
     let close = (u64::from(day_of(START)) + 1) * DAY_SECS;
@@ -3698,12 +3698,12 @@ impl Committing {
     }
 }
 
-impl glass_wallet::storage::Storage for Committing {
+impl shielded_csv_wallet::storage::Storage for Committing {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         if self.mode.load(Ordering::SeqCst) == 9 {
             return Box::pin(async { Ok(Some(b"no keyfile".to_vec())) });
@@ -3718,7 +3718,7 @@ impl glass_wallet::storage::Storage for Committing {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
     {
         Box::pin(async move {
             if matches!(self.mode.load(Ordering::SeqCst), 7 | 8) {
@@ -3731,7 +3731,7 @@ impl glass_wallet::storage::Storage for Committing {
             if self.mode.load(Ordering::SeqCst) == 4 {
                 std::future::pending::<()>().await;
             }
-            let wallet = glass_wallet::Wallet::from_keyfile_with_prover(bytes, PROVER).unwrap();
+            let wallet = shielded_csv_wallet::Wallet::from_keyfile_with_prover(bytes, PROVER).unwrap();
             let committing = wallet.interrupted_payment().is_none()
                 && wallet
                     .lightning_payments()
@@ -3820,7 +3820,7 @@ async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_un
     assert!(
         matches!(
             refused,
-            glass_wallet::service::Error::PaymentInterrupted { .. }
+            shielded_csv_wallet::service::Error::PaymentInterrupted { .. }
         ),
         "{refused}"
     );
@@ -3863,14 +3863,14 @@ async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_un
 /// same state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
-    use glass_wallet::lightning::PayoutStatus;
+    use shielded_csv_wallet::lightning::PayoutStatus;
     let s = setup("unsaved-state", Policy::default()).await;
     let url = served(&s.payouts).await;
     let backups =
         Arc::new(CourierStore::open(s.dir.join("backups"), CourierLimits::default()).unwrap());
     let network = Network {
         withdraw: Some(withdraw_at(&url).await),
-        backup: Some(glass_node::testing::spawn_courier(backups.clone()).await),
+        backup: Some(shielded_csv_node::testing::spawn_courier(backups.clone()).await),
         ..s.nodes.network.clone()
     };
     let storage = Committing {
@@ -3903,7 +3903,7 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
     };
     let paid = pay(&mut alice).await;
     let status_with = |state: &str, reason: Option<&str>| {
-        vec![glass_wallet::service::LightningStatusAnswer {
+        vec![shielded_csv_wallet::service::LightningStatusAnswer {
             was_refunding: true,
             service: paid.service.clone(),
             id: paid.payout.clone(),
@@ -3922,8 +3922,8 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
     let status = |state: &str| status_with(state, None);
     let state = |alice: &WalletService<NetworkProver>| alice.lightning_payments()[0].state.clone();
     let stored = async || {
-        use glass_wallet::storage::Storage;
-        glass_wallet::Wallet::from_keyfile_with_prover(
+        use shielded_csv_wallet::storage::Storage;
+        shielded_csv_wallet::Wallet::from_keyfile_with_prover(
             &storage.inner.load().await.unwrap().unwrap(),
             PROVER,
         )
@@ -4137,7 +4137,7 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     // the payment of 1 000.
     let refused = pay(&mut alice, 2_000, Duration::ZERO).await.unwrap_err();
     assert!(
-        matches!(refused, glass_wallet::service::Error::IntentConflict { .. }),
+        matches!(refused, shielded_csv_wallet::service::Error::IntentConflict { .. }),
         "{refused}"
     );
     assert_eq!(alice.balance(), Value(48_997));
@@ -4178,7 +4178,7 @@ async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal()
     alice.mint(Value(50_000)).await.unwrap();
     let too_long = format!(
         "lntbs1{}",
-        "q".repeat(glass_wallet::lightning::MAX_INVOICE_CHARS)
+        "q".repeat(shielded_csv_wallet::lightning::MAX_INVOICE_CHARS)
     );
     let refused = alice
         .pay_lightning(
@@ -4434,7 +4434,7 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
 /// later coin under the same withdrawal pays instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_coin_that_never_lands_is_lost_and_a_replacement_pays() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let mut s = setup("replaced", Policy::default()).await;
     let before = s.storage.0.load().await.unwrap().unwrap();
     let mut alice = wallet(&s.nodes.network).await;
@@ -4486,19 +4486,19 @@ async fn a_coin_that_never_lands_is_lost_and_a_replacement_pays() {
 #[derive(Clone, Default)]
 struct Shared(Arc<MemoryStorage>);
 
-impl glass_wallet::storage::Storage for Shared {
+impl shielded_csv_wallet::storage::Storage for Shared {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         self.0.load()
     }
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
     {
         self.0.save(bytes)
     }
@@ -4577,7 +4577,7 @@ async fn a_restored_coin_respects_the_capacity_used_by_another_withdrawal() {
 }
 
 async fn restored_coin(same_withdrawal: bool) {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let policy = Policy {
         daily_sats: 1_500,
         ..Policy::default()
@@ -4764,7 +4764,7 @@ async fn a_wallet_set_aside_leaves_lnds_earlier_payouts_to_it() {
 /// coming back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_coin_past_its_window_is_lost_without_ever_refunding() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let s = setup("pending-past-window", Policy::default()).await;
     let before = s.storage.0.load().await.unwrap().unwrap();
     let mut alice = wallet(&s.nodes.network).await;
@@ -4839,8 +4839,8 @@ async fn an_invoice_that_runs_out_before_its_send_is_not_sent() {
 /// even while the address's invoice is still usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_finishing_after_the_retry_window_does_not_send() {
-    use glass_wallet::storage::{Storage, StorageError};
-    use glass_wallet::transport::BoxFuture;
+    use shielded_csv_wallet::storage::{Storage, StorageError};
+    use shielded_csv_wallet::transport::BoxFuture;
 
     struct SlowSave {
         inner: Shared,
@@ -4987,8 +4987,8 @@ async fn wait_for(flag: &std::sync::atomic::AtomicBool) {
 /// never sent, saying why, and the coin waits as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_while_the_checkpoint_is_saved_stops_the_send() {
-    use glass_wallet::storage::{Storage, StorageError};
-    use glass_wallet::transport::BoxFuture;
+    use shielded_csv_wallet::storage::{Storage, StorageError};
+    use shielded_csv_wallet::transport::BoxFuture;
 
     /// Storage whose next save, once armed, says it began and then waits
     /// for `go`.
@@ -5212,19 +5212,19 @@ struct ClockedSave {
     advance: Arc<AtomicU64>,
 }
 
-impl glass_wallet::storage::Storage for ClockedSave {
+impl shielded_csv_wallet::storage::Storage for ClockedSave {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         self.inner.load()
     }
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
     {
         Box::pin(async move {
             self.clock
@@ -5421,8 +5421,8 @@ impl Payments for GatedListing {
 /// the hold lifts the coin goes back, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hold_while_a_refunds_checkpoint_is_saved_stops_the_refund() {
-    use glass_wallet::storage::{Storage, StorageError};
-    use glass_wallet::transport::BoxFuture;
+    use shielded_csv_wallet::storage::{Storage, StorageError};
+    use shielded_csv_wallet::transport::BoxFuture;
 
     /// Storage whose next save, once armed, says it began and then waits
     /// for `go`.
@@ -5679,7 +5679,7 @@ async fn a_kept_coin_with_unreadable_instructions_is_found_by_its_withdrawal() {
 /// coins left over are started by later passes.
 #[tokio::test]
 async fn a_backlog_of_payouts_is_started_a_bounded_number_at_a_time() {
-    use glass_cli::lightning::PAYOUTS_AT_ONCE;
+    use shielded_csv_cli::lightning::PAYOUTS_AT_ONCE;
     let mut s = setup("backlog", Policy::default()).await;
     let mut alice = wallet(&s.nodes.network).await;
     alice.mint(Value(50_000)).await.unwrap();
@@ -5778,14 +5778,14 @@ async fn the_cli_funds_an_addresss_quoted_fee_cap_out_of_its_budget() {
     let mut s = setup("cli-address-cap", Policy::default()).await;
     *s.lnd.estimate.lock().unwrap() = Some(3);
     let mut alice = cli_payer(&s).await;
-    let paid = glass_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+    let paid = shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
         .await
         .unwrap();
     assert_eq!((paid.amount, paid.fee_cap_sats), (Value(997), 3));
     assert_eq!(alice.balance(), Value(49_000));
 
     *s.lnd.estimate.lock().unwrap() = Some(5);
-    let again = glass_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+    let again = shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
         .await
         .unwrap();
     assert_eq!(again.payout, paid.payout);
@@ -5824,7 +5824,7 @@ async fn the_cli_adds_a_fixed_invoices_quoted_fee_cap_to_its_debit() {
     let preimage = [41; 32];
     s.lnd.knows(preimage);
     let pasted = invoice(preimage, Some(1_000_000), 600);
-    let paid = glass_cli::wallet::pay_lightning(&mut alice, &pasted, 1_000, 0, None)
+    let paid = shielded_csv_cli::wallet::pay_lightning(&mut alice, &pasted, 1_000, 0, None)
         .await
         .unwrap();
     assert_eq!((paid.amount, paid.fee_cap_sats), (Value(1_000), 4));
@@ -5840,7 +5840,7 @@ async fn the_cli_adds_a_fixed_invoices_quoted_fee_cap_to_its_debit() {
     let preimage = [43; 32];
     s.lnd.knows(preimage);
     let open = invoice(preimage, None, 600);
-    let paid = glass_cli::wallet::pay_lightning(&mut alice, &open, 1_000, 0, None)
+    let paid = shielded_csv_cli::wallet::pay_lightning(&mut alice, &open, 1_000, 0, None)
         .await
         .unwrap();
     assert_eq!((paid.amount, paid.fee_cap_sats), (Value(996), 4));
@@ -5851,7 +5851,7 @@ async fn the_cli_adds_a_fixed_invoices_quoted_fee_cap_to_its_debit() {
     assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [4, 4]);
 
     // An amount other than the invoice's is refused before any quote.
-    let refused = glass_cli::wallet::pay_lightning(&mut alice, &pasted, 1_004, 0, None)
+    let refused = shielded_csv_cli::wallet::pay_lightning(&mut alice, &pasted, 1_004, 0, None)
         .await
         .unwrap_err();
     assert!(
@@ -5872,14 +5872,14 @@ async fn a_privately_connected_payee_is_quoted_through_its_route_hint() {
         &SecretKey::from_slice(&[5; 32]).unwrap(),
     )
     .serialize();
-    let hint = glass_core::lightning::InvoiceRouteHint {
-        hops: vec![glass_core::lightning::InvoiceRouteHop {
+    let hint = shielded_csv_core::lightning::InvoiceRouteHint {
+        hops: vec![shielded_csv_core::lightning::InvoiceRouteHop {
             source: entry,
             base_msat: 1_000,
             proportional_millionths: 1_000,
         }],
     };
-    let hinted = glass_core::testing::lightning_invoice_routed(
+    let hinted = shielded_csv_core::testing::lightning_invoice_routed(
         L1Network::Signet,
         [44; 32],
         START - 10,
@@ -5925,7 +5925,7 @@ async fn the_cli_pays_nothing_without_a_fee_quote() {
     let issued = alice.wallet().addresses_issued();
     let pasted = invoice([42; 32], Some(1_000_000), 600);
     for to in ["bob@pay.test", pasted.as_str()] {
-        let refused = glass_cli::wallet::pay_lightning(&mut alice, to, 1_000, 0, Some("order"))
+        let refused = shielded_csv_cli::wallet::pay_lightning(&mut alice, to, 1_000, 0, Some("order"))
             .await
             .unwrap_err();
         assert!(

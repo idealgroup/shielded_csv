@@ -1,6 +1,6 @@
 //! A withdrawal that ends in a Bitcoin transaction, end to end on a local
-//! regtest chain: a real `bitcoind`, the `glass node` binary publishing to
-//! it and running the bridge with a funded payout key, and the `glass
+//! regtest chain: a real `bitcoind`, the `shielded_csv node` binary publishing to
+//! it and running the bridge with a funded payout key, and the `shielded_csv
 //! wallet` binary withdrawing to an address of a bitcoind wallet.
 //!
 //! `#[ignore]`: it needs `bitcoind` on the `PATH` (Bitcoin Core 25 or
@@ -9,7 +9,7 @@
 //! directory on free ports and stops it afterwards:
 //!
 //! ```text
-//! cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
+//! cargo test -p shielded-csv-cli --test regtest_withdrawal -- --ignored --nocapture
 //! ```
 //!
 //! What it shows is the plumbing: claim, depth, one logged and broadcast
@@ -126,29 +126,29 @@ fn get_json(url: &str) -> Json {
 
 fn spawn_node(dir: &Path) -> Child {
     let (out, err) = log_to(dir, "node.log");
-    Command::new(env!("CARGO_BIN_EXE_glass"))
+    Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
         .current_dir(dir)
-        .args(["node", "--config", "glass_coins.toml"])
+        .args(["node", "--config", "shielded_csv.toml"])
         .stdout(out)
         .stderr(err)
         .spawn()
-        .expect("the glass binary runs")
+        .expect("the shielded_csv binary runs")
 }
 
-/// Run `glass wallet --config … --keyfile … <args>`.
+/// Run `shielded_csv wallet --config … --keyfile … <args>`.
 fn wallet(dir: &Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
         .current_dir(dir)
         .args([
             "wallet",
             "--config",
-            "glass_coins.toml",
+            "shielded_csv.toml",
             "--keyfile",
             "alice.bin",
         ])
         .args(args)
         .output()
-        .expect("the glass binary runs");
+        .expect("the shielded_csv binary runs");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -159,7 +159,7 @@ fn wallet(dir: &Path, args: &[&str]) -> (bool, String, String) {
 #[test]
 #[ignore = "needs bitcoind on the PATH; run with --ignored"]
 fn a_withdrawal_is_paid_by_a_bitcoin_transaction_on_regtest() {
-    let dir = std::env::temp_dir().join(format!("glass-regtest-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-regtest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("bitcoind")).unwrap();
     let mut processes = Processes {
@@ -218,11 +218,11 @@ fn a_withdrawal_is_paid_by_a_bitcoin_transaction_on_regtest() {
     let [publisher, vrpc, validator, bridge] = [(); 4].map(|()| free_port());
     let bridge_url = format!("http://127.0.0.1:{bridge}");
     // A sparse test service key (public test data, readable only by a build
-    // with `glass-core/testing`): sixteen leaves for the roots it signs.
-    let service_key = glass_core::xmss::SecretKey::sparse_for_testing(5, 0..64).unwrap();
-    glass_node::validator::write_key_file(&dir.join("service.key"), &service_key).unwrap();
+    // with `shielded-csv-core/testing`): sixteen leaves for the roots it signs.
+    let service_key = shielded_csv_core::xmss::SecretKey::sparse_for_testing(5, 0..64).unwrap();
+    shielded_csv_node::validator::write_key_file(&dir.join("service.key"), &service_key).unwrap();
     std::fs::write(
-        dir.join("glass_coins.toml"),
+        dir.join("shielded_csv.toml"),
         format!(
             r#"da = "regtest"
 marker = "5c"

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // Exercise the compiled automatic-reload API, not a JavaScript wallet double.
 // Courier bodies remain opaque encrypted bytes; the test observes uploads only.
@@ -44,9 +44,9 @@ test("WASM automatic reload preserves backup state while fresh opens and real ch
   };
   const wallets = [];
   try {
-    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
     const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", backup: "http://backup.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
-    const made = await GlassWallet.create(network);
+    const made = await ShieldedCsvWallet.create(network);
     const original = made.wallet;
     wallets.push(original);
     await original.back_up();
@@ -57,7 +57,7 @@ test("WASM automatic reload preserves backup state while fresh opens and real ch
     await automatic.back_up();
     assert.equal(uploads, 1, "automatic reload must retain the already-uploaded session state");
 
-    const fresh = await GlassWallet.open(network);
+    const fresh = await ShieldedCsvWallet.open(network);
     wallets.push(fresh);
     await fresh.back_up();
     assert.equal(uploads, 2, "a fresh session keeps the ordinary once-per-open backup");

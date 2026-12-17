@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${1:-target/pkg}
 
-if command -v nix >/dev/null && [ -z "${GLASS_WASM_ENV:-}" ]; then
+if command -v nix >/dev/null && [ -z "${SHIELDED_CSV_WASM_ENV:-}" ]; then
   exec nix develop --extra-experimental-features 'nix-command flakes' . --command "$0" "$OUT"
 fi
 
@@ -30,14 +30,14 @@ if [ -z "$WASM_BINDGEN" ] || [ "$("$WASM_BINDGEN" --version 2>/dev/null)" != "wa
   fi
 fi
 
-cargo build --locked -p glass-wallet-wasm -p glass-faucet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
+cargo build --locked -p shielded-csv-wallet-wasm -p shielded-csv-faucet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
 mkdir -p "$OUT"
-"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_wallet_wasm.wasm \
-  --out-dir "$OUT" --out-name glass_wallet --target web --no-typescript
-"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_faucet_wasm.wasm \
-  --out-dir "$OUT" --out-name glass_faucet --target web --no-typescript
+"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/shielded_csv_wallet_wasm.wasm \
+  --out-dir "$OUT" --out-name shielded_csv_wallet --target web --no-typescript
+"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/shielded_csv_faucet_wasm.wasm \
+  --out-dir "$OUT" --out-name shielded_csv_faucet --target web --no-typescript
 if command -v wasm-opt >/dev/null; then
-  for module in glass_wallet glass_faucet; do
+  for module in shielded_csv_wallet shielded_csv_faucet; do
     wasm-opt -Oz -o "$OUT/${module}_bg.wasm" "$OUT/${module}_bg.wasm"
   done
 fi

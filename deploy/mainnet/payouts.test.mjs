@@ -298,15 +298,15 @@ test("first start requires both providers, a routine upgrade only reports closed
   ]);
 });
 
-const wasm = new URL("../../web/client/pkg/glass_wallet_bg.wasm", import.meta.url);
+const wasm = new URL("../../web/client/pkg/shielded_csv_wallet_bg.wasm", import.meta.url);
 test("the compiled wallet accepts the adapter's gate and rejects an incomplete status",
   { skip: !existsSync(wasm) && "build web/client/pkg to exercise the wallet" }, async () => {
-    const { default: init, GlassWallet } = await import("../../web/client/pkg/glass_wallet.js");
+    const { default: init, ShieldedCsvWallet } = await import("../../web/client/pkg/shielded_csv_wallet.js");
     await init({ module_or_path: await readFile(wasm) });
     const { bridge } = fixture();
     bridge.bridge = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
-    assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), true);
+    assert.equal(ShieldedCsvWallet.usable_bridge_status(JSON.stringify(bridge)), true);
     delete bridge.lightning;
-    assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), false);
-    assert.equal(typeof GlassWallet.usable_lightning_request, "function");
+    assert.equal(ShieldedCsvWallet.usable_bridge_status(JSON.stringify(bridge)), false);
+    assert.equal(typeof ShieldedCsvWallet.usable_lightning_request, "function");
   });

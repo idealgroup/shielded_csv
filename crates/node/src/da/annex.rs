@@ -51,7 +51,7 @@ use ::bitcoin::{
     taproot::{ControlBlock, LeafVersion, TaprootBuilder},
     transaction::Version,
 };
-use glass_core::parameters::DA_MARKER_MAX_BYTES;
+use shielded_csv_core::parameters::DA_MARKER_MAX_BYTES;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ const MAX_DATA_LEN: usize = 360_000;
 // A full bundle fits even when every sigil opens its own anchor group: a
 // 128-byte header, then a group header and the sigil (`encode_bundle`).
 const _: () = assert!(
-    128 + glass_core::ledger::batch::CARRIED_SIGIL_BYTES * crate::publisher::MAX_BUNDLE_SIGILS
+    128 + shielded_csv_core::ledger::batch::CARRIED_SIGIL_BYTES * crate::publisher::MAX_BUNDLE_SIGILS
         <= MAX_DATA_LEN
 );
 const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
@@ -1908,8 +1908,8 @@ impl AnnexDa {
 /// loop:
 ///
 /// ```no_run
-/// use glass_node::da::{NullifierDa, NullifierScanner};
-/// # async fn run(da: glass_node::da::annex::AnnexDa) -> Result<(), Box<dyn std::error::Error>> {
+/// use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+/// # async fn run(da: shielded_csv_node::da::annex::AnnexDa) -> Result<(), Box<dyn std::error::Error>> {
 /// let mut scanner = da.scanner(/* from_height */ 0);
 /// loop {
 ///     let block = scanner.next_block().await?;
@@ -5377,7 +5377,7 @@ mod tests {
     #[tokio::test]
     async fn an_existing_publisher_log_gets_a_sidecar() {
         let (da, _chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("glass-da-before-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-da-before-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("bundles.jsonl");
@@ -5397,7 +5397,7 @@ mod tests {
     #[tokio::test]
     async fn records_survive_a_restart() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("glass-da-records-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-da-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let da = da.with_state(&dir).unwrap();
@@ -5616,7 +5616,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_sent_that_is_not_saved() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("glass-da-unsaved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-da-unsaved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = da.with_state(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -5785,7 +5785,7 @@ mod tests {
     #[tokio::test]
     async fn a_relanding_whose_writes_failed_recovers() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("glass-da-relanded-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-da-relanded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = da.with_state(&dir).unwrap();
         let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
@@ -6260,9 +6260,9 @@ mod tests {
     /// replays to the validator's signed root.
     #[test]
     fn validator_batch_roundtrips_through_commit_reveal() {
-        use glass_core::ledger::{Archival, Ledger, LedgerConfig, batch::Batch};
-        use glass_core::parameters::{Consensus, Sequencing};
-        use glass_core::testing::{sigil, test_validator};
+        use shielded_csv_core::ledger::{Archival, Ledger, LedgerConfig, batch::Batch};
+        use shielded_csv_core::parameters::{Consensus, Sequencing};
+        use shielded_csv_core::testing::{sigil, test_validator};
 
         let config = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
@@ -6429,7 +6429,7 @@ mod tests {
         // forever if the tx never gets mined (or the chain stalls). ~4 min is
         // several Mutinynet blocks (~30s each).
         const TEST_TIMEOUT: Duration = Duration::from_secs(240);
-        let payload = b"round-trip from glass_coins";
+        let payload = b"round-trip from shielded_csv";
 
         let found = tokio::time::timeout(TEST_TIMEOUT, async {
             let start_tip = da.backend().tip_height().await.expect("height");
@@ -6513,7 +6513,7 @@ mod tests {
         println!("publisher address: {}", da.address());
 
         const TEST_TIMEOUT: Duration = Duration::from_secs(300);
-        let payload = b"rpc round-trip from glass_coins";
+        let payload = b"rpc round-trip from shielded_csv";
 
         let found = tokio::time::timeout(TEST_TIMEOUT, async {
             let start_tip = da.backend().tip_height().await.expect("tip height");
@@ -6602,7 +6602,7 @@ mod tests {
 
         let start_tip = annex_da.backend().tip_height().await.expect("tip height");
 
-        let in_annex = b"regtest round-trip from glass_coins".to_vec();
+        let in_annex = b"regtest round-trip from shielded_csv".to_vec();
         let in_witness = vec![0x5c; 1500];
         let annex_id = annex_da.publish(&in_annex, 0).await.expect("publish annex");
         println!("published {annex_id} in an annex");
@@ -6667,7 +6667,7 @@ mod tests {
 
         const RPC_URL: &str = "http://127.0.0.1:18443";
         let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
-        let wallet = format!("glass-coins-key-change-{}", std::process::id());
+        let wallet = format!("shielded-csv-key-change-{}", std::process::id());
         let backend = || {
             BitcoinNetwork::regtest(
                 RpcConfig::new(RPC_URL)
@@ -6717,7 +6717,7 @@ mod tests {
         let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
         let config = RpcConfig::new(RPC_URL)
             .with_auth(auth())
-            .with_wallet("glass-coins-fee-rate-test")
+            .with_wallet("shielded-csv-fee-rate-test")
             .with_rescan(ImportRescan::Full);
         let floor = FeeRate::from_sat_per_kvb(3_000);
         let key = SecretKey::from_str(&"5e".repeat(32)).unwrap();
@@ -6769,7 +6769,7 @@ mod tests {
         let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
         let config = RpcConfig::new(RPC_URL)
             .with_auth(auth())
-            .with_wallet("glass-coins-fee-bump-test")
+            .with_wallet("shielded-csv-fee-bump-test")
             .with_rescan(ImportRescan::Full);
         let key = SecretKey::from_str(&"6b".repeat(32)).unwrap();
         let policy = FeePolicy {
@@ -6924,7 +6924,7 @@ mod tests {
                 .unwrap();
         let config = RpcConfig::new(RPC_URL)
             .with_auth(auth())
-            .with_wallet("glass-coins-dust-test")
+            .with_wallet("shielded-csv-dust-test")
             .with_rescan(ImportRescan::Full);
         let mut da = AnnexDa::new(key, BitcoinNetwork::regtest(config), "4242", Carrier::Annex)
             .expect("config validates");

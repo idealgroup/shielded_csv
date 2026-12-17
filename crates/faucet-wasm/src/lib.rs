@@ -1,10 +1,10 @@
 //! Claim tools for the faucet page's direct claims. No wallet or browser storage bindings.
 
-use glass_core::hash::Digest;
-use glass_core::parameters::{Consensus, NetworkId, ProofSystem, Sequencing, check_da_marker};
-use glass_core::resource::id::PublicKey;
-use glass_wallet::faucet_tokens::{self, DayKey};
-use glass_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::parameters::{Consensus, NetworkId, ProofSystem, Sequencing, check_da_marker};
+use shielded_csv_core::resource::id::PublicKey;
+use shielded_csv_wallet::faucet_tokens::{self, DayKey};
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
 use wasm_bindgen::prelude::*;
 
 fn error(message: impl std::fmt::Display) -> JsValue {
@@ -79,7 +79,7 @@ pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
         .as_deref()
         .map(|hex| {
             let bytes = hex::decode(hex.trim()).map_err(error)?;
-            glass_core::xmss::PublicKey::from_bytes(&bytes).map_err(error)
+            shielded_csv_core::xmss::PublicKey::from_bytes(&bytes).map_err(error)
         })
         .transpose()?;
     match sequencing {

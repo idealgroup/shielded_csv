@@ -1,10 +1,10 @@
-//! The `glass` command line: one binary, one subcommand per role.
+//! The `shielded_csv` command line: one binary, one subcommand per role.
 //!
-//! `glass wallet …` drives an account (see [`wallet`]); `glass node …` runs
-//! the services (see [`glass_node::cli`]); `glass faucet …` pays new users
-//! from a wallet of its own (see [`faucet`]); `glass lightning …` pays Lightning
-//! for Glass coins (see [`lightning`]). All take the same
-//! `glass_coins.toml`.
+//! `shielded_csv wallet …` drives an account (see [`wallet`]); `shielded_csv node …` runs
+//! the services (see [`shielded_csv_node::cli`]); `shielded_csv faucet …` pays new users
+//! from a wallet of its own (see [`faucet`]); `shielded_csv lightning …` pays Lightning
+//! for Shielded CSV coins (see [`lightning`]). All take the same
+//! `shielded_csv.toml`.
 
 pub mod faucet;
 pub mod lightning;

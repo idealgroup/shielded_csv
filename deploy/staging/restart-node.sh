@@ -37,11 +37,11 @@
 # left alone.
 set -euo pipefail
 stage=$1
-data_dir=${2:-/var/lib/glass-faucet-test}
-config=${3:-/opt/glass-faucet-test/glass_coins.toml}
+data_dir=${2:-/var/lib/shielded-csv-faucet-test}
+config=${3:-/opt/shielded-csv-faucet-test/shielded_csv.toml}
 # The user the services run as.
-user=${4:-glass-faucet-test}
-unit=glass-faucet-test-node
+user=${4:-shielded-csv-faucet-test}
+unit=shielded-csv-faucet-test-node
 # The data directory `[section]` of the config sets.
 dir_of() {
   sed -n "/^\[$1\]\$/,/^\[/s/^data_dir = \"\(.*\)\"\$/\1/p" "$config"
@@ -103,7 +103,7 @@ grep -qx 'recipient = "FAUCET_ADDRESS"' "$config" \
   || { echo "[genesis_deposit] recipient is not FAUCET_ADDRESS to fill" >&2; exit 1; }
 # The faucet, which serves the names registries, and the payout service
 # stop with the node; the deploy starts them again once the app is in.
-systemctl stop glass-faucet-test-faucet glass-faucet-test-lightning "$unit"
+systemctl stop shielded-csv-faucet-test-faucet shielded-csv-faucet-test-lightning "$unit"
 if systemctl is-active --quiet "$unit"; then
   echo "refusing to reset a running staging node" >&2
   exit 1
@@ -160,8 +160,8 @@ echo "the network before this reset is in $previous until the next reset"
 # The new network's faucet wallet, made by this build in the faucet's
 # emptied directory, and the genesis deposit paid to its address.
 [ -d "$faucet" ] || install -d -o "$user" -m 700 "$faucet"
-address=$(as_service "$(dirname "$config")/glass" faucet --config "$config" address)
-[[ "$address" =~ ^[0-9a-f]{64}$ ]] || { echo "glass faucet address printed no address" >&2; exit 1; }
+address=$(as_service "$(dirname "$config")/shielded_csv" faucet --config "$config" address)
+[[ "$address" =~ ^[0-9a-f]{64}$ ]] || { echo "shielded_csv faucet address printed no address" >&2; exit 1; }
 filled=$(sed "s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$config")
 printf '%s\n' "$filled" > "$config"
 systemctl reset-failed "$unit" 2>/dev/null || true

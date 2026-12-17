@@ -88,7 +88,7 @@ function faucetApi({ recorded = [], redeem = () => [200, "paid"], status = STATU
   return { fetch, calls };
 }
 
-const storedRows = (storage) => JSON.parse(storage.getItem("glass_requests") ?? "[]");
+const storedRows = (storage) => JSON.parse(storage.getItem("shielded_csv_requests") ?? "[]");
 function session(initial = []) {
   const values = new Map(initial);
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
@@ -180,14 +180,14 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
   const durableStorage = {
     getItem(key) {
       if (refuseReads === "registry" && key.includes("registry:")) throw new Error("Could not read the wallet registry");
-      if (refuseReads === "requests" && key.endsWith('"glass_requests"]')) throw new Error("Could not read request history");
-      if (refuseReads === "welcome" && key.endsWith('"glass_faucet_welcome"]')) throw new Error("Could not read the welcome marker");
+      if (refuseReads === "requests" && key.endsWith('"shielded_csv_requests"]')) throw new Error("Could not read request history");
+      if (refuseReads === "welcome" && key.endsWith('"shielded_csv_faucet_welcome"]')) throw new Error("Could not read the welcome marker");
       return rawStorage.getItem(key);
     },
     removeItem: key => rawStorage.removeItem(key),
     setItem(key, value) {
-      if (failWelcomeWrite && key.endsWith('"glass_faucet_welcome"]')) throw new Error("Could not save the welcome marker");
-      if (failRemovalWrite && key.endsWith('"glass_requests"]') && !JSON.parse(value).some(entry => entry.faucet)) {
+      if (failWelcomeWrite && key.endsWith('"shielded_csv_faucet_welcome"]')) throw new Error("Could not save the welcome marker");
+      if (failRemovalWrite && key.endsWith('"shielded_csv_requests"]') && !JSON.parse(value).some(entry => entry.faucet)) {
         throw new Error("Could not save settled requests");
       }
       rawStorage.setItem(key, value);
@@ -208,8 +208,8 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
     return result;
   } });
   if (!deferActivation) metadata.activate(owner);
-  const physicalKey = (key) => "glass_wallet_metadata:v1:" + JSON.stringify([network, metadata.identity ?? owner, key]);
-  const owned = key => key === "glass_requests" || key === "glass_faucet_welcome";
+  const physicalKey = (key) => "shielded_csv_wallet_metadata:v1:" + JSON.stringify([network, metadata.identity ?? owner, key]);
+  const owned = key => key === "shielded_csv_requests" || key === "shielded_csv_faucet_welcome";
   const storage = {
     getItem: (key) => owned(key) ? metadata.getItem(key) : rawStorage.getItem(key),
     // This facade is only for explicit external mutations in the fixtures;
@@ -218,9 +218,9 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
     removeItem: (key) => rawStorage.removeItem(owned(key) ? physicalKey(key) : key),
   };
   const initialToken = deferActivation ? JSON.stringify([network, owner, 1]) : metadata.bind().token;
-  if (rawStorage.getItem(physicalKey("glass_requests")) === null) {
+  if (rawStorage.getItem(physicalKey("shielded_csv_requests")) === null) {
     const scopedRows = rows.map(row => row.scope ? row : { ...row, scope: initialToken });
-    storage.setItem("glass_requests", JSON.stringify(scopedRows));
+    storage.setItem("shielded_csv_requests", JSON.stringify(scopedRows));
     const marker = attempts.readFaucetAttempt(tabSession);
     // A fixture's marker belongs to this wallet when its row is here, or
     // when the faucet page returns its sign-in (`returned`).
@@ -228,8 +228,8 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       tabSession.setItem(attempts.FAUCET_ATTEMPT_KEY, JSON.stringify({ ...marker, scope: initialToken }));
     }
   }
-  if (welcomed && rawStorage.getItem(physicalKey("glass_faucet_welcome")) === null) {
-    storage.setItem("glass_faucet_welcome", JSON.stringify({ address, created: welcomed }));
+  if (welcomed && rawStorage.getItem(physicalKey("shielded_csv_faucet_welcome")) === null) {
+    storage.setItem("shielded_csv_faucet_welcome", JSON.stringify({ address, created: welcomed }));
   }
   // `returned`: a sign-in's callback (its search) that the faucet page
   // brings back once this tab has loaded. Until then the faucet tab record
@@ -319,9 +319,9 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
   let boundContext;
   function App({ history }) {
     const [requests, setRequests] = React.useState(() => storedRows(storage));
-    const [welcome, setWelcome] = React.useState(() => JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null"));
+    const [welcome, setWelcome] = React.useState(() => JSON.parse(storage.getItem("shielded_csv_faucet_welcome") ?? "null"));
     React.useEffect(() => {
-      tabView.sync = () => { if (tabView.held) return; try { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null")); } catch {} };
+      tabView.sync = () => { if (tabView.held) return; try { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("shielded_csv_faucet_welcome") ?? "null")); } catch {} };
       tabView.welcome = setWelcome;
       browserViews.get(rawStorage).add(tabView);
       return () => browserViews.get(rawStorage).delete(tabView);
@@ -338,7 +338,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
         for (const view of browserViews.get(rawStorage)) if (view !== tabView) view.welcome?.(next);
       },
     }), [bindingVersion]);
-    React.useEffect(() => { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null")); }, [bindingVersion]);
+    React.useEffect(() => { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("shielded_csv_faucet_welcome") ?? "null")); }, [bindingVersion]);
     const hook = useFaucetAsks({ offers: suppliedOffers, requests, welcome, transfers: history, view: viewNow(),
       context: boundContext, openContext: async () => { await opening; return boundContext; } });
     current = { ...hook, requests, welcome };
@@ -421,7 +421,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
     failWelcomeWrites(value = true) { failWelcomeWrite = value; },
     failRemovalWrites(value = true) { failRemovalWrite = value; },
     holdNextWrite() { let release; heldWrite = new Promise(resolve => { release = resolve; }); return release; },
-    replaceBeforeUpdate(next) { beforeUpdate = target => target.setItem("glass_requests", JSON.stringify(next)); },
+    replaceBeforeUpdate(next) { beforeUpdate = target => target.setItem("shielded_csv_requests", JSON.stringify(next)); },
     async replaceWallet(next = "wallet-b") { metadata.activate(next); bindingVersion++; await render([]); },
     async sameWalletNewGeneration() { const active = metadata.identity; metadata.activate("temporary-wallet"); metadata.activate(active); bindingVersion++; await render([]); },
     async pageshow(persisted) {
@@ -443,7 +443,7 @@ test("redelivery admission remains retryable and never marks an uncredited walle
     assert.equal(app.state().ask.state, "recovering");
     assert.equal(app.state().busy, false);
     assert.equal(app.state().welcomed, null);
-    assert.equal(JSON.parse(app.storage.getItem("glass_requests"))[0].state, "recovering");
+    assert.equal(JSON.parse(app.storage.getItem("shielded_csv_requests"))[0].state, "recovering");
 
     await app.ask();
     assert.deepEqual(app.submitted, [request, request], "a later attempt can restart expired backend recovery");
@@ -1048,7 +1048,7 @@ test("a persisted accepted recovery is acknowledged once without hiding an unsav
       getItem: key => dom.window.localStorage.getItem(key),
       removeItem: key => dom.window.localStorage.removeItem(key),
       setItem(key, value) {
-        if (key.endsWith('"glass_requests"]') && ++requestWrites > 1 && removalBlocked
+        if (key.endsWith('"shielded_csv_requests"]') && ++requestWrites > 1 && removalBlocked
           && (blockAmount || !JSON.parse(value).some(entry => entry.attempt === row.attempt))) {
           throw new Error("Browser storage quota exhausted");
         }
@@ -1081,13 +1081,13 @@ test("a persisted accepted recovery is acknowledged once without hiding an unsav
   await started.ask({ provider: "github" });
   const claim = started.state().ask, tabSession = started.tabSession;
   await started.close();
-  started.storage.setItem("glass_requests", JSON.stringify([claim, row]));
+  started.storage.setItem("shielded_csv_requests", JSON.stringify([claim, row]));
   let blocked = true;
   const storage = {
     getItem: key => dom.window.localStorage.getItem(key),
     removeItem: key => dom.window.localStorage.removeItem(key),
     setItem(key, value) {
-      if (blocked && key.endsWith('"glass_requests"]')) throw new Error("Browser storage quota exhausted");
+      if (blocked && key.endsWith('"shielded_csv_requests"]')) throw new Error("Browser storage quota exhausted");
       dom.window.localStorage.setItem(key, value);
     },
   };
@@ -1477,7 +1477,7 @@ for (const replace of ["replaceWallet", "sameWalletNewGeneration"]) {
     assert.ok(app.state().welcomed);
     await app[replace]();
     assert.equal(app.state().welcomed, null);
-    assert.equal(app.storage.getItem("glass_faucet_welcome"), null, "cleanup includes the scoped welcome marker");
+    assert.equal(app.storage.getItem("shielded_csv_faucet_welcome"), null, "cleanup includes the scoped welcome marker");
     assert.equal(app.context().welcome(address), null);
   });
 }
@@ -1489,7 +1489,7 @@ test("welcome provenance is not shared with another pinned network", async () =>
   const elsewhere = await harness({ network: ["other-chain", "publisher", "validator", "sequencer"] });
   assert.equal(elsewhere.state().welcomed, null);
   assert.equal(elsewhere.context().welcome(address), null);
-  assert.equal(elsewhere.storage.getItem("glass_faucet_welcome"), null);
+  assert.equal(elsewhere.storage.getItem("shielded_csv_faucet_welcome"), null);
   assert.equal(app.context().welcome(address), original, "the original network keeps its own provenance");
 });
 
@@ -1576,7 +1576,7 @@ test("a stale address lookup cannot replace the new wallet's active Faucet", asy
     assert.equal(app.state().address, replacementAddress, "a stale preflight cannot publish its old address");
     assert.equal(app.state().welcomed, null);
     assert.deepEqual(storedRows(app.storage), []);
-    assert.equal(app.storage.getItem("glass_faucet_welcome"), null);
+    assert.equal(app.storage.getItem("shielded_csv_faucet_welcome"), null);
     assert.deepEqual(app.submitted, []);
     assert.deepEqual(app.navigations, []);
   } finally { completeOldLookup?.({ address }); await app.close(); }
@@ -1591,7 +1591,7 @@ for (const missingRow of [false, true]) {
     const tabSession = started.tabSession;
     const marker = attempts.readFaucetAttempt(tabSession);
     await started.close();
-    if (missingRow) started.storage.setItem("glass_requests", "[]");
+    if (missingRow) started.storage.setItem("shielded_csv_requests", "[]");
 
     const search = "?faucet=issued&provider=github";
     const failed = await harness({ tabSession, returned: search, failInitialWrite: true });
@@ -1859,7 +1859,7 @@ test("a delayed welcome settles its retained ask after a cancelled sign-in and r
     assert.equal(reloaded.state().ask.attempt, claimAsk.attempt);
     assert.equal(reloaded.state().ask.state, "failed", "the welcome cannot pay the cancelled claim");
     assert.deepEqual(storedRows(reloaded.storage).map(entry => entry.attempt), [claimAsk.attempt]);
-    assert.deepEqual(JSON.parse(reloaded.storage.getItem("glass_faucet_welcome")), { address, created: received()[0].created });
+    assert.deepEqual(JSON.parse(reloaded.storage.getItem("shielded_csv_faucet_welcome")), { address, created: received()[0].created });
     assert.equal(reloaded.state().address, address, "sign-in addresses cannot change welcome provenance");
     assert.deepEqual(reloaded.submitted, [], "a credited welcome outside Activity settles on reload without another ask");
   } finally { await reloaded.close(); }
@@ -1944,7 +1944,7 @@ test("a removed sign-in row can be restored by its callback alongside a retained
   await started.ask({ provider: "github" });
   const claimAsk = started.state().ask;
   const tabSession = started.tabSession;
-  started.storage.setItem("glass_requests", JSON.stringify(storedRows(started.storage).filter(entry => entry.attempt !== claimAsk.attempt)));
+  started.storage.setItem("shielded_csv_requests", JSON.stringify(storedRows(started.storage).filter(entry => entry.attempt !== claimAsk.attempt)));
   await started.close();
 
   const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github" });
@@ -2022,7 +2022,7 @@ test("an older shared-address return marker cannot infer exclusive payment owner
   // A normal page visit releases inherited ownership. Recreate the legacy
   // marker at the point this tab would actually leave for its provider.
   attempts.rememberFaucetAttempt(tabSession, storedRows(started.storage)[0], row.attempt);
-  started.storage.setItem("glass_requests", "[]");
+  started.storage.setItem("shielded_csv_requests", "[]");
   await started.close();
   const returned = await harness({ tabSession, returned: "?faucet=issued&provider=github" });
   try {
@@ -2814,7 +2814,7 @@ test("a returned sign-in is not claimed with another wallet's tokens once the wa
     // was paid nothing on the strength of it.
     assert.deepEqual(asked, []);
     assert.deepEqual(api.calls.filter((call) => /\/(tokens|redeem)$/.test(call.url)), []);
-    assert.equal(tokenStorage.getItem("glass_faucet_tokens"), null);
+    assert.equal(tokenStorage.getItem("shielded_csv_faucet_tokens"), null);
     assert.equal(app.state().busy, false);
   } finally { release(); await app.close(); }
 });

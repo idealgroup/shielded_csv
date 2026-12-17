@@ -3,7 +3,7 @@
 #
 #   load/profile.sh <script> [k6 args...]       e.g. load/profile.sh publisher -e MODE=steady -e RATE=400 -e DURATION=150
 #
-# Starts `glass node` from a clean run directory under heaptrack (when it is
+# Starts `shielded_csv node` from a clean run directory under heaptrack (when it is
 # on PATH and PROFILER is not "none"), samples the node's RSS, CPU, threads and open
 # fds every second into samples.csv, seeds the chain the read-service scripts
 # need, runs the script with --summary-export, stops the node and prints the
@@ -26,7 +26,7 @@
 # given, to run beside a node that holds them. Linux samples /proc; macOS ps
 # and lsof.
 #
-# FAUCET=1 also runs `glass faucet` beside the node (public API :18140,
+# FAUCET=1 also runs `shielded_csv faucet` beside the node (public API :18140,
 # welcomes :18141), funded by the genesis deposit as deployments are, its
 # sign-in campaign starting today with GitHub's endpoints pointed at
 # load/oauth-mock.mjs (:18150, needs node); then makes faucet.js's data with
@@ -62,7 +62,7 @@
 # through Caddy, every request is one address to the node's and the web
 # server's per-address limits.
 #
-# Environment: GLASS (node binary, default release/glass under CARGO_TARGET_DIR or target), FLOOD
+# Environment: SHIELDED_CSV (node binary, default release/shielded_csv under CARGO_TARGET_DIR or target), FLOOD
 # (the flood example, default release/examples/flood there), RUN_DIR
 # (default load/runs/<script>-<time>, or <script>-<time>-NN for a run started
 # in the same second as another), DATA (load_data output, generated when
@@ -81,7 +81,7 @@ shift
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/ready.sh"
 root=$(dirname "$here")
-GLASS=${GLASS:-${CARGO_TARGET_DIR:-$root/target}/release/glass}
+SHIELDED_CSV=${SHIELDED_CSV:-${CARGO_TARGET_DIR:-$root/target}/release/shielded_csv}
 FLOOD=${FLOOD:-${CARGO_TARGET_DIR:-$root/target}/release/examples/flood}
 # Faucet runs need validator sequencing (above), checked before any data is made.
 if [ -n "${FAUCET:-}" ]; then
@@ -133,7 +133,7 @@ fi
 if [ -n "${FAUCET:-}" ]; then
   export FAUCET_URL=http://127.0.0.1:$(port 18140) WELCOME_URL=http://127.0.0.1:$(port 18141) FAUCET_DATA=$RUN_DIR
   oauth=http://127.0.0.1:$(port 18150)
-  # As deploy/glass_coins.toml's, with a campaign from today (UTC) and no
+  # As deploy/shielded_csv.toml's, with a campaign from today (UTC) and no
   # enrolment limits; its requests name the node's courier.
   cat >>"$RUN_DIR/node.toml" <<TOML
 
@@ -158,19 +158,19 @@ userinfo_url = "$oauth/user"
 TOML
   # The faucet's wallet first, then the deposit to it, as a deployment's
   # first start: block 1 pays it, and the faucet credits that.
-  address=$(cd "$RUN_DIR" && "$GLASS" faucet --config node.toml address)
+  address=$(cd "$RUN_DIR" && "$SHIELDED_CSV" faucet --config node.toml address)
   printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 2100000000000000\n' "$address" >>"$RUN_DIR/node.toml"
 fi
 
 mkdir -p "$DATA"
 DATA=$(cd "$DATA" && pwd)
-(cd "$root" && cargo run -q --release --locked -p glass-cli --example load_data -- \
+(cd "$root" && cargo run -q --release --locked -p shielded-csv-cli --example load_data -- \
   --reuse --config "$RUN_DIR/node.toml" "$DATA" ${data_args[@]+"${data_args[@]}"})
 
 profiler=${PROFILER:-heaptrack}
 command -v heaptrack >/dev/null || profiler=none
-launch=("$GLASS")
-[ "$profiler" = heaptrack ] && launch=(heaptrack -o "$RUN_DIR/heaptrack" "$GLASS")
+launch=("$SHIELDED_CSV")
+[ "$profiler" = heaptrack ] && launch=(heaptrack -o "$RUN_DIR/heaptrack" "$SHIELDED_CSV")
 cd "$RUN_DIR"
 (ulimit -n "${NOFILE:-1024}"; exec "${launch[@]}" node --config node.toml) >node.log 2>&1 &
 launcher=$!
@@ -189,7 +189,7 @@ if [ -n "${FAUCET:-}" ]; then
   # Each line timed, for the welcomes' pace after the run.
   # The faucet's and web server's units set no LimitNOFILE: systemd's 1024
   # (FAUCET_NOFILE and WEB_NOFILE move them).
-  (ulimit -n "${FAUCET_NOFILE:-1024}"; exec "$GLASS" faucet --config node.toml) > >(perl -MTime::HiRes=time -ne '$|=1; printf "%.3f %s", time, $_' >faucet.log) 2>&1 &
+  (ulimit -n "${FAUCET_NOFILE:-1024}"; exec "$SHIELDED_CSV" faucet --config node.toml) > >(perl -MTime::HiRes=time -ne '$|=1; printf "%.3f %s", time, $_' >faucet.log) 2>&1 &
   faucet=$!
   # It serves once it has credited the deposit block 1 pays.
   deadline=$((SECONDS + ${STARTUP_TIMEOUT:-30} * 2))
@@ -203,7 +203,7 @@ if [ -n "${FAUCET:-}" ]; then
   # one in.
   welcomes=90000 signins=9000 redeems=200
   [ "$script" != spike ] || welcomes=20000 signins=0 redeems=0
-  (cd "$root" && cargo run -q --release --locked -p glass-cli --example faucet_data -- --config "$RUN_DIR/node.toml" \
+  (cd "$root" && cargo run -q --release --locked -p shielded-csv-cli --example faucet_data -- --config "$RUN_DIR/node.toml" \
     --faucet "$FAUCET_URL" --welcomes "${FAUCET_WELCOMES:-$welcomes}" --signins "${FAUCET_SIGNINS:-$signins}" \
     --redeems "${FAUCET_REDEEMS:-$redeems}" "$RUN_DIR")
 fi
@@ -244,7 +244,7 @@ node_below() {
   local child
   for child in $(pgrep -P "$1"); do
     case $(ps -o command= -p "$child") in
-      */glass\ node\ --config\ node.toml*) echo "$child"; return 0 ;;
+      */shielded_csv\ node\ --config\ node.toml*) echo "$child"; return 0 ;;
     esac
     node_below "$child" && return 0
   done

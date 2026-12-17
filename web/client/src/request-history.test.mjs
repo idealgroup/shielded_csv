@@ -126,19 +126,19 @@ test("history changes re-read under the wallet lock and reject a replaced bindin
     } });
     const other = createWalletMetadata({ storage, scope: "history-test" });
     metadata.activate("old"); other.activate("old");
-    other.setItem("glass_requests", JSON.stringify(initial));
-    const history = createRequestHistory({ storage: metadata.bind(), key: "glass_requests" });
+    other.setItem("shielded_csv_requests", JSON.stringify(initial));
+    const history = createRequestHistory({ storage: metadata.bind(), key: "shielded_csv_requests" });
     const added = { request: "new-request" };
     const pending = history.update(list => [...list, added]);
     assert.equal(locks, 1);
     assert.equal(JSON.stringify(history.read()), JSON.stringify(initial), "the unlocked preview cannot write");
     if (replace) other.activate("replacement");
     const concurrent = { request: "saved-in-other-tab" };
-    other.setItem("glass_requests", JSON.stringify([concurrent]));
+    other.setItem("shielded_csv_requests", JSON.stringify([concurrent]));
     release();
     if (replace) {
       await assert.rejects(pending, /metadata changed/);
-      assert.equal(other.getItem("glass_requests"), JSON.stringify([concurrent]));
+      assert.equal(other.getItem("shielded_csv_requests"), JSON.stringify([concurrent]));
     } else {
       await pending;
       assert.equal(JSON.stringify(history.read()), JSON.stringify([concurrent, added]), "the committed list must merge the latest saved rows");

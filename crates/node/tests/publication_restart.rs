@@ -1,8 +1,8 @@
-use glass_core::ledger::{Ledger, LedgerConfig, Pruned, share};
-use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::testing::{sigil, test_validator};
-use glass_node::da::{NullifierDa, memory::MemoryDa};
-use glass_node::publisher::{Posting, Publisher, PublisherConfig};
+use shielded_csv_core::ledger::{Ledger, LedgerConfig, Pruned, share};
+use shielded_csv_core::parameters::{Consensus, Sequencing};
+use shielded_csv_core::testing::{sigil, test_validator};
+use shielded_csv_node::da::{NullifierDa, memory::MemoryDa};
+use shielded_csv_node::publisher::{Posting, Publisher, PublisherConfig};
 use std::path::Path;
 
 fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
@@ -35,7 +35,7 @@ fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
 }
 #[tokio::test]
 async fn reset_after_deep_reorg_republishes_orphaned_signed_batch() {
-    let base = std::env::temp_dir().join(format!("glass-restart-reset-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shielded-csv-restart-reset-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("archive");
     let da = MemoryDa::default();
@@ -90,7 +90,7 @@ async fn reset_after_deep_reorg_republishes_orphaned_signed_batch() {
 #[tokio::test]
 async fn landing_logged_before_checkpoint_is_revalidated_on_restart() {
     use std::io::Write;
-    let base = std::env::temp_dir().join(format!("glass-restart-crash-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shielded-csv-restart-crash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("archive");
     let da = MemoryDa::default();
@@ -105,8 +105,8 @@ async fn landing_logged_before_checkpoint_is_revalidated_on_restart() {
     p.submit(sigil(1)).unwrap();
     p.sequence().unwrap();
     assert_eq!(p.flush().await.unwrap().len(), 1);
-    let bid = hex::encode(glass_core::hash::hash(
-        glass_core::hash::Untagged,
+    let bid = hex::encode(shielded_csv_core::hash::hash(
+        shielded_csv_core::hash::Untagged,
         &[&da.payloads(1).unwrap()[0]],
     ));
     drop(p);

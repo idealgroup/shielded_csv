@@ -196,13 +196,13 @@ one root computed per leaf, so a restart pays that pass before the node
 serves anything and no request does.
 The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
-or an incompatible version. `glass node` exits with status 65 when it refuses
+or an incompatible version. `shielded_csv node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
 directory" from other startup failures. The main demo's deploy does not
 re-sync: it fails with the data in place, and starts a network anew only
 under a new network identity (`deploy/install-node.sh`).
 
-A directory with no checkpoint (no `state.bin`) is the other case: `glass
+A directory with no checkpoint (no `state.bin`) is the other case: `shielded_csv
 node` starts a new ledger there, at the DA tip or at `scan_start_height`.
 For a network wallets already hold coins on, that is wrong. The new ledger
 passes their network check, since the genesis deposit and block 1's DA
@@ -250,7 +250,7 @@ reopens at the last checkpoint and the scan re-ingests what was cut. A
 checkpoint therefore writes the trail and counts, not the retained history.
 An append that cannot be written (a full disk, an I/O error) panics inside
 the ledger, which has no error to return from the middle of a block. In
-`glass node` any panic ends the process with status 101
+`shielded_csv node` any panic ends the process with status 101
 (`cli::exit_on_panic`), so the failed append is a crash like any other: the
 supervisor restarts the node and open cuts the files back. Without that the
 loop that appended would end alone, leaving the ledger's lock poisoned and
@@ -464,7 +464,7 @@ config:
   record rather than the DA layer, and labels each `sequenced`, `posted` or
   `l1_confirmed` ([explorer API](../API.md#explorer)); a node that only scans
   lists the blocks it has scanned back. The staging site's node,
-  [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml),
+  [`deploy/staging/shielded_csv.toml`](../deploy/staging/shielded_csv.toml),
   runs this mode on a network of its own, on another host than the
   L1-sequenced demo.
 
@@ -628,7 +628,7 @@ pinned validator rather than configuring the scan origin.
 ### The validator key
 
 The validator signs with one stateful hash-based **service key**
-(`glass_core::xmss`, height 32; idealgroup/shielded_csv#318, "Service
+(`shielded_csv_core::xmss`, height 32; idealgroup/shielded_csv#318, "Service
 key"): a 49-byte public key, 1,637-byte signatures, and a 32-byte service ID
 `H(0x3b ‖ service_key)` that the ledger and the network identity name. Its
 active leaves `[start, end)` are whole bottom subtrees of 2^16 leaves, and
@@ -637,7 +637,7 @@ first quarter, blocks in the second, receipts in the second half. Each duty
 has its own signer and its own durable leaf store (`roots.leaves`,
 `blocks.leaves`, `receipts.leaves` in `[validator] data_dir`), so one duty
 running out never stops another. The secret key lives in its own file
-(`[validator] service_key_file`, mode 0600), written offline by `glass node keygen`
+(`[validator] service_key_file`, mode 0600), written offline by `shielded_csv node keygen`
 from a seed and the leaf range, which prints the public key for
 `[validator] service_key`.
 
@@ -668,7 +668,7 @@ checks every 10 s for a subtree a duty will reach and the cache lacks,
 builds it and writes it: a duty's next leaf's subtree, and the following
 one inside its range once the duty is in its current subtree's second
 half, so crossing into it does not stall as long as the duty takes more
-than about 70 s to sign through 32,768 leaves. `glass node keygen
+than about 70 s to sign through 32,768 leaves. `shielded_csv node keygen
 --data-dir <[validator] data_dir>` leaves each duty's first subtree there,
 so even the node's first signatures build nothing. A key file installed
 without its cache costs one build on
@@ -676,7 +676,7 @@ the node's first start, shared by the duties and written for every later
 start. Files of subtrees no duty signs in again may be deleted.
 
 Measured on an Apple M1 Max, release build, one bottom subtree `[0, 65536)`
-(all three duties in subtree 0): `glass node keygen --data-dir` 62.6 s at
+(all three duties in subtree 0): `shielded_csv node keygen --data-dir` 62.6 s at
 load average 26 falling to 13 (peak memory footprint 8.4 MiB; a 106-byte
 key file, mode 0600, and a 2.0 MB `subtree-0`). Then a validator restarted
 from that key file and data directory, in-process (read the key file, open
@@ -688,7 +688,7 @@ the cache thread), the first block and receipt right after it 15–17 ms
 and 6–8 ms, and the next restart was again 14 ms and milliseconds.
 
 **Operating the key.** Generate it offline, on the machine that will run
-the validator or one that hands over only the key file: `GLASS_SERVICE_SEED`
+the validator or one that hands over only the key file: `SHIELDED_CSV_SERVICE_SEED`
 (or `--seed`) is read once, and the key file is the only copy of the key
 that the node needs, so keep the seed nowhere. Keep the file mode 0600,
 owned by the node's user, outside any directory a deploy resets or moves
@@ -712,7 +712,7 @@ over `n` subtrees `n` times that, at about a minute of keygen each.
 **The used marker.** Before the node first opens a key's leaf stores it
 writes `<service_key_file>.used` (`GLXUSED1`, synced with its directory)
 beside the key file, in a directory other than `[validator] data_dir`
-(`glass_node::validator::key_file_stores`). Once it exists, a missing
+(`shielded_csv_node::validator::key_file_stores`). Once it exists, a missing
 `roots.leaves`, `blocks.leaves` or `receipts.leaves` refuses the start,
 naming the file, and is never created: the key has signed, and a fresh
 store would sign its used leaves again. A marker the node cannot write
@@ -939,7 +939,7 @@ The consensus travels with every root a wallet relies on and every status:
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `glass node` then exits 65, and a version bump re-syncs every node into a
+  `shielded_csv node` then exits 65, and a version bump re-syncs every node into a
   fresh directory (the main demo: a new network, as the version is part of
   its identity).
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
@@ -1367,7 +1367,7 @@ so no replay of them can succeed. A publisher that finds another version in
 that line, or one of the events a log could start with before the line
 existed, whole and with every field of its type, refuses the log as such
 before it reads the queue or the index, so nothing is changed, and
-`glass node` exits with status 66. That status takes that evidence and
+`shielded_csv node` exits with status 66. That status takes that evidence and
 nothing less, and it takes an empty ledger beside the log: one holding only
 the blocks it builds itself, the genesis block and, under validator
 sequencing, a genesis deposit's block 1. A real change of

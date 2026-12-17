@@ -31,11 +31,11 @@ test("the hash of the real module agrees with the deploy's check of a kept build
   if (!sum) return t.skip("no sha256sum or shasum here");
   const dir = temp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(dir, "glass_wallet.js"), glue);
-  fs.writeFileSync(path.join(dir, "glass_wallet_bg.wasm"), wasm);
+  fs.writeFileSync(path.join(dir, "shielded_csv_wallet.js"), glue);
+  fs.writeFileSync(path.join(dir, "shielded_csv_wallet_bg.wasm"), wasm);
   const tool = sum === "shasum" ? "shasum -a 256" : "sha256sum";
   // The deploy's own pipeline (keep-sdk-builds.sh), run on the two files.
-  const deploy = execFileSync("sh", ["-c", `{ ${tool} <glass_wallet.js | cut -c1-64; ${tool} <glass_wallet_bg.wasm | cut -c1-64; } | ${tool} | cut -c1-64`], { cwd: dir, encoding: "utf8" }).trim();
+  const deploy = execFileSync("sh", ["-c", `{ ${tool} <shielded_csv_wallet.js | cut -c1-64; ${tool} <shielded_csv_wallet_bg.wasm | cut -c1-64; } | ${tool} | cut -c1-64`], { cwd: dir, encoding: "utf8" }).trim();
   assert.equal(await moduleHash(glue, wasm), deploy);
 });
 
@@ -45,6 +45,6 @@ test("the hash of a published build names its directory in the web build's manif
   if (!fs.existsSync(new URL("manifest.json", sdk))) return t.skip("web/dist/sdk is not built");
   const manifest = JSON.parse(fs.readFileSync(new URL("manifest.json", sdk), "utf8"));
   const hash = await moduleHash(fs.readFileSync(new URL(manifest.glue, sdk)), fs.readFileSync(new URL(manifest.wasm, sdk)));
-  assert.equal(manifest.glue, `${hash.slice(0, 16)}/glass_wallet.js`);
-  assert.equal(manifest.wasm, `${hash.slice(0, 16)}/glass_wallet_bg.wasm`);
+  assert.equal(manifest.glue, `${hash.slice(0, 16)}/shielded_csv_wallet.js`);
+  assert.equal(manifest.wasm, `${hash.slice(0, 16)}/shielded_csv_wallet_bg.wasm`);
 });

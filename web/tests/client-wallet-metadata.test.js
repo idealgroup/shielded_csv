@@ -14,7 +14,7 @@ const viewOf = async (adapter) => (await adapter.getBalance()).view;
 
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/client-wallet.js", import.meta.url), "utf8"), { loader: "js", format: "cjs" }).code;
-const KEYFILE = "glass_wallet_keyfile";
+const KEYFILE = "shielded_csv_wallet_keyfile";
 const ownerA = "a".repeat(64);
 const ownerB = "b".repeat(64);
 const ownerC = "c".repeat(64);
@@ -76,7 +76,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const keyfileOwners = fixture.keyfileOwners;
   if (values.has(KEYFILE) && !keyfileOwners.has(values.get(KEYFILE))) keyfileOwners.set(values.get(KEYFILE), currentOwner);
   const requestOwners = fixture.requestOwners;
-  if (chosenCourier) values.set("glass_courier", JSON.stringify({ courier: chosenCourier }));
+  if (chosenCourier) values.set("shielded_csv_courier", JSON.stringify({ courier: chosenCourier }));
   // `tabSession`: this tab's sessionStorage, which outlives a reload.
   const session = tabSession ?? new Map();
   const storage = {
@@ -91,22 +91,22 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
         failKeyfileReads -= 1;
         throw new DOMException("Local storage read failed", "SecurityError");
       }
-      if (registryReadsBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new Error("Registry reads blocked");
-      if (claimReadsBlocked && key.startsWith("glass_faucet_claim_request:")) throw new Error("Claim cache reads blocked");
-      if (couriersReadsBlocked && key.includes("glass_x_couriers")) throw new Error("Courier reads blocked");
+      if (registryReadsBlocked && key.startsWith("shielded_csv_wallet_metadata:v1:registry:")) throw new Error("Registry reads blocked");
+      if (claimReadsBlocked && key.startsWith("shielded_csv_faucet_claim_request:")) throw new Error("Claim cache reads blocked");
+      if (couriersReadsBlocked && key.includes("shielded_csv_x_couriers")) throw new Error("Courier reads blocked");
       return values.get(key) ?? null;
     },
     setItem(key, value) {
       if (key === KEYFILE && failKeyfileWrite?.(String(value))) throw new DOMException("Local storage is full", "QuotaExceededError");
-      if (failSequenceWrite && key === "glass_keyfile_seq") {
+      if (failSequenceWrite && key === "shielded_csv_keyfile_seq") {
         failSequenceWrite -= 1;
         throw new DOMException("Local storage is full", "QuotaExceededError");
       }
-      if (registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) throw new DOMException("Wallet registry is full", "QuotaExceededError");
-      if (claimWritesBlocked && key.startsWith("glass_faucet_claim_request:")) throw new DOMException("Claim cache is full", "QuotaExceededError");
-      if (restoreWritesBlocked && key.includes("glass_x_restore")) throw new DOMException("Metadata is full", "QuotaExceededError");
-      if (couriersWritesBlocked && (key === "glass_couriers" || key.includes("glass_x_couriers"))) throw new DOMException("Couriers are full", "QuotaExceededError");
-      if (key.startsWith("glass_wallet_metadata:v1:")) metadataWrites.push({ key, holding: lock.holding });
+      if (registryWritesBlocked && key.startsWith("shielded_csv_wallet_metadata:v1:registry:")) throw new DOMException("Wallet registry is full", "QuotaExceededError");
+      if (claimWritesBlocked && key.startsWith("shielded_csv_faucet_claim_request:")) throw new DOMException("Claim cache is full", "QuotaExceededError");
+      if (restoreWritesBlocked && key.includes("shielded_csv_x_restore")) throw new DOMException("Metadata is full", "QuotaExceededError");
+      if (couriersWritesBlocked && (key === "shielded_csv_couriers" || key.includes("shielded_csv_x_couriers"))) throw new DOMException("Couriers are full", "QuotaExceededError");
+      if (key.startsWith("shielded_csv_wallet_metadata:v1:")) metadataWrites.push({ key, holding: lock.holding });
       values.set(key, String(value));
     },
     removeItem: key => {
@@ -185,7 +185,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       receivedHandoffs.push(text);
       return { received: [] };
     },
-    reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
+    reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[shielded_csv_wallet_keyfile]"); return instance(storedOwner()); },
     ...Object.fromEntries(NAME_CALLS.map(call => [call, async (...args) => {
       assert.ok(lock.holding, "names calls run under the wallet lock");
       nameCalls.push([identity, call, ...args]);
@@ -220,7 +220,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const windowListeners = {};
   // What the adapter gives the gift claims, `signSweep` among them.
   let giftDeps = null;
-  const GlassWallet = {
+  const ShieldedCsvWallet = {
     exists: () => values.has(KEYFILE),
     // Whose wallet the keyfile `stored` is, whatever network it was made on.
     keyfile_identity: (stored) => {
@@ -255,7 +255,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     // `previousNetwork`: the stored keyfile reads but was made on another
     // network, so it does not open.
     open: async () => {
-      if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]");
+      if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[shielded_csv_wallet_keyfile]");
       if (previousNetwork) throw new Error("this wallet was made on network a");
       return instance(storedOwner());
     },
@@ -377,7 +377,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return pending;
     } } : undefined,
     require(name) {
-      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
+      if (name === "../pkg/shielded_csv_wallet.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, ShieldedCsvWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
@@ -506,17 +506,17 @@ test("client adapter binds metadata to the public identity on open, restore and 
   const { adapter } = app;
   await adapter.unlockStored();
   assert.equal(adapter.metadata.identity, ownerA);
-  await adapter.metadata.bind().transact(view => view.setItem("glass_requests", JSON.stringify([{ request: "wallet-a" }])));
+  await adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", JSON.stringify([{ request: "wallet-a" }])));
   const oldView = adapter.metadata.bind();
   await adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(0) });
   assert.equal(adapter.metadata.identity, ownerB);
-  assert.equal(adapter.metadata.getItem("glass_requests"), null);
-  assert.throws(() => oldView.setItem("glass_requests", "stale update"), /wallet|metadata/i);
-  await adapter.metadata.bind().transact(view => view.setItem("glass_requests", JSON.stringify([{ request: "wallet-b" }])));
+  assert.equal(adapter.metadata.getItem("shielded_csv_requests"), null);
+  assert.throws(() => oldView.setItem("shielded_csv_requests", "stale update"), /wallet|metadata/i);
+  await adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", JSON.stringify([{ request: "wallet-b" }])));
   app.replaceInAnotherTab(ownerC);
   await adapter.getBalance();
   assert.equal(adapter.metadata.identity, ownerC);
-  assert.equal(adapter.metadata.getItem("glass_requests"), null);
+  assert.equal(adapter.metadata.getItem("shielded_csv_requests"), null);
   assert.ok(app.observed.includes(ownerA));
   assert.ok(app.observed.includes(ownerB));
   assert.ok(app.observed.includes(ownerC));
@@ -526,7 +526,7 @@ test("client adapter activates the new wallet's metadata before issuing requests
   const { adapter } = harness({ stored: false });
   await adapter.createWallet({ mint: false });
   assert.equal(adapter.metadata.identity, ownerA);
-  assert.equal(adapter.metadata.getItem("glass_payees"), null);
+  assert.equal(adapter.metadata.getItem("shielded_csv_payees"), null);
 });
 
 test("provider retries reuse one unfinished receiver while providers and the welcome stay separate", async () => {
@@ -536,7 +536,7 @@ test("provider retries reuse one unfinished receiver while providers and the wel
   const welcome = await app.adapter.faucetRequest();
   await app.adapter.getBalance();
   const before = app.requestOwners.size;
-  assert.equal(app.storage.getItem("glass_faucet_request"), welcome);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_request"), welcome);
   const [first, retry, second] = await Promise.all([
     app.adapter.faucetRequest({ provider: "github" }),
     app.adapter.faucetRequest({ provider: "github" }),
@@ -551,7 +551,7 @@ test("provider retries reuse one unfinished receiver while providers and the wel
     assert.equal(app.courierCalls.filter(call => call.value === request).at(-1).courier, standard);
   }
   assert.equal(app.adapter.courier().current, "https://chosen-courier.test");
-  assert.equal(app.storage.getItem("glass_faucet_request"), welcome, "sign-ins cannot overwrite the persisted recovery address");
+  assert.equal(app.storage.getItem("shielded_csv_faucet_request"), welcome, "sign-ins cannot overwrite the persisted recovery address");
   assert.equal(await app.adapter.faucetRequest(), welcome, "welcome retries retain their canonical address");
   for (let retry = 0; retry < 25; retry++) assert.equal(await app.adapter.faucetRequest({ provider: "github" }), first);
   assert.equal(app.requestOwners.size, before + 2, "cancelled or refused sign-in retries cannot add permanent polling addresses");
@@ -573,7 +573,7 @@ test("a provider request queued behind wallet replacement belongs to the replace
   const request = await fresh;
   assert.equal(app.adapter.metadata.identity, ownerB);
   assert.equal(app.requestOwners.get(request), ownerB, "issuance must follow the wallet reloaded under the lock");
-  assert.equal(app.storage.getItem("glass_faucet_request"), welcome, "claim issuance does not mutate the canonical request even during replacement");
+  assert.equal(app.storage.getItem("shielded_csv_faucet_request"), welcome, "claim issuance does not mutate the canonical request even during replacement");
 });
 
 test("an unfinished provider receiver survives reload and a missing Activity row", async () => {
@@ -620,7 +620,7 @@ test("a failed provider-cache save retries the successful issuance before alloca
   const issued = [...app.requestOwners.keys()].at(-1);
   app.blockClaimWrites(false);
   assert.equal(await app.adapter.faucetRequest({ provider: "github" }), issued);
-  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), issued);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_claim_request:github"), issued);
   assert.equal(app.requestOwners.size, before + 1);
 });
 
@@ -641,9 +641,9 @@ test("an unsuccessful SDK issuance is never cached or returned for a provider", 
   const before = app.requestOwners.size;
   app.failNextRequest();
   await assert.rejects(app.adapter.faucetRequest({ provider: "github" }), /Could not save the issued address/);
-  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), null);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_claim_request:github"), null);
   const issued = await app.adapter.faucetRequest({ provider: "github" });
-  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), issued);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_claim_request:github"), issued);
   assert.equal(app.requestOwners.size, before + 1);
 });
 
@@ -668,7 +668,7 @@ test("an earlier isolated claim can seed the provider cache without issuing anot
   await app.adapter.getBalance();
   const before = app.requestOwners.size;
   assert.equal(await app.adapter.faucetRequest({ provider: "github", reuse: earlier }), earlier);
-  assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), earlier);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_claim_request:github"), earlier);
   assert.equal(app.requestOwners.size, before);
 
   const newerHint = await app.adapter.createRequest(await viewOf(app.adapter));
@@ -685,7 +685,7 @@ test("a migration hint cannot make a provider reuse the canonical welcome receiv
   const welcome = await app.adapter.faucetRequest();
   const claim = await app.adapter.faucetRequest({ provider: "github", reuse: welcome });
   assert.notEqual(claim, welcome);
-  assert.equal(app.storage.getItem("glass_faucet_request"), welcome);
+  assert.equal(app.storage.getItem("shielded_csv_faucet_request"), welcome);
   assert.equal(await app.adapter.faucetRequest({ provider: "github" }), claim);
 });
 
@@ -693,7 +693,7 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   const app = harness();
   const { adapter } = app;
   await adapter.unlockStored();
-  await adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["old-a"]'));
+  await adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["old-a"]'));
   app.blockRegistryWrites(true);
   app.replaceInAnotherTab(ownerB);
   await adapter.getBalance();
@@ -701,31 +701,31 @@ test("metadata cleanup reloads a reopened wallet before retrying an unsaved reti
   assert.ok(failed.failures.some(error => error.name === "QuotaExceededError"));
   // Another tab reopened A while no retirement marker could be saved.
   const fresh = createWalletMetadata({ storage: app.storage, scope }); fresh.activate(ownerA);
-  fresh.setItem("glass_requests", '["fresh-a"]'); fresh.setItem("glass_payees", "fresh-card");
+  fresh.setItem("shielded_csv_requests", '["fresh-a"]'); fresh.setItem("shielded_csv_payees", "fresh-card");
   app.replaceInAnotherTab(ownerA);
   app.blockRegistryWrites(false);
   const locksBefore = app.locks.length;
   const recovered = await adapter.cleanupMetadata();
   assert.equal(recovered.failures.length, 0);
   assert.equal(app.locks.length, locksBefore + 1);
-  assert.equal(app.locks.at(-1), "glass-wallet");
+  assert.equal(app.locks.at(-1), "shielded-csv-wallet");
   assert.equal(adapter.metadata.identity, ownerA);
-  assert.equal(adapter.metadata.getItem("glass_requests"), '["fresh-a"]');
-  assert.equal(adapter.metadata.getItem("glass_payees"), "fresh-card");
+  assert.equal(adapter.metadata.getItem("shielded_csv_requests"), '["fresh-a"]');
+  assert.equal(adapter.metadata.getItem("shielded_csv_payees"), "fresh-card");
   assert.equal((await adapter.cleanupMetadata()).failures.length, 0);
-  assert.equal(fresh.getItem("glass_requests"), '["fresh-a"]');
+  assert.equal(fresh.getItem("shielded_csv_requests"), '["fresh-a"]');
 });
 
 test("cleanup survives a page reload when recording the replacement failed", async () => {
   const first = harness();
   await first.adapter.unlockStored();
-  await first.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["old-a"]'));
-  await first.adapter.metadata.bind().transact(view => view.setItem("glass_payees", '"old-card"'));
+  await first.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["old-a"]'));
+  await first.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_payees", '"old-card"'));
   const oldKeys = [...first.values.keys()].filter(key => key.includes(ownerA) && !key.includes(":registry:"));
   first.blockRegistryWrites(true);
   first.replaceInAnotherTab(ownerB);
   await first.adapter.getBalance();
-  await assert.rejects(first.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["current-b"]')),
+  await assert.rejects(first.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["current-b"]')),
     /changed|activation/, "failed registration must block metadata mutation");
   assert.ok((await first.adapter.cleanupMetadata()).failures.length);
   assert.ok(oldKeys.every(key => first.values.has(key)));
@@ -735,8 +735,8 @@ test("cleanup survives a page reload when recording the replacement failed", asy
   await reloaded.adapter.unlockStored();
   assert.equal((await reloaded.adapter.cleanupMetadata()).failures.length, 0);
   assert.ok(oldKeys.every(key => !first.values.has(key)));
-  await reloaded.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["new-b"]'));
-  assert.equal(reloaded.adapter.metadata.getItem("glass_requests"), '["new-b"]');
+  await reloaded.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["new-b"]'));
+  assert.equal(reloaded.adapter.metadata.getItem("shielded_csv_requests"), '["new-b"]');
 });
 
 test("ordinary SDK calls adopt a restored identity's new generation even when its keyfile bytes match", async () => {
@@ -750,30 +750,30 @@ test("ordinary SDK calls adopt a restored identity's new generation even when it
   other.activate(ownerA);
   app.replaceInAnotherTab(ownerB); other.activate(ownerB);
   app.replaceInAnotherTab(ownerA); other.activate(ownerA);
-  other.setItem("glass_requests", '["restored-a"]');
+  other.setItem("shielded_csv_requests", '["restored-a"]');
   assert.equal(app.storage.getItem(KEYFILE), originalKeyfile, "the old tab does not need to reopen its unchanged keyfile");
-  assert.throws(() => adapter.metadata.getItem("glass_requests"), /changed|activation/);
+  assert.throws(() => adapter.metadata.getItem("shielded_csv_requests"), /changed|activation/);
   await adapter.getBalance();
   assert.ok(adapter.metadata.revision > before, "the new metadata generation must still be adopted");
-  assert.equal(adapter.metadata.getItem("glass_requests"), '["restored-a"]');
-  await adapter.metadata.bind().transact(view => view.setItem("glass_payees", "{}"));
-  assert.throws(() => staleView.setItem("glass_requests", '["stale-a"]'), /changed/i);
+  assert.equal(adapter.metadata.getItem("shielded_csv_requests"), '["restored-a"]');
+  await adapter.metadata.bind().transact(view => view.setItem("shielded_csv_payees", "{}"));
+  assert.throws(() => staleView.setItem("shielded_csv_requests", '["stale-a"]'), /changed/i);
 });
 
 
 test("an ordinary SDK call recovers failed metadata activation without a keyfile change", async () => {
   const app = harness();
   await app.adapter.unlockStored();
-  await app.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["old-a"]'));
+  await app.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["old-a"]'));
   app.blockRegistryReads(true);
   app.replaceInAnotherTab(ownerB);
   await app.adapter.getBalance();
-  assert.throws(() => app.adapter.metadata.getItem("glass_requests"));
+  assert.throws(() => app.adapter.metadata.getItem("shielded_csv_requests"));
   app.blockRegistryReads(false);
   await app.adapter.getBalance();
-  assert.equal(app.adapter.metadata.getItem("glass_requests"), null);
-  await app.adapter.metadata.bind().transact(view => view.setItem("glass_requests", '["new-b"]'));
-  assert.equal(app.adapter.metadata.getItem("glass_requests"), '["new-b"]');
+  assert.equal(app.adapter.metadata.getItem("shielded_csv_requests"), null);
+  await app.adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", '["new-b"]'));
+  assert.equal(app.adapter.metadata.getItem("shielded_csv_requests"), '["new-b"]');
 });
 
 
@@ -782,13 +782,13 @@ test("metadata read/modify/write uses the wallet lock and merges consecutive upd
   await app.adapter.unlockStored();
   const before = app.locks.length;
   const bound = app.adapter.metadata.bind();
-  assert.throws(() => bound.setItem("glass_requests", "[]"), /transaction/);
+  assert.throws(() => bound.setItem("shielded_csv_requests", "[]"), /transaction/);
   await Promise.all(["first", "second"].map(request => bound.transact(view => {
-    const saved = JSON.parse(view.getItem("glass_requests") ?? "[]");
-    view.setItem("glass_requests", JSON.stringify([...saved, request]));
+    const saved = JSON.parse(view.getItem("shielded_csv_requests") ?? "[]");
+    view.setItem("shielded_csv_requests", JSON.stringify([...saved, request]));
   })));
   assert.equal(app.locks.length, before + 2);
-  assert.deepEqual(JSON.parse(bound.getItem("glass_requests")), ["first", "second"]);
+  assert.deepEqual(JSON.parse(bound.getItem("shielded_csv_requests")), ["first", "second"]);
   assert.ok(app.metadataWrites.length > 0);
   assert.ok(app.metadataWrites.every(write => write.holding), "registry and payload writes share the SDK lock");
 });
@@ -798,7 +798,7 @@ for (const restored of [false, true]) {
     const app = harness();
     await app.adapter.unlockStored();
     const stale = app.adapter.metadata.bind();
-    await stale.transact(view => view.setItem("glass_requests", '["old-a"]'));
+    await stale.transact(view => view.setItem("shielded_csv_requests", '["old-a"]'));
     let release;
     const gate = new Promise(resolve => { release = resolve; });
     // This models a second tab already holding the same Web Lock while the
@@ -809,19 +809,19 @@ for (const restored of [false, true]) {
       app.replaceInAnotherTab(ownerB); other.activate(ownerB);
       if (restored) {
         app.replaceInAnotherTab(ownerA); other.activate(ownerA);
-        other.setItem("glass_requests", '["fresh-a"]');
+        other.setItem("shielded_csv_requests", '["fresh-a"]');
       }
     });
     let applied = false;
     const saving = stale.transact(view => {
       applied = true;
-      view.setItem("glass_requests", '["stale-write"]');
+      view.setItem("shielded_csv_requests", '["stale-write"]');
     });
     release();
     await replacing;
     await assert.rejects(saving, /changed|activation/);
     assert.equal(applied, false, "stale mutation never reaches its read/modify/write callback");
-    assert.equal(app.adapter.metadata.getItem("glass_requests"), restored ? '["fresh-a"]' : null);
+    assert.equal(app.adapter.metadata.getItem("shielded_csv_requests"), restored ? '["fresh-a"]' : null);
     if (!restored) assert.ok([...app.values.keys()].every(key => !key.includes(ownerA)));
   });
 }
@@ -996,12 +996,12 @@ test("the revision recorded as saved is the one in the exported file", async () 
 test("a browser handoff import passes unmodified text to the shared wire parser", async () => {
   const { adapter, receivedHandoffs } = harness();
   await adapter.unlockStored();
-  const handoff = `glass-handoff-v1:${"ab".repeat(128)}`;
+  const handoff = `shielded-csv-handoff-v1:${"ab".repeat(128)}`;
   const inputs = [handoff, `${handoff}\r\n`, `\ufeff${handoff}`, ` ${handoff}`, `${handoff}\n\n`];
   for (const input of inputs) {
     await adapter.importProof(await viewOf(adapter), new File([input], "any-name.bin"));
   }
-  const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "glass-coin-proof-1.txt");
+  const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "shielded-csv-coin-proof-1.txt");
   assert.equal((await adapter.importProof(await viewOf(adapter), placeholder)).placeholder, true);
   await assert.rejects(adapter.importProof(await viewOf(adapter), new File([new Uint8Array([0xff])], "invalid.txt")), /utf-8/i);
   await assert.rejects(adapter.importProof(await viewOf(adapter), {
@@ -1012,7 +1012,7 @@ test("a browser handoff import passes unmodified text to the shared wire parser"
 });
 
 test("requests issued ahead are handed out only by the wallet that issued them", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   const kept = (session) => JSON.parse(session.get(NEXT));
   // A tab opens wallet a and issues its requests ahead, under its identity.
   const sharedDb = new Map();
@@ -1078,7 +1078,7 @@ test("requests issued ahead are handed out only by the wallet that issued them",
 });
 
 test("a tab with a wallet open hands out no request of a wallet another tab has replaced", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   for (const heard of [true, false]) {
     const sharedDb = new Map();
     const open = harness({ sharedDb });
@@ -1118,7 +1118,7 @@ test("a request issued ahead and the owner it is shown for come from one check",
   const sharedDb = new Map();
   const open = harness({ sharedDb });
   await open.adapter.unlockStored();
-  const ahead = JSON.parse(open.session.get("glass_next_request")).requests;
+  const ahead = JSON.parse(open.session.get("shielded_csv_next_request")).requests;
 
   // The check reads the stored wallet once. Taking a request afterwards
   // reads nothing more: with the shared copy unreadable, and with another
@@ -1146,7 +1146,7 @@ test("a request issued ahead and the owner it is shown for come from one check",
 });
 
 test("no request of a wallet made before the network restarted is handed out", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   // A tab opens the wallet and issues its requests ahead.
   const sharedDb = new Map();
   const first = harness({ sharedDb });
@@ -1182,7 +1182,7 @@ test("every wallet-scoped call is refused once another copy of the same wallet i
   // and its metadata stay, the copy does not.
   await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
   fixture.walletCalls.length = 0;
-  const handoff = new File(["glass-handoff-v1:sealed"], "glass-handoff.txt");
+  const handoff = new File(["shielded-csv-handoff-v1:sealed"], "shielded-csv-handoff.txt");
   const calls = {
     "the default courier": () => adapter.setCourier(view, "https://other-courier.test"),
     "a contact's courier": () => adapter.contactBook.setCourier(view, 1, "https://other-courier.test"),
@@ -1354,14 +1354,14 @@ test("no wallet call runs while the copy shared between tabs cannot be read", as
   unreadDb.failReads = 100;
   await assert.rejects(first.adapter.unlockStored(), UNREAD);
   assert.equal(first.requestOwners.size, 0);
-  assert.equal(first.session.has("glass_next_request"), false);
+  assert.equal(first.session.has("shielded_csv_next_request"), false);
   unreadDb.failReads = 0;
   await first.adapter.unlockStored();
   assert.equal(first.adapter.metadata.identity, ownerA);
 });
 
 test("a store that does not open is tried again, and is not taken for a browser without one", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   const UNREAD = (error) => error.code === "WalletUnreconciled";
   // A tab opens wallet a and issues its requests ahead. Another tab then
   // saves wallet b in the shared store; localStorage still reads a's.
@@ -1425,7 +1425,7 @@ test("a tab that has not heard of a wallet's removal does not bring it back", as
   assert.equal(first.values.has(KEYFILE), false);
   assert.equal(sharedDb.has("latest"), false);
   assert.deepEqual({ ...sharedDb.get("removals") }, { [ownerA]: last });
-  assert.equal(Number(first.values.get("glass_keyfile_seq")), last + 1);
+  assert.equal(Number(first.values.get("shielded_csv_keyfile_seq")), last + 1);
 
   // The second still reads the keyfile, and finds none shared. Its next
   // call does not take its own for the only copy and share it back: the
@@ -1539,7 +1539,7 @@ test("a wallet removed is removed again when a tab of the previous build puts it
   // saves the wallet it holds open, counted past the removal, and shares it.
   const seq = removedAt + 3;
   first.values.set(KEYFILE, "fixture-keyfile-a");
-  first.values.set("glass_keyfile_seq", String(seq));
+  first.values.set("shielded_csv_keyfile_seq", String(seq));
   sharedDb.set("latest", { hex: "fixture-keyfile-a", seq });
 
   // This build sees the wallet removed: not the stored one, and removed
@@ -1549,7 +1549,7 @@ test("a wallet removed is removed again when a tab of the previous build puts it
   await assert.rejects(fresh.adapter.unlockStored(), /removed from this browser/);
   assert.equal(first.values.has(KEYFILE), false);
   assert.equal(sharedDb.has("latest"), false);
-  assert.ok(Number(first.values.get("glass_keyfile_seq")) > seq);
+  assert.ok(Number(first.values.get("shielded_csv_keyfile_seq")) > seq);
 
   // A new wallet made then, of this network, is not taken for it.
   const made = harness({ sharedValues: first.values, currentOwner: ownerC, sharedDb });
@@ -1600,7 +1600,7 @@ test("a removed wallet put back by the previous build is removed again on its ow
   // The previous build shares the wallet back, counted past the record.
   const seq = sharedDb.get("removals")[ownerA] + 3;
   first.values.set(KEYFILE, "fixture-keyfile-a");
-  first.values.set("glass_keyfile_seq", String(seq));
+  first.values.set("shielded_csv_keyfile_seq", String(seq));
   sharedDb.set("latest", { hex: "fixture-keyfile-a", seq });
   // A tab of this build on the wallet's own network, where it would open,
   // does not take it back: only a restore here forgets the record.
@@ -1612,7 +1612,7 @@ test("a removed wallet put back by the previous build is removed again on its ow
 });
 
 test("a request issued ahead is not handed out once an older file of its wallet is stored", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   const sharedDb = new Map();
   const app = harness({ sharedDb });
   await app.adapter.unlockStored();
@@ -1674,11 +1674,11 @@ test("a restore after a rejected copy is counted past it", async () => {
   await assert.rejects(own.adapter.getBalance());
   assert.equal(sharedDb.has("latest"), false);
   assert.ok(sharedDb.get("removals")[ownerA] >= rejected);
-  assert.ok(Number(first.values.get("glass_keyfile_seq")) > rejected);
+  assert.ok(Number(first.values.get("shielded_csv_keyfile_seq")) > rejected);
   // The user restores the wallet in a tab whose count is still low. The
   // restore is counted past the rejected copy, so a tab still holding that
   // copy takes the restore for the newer, not its own.
-  first.values.set("glass_keyfile_seq", "1");
+  first.values.set("shielded_csv_keyfile_seq", "1");
   const restorer = harness({ sharedValues: first.values, sharedDb, restoredOwner: ownerA });
   await restorer.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
   assert.ok(sharedDb.get("latest").seq > rejected);
@@ -1704,13 +1704,13 @@ test("discarding a newer local revision still reconciles the live shared wallet"
   await restorer.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
   const restored = sharedDb.get("latest");
   stale.knowKeyfile(restored.hex, ownerB);
-  assert.ok(Number(stale.values.get("glass_keyfile_seq")) > restored.seq);
+  assert.ok(Number(stale.values.get("shielded_csv_keyfile_seq")) > restored.seq);
   assert.equal(await stale.adapter.storedOwner(), ownerB);
 
   // Create is reachable from the login screen in a tab with no local file.
   // A stale counter with no file must never outrank the shared wallet.
   const login = harness({ stored: false, sharedDb });
-  login.values.set("glass_keyfile_seq", stale.values.get("glass_keyfile_seq"));
+  login.values.set("shielded_csv_keyfile_seq", stale.values.get("shielded_csv_keyfile_seq"));
   login.knowKeyfile(restored.hex, ownerB);
   await login.adapter.createWallet({ mint: false });
   assert.equal(login.adapter.metadata.identity, ownerB);
@@ -1727,13 +1727,13 @@ test("a failed restore leaves the prior wallet's metadata active and intact", as
   const { adapter, values } = harness({ sharedDb, stored: false });
   await adapter.createWallet({ ahead: true, mint: false });
   const requests = '[{"request":"wallet-a"}]';
-  await adapter.metadata.bind().transact(view => view.setItem("glass_requests", requests));
+  await adapter.metadata.bind().transact(view => view.setItem("shielded_csv_requests", requests));
   sharedDb.failWrites = 1;
   await assert.rejects(adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) }), /Nothing was restored/);
   assert.equal(values.get(KEYFILE), "fixture-created-keyfile");
   assert.equal(sharedDb.get("latest").hex, "fixture-created-keyfile");
   assert.equal(adapter.metadata.identity, ownerA);
-  assert.equal(adapter.metadata.getItem("glass_requests"), requests);
+  assert.equal(adapter.metadata.getItem("shielded_csv_requests"), requests);
 });
 
 test("a committed restore remains authoritative if its local sequence mirror is full", async () => {
@@ -1747,7 +1747,7 @@ test("a committed restore remains authoritative if its local sequence mirror is 
   assert.equal(restored.hex, "fixture-restored-keyfile");
   assert.equal(app.adapter.metadata.identity, ownerB);
   assert.equal(sharedDb.has("unused"), false);
-  assert.ok(Number(app.values.get("glass_keyfile_seq")) < restored.seq);
+  assert.ok(Number(app.values.get("shielded_csv_keyfile_seq")) < restored.seq);
 
   app.persistIssuedRequests();
   const invoice = await app.adapter.createLightningInvoice();
@@ -1792,7 +1792,7 @@ test("a mutation waits for a committed restore's sequence to be mirrored", async
   app.failNextSequenceWrite(100);
   await app.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
   const restored = sharedDb.get("latest");
-  assert.ok(Number(app.values.get("glass_keyfile_seq")) < restored.seq);
+  assert.ok(Number(app.values.get("shielded_csv_keyfile_seq")) < restored.seq);
 
   app.persistIssuedRequests();
   await assert.rejects(app.adapter.createLightningInvoice(), { code: "WalletUnreconciled" });
@@ -1814,7 +1814,7 @@ test("matching shared keyfile bytes preserve a higher local sequence", async () 
   assert.equal(latest.hex, app.values.get(KEYFILE));
 
   const higher = latest.seq + 5;
-  app.values.set("glass_keyfile_seq", String(higher));
+  app.values.set("shielded_csv_keyfile_seq", String(higher));
   app.persistIssuedRequests();
   await app.adapter.createLightningInvoice();
   assert.equal(sharedDb.get("latest").seq, higher + 1);
@@ -1963,7 +1963,7 @@ test("a tab holding an unshared newer copy of the wallet a restore replaced disc
   await restorer.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(1) });
   const restored = sharedDb.get("latest");
   assert.equal(restored.hex, "fixture-restored-keyfile");
-  assert.equal(restored.seq, Number(parked.values.get("glass_keyfile_seq")));
+  assert.equal(restored.seq, Number(parked.values.get("shielded_csv_keyfile_seq")));
   assert.ok(ownerA in sharedDb.get("removals"), "the replaced wallet is on record");
   // The parked tab resumes. Its copy of the replaced wallet does not win the
   // tie and go back over the restore: it is discarded, and the restored
@@ -2058,7 +2058,7 @@ test("a wallet is not taken while the shared keyfile is another wallet's", async
   const values = new Map([[KEYFILE, "fixture-other-wallet"]]);
   harness({ sharedValues: values, currentOwner: ownerB });
   values.set(KEYFILE, "fixture-keyfile-a");
-  values.set("glass_keyfile_seq", "5");
+  values.set("shielded_csv_keyfile_seq", "5");
   const sharedDb = new Map([["latest", { hex: "fixture-other-wallet", seq: 1 }]]);
   sharedDb.rejectKeyfile = true;
   const app = harness({ sharedDb, sharedValues: values });
@@ -2116,7 +2116,7 @@ test("a wallet still marked unused hands out no address, whichever tab made it",
   assert.equal(check.owner, ownerA);
 });
 
-const UNUSED_HINT = "glass_wallet_unused";
+const UNUSED_HINT = "shielded_csv_wallet_unused";
 
 test("a reload or a second tab does not take a wallet still marked unused, and Create takes it at once", async () => {
   const sharedDb = new Map();
@@ -2315,7 +2315,7 @@ test("an address is not handed out for a keyfile saved here and not yet shared",
   const other = "fixture-keyfile-saved-by-tab-b";
   a.knowKeyfile(other, ownerA);
   a.keyfileHolds(other, []);
-  sharedDb.set("latest", { hex: other, seq: Number(a.values.get("glass_keyfile_seq")) });
+  sharedDb.set("latest", { hex: other, seq: Number(a.values.get("shielded_csv_keyfile_seq")) });
   // Tab a hands out nothing on the strength of its own unshared keyfile:
   // not the address it made, and none of those it issued ahead.
   const check = await a.adapter.checkStored();
@@ -2397,7 +2397,7 @@ test("the app is told when both stored copies already hold a replacement and the
   app.keyfileHolds(newer, []);
   sharedDb.set("latest", { hex: newer, seq: sharedDb.get("latest").seq + 3 });
   app.values.set(KEYFILE, newer);
-  app.values.set("glass_keyfile_seq", String(sharedDb.get("latest").seq));
+  app.values.set("shielded_csv_keyfile_seq", String(sharedDb.get("latest").seq));
   // The call reads the replacement, and its second read of localStorage fails.
   app.failKeyfileReadAt(2);
   await assert.rejects(app.adapter.getBalance());
@@ -2418,7 +2418,7 @@ test("the app is told, once, when the lock cannot read this tab's stored copies"
   app.values.set(KEYFILE, newer);
   const read = app.storage.getItem.bind(app.storage);
   app.storage.getItem = (key) => {
-    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    if (key === "shielded_csv_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
     return read(key);
   };
   await assert.rejects(app.adapter.getBalance());
@@ -2439,7 +2439,7 @@ test("a wallet call that finds the store back at the open wallet's keyfile tells
   const app = harness({ sharedDb });
   await app.adapter.unlockStored();
   const opened = app.values.get(KEYFILE);
-  const issued = JSON.parse(app.session.get("glass_next_request")).requests;
+  const issued = JSON.parse(app.session.get("shielded_csv_next_request")).requests;
   app.keyfileHolds(opened, issued);
   const events = [];
   app.adapter.subscribeEvents((event) => events.push(event.type));
@@ -2578,7 +2578,7 @@ test("a tab that has released its wallet is still told when a check finds the st
   before = changes();
   app.storageEvent(KEYFILE);
   app.storageEvent(null);
-  app.storageEvent("glass_contacts");
+  app.storageEvent("shielded_csv_contacts");
   assert.equal(changes(), before + 2);
   // So does a check that cannot read the stored copies at all.
   app.values.set(KEYFILE, keyfile);
@@ -2591,7 +2591,7 @@ test("a tab that has released its wallet is still told when a check finds the st
 });
 
 test("a read-only check that finds the open wallet replaced tells the app, once", async () => {
-  const NEXT = "glass_next_request";
+  const NEXT = "shielded_csv_next_request";
   const fresh = async () => {
     const sharedDb = new Map();
     const app = harness({ sharedDb });
@@ -2690,7 +2690,7 @@ test("a read-only check that cannot tell the stored wallet tells the app, once f
   // saves fails: it cannot tell the wallet, and the other views are told.
   const read = app.storage.getItem.bind(app.storage);
   const failing = (key) => {
-    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    if (key === "shielded_csv_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
     return read(key);
   };
   app.storage.getItem = failing;
@@ -2731,27 +2731,27 @@ test("a saved wallet file holds the app data as it is now, and a gift this brows
   const { adapter, storage, fixture } = app;
   // The wallet paid the gift, and its app data (from a restore) holds the gift's only copy of the secret.
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
-  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [null, { secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100, status: "ready" }] } }));
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: [null, { secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100, status: "ready" }] } }));
   // This browser's storage takes no gift record.
   const setItem = storage.setItem;
   storage.setItem = (key, value) => {
-    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    if (key.startsWith("shielded_csv_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
   await adapter.saveKeyfile(await viewOf(adapter));
   const exportedData = fixture.walletCalls.find((call) => "export_keyfile" in call).export_keyfile;
-  assert.deepEqual(JSON.parse(exportedData).keys.glass_given_gifts.map((gift) => gift.secret), [SECRET]);
+  assert.deepEqual(JSON.parse(exportedData).keys.shielded_csv_given_gifts.map((gift) => gift.secret), [SECRET]);
 
   // Once the browser can store it, a gift funded here is in the next file without waiting for a backup.
   storage.setItem = setItem;
   const OTHER = "fedcba9876543210fedcba9876543210";
-  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: OTHER, created: "2026-11-21T10:00:00.000Z" }));
+  storage.setItem("shielded_csv_given_gift:fresh", JSON.stringify({ secret: OTHER, created: "2026-11-21T10:00:00.000Z" }));
   fixture.history.set(ownerA, [...fixture.history.get(ownerA), { direction: "sent", counterparty: `addr-${OTHER}` }]);
   fixture.walletCalls.length = 0;
   await adapter.saveKeyfile(await viewOf(adapter));
   assert.ok("set_app_data" in fixture.walletCalls[0], "the app data is written before the file is read");
-  assert.deepEqual(JSON.parse(fixture.walletCalls.at(-1).export_keyfile).keys.glass_given_gifts.map((gift) => gift.secret).sort(), [SECRET, OTHER].sort());
+  assert.deepEqual(JSON.parse(fixture.walletCalls.at(-1).export_keyfile).keys.shielded_csv_given_gifts.map((gift) => gift.secret).sort(), [SECRET, OTHER].sort());
 });
 
 test("a wallet file whose app data could not be brought level is still given, and says it may be behind", async () => {
@@ -2759,7 +2759,7 @@ test("a wallet file whose app data could not be brought level is still given, an
   const app = harness();
   const { adapter, storage, fixture } = app;
   await adapter.unlockStored();
-  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
+  storage.setItem("shielded_csv_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
   fixture.failAppData = true;
   assert.deepEqual({ ...(await adapter.saveKeyfile(await viewOf(adapter))) }, { handed: true, stale: "storage" });
@@ -2778,13 +2778,13 @@ test("gifts only the wallet's app data holds that no longer fit leave that app d
   let original = "";
   while (original.length <= 61 * 1024) {
     gifts.push({ secret: secret(gifts.length), address: "a".repeat(64), created: "2026-11-20T10:00:00.000Z", amount: 100_000 });
-    original = JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } });
+    original = JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: gifts } });
   }
   assert.ok(original.length < 64 * 1024);
   fixture.appData.set(ownerA, original);
   const setItem = storage.setItem;
   storage.setItem = (key, value) => {
-    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    if (key.startsWith("shielded_csv_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
@@ -2797,7 +2797,7 @@ test("an automatic backup whose app data could not be written says it may be inc
   const SECRET = "0123456789abcdef0123456789abcdef";
   const app = harness();
   const { adapter, storage, fixture } = app;
-  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
+  storage.setItem("shielded_csv_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
   fixture.failAppData = true;
   // Opening starts the background cycle, which backs up once.
@@ -2814,13 +2814,13 @@ test("a stored gift trimmed from the app data for its size makes the file say it
   const sent = [];
   // More gifts than the budget holds, at their real size.
   for (let i = 0; i < 500; i++) {
-    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    storage.setItem(`shielded_csv_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
     sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
   }
   fixture.history.set(ownerA, sent);
   assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "budget", "the size limit, not the browser's storage");
   // Claimed, their secrets are spent: leaving their records out is no warning.
-  for (let i = 0; i < 500; i++) storage.setItem(`glass_given_gift:g${i}:claimed`, "1");
+  for (let i = 0; i < 500; i++) storage.setItem(`shielded_csv_given_gift:g${i}:claimed`, "1");
   assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, false);
 });
 
@@ -2830,7 +2830,7 @@ test("an automatic backup that left gifts out for its size says so, and what hel
   const secret = (i) => i.toString(16).padStart(32, "0");
   const sent = [];
   for (let i = 0; i < 500; i++) {
-    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    storage.setItem(`shielded_csv_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
     sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
   }
   fixture.history.set(ownerA, sent);
@@ -2845,23 +2845,23 @@ test("a gift status the browser could not write is shown from the wallet's copy 
   const app = harness();
   const { adapter, storage, fixture } = app;
   // Held here as ready; the wallet's app data (a restore) says claimed.
-  storage.setItem("glass_given_gift:held", JSON.stringify({ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "ready" }));
+  storage.setItem("shielded_csv_given_gift:held", JSON.stringify({ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "ready" }));
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
-  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [{ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "claimed" }] } }));
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: [{ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "claimed" }] } }));
   const setItem = storage.setItem;
   let full = true;
   storage.setItem = (key, value) => {
-    if (full && key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    if (full && key.startsWith("shielded_csv_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
   await adapter.saveKeyfile(await viewOf(adapter));
   assert.deepEqual(Array.from(adapter.carriedGifts(), (gift) => [gift.secret, gift.status]), [[SECRET, "claimed"]]);
-  assert.equal(storage.getItem("glass_given_gift:held:claimed"), null);
+  assert.equal(storage.getItem("shielded_csv_given_gift:held:claimed"), null);
   // Storage recovers: the next sync writes the status and carries nothing.
   full = false;
   await adapter.saveKeyfile(await viewOf(adapter));
-  assert.equal(storage.getItem("glass_given_gift:held:claimed"), "1");
+  assert.equal(storage.getItem("shielded_csv_given_gift:held:claimed"), "1");
   assert.equal(adapter.carriedGifts().length, 0);
 });
 
@@ -2893,20 +2893,20 @@ test("gift records still restoring that fill the app data say to free storage, n
   // One unclaimed gift stored here, funded.
   const MINE = secret(99999);
   // (Its record the size of the others, so one more of them fits where it does not.)
-  storage.setItem("glass_given_gift:mine", JSON.stringify({ secret: MINE, address: "b".repeat(64), created: "2026-11-21T10:00:00.000Z", amount: 100_000, status: "ready" }));
+  storage.setItem("shielded_csv_given_gift:mine", JSON.stringify({ secret: MINE, address: "b".repeat(64), created: "2026-11-21T10:00:00.000Z", amount: 100_000, status: "ready" }));
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: "b".repeat(64) }]);
   // The wallet's app data holds claimed gifts this browser cannot store, all but filling the budget.
   // Carried rows that fit alone, and not beside the gift stored here.
-  const mine = JSON.parse(storage.getItem("glass_given_gift:mine"));
+  const mine = JSON.parse(storage.getItem("shielded_csv_given_gift:mine"));
   const gifts = [];
-  while (JSON.stringify({ v: 1, keys: { glass_given_gifts: [mine, ...gifts] } }).length <= 60 * 1024) {
+  while (JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: [mine, ...gifts] } }).length <= 60 * 1024) {
     gifts.push({ secret: secret(gifts.length), address: "a".repeat(64), created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "claimed" });
   }
-  assert.ok(JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } }).length <= 60 * 1024);
-  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } }));
+  assert.ok(JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: gifts } }).length <= 60 * 1024);
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: gifts } }));
   const setItem = storage.setItem;
   storage.setItem = (key, value) => {
-    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    if (key.startsWith("shielded_csv_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
@@ -2922,16 +2922,16 @@ test("gift records still restoring beside more unclaimed gifts than fit give bot
   const sent = [];
   // More unclaimed gifts stored here than the app data holds.
   for (let i = 0; i < 500; i++) {
-    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    storage.setItem(`shielded_csv_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
     sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
   }
   fixture.history.set(ownerA, sent);
   // And one claimed record from the wallet's app data this browser cannot store.
   const CARRIED = secret(77777);
-  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [{ secret: CARRIED, address: "c".repeat(64), created: "2026-11-19T10:00:00.000Z", amount: 100_000, status: "claimed" }] } }));
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { shielded_csv_given_gifts: [{ secret: CARRIED, address: "c".repeat(64), created: "2026-11-19T10:00:00.000Z", amount: 100_000, status: "claimed" }] } }));
   const setItem = storage.setItem;
   storage.setItem = (key, value) => {
-    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    if (key.startsWith("shielded_csv_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
@@ -3401,7 +3401,7 @@ test("tab 2 saving the same wallet's next revision does not refuse tab 1's queue
 // still finds the other copy, and refuses a view of the copy before.
 test("another copy reaches a tab through IndexedDB with its keyfile", async () => {
   const { tab1, tab2 } = await twoTabs({ idb: new Map() });
-  const stale = [KEYFILE, "glass_keyfile_seq"].map(key => [key, tab1.values.get(key)]);
+  const stale = [KEYFILE, "shielded_csv_keyfile_seq"].map(key => [key, tab1.values.get(key)]);
   const bound = await namesNow(tab1);
   await tab2.restoreAs(ownerB);
   await tab2.restoreAs(ownerA, "copy-2");
@@ -3417,7 +3417,7 @@ test("another copy reaches a tab through IndexedDB with its keyfile", async () =
 // restored wallet's own metadata as the restore finishes, so a reload
 // before it is answered asks again. A wallet made here is never asked, nor
 // is any where the network has no names service.
-const RESTORE = "glass_x_restore";
+const RESTORE = "shielded_csv_x_restore";
 for (const [label, restore] of [["words", app => app.adapter.initialize("other words")], ["a wallet file", app => app.restoreAs(ownerB)]]) {
   test(`a wallet restored from ${label} is asked about its X handle`, async () => {
     const app = harness({ names: "https://names.test" });
@@ -3469,8 +3469,8 @@ test("a recovery keeps the couriers its uploads named among those pulled from", 
   assert.ok(app.adapter.courier().known.includes(own), "pulled from for this page");
   app.blockCouriersWrites(false);
   assert.equal(await names.recover(), true);
-  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [own]);
-  assert.equal(app.values.get("glass_couriers"), undefined, "not among the couriers chosen in this browser");
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("shielded_csv_x_couriers")), [own]);
+  assert.equal(app.values.get("shielded_csv_couriers"), undefined, "not among the couriers chosen in this browser");
   assert.ok(!app.adapter.courier().known.some((c) => c.startsWith("javascript:")));
 });
 
@@ -3483,14 +3483,14 @@ test("a recovery whose saved couriers cannot be read keeps them", async () => {
   const app = harness({ names: "https://names.test", nameAnswers: { recover_issued: { moved: true, couriers: [found] } } });
   await app.adapter.unlockStored();
   const names = await namesNow(app);
-  await app.adapter.metadata.bind().transact((tx) => tx.setItem("glass_x_couriers", JSON.stringify([earlier])));
+  await app.adapter.metadata.bind().transact((tx) => tx.setItem("shielded_csv_x_couriers", JSON.stringify([earlier])));
   app.blockCouriersReads(true);
   await assert.rejects(names.recover());
   app.blockCouriersReads(false);
-  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [earlier], "nothing written over them");
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("shielded_csv_x_couriers")), [earlier], "nothing written over them");
   assert.ok(app.adapter.courier().known.includes(found), "pulled from for this page meanwhile");
   assert.equal(await names.recover(), true);
-  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("glass_x_couriers")), [found, earlier]);
+  assert.deepEqual(JSON.parse(app.adapter.metadata.getItem("shielded_csv_x_couriers")), [found, earlier]);
 });
 
 // A recovered courier is the recovering wallet's alone: another wallet
@@ -3514,7 +3514,7 @@ for (const saved of [true, false]) {
     assert.ok(!app.adapter.courier().known.includes(theirs), "wallet B does not");
     // Choosing a courier by hand keeps only the couriers chosen by hand.
     await app.adapter.setCourier(await viewOf(app.adapter), "https://chosen.test");
-    assert.ok(!JSON.parse(app.values.get("glass_couriers")).includes(theirs));
+    assert.ok(!JSON.parse(app.values.get("shielded_csv_couriers")).includes(theirs));
     await app.restoreAs(ownerA, "copy-2");
     assert.equal(app.adapter.metadata.identity, ownerA);
     assert.ok(!app.adapter.courier().known.includes(theirs), "another copy of wallet A, its metadata retired when B replaced it");
@@ -3662,7 +3662,7 @@ test("a SecurityError thrown inside a wallet call keeps its original error shape
   await app.adapter.unlockStored();
   const read = app.storage.getItem.bind(app.storage);
   app.storage.getItem = (key) => {
-    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    if (key === "shielded_csv_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
     return read(key);
   };
   await assert.rejects(

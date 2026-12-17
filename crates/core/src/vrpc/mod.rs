@@ -25,7 +25,7 @@
 //! A vRPC is *untrusted* and holds no key, so anyone can run one. A response
 //! is hash-only: it proves its statement under the root it names and says
 //! nothing about whether that root is the ledger's. A client
-//! (`glass_wallet::vrpc::VrpcClient`) has that exact root attested
+//! (`shielded_csv_wallet::vrpc::VrpcClient`) has that exact root attested
 //! separately, by the validator it pins — see [`crate::validator`].
 
 use std::io;

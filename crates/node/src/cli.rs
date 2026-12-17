@@ -1,4 +1,4 @@
-//! The Glass Coins node: one process running any combination of the five
+//! The Shielded CSV node: one process running any combination of the five
 //! service roles, selected in the config (`enable = true` per section) —
 //! bitcoind-style.
 //!
@@ -37,7 +37,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::archive::{self as archive_server, SharedArchive};
-use glass_core::archive::Archive;
+use shielded_csv_core::archive::Archive;
 
 use crate::bridge::{self, Bridge, BridgeConfig};
 use crate::config::Config;
@@ -55,23 +55,23 @@ use crate::rpc::in_place;
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
-use glass_core::claim::sigil::PublisherKey;
+use shielded_csv_core::claim::sigil::PublisherKey;
 #[cfg(test)]
-use glass_core::ledger::StateRoot;
-use glass_core::ledger::{
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
-use glass_core::parameters::Consensus;
-use glass_core::parameters::NetworkId;
-use glass_core::parameters::Sequencing;
-use glass_core::resource::id::PublicKey;
-use glass_core::validator::ValidatorKey;
-use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
-use glass_morps::network::NetworkProver;
+use shielded_csv_core::parameters::Consensus;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::parameters::Sequencing;
+use shielded_csv_core::resource::id::PublicKey;
+use shielded_csv_core::validator::ValidatorKey;
+use shielded_csv_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
+use shielded_csv_morps::network::NetworkProver;
 
 #[derive(Args, Debug)]
 pub struct NodeArgs {
-    /// The shared `glass_coins.toml` config file (see the `config` module).
+    /// The shared `shielded_csv.toml` config file (see the `config` module).
     /// Services are enabled per section (`enable = true`); CLI flags below
     /// override the shared top-level settings.
     #[arg(long)]
@@ -92,7 +92,7 @@ pub struct NodeArgs {
     #[arg(long)]
     max_anchor_age: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`. Falls back to
-    /// `GLASS_DA_SECRET` in the environment, which keeps it off the command line.
+    /// `SHIELDED_CSV_DA_SECRET` in the environment, which keeps it off the command line.
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex); empty disables it.
@@ -133,11 +133,11 @@ pub struct KeygenArgs {
     out: PathBuf,
     /// The key's active leaves `START END` (`[validator] service_leaves`):
     /// whole bottom subtrees of 2^16 leaves, which roots, blocks and
-    /// receipts split ([`glass_core::validator::Duties`]).
+    /// receipts split ([`shielded_csv_core::validator::Duties`]).
     #[arg(long, num_args = 2, value_names = ["START", "END"])]
     leaves: Vec<u64>,
     /// The key's 32-byte secret seed (hex); unset reads
-    /// `GLASS_SERVICE_SEED`, which keeps it off the command line.
+    /// `SHIELDED_CSV_SERVICE_SEED`, which keeps it off the command line.
     #[arg(long)]
     seed: Option<String>,
     /// The validator's `[validator] data_dir`, to leave the bottom subtrees
@@ -159,7 +159,7 @@ struct Settings {
     /// Under validator sequencing, the validator's service key: what
     /// carried blocks and receipts verify under, and whose service ID the
     /// ledger attributes sigils to.
-    validator_pubkey: Option<glass_core::xmss::PublicKey>,
+    validator_pubkey: Option<shielded_csv_core::xmss::PublicKey>,
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
@@ -169,7 +169,7 @@ struct Settings {
     scan_start_height: Option<u32>,
     /// The genesis deposit every ledger's block 1 carries, persisted with
     /// the ledger.
-    genesis_deposit: Option<glass_core::claim::deposit::GenesisDeposit>,
+    genesis_deposit: Option<shielded_csv_core::claim::deposit::GenesisDeposit>,
     /// The file that must name the network's nonce for this node to start a
     /// new ledger ([`check_ledger_start`]); unset, no permit is needed.
     ledger_start_permit: Option<PathBuf>,
@@ -183,7 +183,7 @@ struct Settings {
     /// A validator elsewhere whose signatures the proof services relay, when
     /// this node does not run one, and the key the node pins it to: only
     /// that key's signatures are relayed.
-    validator_relay: Option<(String, glass_core::xmss::PublicKey)>,
+    validator_relay: Option<(String, shielded_csv_core::xmss::PublicKey)>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
@@ -211,9 +211,9 @@ impl Settings {
 struct BridgeSettings {
     addr: String,
     data_dir: Option<PathBuf>,
-    key: glass_core::claim::withdrawal::BridgeKey,
+    key: shielded_csv_core::claim::withdrawal::BridgeKey,
     depth: u32,
-    policy: glass_core::claim::withdrawal::WithdrawalPolicy,
+    policy: shielded_csv_core::claim::withdrawal::WithdrawalPolicy,
     /// The funded L1 key payouts are broadcast from; recorded only without.
     payout_key: Option<SecretKey>,
     /// The post gate, when new coins need a withdrawal token.
@@ -223,7 +223,7 @@ struct BridgeSettings {
     /// The Lightning payout service's URL, which the status names.
     lightning: String,
     /// The days new withdrawals are taken on.
-    window: glass_core::claim::withdrawal::WithdrawalWindow,
+    window: shielded_csv_core::claim::withdrawal::WithdrawalWindow,
 }
 
 struct PublisherSettings {
@@ -265,7 +265,7 @@ struct ValidatorSettings {
 
 struct CourierSettings {
     addr: String,
-    url: glass_core::courier::PublicUrl,
+    url: shielded_csv_core::courier::PublicUrl,
     data_dir: PathBuf,
     limits: CourierLimits,
 }
@@ -311,10 +311,10 @@ fn public_test_keys<K>(key: impl Fn(SecretKey) -> K) -> impl Iterator<Item = K> 
 ///   does not sign as it. Keys are compared by their x-only public keys,
 ///   which is all any role signs or pays to, so a key's negation, with the
 ///   same x-only key and funding address, is refused too.
-/// - A public test service key ([`glass_core::xmss::PublicKey::is_public_test_key`]) as the
+/// - A public test service key ([`shielded_csv_core::xmss::PublicKey::is_public_test_key`]) as the
 ///   validator's `[validator] service_key`, signing or pinned. The key has
 ///   no demo default, and a build without `testing` reads no sparse test
-///   key from its key file ([`glass_core::xmss::SecretKey::from_bytes`]).
+///   key from its key file ([`shielded_csv_core::xmss::SecretKey::from_bytes`]).
 /// - `[bridge] payout_secret`: the bridge would pay real bitcoin for coins
 ///   that are demo issuance, backed by nothing.
 /// - A `[bitcoind] url` that is not on the loopback interface: JSON-RPC is
@@ -367,7 +367,7 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
             )?;
         }
         let ours = bridge.key.public();
-        if public_test_keys(glass_core::claim::withdrawal::BridgeKey::new)
+        if public_test_keys(shielded_csv_core::claim::withdrawal::BridgeKey::new)
             .any(|demo| demo.public() == ours)
         {
             refuse("[bridge] secret is unset or a public demo or test key")?;
@@ -398,10 +398,10 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
 /// Where a node that does not keep its keys in the config file reads them:
 /// the unit's `EnvironmentFile`, so they need not sit in a readable config
 /// or on the command line.
-const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
-const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
-const SERVICE_SEED_ENV: &str = "GLASS_SERVICE_SEED";
-const BRIDGE_PAYOUT_SECRET_ENV: &str = "GLASS_BRIDGE_PAYOUT_SECRET";
+const DA_SECRET_ENV: &str = "SHIELDED_CSV_DA_SECRET";
+const PUBLISHER_SECRET_ENV: &str = "SHIELDED_CSV_PUBLISHER_SECRET";
+const SERVICE_SEED_ENV: &str = "SHIELDED_CSV_SERVICE_SEED";
+const BRIDGE_PAYOUT_SECRET_ENV: &str = "SHIELDED_CSV_BRIDGE_PAYOUT_SECRET";
 
 /// The secret in environment variable `name`, for a service that is enabled.
 fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
@@ -488,22 +488,22 @@ fn parse_publisher_pubkey(hex: &str) -> anyhow::Result<PublicKey> {
         .context("parsing [publisher] pubkey as an x-only key")
 }
 
-fn parse_service_key(hex: &str) -> anyhow::Result<glass_core::xmss::PublicKey> {
+fn parse_service_key(hex: &str) -> anyhow::Result<shielded_csv_core::xmss::PublicKey> {
     let bytes = hex::decode(hex).context("parsing [validator] service_key as hex")?;
-    glass_core::xmss::PublicKey::from_bytes(&bytes)
+    shielded_csv_core::xmss::PublicKey::from_bytes(&bytes)
         .map_err(|e| anyhow::anyhow!("parsing [validator] service_key: {e}"))
 }
 
 /// The validator's one key: the service key `[validator] service_key_file` holds
-/// (written by `glass node keygen`), which must be `[validator]
+/// (written by `shielded_csv node keygen`), which must be `[validator]
 /// service_key` over `[validator] service_leaves`, signing each duty through
 /// its leaf store in `[validator] data_dir`.
 fn open_validator_key(
     section: &crate::config::ValidatorSection,
 ) -> anyhow::Result<Arc<ValidatorKey>> {
-    use glass_core::validator::Duties;
+    use shielded_csv_core::validator::Duties;
     let path = section.service_key_file.as_ref().context(
-        "[validator] service_key_file is required to run the validator: write it with `glass node keygen`",
+        "[validator] service_key_file is required to run the validator: write it with `shielded_csv node keygen`",
     )?;
     let service = crate::validator::read_key_file(path)
         .with_context(|| format!("reading [validator] service_key_file {}", path.display()))?;
@@ -540,13 +540,13 @@ fn open_validator_key(
     Ok(key)
 }
 
-/// `glass node keygen`: the service key of the seed over the leaves,
+/// `shielded_csv node keygen`: the service key of the seed over the leaves,
 /// written to its secret key file; the public key printed.
 fn keygen(args: KeygenArgs) -> anyhow::Result<()> {
     let seed: [u8; 32] = hex::decode(
         args.seed
             .or_else(|| std::env::var(SERVICE_SEED_ENV).ok())
-            .context("a seed is required: --seed or GLASS_SERVICE_SEED")?,
+            .context("a seed is required: --seed or SHIELDED_CSV_SERVICE_SEED")?,
     )
     .ok()
     .and_then(|bytes| bytes.try_into().ok())
@@ -554,10 +554,10 @@ fn keygen(args: KeygenArgs) -> anyhow::Result<()> {
     let [start, end] = args.leaves[..] else {
         anyhow::bail!("--leaves takes START END");
     };
-    let duties = glass_core::validator::Duties::of(start..end)
+    let duties = shielded_csv_core::validator::Duties::of(start..end)
         .map_err(|_| anyhow::anyhow!("--leaves is too small to split by duty"))?;
     let began = std::time::Instant::now();
-    let key = glass_core::xmss::SecretKey::generate(&seed, start..end)
+    let key = shielded_csv_core::xmss::SecretKey::generate(&seed, start..end)
         .map_err(|_| anyhow::anyhow!("--leaves must be whole subtrees of 2^16 leaves"))?;
     crate::validator::write_key_file(&args.out, &key)
         .with_context(|| format!("writing {}", args.out.display()))?;
@@ -567,7 +567,7 @@ fn keygen(args: KeygenArgs) -> anyhow::Result<()> {
         let firsts: std::collections::BTreeSet<u64> =
             [duties.roots, duties.blocks, duties.receipts]
                 .into_iter()
-                .map(|range| range.start >> (glass_core::xmss::GLASS_HEIGHT / 2))
+                .map(|range| range.start >> (shielded_csv_core::xmss::SHIELDED_CSV_HEIGHT / 2))
                 .collect();
         for index in firsts {
             let bytes = key.subtree(index).expect("an active subtree");
@@ -782,7 +782,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         };
         let defaults = CourierLimits::default();
         let addr = file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into());
-        let url = glass_core::courier::PublicUrl::parse(
+        let url = shielded_csv_core::courier::PublicUrl::parse(
             &file.courier.url.unwrap_or_else(|| format!("http://{addr}")),
         )
         .map_err(anyhow::Error::msg)?;
@@ -821,11 +821,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     let uniqueness_window = opts
         .uniqueness_window
         .or(file.uniqueness_window)
-        .unwrap_or(glass_core::parameters::UNIQUENESS_WINDOW);
+        .unwrap_or(shielded_csv_core::parameters::UNIQUENESS_WINDOW);
     let max_anchor_age = opts
         .max_anchor_age
         .or(file.max_anchor_age)
-        .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
+        .unwrap_or(shielded_csv_core::parameters::MAX_ANCHOR_AGE);
     let consensus = Consensus::new(max_anchor_age, uniqueness_window)
         .with_sequencing(sequencing)
         .with_nonce(nonce)
@@ -835,7 +835,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // is in the network identity whichever carries the data, and a wallet
     // refuses one this rule does.
     let marker = opts.marker.or(file.marker.clone()).unwrap_or_default();
-    glass_core::parameters::check_da_marker(&marker)?;
+    shielded_csv_core::parameters::check_da_marker(&marker)?;
     let block_time_ms = file.validator.block_time_ms.unwrap_or(2000);
     anyhow::ensure!(
         block_time_ms > 0,
@@ -852,7 +852,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     };
 
     let bridge = if file.bridge.enable.unwrap_or(false) {
-        use glass_core::claim::withdrawal::{BridgeKey, ScriptType, WithdrawalPolicy};
+        use shielded_csv_core::claim::withdrawal::{BridgeKey, ScriptType, WithdrawalPolicy};
         let secret = match file.bridge.secret.clone() {
             Some(hex) => {
                 SecretKey::from_str(&hex).context("parsing [bridge] secret as a hex key")?
@@ -889,12 +889,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             min_value: file
                 .bridge
                 .min_value
-                .map(glass_core::resource::value::Value)
+                .map(shielded_csv_core::resource::value::Value)
                 .unwrap_or(defaults.min_value),
             max_value: file
                 .bridge
                 .max_value
-                .map(glass_core::resource::value::Value),
+                .map(shielded_csv_core::resource::value::Value),
         };
         // The spec's `MIN_WITHDRAWAL` is above dust plus the bridge's fee.
         // A wallet checks an amount against `min_value` before it makes the
@@ -927,11 +927,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 "[bridge] needs the Lightning payout service's URL, which its status names to \
              wallets: set [bridge] lightning, or [lightning] addr on a local network",
             )?;
-        if !glass_core::service_url::is_service_url(&lightning) {
+        if !shielded_csv_core::service_url::is_service_url(&lightning) {
             anyhow::bail!(
                 "[bridge] lightning must be an http or https base URL with a host, no query or \
                  fragment, and at most {} bytes",
-                glass_core::service_url::MAX_SERVICE_URL_BYTES
+                shielded_csv_core::service_url::MAX_SERVICE_URL_BYTES
             );
         }
         let window = file.bridge.window()?;
@@ -1363,7 +1363,7 @@ impl<D: NullifierDa> Committer<D> {
         height: u32,
         block_hash: [u8; 32],
         publications: &[(String, Vec<u8>)],
-    ) -> std::io::Result<glass_core::ledger::BlockOutcome> {
+    ) -> std::io::Result<shielded_csv_core::ledger::BlockOutcome> {
         // The publisher is told which carrier each payload came in.
         let payloads = || publications.iter().map(|(_, payload)| payload);
         match self {
@@ -1629,7 +1629,7 @@ fn opened_ledger<T>(
     what: &'static str,
 ) -> anyhow::Result<T> {
     match opened {
-        Err(error) if glass_core::ledger::MissingCheckpoint::is(&error) => Err(LedgerLost {
+        Err(error) if shielded_csv_core::ledger::MissingCheckpoint::is(&error) => Err(LedgerLost {
             dir: dir.to_path_buf(),
         }
         .into()),
@@ -1922,7 +1922,7 @@ fn check_ledger_start(settings: &Settings) -> anyhow::Result<LedgerStart> {
     };
     // The one ledger the node opens is in this directory (build_services).
     if resume(
-        glass_core::ledger::checkpoint_exists(&dir),
+        shielded_csv_core::ledger::checkpoint_exists(&dir),
         "reading the ledger checkpoint",
     )? {
         if remove_permit(permit)? {
@@ -2876,7 +2876,7 @@ async fn commit_all<D: NullifierDa>(
     height: u32,
     block_hash: [u8; 32],
     publications: &[(String, Vec<u8>)],
-) -> glass_core::ledger::BlockOutcome {
+) -> shielded_csv_core::ledger::BlockOutcome {
     match services
         .committer
         .commit(height, block_hash, publications)
@@ -3016,7 +3016,7 @@ fn die(e: std::io::Error) -> ! {
 pub const EXIT_PANIC: i32 = 101;
 
 /// Make a panic on any thread end the process with [`EXIT_PANIC`], after the
-/// usual panic message. The `glass node` binary calls this before it starts
+/// usual panic message. The `shielded_csv node` binary calls this before it starts
 /// the runtime.
 ///
 /// A node's scan, flush and sequencing loops and its request handlers run
@@ -3033,12 +3033,12 @@ pub const EXIT_PANIC: i32 = 101;
 ///
 /// A hook covers what the alternatives leave open. Returning errors from
 /// the ledger's appends would reach only the failures that are I/O errors
-/// today, through the consensus code of `glass-core`. Watching the three
+/// today, through the consensus code of `shielded-csv-core`. Watching the three
 /// loops' tasks would miss a panic under the ledger lock in a request
 /// handler, which poisons the lock just the same, and acts only after the
 /// unwinding. The hook runs before any unwinding, on whichever thread
 /// panicked. It is installed by the binary and not by [`run`], so
-/// `glass-core` and the wallets (wasm included) behave as before and tests
+/// `shielded-csv-core` and the wallets (wasm included) behave as before and tests
 /// that drive a node in-process keep their panics.
 pub fn exit_on_panic() {
     let report = std::panic::take_hook();
@@ -3138,8 +3138,8 @@ where
         // The publisher signs receipts: under validator sequencing that is
         // the validator.
         let receipt_key = match (s.validator_pubkey, s.publisher_key) {
-            (Some(validator), _) => glass_core::claim::sigil::ReceiptKey::Validator(validator),
-            (None, Some(publisher)) => glass_core::claim::sigil::ReceiptKey::L1(publisher),
+            (Some(validator), _) => shielded_csv_core::claim::sigil::ReceiptKey::Validator(validator),
+            (None, Some(publisher)) => shielded_csv_core::claim::sigil::ReceiptKey::L1(publisher),
             (None, None) => unreachable!("L1 sequencing pins a publisher"),
         };
         let config = BridgeConfig {
@@ -3181,11 +3181,11 @@ where
             println!("bridge: new withdrawals are taken until the end of {closes} (UTC)");
         }
         let window = cfg.window;
-        fn paying<S: glass_core::ledger::SigilStore>(
+        fn paying<S: shielded_csv_core::ledger::SigilStore>(
             bridge: Bridge<S, NetworkProver>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
-            window: glass_core::claim::withdrawal::WithdrawalWindow,
+            window: shielded_csv_core::claim::withdrawal::WithdrawalWindow,
         ) -> std::io::Result<Arc<Bridge<S, NetworkProver>>> {
             let bridge = bridge.with_window(window);
             let bridge = match payer {
@@ -3322,7 +3322,7 @@ fn spawn_sequencing_loop<D, S>(publisher: SharedPublisher<D, S>, settings: &Publ
 where
     D: NullifierDa + Send + 'static,
     D::Handle: Send + Sync,
-    S: glass_core::ledger::SigilStore + Send + 'static,
+    S: shielded_csv_core::ledger::SigilStore + Send + 'static,
 {
     let Some((_, block_time)) = settings.sequencing else {
         return;
@@ -3353,7 +3353,7 @@ where
     D::Handle: Send + Sync,
     D::Error: Send,
     D::Scanner: Send,
-    S: glass_core::ledger::SigilStore + Send + 'static,
+    S: shielded_csv_core::ledger::SigilStore + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
@@ -3371,7 +3371,7 @@ where
 async fn flush_round<D, S>(publisher: &SharedPublisher<D, S>, da: &D) -> Result<(), D::Error>
 where
     D: NullifierDa,
-    S: glass_core::ledger::SigilStore,
+    S: shielded_csv_core::ledger::SigilStore,
 {
     let (watched, scope) = {
         let publisher = publisher.lock().await;
@@ -3650,8 +3650,8 @@ mod ledger_start_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::ledger::LedgerRef;
-    use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+    use shielded_csv_core::ledger::LedgerRef;
+    use shielded_csv_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
 
     #[test]
     fn a_claim_log_of_another_verifier_is_not_a_stale_data_directory() {
@@ -3695,7 +3695,7 @@ mod tests {
     async fn a_bridge_minimum_no_payout_could_carry_is_refused_at_startup() {
         let start = |name: &str, bridge: &str| {
             let path = std::env::temp_dir().join(format!(
-                "glass-bridge-minimum-{name}-{}.toml",
+                "shielded-csv-bridge-minimum-{name}-{}.toml",
                 std::process::id()
             ));
             std::fs::write(
@@ -3724,7 +3724,7 @@ mod tests {
                 result.unwrap_err().to_string()
             }
         };
-        let needed = Payer::minimum_value_of(glass_core::claim::withdrawal::ScriptType::P2wpkh);
+        let needed = Payer::minimum_value_of(shielded_csv_core::claim::withdrawal::ScriptType::P2wpkh);
         assert_eq!(
             start("low", "min_value = 400").await,
             format!(
@@ -3761,7 +3761,7 @@ mod tests {
     async fn a_bridge_without_a_lightning_payout_service_is_refused_at_startup() {
         let start = |name: &str, config: &str| {
             let path = std::env::temp_dir().join(format!(
-                "glass-bridge-lightning-{name}-{}.toml",
+                "shielded-csv-bridge-lightning-{name}-{}.toml",
                 std::process::id()
             ));
             std::fs::write(&path, format!("[publisher]\nenable = true\n{config}\n")).unwrap();
@@ -3790,7 +3790,7 @@ mod tests {
         );
         let too_long = format!(
             "https://example.com/{}",
-            "x".repeat(glass_core::service_url::MAX_SERVICE_URL_BYTES)
+            "x".repeat(shielded_csv_core::service_url::MAX_SERVICE_URL_BYTES)
         );
         for (name, url) in [
             ("not-a-url", "127.0.0.1:8160"),
@@ -3809,7 +3809,7 @@ mod tests {
                 format!(
                     "[bridge] lightning must be an http or https base URL with a host, no \
                      query or fragment, and at most {} bytes",
-                    glass_core::service_url::MAX_SERVICE_URL_BYTES
+                    shielded_csv_core::service_url::MAX_SERVICE_URL_BYTES
                 ),
                 "{name}"
             );
@@ -3855,7 +3855,7 @@ enable = true
         // The validator's service key: a key file of a key no test key is,
         // read without building its bottom subtree, so its root there is
         // not the PRF's (it gets no further than the chain question).
-        let dir = std::env::temp_dir().join(format!("glass-node-mainnet-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-node-mainnet-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("service.key");
@@ -3872,7 +3872,7 @@ enable = true
         std::fs::write(&key_file, bytes).unwrap();
         let service_key = crate::validator::read_key_file(&key_file).unwrap();
         let validator_with =
-            |key: &glass_core::xmss::SecretKey, file: &std::path::Path, leaves: &str| {
+            |key: &shielded_csv_core::xmss::SecretKey, file: &std::path::Path, leaves: &str| {
                 format!(
                     "[validator]\nenable = true\nservice_key = \"{}\"\nservice_key_file = \"{}\"\n\
                  service_leaves = {leaves}\ndata_dir = \"{}\"\n",
@@ -3887,7 +3887,7 @@ enable = true
         );
         // A public test service key, signing (this test build reads its key
         // file) or pinned by a node that does not sign.
-        let test_key = glass_core::xmss::SecretKey::sparse_for_testing(5, 0..4).unwrap();
+        let test_key = shielded_csv_core::xmss::SecretKey::sparse_for_testing(5, 0..4).unwrap();
         let test_key_file = dir.join("test-service.key");
         crate::validator::write_key_file(&test_key_file, &test_key).unwrap();
         let test_service_key = format!(
@@ -3901,7 +3901,7 @@ enable = true
         );
         let run_with = |config: String, name: &str| {
             let path = std::env::temp_dir().join(format!(
-                "glass-node-mainnet-{name}-{}.toml",
+                "shielded-csv-node-mainnet-{name}-{}.toml",
                 std::process::id()
             ));
             std::fs::write(&path, config).unwrap();
@@ -4021,17 +4021,17 @@ enable = true
         // refusal and the fee settings' checks, and stops at the chain
         // question.
         let node = dir.join("node");
-        let rendered = include_str!("../../../deploy/glass_coins_mainnet.toml")
+        let rendered = include_str!("../../../deploy/shielded_csv_mainnet.toml")
             .replace(
                 "da = \"bitcoin\"\n",
                 &format!("da = \"bitcoin\"\nsecret = \"{}\"\n", "5a".repeat(32)),
             )
             .replace(
-                "/var/lib/glasscoins/mainnet-validator-key/validator.key",
+                "/var/lib/shieldedcsv/mainnet-validator-key/validator.key",
                 key_file.to_str().unwrap(),
             )
             .replace(
-                "/var/lib/glasscoins/validator-mainnet",
+                "/var/lib/shieldedcsv/validator-mainnet",
                 key_file.with_extension("leaves").to_str().unwrap(),
             )
             // The test key file's one subtree, not the deployed range.
@@ -4046,7 +4046,7 @@ enable = true
                 "cookie = \"/var/lib/bitcoind/.cookie\"",
                 "user = \"u\"\npassword = \"p\"",
             )
-            .replace("/var/lib/glasscoins/node-mainnet", node.to_str().unwrap());
+            .replace("/var/lib/shieldedcsv/node-mainnet", node.to_str().unwrap());
         // Its service key placeholder, left in place, is no key.
         let placeholder = run_with(rendered.clone(), "placeholder").await;
         assert!(
@@ -4081,7 +4081,7 @@ enable = true
     #[test]
     fn public_test_service_keys_are_recognised() {
         for byte in [1, 2, 3, 4, 5, 6, 7, 9, 0x60, 0x62, 0x63, 0x79] {
-            let key = glass_core::xmss::SecretKey::sparse_for_testing(byte, 0..4)
+            let key = shielded_csv_core::xmss::SecretKey::sparse_for_testing(byte, 0..4)
                 .unwrap()
                 .public_key();
             assert!(key.is_public_test_key(), "{byte}");
@@ -4146,7 +4146,7 @@ enable = true
     #[tokio::test]
     async fn a_payout_key_without_storage_is_refused_before_backend_startup() {
         let path = std::env::temp_dir().join(format!(
-            "glass-payout-no-storage-{}.toml",
+            "shielded-csv-payout-no-storage-{}.toml",
             std::process::id()
         ));
         std::fs::write(
@@ -4199,7 +4199,7 @@ payout_secret = "{}"
             ("regtest-odd", "regtest", "5c0".to_string()),
         ] {
             let path = std::env::temp_dir().join(format!(
-                "glass-node-marker-{name}-{}.toml",
+                "shielded-csv-node-marker-{name}-{}.toml",
                 std::process::id()
             ));
             std::fs::write(
@@ -4237,7 +4237,7 @@ payout_secret = "{}"
     async fn validator_sequencing_needs_the_validator_named_or_running() {
         let run_with = |config: &str, name: &str| {
             let path =
-                std::env::temp_dir().join(format!("glass-node-{name}-{}.toml", std::process::id()));
+                std::env::temp_dir().join(format!("shielded-csv-node-{name}-{}.toml", std::process::id()));
             std::fs::write(&path, config).unwrap();
             let args = NodeArgs {
                 command: None,
@@ -4378,8 +4378,8 @@ payout_secret = "{}"
     fn startup_refuses_a_key_file_for_another_key_or_range() {
         // A small sparse key: reading a key file builds its listed leaves.
         let test_service_key =
-            |byte| glass_core::xmss::SecretKey::sparse_for_testing(byte, 0..4).unwrap();
-        let dir = std::env::temp_dir().join(format!("glass-key-file-{}", std::process::id()));
+            |byte| shielded_csv_core::xmss::SecretKey::sparse_for_testing(byte, 0..4).unwrap();
+        let dir = std::env::temp_dir().join(format!("shielded-csv-key-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("service.key");
@@ -4555,7 +4555,7 @@ payout_secret = "{}"
             let held = publisher.lock().await;
             for (bytes, generation) in &scope.live {
                 assert!(sent.contains(bytes));
-                let bid = glass_core::hash::hash(glass_core::hash::Untagged, &[bytes]);
+                let bid = shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[bytes]);
                 assert_eq!(*generation, held.generation(bid));
             }
             drop(held);
@@ -4763,14 +4763,14 @@ payout_secret = "{}"
     #[tokio::test]
     async fn a_scanning_node_replays_the_validator_s_batches() {
         use crate::publisher::{Publisher, PublisherConfig};
-        use glass_core::testing::test_validator;
+        use shielded_csv_core::testing::test_validator;
         let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
         let validator = std::sync::Arc::new(test_validator());
         let da = MemoryDa::default();
         let follower = scanning_node_under(&da, consensus, Some(validator.service_key())).await;
 
         let ledger =
-            glass_core::ledger::share(Ledger::<glass_core::ledger::Pruned>::new(LedgerConfig {
+            shielded_csv_core::ledger::share(Ledger::<shielded_csv_core::ledger::Pruned>::new(LedgerConfig {
                 consensus,
                 publisher: Some(test_publisher().public()),
                 validator: Some(validator.service_key()),
@@ -4791,7 +4791,7 @@ payout_secret = "{}"
         let receipt = publisher.submit(sigil(1)).unwrap();
         let anchor = ledger.lock().unwrap().ledger_ref_at(sigil(1).anchor);
         assert!(
-            glass_core::claim::sigil::ReceiptKey::Validator(validator.service_key()).verify(
+            shielded_csv_core::claim::sigil::ReceiptKey::Validator(validator.service_key()).verify(
                 &sigil(1),
                 &anchor.unwrap(),
                 &receipt
@@ -4824,13 +4824,13 @@ payout_secret = "{}"
     /// an invalid first copy cannot hide the genuine block or its L1 source.
     #[tokio::test]
     async fn scanning_replays_future_alternatives_and_indexes_the_genuine_source() {
-        use glass_core::ledger::batch::Batch;
-        use glass_core::testing::test_validator;
+        use shielded_csv_core::ledger::batch::Batch;
+        use shielded_csv_core::testing::test_validator;
         let da = MemoryDa::default();
         let validator = std::sync::Arc::new(test_validator());
         let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
         let follower = scanning_node_under(&da, consensus, Some(validator.service_key())).await;
-        let mut source = Ledger::<glass_core::ledger::Archival>::new(LedgerConfig {
+        let mut source = Ledger::<shielded_csv_core::ledger::Archival>::new(LedgerConfig {
             consensus,
             validator: Some(validator.service_key()),
             ..LedgerConfig::new(200)
@@ -4845,7 +4845,7 @@ payout_secret = "{}"
             .unwrap();
         // A validly bundled body the validator signed under the second
         // block's root, which it does not produce.
-        let bad = glass_core::testing::rebodied(&second, vec![sigil(99)]);
+        let bad = shielded_csv_core::testing::rebodied(&second, vec![sigil(99)]);
         da.mine(vec![Batch::encode_blocks(&[bad], &source)]);
         da.mine(vec![Batch::encode_blocks(
             std::slice::from_ref(&second),
@@ -5021,7 +5021,7 @@ payout_secret = "{}"
     async fn scanning_node_under(
         da: &MemoryDa,
         consensus: Consensus,
-        validator: Option<glass_core::xmss::PublicKey>,
+        validator: Option<shielded_csv_core::xmss::PublicKey>,
     ) -> Services<MemoryDa> {
         let settings = vrpc_only_settings(consensus, validator);
         let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
@@ -5035,7 +5035,7 @@ payout_secret = "{}"
     /// pinning `validator`.
     fn vrpc_only_settings(
         consensus: Consensus,
-        validator: Option<glass_core::xmss::PublicKey>,
+        validator: Option<shielded_csv_core::xmss::PublicKey>,
     ) -> Settings {
         Settings {
             da: "memory".into(),
@@ -5566,7 +5566,7 @@ payout_secret = "{}"
     /// A panic in a background loop, with the shared ledger's lock held,
     /// brings the node down: no listening process is left behind with a
     /// dead loop and a poisoned ledger. This test runs itself as a child
-    /// process that installs [`exit_on_panic`] as the `glass node` binary
+    /// process that installs [`exit_on_panic`] as the `shielded_csv node` binary
     /// does, serves `/health`, and runs a loop that panics under the ledger
     /// lock; the child must exit with [`EXIT_PANIC`] and say why. The loop
     /// panics when this test tells it to, on the child's standard input,
@@ -5577,7 +5577,7 @@ payout_secret = "{}"
         use std::io::{BufRead, BufReader, Read, Write};
         use std::process::{Command, Stdio};
 
-        const ROLE: &str = "GLASS_TEST_PANICKING_NODE";
+        const ROLE: &str = "SHIELDED_CSV_TEST_PANICKING_NODE";
         const PATIENCE: Duration = Duration::from_secs(30);
         if std::env::var_os(ROLE).is_some() {
             exit_on_panic();
@@ -5592,10 +5592,10 @@ payout_secret = "{}"
                     axum::Router::new().route("/health", axum::routing::get(|| async { "OK" }));
                 let mut set = JoinSet::new();
                 set.spawn(crate::rpc::serve(listener, app));
-                let ledger = glass_core::ledger::share(glass_core::ledger::Ledger::<
-                    glass_core::ledger::Pruned,
+                let ledger = shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::<
+                    shielded_csv_core::ledger::Pruned,
                 >::new(
-                    glass_core::ledger::LedgerConfig::new(200),
+                    shielded_csv_core::ledger::LedgerConfig::new(200),
                 ));
                 // The parent says when to fail: a line on standard input.
                 let (told, tell) = tokio::sync::oneshot::channel();

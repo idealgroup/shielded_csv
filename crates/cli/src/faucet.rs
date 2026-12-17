@@ -1,11 +1,11 @@
-//! `glass faucet`: a wallet run as a service that pays new users.
+//! `shielded_csv faucet`: a wallet run as a service that pays new users.
 //!
 //! The faucet's wallet is funded once by the network's genesis deposit
 //! (`[genesis_deposit]`, `docs/consensus.md`): block 1 pays it, and the
 //! faucet credits it with ReceiveDeposit when it first starts, once block 1
 //! is served. That amount is all it can pay. The deposit names the faucet's
 //! address, so the faucet's wallet is made before the network is configured:
-//! `glass faucet address` makes it, bound to the genesis ledger, and prints
+//! `shielded_csv faucet address` makes it, bound to the genesis ledger, and prints
 //! the address `[genesis_deposit] recipient` takes; then the network starts
 //! (`docs/wallet.md`, "Faucet"). The faucet's address and its deposit are
 //! public. It pays social logins during one campaign, a fixed
@@ -121,21 +121,21 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant as RecoveryInstant;
 
-use glass_core::account::BalanceError;
-use glass_core::claim::deposit::GenesisDeposit;
-use glass_core::date::day_of_date;
-use glass_core::hash::Digest as MailboxDigest;
-use glass_core::parameters::NetworkId;
-use glass_core::resource::id::Address;
-use glass_core::resource::value::Value;
-use glass_morps::network::NetworkProver;
-use glass_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
-use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
-use glass_wallet::storage::{FileStorage, Storage};
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, Transfer, WalletError, WalletService};
+use shielded_csv_core::account::BalanceError;
+use shielded_csv_core::claim::deposit::GenesisDeposit;
+use shielded_csv_core::date::day_of_date;
+use shielded_csv_core::hash::Digest as MailboxDigest;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::resource::id::Address;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
+use shielded_csv_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
+use shielded_csv_wallet::storage::{FileStorage, Storage};
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{Direction, Network, Status, Transfer, WalletError, WalletService};
 
 use crate::names::{Names, NamesOutcome};
 use crate::wallet::NetworkArgs;
@@ -144,9 +144,9 @@ use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Sch
 
 #[derive(Args, Debug)]
 pub struct FaucetArgs {
-    /// The shared `glass_coins.toml` config file: the faucet reads
+    /// The shared `shielded_csv.toml` config file: the faucet reads
     /// `[faucet]` and `[genesis_deposit]`, and its wallet the same as
-    /// `glass wallet` does.
+    /// `shielded_csv wallet` does.
     #[arg(long)]
     config: Option<PathBuf>,
     #[command(flatten)]
@@ -191,7 +191,7 @@ pub const MAX_WELCOMES: usize = 1_000;
 pub const WELCOME_BATCH: usize = 100;
 /// Bound optional recovery metadata without ever returning a partial target set.
 const MAX_PAYMENT_COINS: usize = 10_000;
-const COOKIE: &str = "glass_faucet_state";
+const COOKIE: &str = "shielded_csv_faucet_state";
 /// What a names sign-in's OAuth state starts with, ahead of its random
 /// part: a campaign sign-in's never does (its state is base64url, which has
 /// no `.`). It tells a callback that finds no login for its state (the
@@ -976,7 +976,7 @@ struct LoginQuery {
 /// `GET /names/login/x`'s query.
 #[derive(Deserialize)]
 struct NamesLoginQuery {
-    /// `1` when the CLI started the sign-in (`glass wallet name
+    /// `1` when the CLI started the sign-in (`shielded_csv wallet name
     /// login-url`): its callback answers with a result page of the names
     /// service's own, which shows the command that registers the code
     /// ([`crate::names::cli_page`]), instead of sending the browser to the
@@ -1166,13 +1166,13 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
 /// as the node's services are served: a connection slow to send a request
 /// is closed.
 pub async fn serve(listener: TcpListener, faucet: Arc<Faucet>) -> std::io::Result<()> {
-    glass_node::rpc::serve(listener, router(faucet)).await
+    shielded_csv_node::rpc::serve(listener, router(faucet)).await
 }
 
 /// Serve the welcomes ([`welcome_router`]) on `listener` until the process
 /// exits, as [`serve`] does.
 pub async fn serve_welcomes(listener: TcpListener, faucet: Arc<Faucet>) -> std::io::Result<()> {
-    glass_node::rpc::serve(listener, welcome_router(faucet)).await
+    shielded_csv_node::rpc::serve(listener, welcome_router(faucet)).await
 }
 
 /// The public API's routes. Each request is answered `503` once it has
@@ -1190,16 +1190,16 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
     }
     let mut router = router
         // The routes above; the claim's own limit is on its route.
-        .layer(glass_node::rpc::timeout())
+        .layer(shielded_csv_node::rpc::timeout())
         .route(
             "/redeem",
-            post(redeem).layer(glass_node::rpc::timeout_after(REDEEM_TIMEOUT)),
+            post(redeem).layer(shielded_csv_node::rpc::timeout_after(REDEEM_TIMEOUT)),
         )
         .with_state(faucet.clone());
     if let Some(names) = &faucet.names {
         router = router.merge(crate::names::routes(names.clone()));
     }
-    router.layer(glass_node::rpc::cors())
+    router.layer(shielded_csv_node::rpc::cors())
 }
 
 /// Credit the genesis deposit, waiting while no proof service holds block 1.
@@ -1228,7 +1228,7 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/welcome", post(welcome))
         .route("/welcome-status", post(welcome_status))
-        .layer(glass_node::rpc::timeout())
+        .layer(shielded_csv_node::rpc::timeout())
         .with_state(faucet)
 }
 
@@ -1241,7 +1241,7 @@ fn data_dir(section: &FaucetSection) -> PathBuf {
 }
 
 /// The address of the faucet's wallet in `[faucet] data_dir`, made there if
-/// it has none: what the network's genesis deposit pays (`glass faucet
+/// it has none: what the network's genesis deposit pays (`shielded_csv faucet
 /// address`). A wallet made here asks no service for a root, so it binds
 /// the genesis ledger: the network it is made for need not exist yet.
 ///
@@ -1623,7 +1623,7 @@ impl Faucet {
                 per_day: section.enrolments_per_day,
             },
             issuer_name: issuer_name.to_owned(),
-            names_origin: glass_wallet::names::service_origin(url),
+            names_origin: shielded_csv_wallet::names::service_origin(url),
             logins: Default::default(),
             providers,
             cutoff,
@@ -1631,7 +1631,7 @@ impl Faucet {
             // oauth2 crate asks of its HTTP client.
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("glass-faucet")
+                .user_agent("shielded-csv-faucet")
                 .timeout(Duration::from_secs(15))
                 .build()?,
             chain,
@@ -1851,7 +1851,7 @@ impl Faucet {
 
     /// Write out what welcomes have paid. Only [`Self::pay_welcomes`]
     /// calls it, under the wallet's lock, so writes do not cross.
-    async fn save_welcomed(&self, spent: u64) -> Result<(), glass_wallet::storage::StorageError> {
+    async fn save_welcomed(&self, spent: u64) -> Result<(), shielded_csv_wallet::storage::StorageError> {
         self.welcomed_file
             .save(&serde_json::to_vec(&spent).expect("a number"))
             .await
@@ -2908,7 +2908,7 @@ fn provider(
     let Some(id) = section.client_id.clone() else {
         return Ok(None);
     };
-    let env = format!("GLASS_FAUCET_{}_SECRET", name.to_uppercase());
+    let env = format!("SHIELDED_CSV_FAUCET_{}_SECRET", name.to_uppercase());
     let secret = section
         .client_secret
         .clone()
@@ -3261,8 +3261,8 @@ async fn redeem(State(faucet): State<Arc<Faucet>>, Json(body): Json<RedeemBody>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::date::date_of_day as date;
-    use glass_wallet::transport::ReqwestTransport;
+    use shielded_csv_core::date::date_of_day as date;
+    use shielded_csv_wallet::transport::ReqwestTransport;
 
     #[test]
     fn only_github_is_asked_for_its_account_picker() {
@@ -3290,8 +3290,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_cleanup_cut_short_is_finished_by_the_next_call() {
-        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-        let dir = std::env::temp_dir().join(format!("glass-cleanup-{}", std::process::id()));
+        use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        let dir = std::env::temp_dir().join(format!("shielded-csv-cleanup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -3352,7 +3352,7 @@ mod tests {
     }
 
     fn offline_network() -> Network {
-        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
         Network {
             publisher: "http://127.0.0.1:1".into(),
             courier: Some("http://127.0.0.1:1".into()),
@@ -3377,8 +3377,8 @@ mod tests {
     /// an account enrolled in it signs in again, and the cap counts afresh.
     #[tokio::test]
     async fn a_new_window_has_new_keys_and_enrols_afresh() {
-        use glass_wallet::faucet_tokens::{requests, tokens as finish};
-        let dir = std::env::temp_dir().join(format!("glass-window-{}", std::process::id()));
+        use shielded_csv_wallet::faucet_tokens::{requests, tokens as finish};
+        let dir = std::env::temp_dir().join(format!("shielded-csv-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let today = tokens::day_of(now());
         const ISSUER: &str = "http://127.0.0.1:1";
@@ -3514,8 +3514,8 @@ mod tests {
     /// window's secret, keys, enrolments and spent tokens as they were.
     #[tokio::test]
     async fn a_late_request_for_an_ended_window_leaves_the_next_open() {
-        use glass_wallet::faucet_tokens::{requests, tokens as finish};
-        let dir = std::env::temp_dir().join(format!("glass-stale-{}", std::process::id()));
+        use shielded_csv_wallet::faucet_tokens::{requests, tokens as finish};
+        let dir = std::env::temp_dir().join(format!("shielded-csv-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let today = tokens::day_of(now());
         const ISSUER: &str = "http://127.0.0.1:1";
@@ -3599,7 +3599,7 @@ mod tests {
     /// A repeating faucet with a welcome budget of 100 (20 welcomes of 5),
     /// in 2-day windows from today, on no network.
     async fn welcoming(name: &str) -> (Faucet, PathBuf, u32) {
-        let dir = std::env::temp_dir().join(format!("glass-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let today = tokens::day_of(now());
         let section = FaucetSection {
@@ -3834,11 +3834,11 @@ mod tests {
     /// and account 2's code is left to register.
     #[tokio::test]
     async fn a_faucet_sign_in_overtaken_while_admitted_releases_no_code() {
-        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-        use glass_core::resource::id::IDSeed;
-        use glass_wallet::names::{REGISTER_HANDLE, Signed};
+        use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        use shielded_csv_core::resource::id::IDSeed;
+        use shielded_csv_wallet::names::{REGISTER_HANDLE, Signed};
         use std::future::Future;
-        let dir = std::env::temp_dir().join(format!("glass-overtaken-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-overtaken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -3908,7 +3908,7 @@ mod tests {
         let key = IDSeed([2; 32]).name_key("2");
         let signed = Signed::new(
             &key,
-            &glass_core::parameters::NetworkId::unbound(),
+            &shielded_csv_core::parameters::NetworkId::unbound(),
             "register",
             REGISTER_HANDLE,
             names.now(),
@@ -3969,8 +3969,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_connections_and_requests_are_cut_off() {
-        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-        let dir = std::env::temp_dir().join(format!("glass-faucet-slow-{}", std::process::id()));
+        use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-slow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -4064,7 +4064,7 @@ mod tests {
 
     #[test]
     fn welcomes_queue_lowest_level_first_with_levels_1_to_3_as_one() {
-        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut welcomes = Welcomes::default();
@@ -4089,7 +4089,7 @@ mod tests {
 
     #[test]
     fn a_welcome_passed_over_moves_up_until_a_batch_takes_it() {
-        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut came: u16 = 0;
@@ -4139,7 +4139,7 @@ mod tests {
 
     #[test]
     fn a_welcome_behind_a_full_queue_is_taken_within_twenty_batches() {
-        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut came: u16 = 0;
@@ -4348,7 +4348,7 @@ mod tests {
     /// whose wallet has paid one welcome request, its coin not yet final.
     /// A faucet on a network no service answers, holding one welcome.
     async fn offline_faucet(dir: &std::path::Path) -> (Faucet, Network) {
-        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
         let _ = std::fs::remove_dir_all(dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -4386,7 +4386,7 @@ mod tests {
     }
 
     async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
-        use glass_wallet::storage::MemoryStorage;
+        use shielded_csv_wallet::storage::MemoryStorage;
         let (faucet, network) = offline_faucet(dir).await;
         let prover = NetworkProver::new(&network.consensus, None).unwrap();
         let (mut recipient, _) = WalletService::create_with_prover(
@@ -4412,8 +4412,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_welcome_asked_the_lowest_level_is_paid_first() {
-        use glass_wallet::storage::MemoryStorage;
-        let dir = std::env::temp_dir().join(format!("glass-welcome-level-{}", std::process::id()));
+        use shielded_csv_wallet::storage::MemoryStorage;
+        let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-level-{}", std::process::id()));
         let (faucet, network) = offline_faucet(&dir).await;
         // Its wallet holds one welcome, so a batch pays one; three may queue.
         faucet.balance.store(15, Ordering::SeqCst);
@@ -4451,9 +4451,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_under_another_key_does_not_reach_a_paid_welcome() {
-        use glass_core::resource::id::PrivateKey;
+        use shielded_csv_core::resource::id::PrivateKey;
         use rand::SeedableRng;
-        let dir = std::env::temp_dir().join(format!("glass-welcome-key-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-key-{}", std::process::id()));
         let (faucet, paid) = paid_welcome(&dir).await;
         // Anyone can name the address a coin pays, under a key of their own.
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7));
@@ -4482,7 +4482,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn proof_preparation_failures_are_bounded_without_spending_upload_budget() {
-        let dir = std::env::temp_dir().join(format!("glass-proof-retry-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-proof-retry-{}", std::process::id()));
         let (faucet, request) = paid_welcome(&dir).await;
         // The coin exists but cannot be proven until it is finalized. There
         // is no upload to fail and no DeliveryFailed status to rescue it.
@@ -4570,7 +4570,7 @@ mod tests {
 
     #[test]
     fn campaign_days_and_sign_in_grace_follow_the_configured_hour() {
-        use glass_wallet::faucet_tokens::REQUEST_LEN;
+        use shielded_csv_wallet::faucet_tokens::REQUEST_LEN;
         let mut section = FaucetSection {
             campaign_start: Some("2026-12-18".into()),
             ..Default::default()
@@ -4600,7 +4600,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_names_today_or_yesterday_only_just_after_midnight() {
-        use glass_wallet::faucet_tokens::REQUEST_LEN;
+        use shielded_csv_wallet::faucet_tokens::REQUEST_LEN;
         // 2026-11-14, the campaign's second day.
         let today = 20_771;
         let campaign = Campaign {

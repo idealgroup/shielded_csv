@@ -1,4 +1,4 @@
-//! The names service (`[names]`), served by `glass faucet` under `/names`:
+//! The names service (`[names]`), served by `shielded_csv faucet` under `/names`:
 //! a registrar binding X accounts to wallets' name keys, and an escrow for
 //! tips to handles no wallet has registered.
 //!
@@ -7,7 +7,7 @@
 //! GET  /names/login/x                    X sign-in; binds nothing: back to the app with
 //!                                        #names=signed_in&code=C&handle=H&id=I (C one-time,
 //!                                        I the account's numeric X id); with ?cli=1, a
-//!                                        result page showing `glass wallet name register
+//!                                        result page showing `shielded_csv wallet name register
 //!                                        --code C --id I --service S` ([`cli_page`])
 //! POST /names/register signed "register" - C replace I  binds the account C names, I,
 //!                                        to the signing key { outcome, account }; 409 bound,
@@ -104,19 +104,19 @@ use oauth2::url::Url;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use glass_core::parameters::NetworkId;
-use glass_core::relations::coin::SentCoin;
-use glass_morps::network::NetworkProver;
-use glass_node::config::NamesSection;
-use glass_wallet::names::{
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::relations::coin::SentCoin;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::config::NamesSection;
+use shielded_csv_wallet::names::{
     self, Account, Bundles, Claimed, Escrowed, MAX_RECEIVED, NameKey, Received, Registered,
     Registration, Signed, Status, TIPS_PAGE, TIPS_PAGE_BYTES, TipState, Tips, WaitingTip,
 };
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{Error, Gift, Handoff, Origin};
-use glass_wallet::storage::{FileStorage, Storage};
-use glass_wallet::transport::SharedTransport;
-use glass_wallet::{Direction, Network, WalletService};
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{Error, Gift, Handoff, Origin};
+use shielded_csv_wallet::storage::{FileStorage, Storage};
+use shielded_csv_wallet::transport::SharedTransport;
+use shielded_csv_wallet::{Direction, Network, WalletService};
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -659,7 +659,7 @@ pub const CLI_PAGE_POLICY: &str =
 /// at, instead of the wallet app: a page of the names service's own, which
 /// a person reads in the browser that signed in and acts on in a terminal.
 /// Signed in, it shows the command that registers the code,
-/// `glass wallet name register --code=C --id=I --service="S"` (each value
+/// `shielded_csv wallet name register --code=C --id=I --service="S"` (each value
 /// joined to its flag, so a code that starts with `-` is no option, and the
 /// origin quoted for the shell), `S` the origin
 /// of this service as the faucet serves it (`service`, its `[faucet] url`'s,
@@ -674,15 +674,15 @@ pub fn cli_page(
     signed_in: Option<&SignedIn>,
     service: Option<&str>,
 ) -> String {
-    const AGAIN: &str = "Run <code>glass wallet name login-url</code> to sign in again.";
+    const AGAIN: &str = "Run <code>shielded_csv wallet name login-url</code> to sign in again.";
     let (title, body) = match (outcome, signed_in, service) {
         (NamesOutcome::SignedIn, Some(signed_in), Some(service)) => (
             format!("Signed in to X as @{}", html_text(&signed_in.handle)),
             format!(
                 "<p>To bind this X account to your wallet, run this within {} minutes, with \
                  the wallet options (such as <code>--keyfile</code>) that you ran \
-                 <code>glass wallet name login-url</code> with:</p>\n\
-                 <pre><code>glass wallet name register --code={} --id={} --service={}</code></pre>\n\
+                 <code>shielded_csv wallet name login-url</code> with:</p>\n\
+                 <pre><code>shielded_csv wallet name register --code={} --id={} --service={}</code></pre>\n\
                  <p>The code works once. Keep it to yourself: whoever registers it first \
                  binds this X account to their wallet. Nothing is bound until the command \
                  runs.</p>",
@@ -2191,7 +2191,7 @@ impl Names {
             return None;
         };
         let wallet = std::fs::read(self.keyfile(address)).ok().and_then(|bytes| {
-            glass_wallet::Wallet::from_keyfile_with_prover(&bytes, self.prover.clone()).ok()
+            shielded_csv_wallet::Wallet::from_keyfile_with_prover(&bytes, self.prover.clone()).ok()
         });
         let sent = wallet.as_ref().and_then(|w| {
             w.history()
@@ -2549,7 +2549,7 @@ fn unswept(path: &std::path::Path, prover: &NetworkProver) -> bool {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| {
-            glass_wallet::Wallet::from_keyfile_with_prover(&bytes, prover.clone()).ok()
+            shielded_csv_wallet::Wallet::from_keyfile_with_prover(&bytes, prover.clone()).ok()
         })
         .is_some_and(|wallet| {
             !wallet.ratchet_pending()
@@ -2565,8 +2565,8 @@ fn unswept(path: &std::path::Path, prover: &NetworkProver) -> bool {
 /// it does not verify, is another account's, or overflows. Anything else
 /// (the proof services lagging or out of reach, storage) may pass later.
 fn proof_refused(error: &Error) -> bool {
-    use glass_core::account::BalanceError;
-    use glass_wallet::WalletError;
+    use shielded_csv_core::account::BalanceError;
+    use shielded_csv_wallet::WalletError;
     matches!(
         error,
         Error::Wallet(
@@ -2787,7 +2787,7 @@ pub fn routes(names: Arc<Names>) -> Router {
                 })
             }),
         )
-        .layer(glass_node::rpc::timeout())
+        .layer(shielded_csv_node::rpc::timeout())
         .route(
             "/names/claim",
             post(|State(n): State<Arc<Names>>, bytes: Bytes| async move {
@@ -2802,7 +2802,7 @@ pub fn routes(names: Arc<Names>) -> Router {
                         .unwrap_or(Err(Refused(StatusCode::BAD_GATEWAY, "failed"))),
                 )
             })
-            .layer(glass_node::rpc::timeout_after(CLAIM_TIMEOUT)),
+            .layer(shielded_csv_node::rpc::timeout_after(CLAIM_TIMEOUT)),
         )
         .with_state(names)
 }
@@ -2810,9 +2810,9 @@ pub fn routes(names: Arc<Names>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::parameters::Consensus;
-    use glass_core::resource::id::IDSeed;
-    use glass_wallet::transport::ReqwestTransport;
+    use shielded_csv_core::parameters::Consensus;
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_wallet::transport::ReqwestTransport;
 
     fn network() -> Network {
         Network {
@@ -2856,7 +2856,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("glass-names-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -2868,7 +2868,7 @@ mod tests {
         let key = IDSeed([seed; 32]).mailbox_key(u32::from(index));
         let mut binding = [index; 32];
         binding[0] = seed;
-        let opening = glass_core::resource::id::MailboxOpening {
+        let opening = shielded_csv_core::resource::id::MailboxOpening {
             key: key.derive_pubkey(),
             binding,
         };
@@ -2884,7 +2884,7 @@ mod tests {
 
     /// The bundle of [`request_for`] `seed` and `index`, signed by the name
     /// key `key`.
-    fn bundle(seed: u8, index: u8, key: &glass_core::resource::id::PrivateKey) -> String {
+    fn bundle(seed: u8, index: u8, key: &shielded_csv_core::resource::id::PrivateKey) -> String {
         names::sign_bundle(
             key,
             &network().id(),
@@ -2897,7 +2897,7 @@ mod tests {
         names: &Names,
         user_id: &str,
         handle: &str,
-        key: &glass_core::resource::id::PrivateKey,
+        key: &shielded_csv_core::resource::id::PrivateKey,
         replace: bool,
     ) -> Answer<Registration> {
         let SignedIn { code, .. } = names.signed_in(user_id, handle, "").await.unwrap();
@@ -2909,7 +2909,7 @@ mod tests {
     /// service cannot read.
     async fn upload(
         names: &Names,
-        key: &glass_core::resource::id::PrivateKey,
+        key: &shielded_csv_core::resource::id::PrivateKey,
         handle: &str,
         bundles: Vec<String>,
         last_resort: Option<String>,
@@ -2941,7 +2941,7 @@ mod tests {
     async fn register(
         names: &Names,
         code: &str,
-        key: &glass_core::resource::id::PrivateKey,
+        key: &shielded_csv_core::resource::id::PrivateKey,
         replace: bool,
     ) -> Answer<Registration> {
         // The id the code names, as the sign-in's return gives it.
@@ -3099,7 +3099,7 @@ mod tests {
         );
         assert!(
             page.contains(
-                "glass wallet name register --code=-Abc_d-9 --id=42 \
+                "shielded_csv wallet name register --code=-Abc_d-9 --id=42 \
                  --service=&quot;http://[::1]:8140&quot;"
             ),
             "{page}"
@@ -3126,7 +3126,7 @@ mod tests {
         }
         assert!(
             page.contains(
-                "glass wallet name register \
+                "shielded_csv wallet name register \
                  --code=&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;&#39; --id=4&#39;2&quot; \
                  --service=&#39;https://a.test&quot;&gt;&lt;img src=x&gt;&#39;"
             ),
@@ -3549,7 +3549,7 @@ mod tests {
         );
         async fn unchanged(
             names: &Names,
-            key: &glass_core::resource::id::PrivateKey,
+            key: &shielded_csv_core::resource::id::PrivateKey,
             escrow: &str,
         ) {
             let hex_key = hex::encode(key.derive_pubkey().to_bytes());
@@ -3935,7 +3935,7 @@ mod tests {
         bundle_address(&request_for(3, 3, "http://127.0.0.1:9")).unwrap()
     }
 
-    fn claimed_by(key: &glass_core::resource::id::PrivateKey, at: u64) -> Custody {
+    fn claimed_by(key: &shielded_csv_core::resource::id::PrivateKey, at: u64) -> Custody {
         Custody::Claimed {
             at,
             to: claimed_address(),
@@ -4024,7 +4024,7 @@ mod tests {
         );
         std::fs::write(names.keyfile(&escrow), b"kept").unwrap();
         let request = |address: u8| request_for(address, address, "http://127.0.0.1:9");
-        let claim = |key: &glass_core::resource::id::PrivateKey, address: u8| {
+        let claim = |key: &shielded_csv_core::resource::id::PrivateKey, address: u8| {
             let request = request(address);
             (
                 Signed::new(
@@ -4326,9 +4326,9 @@ mod tests {
     impl SlowProofs {
         fn request(
             &self,
-        ) -> glass_wallet::transport::BoxFuture<
+        ) -> shielded_csv_wallet::transport::BoxFuture<
             '_,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
         > {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4339,7 +4339,7 @@ mod tests {
         }
     }
 
-    impl glass_wallet::transport::Transport for SlowProofs {
+    impl shielded_csv_wallet::transport::Transport for SlowProofs {
         fn request<'a>(
             &'a self,
             _: &'static str,
@@ -4347,9 +4347,9 @@ mod tests {
             _: Option<String>,
             _: Vec<u8>,
             _: usize,
-        ) -> glass_wallet::transport::BoxFuture<
+        ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
         > {
             SlowProofs::request(self)
         }
@@ -4357,9 +4357,9 @@ mod tests {
             &'a self,
             _: &'a str,
             _: usize,
-        ) -> glass_wallet::transport::BoxFuture<
+        ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
         > {
             self.request()
         }
@@ -4369,9 +4369,9 @@ mod tests {
             _: &'static str,
             _: Vec<u8>,
             _: usize,
-        ) -> glass_wallet::transport::BoxFuture<
+        ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
         > {
             self.request()
         }
@@ -4381,9 +4381,9 @@ mod tests {
             _: &'static str,
             _: Vec<u8>,
             _: usize,
-        ) -> glass_wallet::transport::BoxFuture<
+        ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
         > {
             self.request()
         }
@@ -4403,7 +4403,7 @@ mod tests {
             delay: Duration::from_millis(350),
             requests: Default::default(),
         });
-        let validator = glass_core::testing::validator_key(5).service_key();
+        let validator = shielded_csv_core::testing::validator_key(5).service_key();
         let names = Names::open(
             Network {
                 vrpc: Some("http://127.0.0.1:9".into()),
@@ -4474,7 +4474,7 @@ mod tests {
     /// An upload signed by `key` for `handle`.
     async fn send(
         names: &Names,
-        key: &glass_core::resource::id::PrivateKey,
+        key: &shielded_csv_core::resource::id::PrivateKey,
         handle: &str,
         upload: &Bundles,
     ) -> Answer<Account> {

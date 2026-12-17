@@ -32,11 +32,11 @@ class ValidatorKey(unittest.TestCase):
         leaves.mkdir(mode=0o700)
         (leaves / 'roots.leaves').write_bytes(b'')
         (leaves / 'subtree-0').write_bytes(b'GLXSUBT1')
-        config = base / 'glass_coins.toml'
-        config.write_text((ROOT / 'deploy/glass_coins.toml').read_text()
+        config = base / 'shielded_csv.toml'
+        config.write_text((ROOT / 'deploy/shielded_csv.toml').read_text()
                           .replace('service_key = "VALIDATOR_SERVICE_KEY"', f'service_key = "{SERVICE_KEY}"')
-                          .replace('/var/lib/glasscoins/node-validator-key/node-service.key', str(key))
-                          .replace('/var/lib/glasscoins/node-validator', str(leaves)))
+                          .replace('/var/lib/shieldedcsv/node-validator-key/node-service.key', str(key))
+                          .replace('/var/lib/shieldedcsv/node-validator', str(leaves)))
         return config, key, leaves
 
     def check(self, config, *away, user=None):
@@ -76,7 +76,7 @@ class ValidatorKey(unittest.TestCase):
                     key.unlink()
                 else:
                     shutil.rmtree(leaves)
-                self.refused(self.check(config), 'glass node keygen')
+                self.refused(self.check(config), 'shielded_csv node keygen')
 
     def test_a_key_that_has_signed_needs_all_three_leaf_stores(self):
         # The node writes <key file>.used before it first signs; from then on
@@ -159,7 +159,7 @@ class ValidatorKey(unittest.TestCase):
     def test_the_shipped_configs_keep_key_and_leaves_out_of_the_node_directories(self):
         # A new network or reset moves these node directories aside; the key
         # file and its leaf stores must stay where they are.
-        for name, node_dirs in [('deploy/glass_coins.toml', ['/var/lib/glasscoins/node'])]:
+        for name, node_dirs in [('deploy/shielded_csv.toml', ['/var/lib/shieldedcsv/node'])]:
             with self.subTest(config=name):
                 text = (ROOT / name).read_text().split('\n[validator]\n', 1)[1].split('\n[', 1)[0]
                 for key in ['service_key_file', 'data_dir']:

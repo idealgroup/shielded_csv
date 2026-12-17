@@ -246,9 +246,9 @@ export const RESERVED_MS = 2 * 60 * 1000;
 // a reservation is judged by its age instead ([`RESERVED_MS`]).
 export function tokenLocks(locks) {
   if (!locks?.request) return { lock: (fn) => fn(), hold: (_token, fn) => fn(), held: undefined };
-  const name = (token) => `glass_withdrawal_token:${String(token).slice(-32)}`;
+  const name = (token) => `shielded_csv_withdrawal_token:${String(token).slice(-32)}`;
   return {
-    lock: (fn) => locks.request("glass_withdrawal_tokens", fn),
+    lock: (fn) => locks.request("shielded_csv_withdrawal_tokens", fn),
     hold: (token, fn) => locks.request(name(token), fn),
     held: (token) => locks.request(name(token), { ifAvailable: true }, (lock) => lock === null),
   };
@@ -295,7 +295,7 @@ export const MAX_KEPT_GATES = 8;
 // withdrawals were given (`settleTokens`), and it is given back only when
 // the wallet says it went with none. Each token is used or not on its own,
 // so one given back is usable again whichever others were handed out since.
-export function createWithdrawalTokens({ storage, key = "glass_withdrawal_tokens" }) {
+export function createWithdrawalTokens({ storage, key = "shielded_csv_withdrawal_tokens" }) {
   const prefix = `${key}:`;
   const nameOf = (owner, gate) => prefix + JSON.stringify([owner, gate.issuer, gate.epoch, gate.key ?? null]);
   const map = (value) => (value && typeof value === "object" ? value : {});
@@ -412,7 +412,7 @@ export const WITHDRAWAL_DRAFT_MS = 24 * 60 * 60 * 1000;
 // The withdrawal a wallet left at the post step (Post on X, Copy text),
 // kept in this browser to fill Send in again after the page is reloaded: a
 // phone often reloads a tab left for X. One record per wallet, under `key`
-// and the wallet's identity (`owner`), `glass_withdrawal_draft:["<owner>"]`,
+// and the wallet's identity (`owner`), `shielded_csv_withdrawal_draft:["<owner>"]`,
 // so another wallet's is never read: either `{ to, amount }`, a new
 // withdrawal's Bitcoin address and amount in sats, or `{ unlock }`, a
 // waiting withdrawal's Unlock (its Activity id), with when it was written
@@ -422,7 +422,7 @@ export const WITHDRAWAL_DRAFT_MS = 24 * 60 * 60 * 1000;
 // ignored, never removed when read (another tab may be writing a new one
 // meanwhile), and the next written over it. Storage that refuses is
 // ignored: nothing is kept, or nothing dropped.
-export function createWithdrawalDrafts({ storage, key = "glass_withdrawal_draft" }) {
+export function createWithdrawalDrafts({ storage, key = "shielded_csv_withdrawal_draft" }) {
   const nameOf = (owner) => `${key}:${JSON.stringify([owner])}`;
   return {
     save(owner, draft, { now = Date.now() } = {}) {

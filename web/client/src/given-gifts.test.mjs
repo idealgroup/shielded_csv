@@ -28,7 +28,7 @@ function tab(storage, wallet) {
   const setState = (change) => { state = typeof change === "function" ? change(state) : change; };
   const context = vm.createContext({
     localStorage: storage, givenGiftStore: store, readGifts: () => store.list(),
-    GIFTS_KEY: "glass_gifts", GIFT_KEPT_MS: 604800000, GIFT_CHECK_MS: 20000,
+    GIFTS_KEY: "shielded_csv_gifts", GIFT_KEPT_MS: 604800000, GIFT_CHECK_MS: 20000,
     GIFT_RANK: { not_ready: 0, ready: 1, claimed: 2 },
     readJson: (key, fallback) => JSON.parse(storage.getItem(key)) ?? fallback,
     writeJson: (key, value) => storage.setItem(key, JSON.stringify(value)),
@@ -50,7 +50,7 @@ function tab(storage, wallet) {
 
 test("a delayed status update cannot erase a gift funded by another tab", async () => {
   const storage = memoryStorage();
-  storage.setItem("glass_gifts", JSON.stringify([A]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([A]));
   let finishStatus;
   const status = new Promise((resolve) => { finishStatus = resolve; });
   const staleTab = tab(storage, { giftStatus: async () => status });
@@ -78,11 +78,11 @@ test("concurrent creates and out-of-order status updates preserve every gift", (
 
 test("a removal marker hides only its gift and a late status result cannot bring it back", () => {
   const storage = memoryStorage();
-  storage.setItem("glass_gifts", JSON.stringify([A]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([A]));
   const first = createGivenGiftStore(storage), second = createGivenGiftStore(storage);
   const b = second.add(B);
   const a = first.list().find((gift) => gift.secret === A.secret);
-  storage.setItem(`glass_given_gift:${a.id}:removed`, "1"); second.advance(a.id, "ready");
+  storage.setItem(`shielded_csv_given_gift:${a.id}:removed`, "1"); second.advance(a.id, "ready");
   assert.deepEqual(createGivenGiftStore(storage).list(), [b]);
 });
 
@@ -96,23 +96,23 @@ test("giver storage events include record, status, removal and older-array chang
   const storage = memoryStorage();
   const store = createGivenGiftStore(storage);
   const gift = store.add(A);
-  assert.equal(store.handlesStorageEvent({ key: `glass_given_gift:${gift.id}` }), true);
-  assert.equal(store.handlesStorageEvent({ key: `glass_given_gift:${gift.id}:ready` }), true);
-  assert.equal(store.handlesStorageEvent({ key: `glass_given_gift:${gift.id}:removed` }), true);
-  assert.equal(store.handlesStorageEvent({ key: "glass_gifts" }), true);
+  assert.equal(store.handlesStorageEvent({ key: `shielded_csv_given_gift:${gift.id}` }), true);
+  assert.equal(store.handlesStorageEvent({ key: `shielded_csv_given_gift:${gift.id}:ready` }), true);
+  assert.equal(store.handlesStorageEvent({ key: `shielded_csv_given_gift:${gift.id}:removed` }), true);
+  assert.equal(store.handlesStorageEvent({ key: "shielded_csv_gifts" }), true);
   assert.equal(store.handlesStorageEvent({ key: null }), true);
   assert.equal(Boolean(store.handlesStorageEvent({ key: "other" })), false);
 });
 
 test("legacy removal stays attached to its gift when an older tab compacts the array", () => {
   const storage = memoryStorage();
-  storage.setItem("glass_gifts", JSON.stringify([A, B]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([A, B]));
   const store = createGivenGiftStore(storage);
   const a = store.list().find((gift) => gift.secret === A.secret);
   const b = store.list().find((gift) => gift.secret === B.secret);
-  storage.setItem(`glass_given_gift:${a.id}:removed`, "1");
+  storage.setItem(`shielded_csv_given_gift:${a.id}:removed`, "1");
   // An already-open older app removes A and rewrites the shared old array.
-  storage.setItem("glass_gifts", JSON.stringify([B]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([B]));
   const recovered = createGivenGiftStore(storage).list();
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0].secret, B.secret);
@@ -121,11 +121,11 @@ test("legacy removal stays attached to its gift when an older tab compacts the a
 
 test("legacy status and duplicate identity survive reordering without transferring to another gift", () => {
   const storage = memoryStorage();
-  storage.setItem("glass_gifts", JSON.stringify([A, B]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([A, B]));
   const store = createGivenGiftStore(storage);
   const id = store.list().find((gift) => gift.secret === A.secret).id;
   store.advance(id, "claimed");
-  storage.setItem("glass_gifts", JSON.stringify([B, A, { ...A, status: "ready" }]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([B, A, { ...A, status: "ready" }]));
   const reordered = store.list();
   assert.equal(reordered.length, 2);
   assert.equal(reordered.find((gift) => gift.secret === A.secret).id, id);
@@ -138,15 +138,15 @@ test("stable legacy ids match SHA-256 and keep cash secrets out of markers", () 
   const secrets = [A.secret, B.secret, "00".repeat(16), "ff".repeat(16), ...Array.from({ length: 64 }, () => randomBytes(16).toString("hex"))];
   for (const secret of secrets) {
     const storage = memoryStorage();
-    storage.setItem("glass_gifts", JSON.stringify([{ ...A, secret }]));
+    storage.setItem("shielded_csv_gifts", JSON.stringify([{ ...A, secret }]));
     const store = createGivenGiftStore(storage);
     const gift = store.list()[0];
-    const expected = createHash("sha256").update(`glass gift id:${secret}`).digest("hex");
+    const expected = createHash("sha256").update(`shielded_csv gift id:${secret}`).digest("hex");
     assert.equal(gift.id, `legacy-${expected}`);
     store.advance(gift.id, "ready");
     for (let i = 0; i < storage.length; i++) {
       const key = storage.key(i);
-      if (key === "glass_gifts") continue; // The untouched legacy array owns the secret.
+      if (key === "shielded_csv_gifts") continue; // The untouched legacy array owns the secret.
       assert.equal(key.includes(secret), false);
       assert.equal(storage.getItem(key).includes(secret), false);
     }
@@ -155,9 +155,9 @@ test("stable legacy ids match SHA-256 and keep cash secrets out of markers", () 
 
 test("obsolete positional markers never hide or relabel a shifted legacy gift", () => {
   const storage = memoryStorage();
-  storage.setItem("glass_gifts", JSON.stringify([B]));
-  storage.setItem("glass_given_gift:legacy-0:removed", "1");
-  storage.setItem("glass_given_gift:legacy-0:claimed", "1");
+  storage.setItem("shielded_csv_gifts", JSON.stringify([B]));
+  storage.setItem("shielded_csv_given_gift:legacy-0:removed", "1");
+  storage.setItem("shielded_csv_given_gift:legacy-0:claimed", "1");
   const gifts = createGivenGiftStore(storage).list();
   assert.equal(gifts.length, 1);
   assert.equal(gifts[0].secret, B.secret);
@@ -185,7 +185,7 @@ test("a record saved without its address is offered again once this network show
   // network shows was made here, one it shows nothing of.
   const { address: _a, ...legacyA } = A;
   const { address: _b, ...legacyB } = B;
-  storage.setItem("glass_gifts", JSON.stringify([legacyA]));
+  storage.setItem("shielded_csv_gifts", JSON.stringify([legacyA]));
   const store = createGivenGiftStore(storage);
   const kept = store.add(legacyB);
   const asked = [];
@@ -293,9 +293,9 @@ test("the coins returned are read from the taken-back markers, whatever the reco
   assert.deepEqual([...store.returnedCoins()], []);
   store.markTakenBack(a.id, "cd".repeat(32));
   store.markTakenBack(b.id, null);
-  storage.setItem("glass_given_gift:x:taken_back_other", "ef".repeat(32));
-  storage.setItem("glass_other:y:taken_back", "ef".repeat(32));
+  storage.setItem("shielded_csv_given_gift:x:taken_back_other", "ef".repeat(32));
+  storage.setItem("shielded_csv_other:y:taken_back", "ef".repeat(32));
   assert.deepEqual([...store.returnedCoins()], ["cd".repeat(32)], "a coin unknown, and keys not markers, add none");
-  storage.removeItem(`glass_given_gift:${a.id}`);
+  storage.removeItem(`shielded_csv_given_gift:${a.id}`);
   assert.deepEqual([...store.returnedCoins()], ["cd".repeat(32)], "kept with no record beside it");
 });

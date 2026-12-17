@@ -7,7 +7,7 @@
 //! paying each other to find how many a node serves at once.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example flood -- <scenario> [options]
+//! cargo run --release -p shielded-csv-cli --example flood -- <scenario> [options]
 //! ```
 //!
 //! Prints a timeline every five seconds and a table per route at the end;
@@ -26,13 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
-use glass_core::backup::sign_backup;
-use glass_core::courier::{
+use shielded_csv_core::backup::sign_backup;
+use shielded_csv_core::courier::{
     PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
 };
-use glass_core::hash::ZERO_DIGEST;
-use glass_core::resource::id::{IDSeed, MailboxOpening, PrivateKey};
-use glass_core::transaction::Transaction;
+use shielded_csv_core::hash::ZERO_DIGEST;
+use shielded_csv_core::resource::id::{IDSeed, MailboxOpening, PrivateKey};
+use shielded_csv_core::transaction::Transaction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 

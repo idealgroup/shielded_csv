@@ -12,7 +12,7 @@ set -euo pipefail
 cp deploy/pr269-preview/network.json web/client/network.json
 scripts/build-wasm.sh web/client/pkg
 (cd web && npm ci && npm run build)
-python3 deploy/pr269-preview/prepare.py web /tmp/pr269-package /opt/glass-gift-preview/release-REVISION
+python3 deploy/pr269-preview/prepare.py web /tmp/pr269-package /opt/shielded-csv-gift-preview/release-REVISION
 ```
 
 The packager writes the checkout's consensus version to `consensus-version` in
@@ -24,7 +24,7 @@ empty values (Bash):
 
 ```sh
 set -euo pipefail
-packaged=$(cat /opt/glass-gift-preview/release-REVISION/consensus-version)
+packaged=$(cat /opt/shielded-csv-gift-preview/release-REVISION/consensus-version)
 running=$(curl -fsS http://127.0.0.1:17680/status | python3 -c 'import json, sys; print(json.load(sys.stdin)["consensus_version"])')
 [[ $packaged =~ ^[0-9]+$ && $running =~ ^[0-9]+$ && $packaged == "$running" ]]
 ```
@@ -34,7 +34,7 @@ checkout and install the test executable in the package (Bash and Python 3):
 
 ```sh
 set -euo pipefail
-fixture=$(cargo test --locked -p glass-cli --test lightning --no-run --message-format=json |
+fixture=$(cargo test --locked -p shielded-csv-cli --test lightning --no-run --message-format=json |
   python3 -c 'import json, sys
 for event in map(json.loads, sys.stdin):
     if event["reason"] == "compiler-artifact" and event["target"]["name"] == "lightning" and event.get("executable"):
@@ -50,7 +50,7 @@ invoices. These and `bob@pay.test` quote a 3-sat routing cap and simulate a
 after a restart, and forgets each an hour after it expires. It does not start on a record file it cannot read
 or parse (move the file aside to start empty), and an invoice it cannot record is
 not issued: `/examples` answers `503` until writing works again. To check the quote endpoint on isolated loopback services,
-run `cargo test --locked -p glass-cli --test lightning -- --exact preview::preview_quotes_three_sats`.
+run `cargo test --locked -p shielded-csv-cli --test lightning -- --exact preview::preview_quotes_three_sats`.
 
 The faucet no longer mints: the network's genesis deposit funds it
 (`[genesis_deposit]` in `node.toml`), and block 1 pays the address of the
@@ -60,10 +60,10 @@ address in the release's config (Bash):
 
 ```sh
 set -euo pipefail
-release=/opt/glass-gift-preview/release-REVISION
-systemctl stop glass-pr269-faucet.service
-address=$(systemd-run --quiet --wait --pipe -p DynamicUser=yes -p StateDirectory=glass-pr269-faucet \
-  "$release/glass" faucet --config "$release/node.toml" address)
+release=/opt/shielded-csv-gift-preview/release-REVISION
+systemctl stop shielded-csv-pr269-faucet.service
+address=$(systemd-run --quiet --wait --pipe -p DynamicUser=yes -p StateDirectory=shielded-csv-pr269-faucet \
+  "$release/shielded_csv" faucet --config "$release/node.toml" address)
 [[ $address =~ ^[0-9a-f]{64}$ ]]
 sed -i "s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$release/node.toml"
 ```
@@ -82,17 +82,17 @@ in both `deploy/pr269-preview/node.toml` (`nonce`) and
 `deploy/pr269-preview/network.json` (`"nonce"`); the packager refuses a
 package whose two files differ, and the wallet must be rebuilt, since it
 carries `network.json`. Never reuse a nonce the preview has run. Then, on the
-VPS, move `/var/lib/glass-pr269-node` and the faucet's state directory aside
+VPS, move `/var/lib/shielded-csv-pr269-node` and the faucet's state directory aside
 and run the command above, which makes the new network's faucet wallet. A
 release that keeps the network (the same nonce) moves nothing aside. These
 steps have not been run on the VPS.
 
-Include the matching Linux `glass` binary alongside `preview-ln`. Install the rendered service units for services being upgraded, reload
-systemd, and enable and restart `glass-pr269-courier.service` before activating the
+Include the matching Linux `shielded_csv` binary alongside `preview-ln`. Install the rendered service units for services being upgraded, reload
+systemd, and enable and restart `shielded-csv-pr269-courier.service` before activating the
 packaged `gift-preview.caddy` site. A wallet-only deploy can leave the courier running
 against its installed release. Keep that release until its services have been upgraded.
 
 The public courier listens on port 17691 and opens the existing
-`/var/lib/glass-pr269-courier` mailbox directory across releases. The wallet, faucet
+`/var/lib/shielded-csv-pr269-courier` mailbox directory across releases. The wallet, faucet
 and courier take their public courier URL from the same wallet configuration.
 After deployment, create a fresh preview wallet and verify its 2,000-coin welcome balance.

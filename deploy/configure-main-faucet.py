@@ -25,7 +25,7 @@ def configure(root, wallet_host, faucet_host, social_enabled):
     page = f"{origin}/" if enabled else f"{origin}/faucet-page"
 
     network_path = root / "web/client/network.json"
-    config_path = root / "deploy/glass_coins.toml"
+    config_path = root / "deploy/shielded_csv.toml"
     caddy_path = root / "deploy/Caddyfile"
     network = json.loads(network_path.read_text(encoding="utf-8"))
     config = config_path.read_text(encoding="utf-8")

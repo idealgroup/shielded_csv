@@ -19,7 +19,7 @@ WORKFLOW = 'deploy-staging.yml'
 # app build (test_a_placeholder_service_key_stops_the_build).
 SERVICE_KEY = 'c3' * 49
 PLACEHOLDER = 'service_key = "STAGING_VALIDATOR_SERVICE_KEY"'
-SHIPPED = (STAGING / 'glass_coins.toml').read_text()
+SHIPPED = (STAGING / 'shielded_csv.toml').read_text()
 assert PLACEHOLDER in SHIPPED
 CONFIG = SHIPPED.replace(PLACEHOLDER, f'service_key = "{SERVICE_KEY}"')
 
@@ -32,7 +32,7 @@ NAMES_KEPT = [f'names/{"ab" * 32}/{name}' for name in ['names.json', 'used.bin',
 class StagingSite(unittest.TestCase):
     def build(self, host='staging.example.org', faucet_host='faucet.staging.example.org', config=CONFIG):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'glass_coins.toml'
+            path = Path(temporary) / 'shielded_csv.toml'
             path.write_text(config)
             network = Path(temporary) / 'network.json'
             shutil.copy2(ROOT / 'web/client/network.json', network)
@@ -46,7 +46,7 @@ class StagingSite(unittest.TestCase):
         result, network = self.build(config=SHIPPED)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('[validator] service_key', result.stderr)
-        self.assertIn('glass node keygen', result.stderr)
+        self.assertIn('shielded_csv node keygen', result.stderr)
         self.assertEqual(network['chain'], 'local')
 
     def test_network_json_names_the_staging_origin_and_pins_the_config_keys(self):
@@ -88,7 +88,7 @@ class StagingSite(unittest.TestCase):
 
     def build_with(self, config):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'glass_coins.toml'
+            path = Path(temporary) / 'shielded_csv.toml'
             path.write_text(config)
             network = Path(temporary) / 'network.json'
             shutil.copy2(ROOT / 'web/client/network.json', network)
@@ -202,7 +202,7 @@ class StagingSite(unittest.TestCase):
                 ('[names] # tips to X handles', 'enable = true', True),
                 ('[ names ]', 'enable = true', True),
             ]:
-                edited = Path(temporary) / 'glass_coins.toml'
+                edited = Path(temporary) / 'shielded_csv.toml'
                 edited.write_text(config.replace('[names]\nenable = true', f'{header}\n{body}'))
                 network = Path(temporary) / 'network.json'
                 local = json.loads((ROOT / 'web/client/network.json').read_text())
@@ -227,7 +227,7 @@ class StagingSite(unittest.TestCase):
                 ('[names]', 'enable = True'), ('["names"]', 'enable = true'), ('[names]', '"enable" = true'),
                 ("['names']", "'enable' = true"),
             ]:
-                edited = Path(temporary) / 'glass_coins.toml'
+                edited = Path(temporary) / 'shielded_csv.toml'
                 edited.write_text(config.replace('[names]\nenable = true', f'{header}\n{body}'))
                 network = Path(temporary) / 'network.json'
                 shutil.copy2(ROOT / 'web/client/network.json', network)
@@ -255,7 +255,7 @@ class StagingSite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             network = Path(temporary) / 'network.json'
             shutil.copy2(ROOT / 'web/client/network.json', network)
-            config = Path(temporary) / 'glass_coins.toml'
+            config = Path(temporary) / 'shielded_csv.toml'
             config.write_text(CONFIG)
             result = subprocess.run(
                 [sys.executable, '-c', blocked, str(STAGING / 'network-json.py'),
@@ -272,16 +272,16 @@ class StagingSite(unittest.TestCase):
         self.assertIn('app = "https://DEPLOY_HOST/"', names, 'the sign-in comes back to the wallet')
         data_dir = re.search(r'data_dir = "([^"]+)"', names).group(1)
         # Durable, apart from the faucet's own directory.
-        self.assertTrue(data_dir.startswith('/var/lib/glass-faucet-test/'), data_dir)
+        self.assertTrue(data_dir.startswith('/var/lib/shielded-csv-faucet-test/'), data_dir)
         self.assertNotIn('/run/', data_dir)
-        unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
+        unit = (STAGING / 'shielded-csv-faucet-test-faucet.service').read_text()
         states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
         self.assertIn(data_dir, ['/var/lib/' + state for state in states], 'the unit makes the directory writable')
         self.assertIn('ProtectSystem=strict', unit)
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
         self.assertNotEqual(re.search(r'(?m)^data_dir = "([^"]+)"', faucet).group(1), data_dir)
         # The faucet host proxies every /faucet/ path, /faucet/names/ among them,
-        # to the faucet, whose routes allow any origin (glass_node::rpc::cors).
+        # to the faucet, whose routes allow any origin (shielded_csv_node::rpc::cors).
         site = (STAGING / 'site.caddy').read_text()
         addr = re.search(r'\n\[faucet\]\naddr = "127\.0\.0\.1:(\d+)"', config).group(1)
         self.assertRegex(site, r'FAUCET_HOST \{[^}]*handle_path /faucet/\* \{\s*reverse_proxy 127\.0\.0\.1:' + addr)
@@ -330,16 +330,16 @@ class StagingSite(unittest.TestCase):
         bridge = re.search(r'(?ms)^\[bridge\]\n.*?^data_dir = "([^"]+)"', config).group(1)
         source = (ROOT / 'crates/node/src/bridge.rs').read_text()
         store_format = re.search(r'const STORE_FORMAT: u32 = (\d+);', source).group(1)
-        self.assertEqual(bridge, f'/var/lib/glass-faucet-test/bridge-v{store_format}')
+        self.assertEqual(bridge, f'/var/lib/shielded-csv-faucet-test/bridge-v{store_format}')
 
     def test_units_run_as_the_staging_user_and_read_the_installed_config(self):
         for path in STAGING.glob('*.service'):
             unit = path.read_text()
-            self.assertIn('User=glass-faucet-test\n', unit, path.name)
+            self.assertIn('User=shielded-csv-faucet-test\n', unit, path.name)
         for name in ['node', 'faucet', 'lightning']:
-            unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
-            self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+            unit = (STAGING / f'shielded-csv-faucet-test-{name}.service').read_text()
+            self.assertIn(f'shielded_csv {name} --config /opt/shielded-csv-faucet-test/shielded_csv.toml', unit)
+        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (STAGING / 'shielded-csv-faucet-test-node.service').read_text())
 
     # What a network leaves on the host, by the section of the config whose
     # data_dir holds it.
@@ -379,14 +379,14 @@ class StagingSite(unittest.TestCase):
 
     def host_config(self, base, data, change=lambda config: config):
         """The staging config as installed on a host whose data is in `data`."""
-        config = CONFIG.replace('/var/lib/glass-faucet-test', str(data))
-        path = base / 'glass_coins.toml'
+        config = CONFIG.replace('/var/lib/shielded-csv-faucet-test', str(data))
+        path = base / 'shielded_csv.toml'
         path.write_text(change(config))
         # The stand-in for the build's binary beside it, whose `faucet
         # address` prints FAUCET.
-        glass = base / 'glass'
-        glass.write_text(f'#!/bin/sh\n[ "$1 $4" = "faucet address" ] || exit 2\necho {self.FAUCET}\n')
-        glass.chmod(0o755)
+        shielded_csv = base / 'shielded_csv'
+        shielded_csv.write_text(f'#!/bin/sh\n[ "$1 $4" = "faucet address" ] || exit 2\necho {self.FAUCET}\n')
+        shielded_csv.chmod(0o755)
         return path
 
     FAUCET = 'fa' * 32
@@ -434,7 +434,7 @@ class StagingSite(unittest.TestCase):
             for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v12', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
             # The new network's genesis deposit pays the faucet's new wallet.
-            config = (Path(temporary) / 'first/glass_coins.toml').read_text()
+            config = (Path(temporary) / 'first/shielded_csv.toml').read_text()
             self.assertIn(f'\nrecipient = "{self.FAUCET}"\n', config)
             self.assertNotIn('recipient = "FAUCET_ADDRESS"', config)
             for path, text in self.KEPT.items():
@@ -458,7 +458,7 @@ class StagingSite(unittest.TestCase):
             # Only the faucet's directory, for the new network's wallet.
             self.assertEqual([p.name for p in data.iterdir()], ['faucet'])
             self.assertEqual(list((data / 'faucet').iterdir()), [])
-            self.assertIn(['systemctl', 'start', 'glass-faucet-test-node'], host.read()['calls'])
+            self.assertIn(['systemctl', 'start', 'shielded-csv-faucet-test-node'], host.read()['calls'])
 
     def reserve(self, base, marker='c924', record=None, change=None):
         """Run the marker reservation against the stand-in host for a staged
@@ -467,7 +467,7 @@ class StagingSite(unittest.TestCase):
         host = Host(base)
         config = CONFIG
         config = change(config) if change else config.replace('marker = "d3b6"', f'marker = "{marker}"')
-        staged = base / 'glass_coins.toml'
+        staged = base / 'shielded_csv.toml'
         staged.write_text(config)
         directory = base / 'deploy-state'
         if record is not None:
@@ -520,21 +520,21 @@ class StagingSite(unittest.TestCase):
             # The new directory's entry is synced with the record.
             self.assertEqual(host.read()['calls'][0][-1], temporary)
         script = (STAGING / 'reserve-marker.sh').read_text()
-        self.assertIn('dir=${2:-/var/lib/glass-faucet-test-deploy}\n', script)
+        self.assertIn('dir=${2:-/var/lib/shielded-csv-faucet-test-deploy}\n', script)
         for unit in STAGING.glob('*.service'):
-            self.assertNotIn('glass-faucet-test-deploy', unit.read_text(), unit.name)
+            self.assertNotIn('shielded-csv-faucet-test-deploy', unit.read_text(), unit.name)
 
     def test_the_marker_is_on_the_record_before_its_config_is_installed(self):
         # The node unit is enabled: once the config is on the host, a reboot
         # starts the network it names.
         step = workflow_step('Install and restart the node', WORKFLOW)
         order = [step.index(line) for line in [
-            'bash "$stage/reserve-marker.sh" "$stage/glass_coins.toml"\n',
-            'install -d /opt/glass-faucet-test\n',
-            'install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml\n',
+            'bash "$stage/reserve-marker.sh" "$stage/shielded_csv.toml"\n',
+            'install -d /opt/shielded-csv-faucet-test\n',
+            'install -m 644 "$stage/shielded_csv.toml" /opt/shielded-csv-faucet-test/shielded_csv.toml\n',
             'bash "$stage/restart-node.sh" "$stage"\n']]
         self.assertEqual(order, sorted(order))
-        self.assertEqual(step.count('glass_coins.toml'), 3)
+        self.assertEqual(step.count('shielded_csv.toml'), 3)
         self.assertNotIn('marker', (STAGING / 'restart-node.sh').read_text().split('set -euo pipefail', 1)[1])
 
     def test_the_faucet_keeps_its_wallet_for_its_network_and_nothing_else(self):
@@ -542,19 +542,19 @@ class StagingSite(unittest.TestCase):
         # long as its network: kept across the faucet's restarts, and set
         # aside with the network on each deploy (restart-node.sh). The CLI
         # keyfile under /run, which a build may refuse, goes at every start.
-        unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
+        unit = (STAGING / 'shielded-csv-faucet-test-faucet.service').read_text()
         config = CONFIG
         kept = re.search(r'(?ms)^\[faucet\]\n.*?^data_dir = "([^"]+)"', config).group(1)
-        self.assertEqual(kept, '/var/lib/glass-faucet-test/faucet')
+        self.assertEqual(kept, '/var/lib/shielded-csv-faucet-test/faucet')
         states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
-        self.assertIn('glass-faucet-test/faucet', states)
+        self.assertIn('shielded-csv-faucet-test/faucet', states)
         self.assertIn('\nrecipient = "FAUCET_ADDRESS"\n', config)
-        directory = '/run/glass-faucet-test-faucet'
+        directory = '/run/shielded-csv-faucet-test-faucet'
         keyfile = re.search(r'(?ms)^\[wallet\]\n.*?^keyfile = "([^"]+)"', config).group(1)
         self.assertEqual(str(Path(keyfile).parent), directory)
         self.assertIn(f'RuntimeDirectory={Path(directory).name}\n', unit)
         self.assertIn(f'ExecStartPre=/usr/bin/find {directory} -mindepth 1 -delete\n', unit)
-        self.assertIn('User=glass-faucet-test\n', unit)
+        self.assertIn('User=shielded-csv-faucet-test\n', unit)
         # The faucet's wallet and the names registries are the unit's
         # directories kept.
         emptied = unit.split('ExecStartPre=')[1].split('\n')[0]
@@ -562,7 +562,7 @@ class StagingSite(unittest.TestCase):
         self.assertNotIn(kept, emptied)
         # What the command does, on a directory like the host's.
         with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary) / 'glass-faucet-test-faucet'
+            base = Path(temporary) / 'shielded-csv-faucet-test-faucet'
             for path in ['faucet.lock', 'wallet/wallet.bin', 'wallet/tokens.key', 'wallet.bak-3/wallet.bin', '.hidden']:
                 (base / path).parent.mkdir(parents=True, exist_ok=True)
                 (base / path).write_text('old')
@@ -604,7 +604,7 @@ class StagingSite(unittest.TestCase):
             self.assertEqual([p.name for p in lightning.glob('lightning.set-aside.*')], [])
             # The payout service can write that directory, so root writes
             # nothing in it: the setting aside runs as the service's user.
-            self.assertIn('user=${4:-glass-faucet-test}\n', script)
+            self.assertIn('user=${4:-shielded-csv-faucet-test}\n', script)
             self.assertIn('runuser -u "$user" -- "$@"', script)
             self.assertIn('aside=$(as_service bash -s -- "$lightning" <<\'ROTATE\'\n', script)
             rotation = script.split("<<'ROTATE'\n", 1)[1].split('\nROTATE\n', 1)
@@ -682,9 +682,9 @@ class StagingSite(unittest.TestCase):
                 self.assertEqual(self.files(data), {**self.OLD, **self.PAYOUT, **self.KEPT})
                 self.assertEqual([call for call in host.read()['calls'] if call[0] == 'systemctl'], [])
 
-    def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/glass_coins.toml',),
+    def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/shielded_csv.toml',),
               change=lambda config: config, markers=''):
-        config = base / 'glass_coins.toml'
+        config = base / 'shielded_csv.toml'
         config.write_text(change(CONFIG))
         record = base / 'staging-markers'
         if markers is not None:
@@ -768,7 +768,7 @@ class StagingSite(unittest.TestCase):
             result, config = self.fresh(base, others=(taken,))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.network_of(config)[0], digest[4:8])
-            demo = re.search(r'(?m)^marker = "([0-9a-f]+)"$', (ROOT / 'deploy/glass_coins.toml').read_text()).group(1)
+            demo = re.search(r'(?m)^marker = "([0-9a-f]+)"$', (ROOT / 'deploy/shielded_csv.toml').read_text()).group(1)
             self.assertEqual(demo, '5c07')
             # So is the retired validator-sequenced demo's, which no config
             # sets any more: a run whose hash begins with it takes the next
@@ -802,9 +802,9 @@ class StagingSite(unittest.TestCase):
         step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)
         # Under `set -e` a failed restart would end the script before the
         # journal is read.
-        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin '
+        self.assertIn('systemctl restart shielded-csv-faucet-test-faucet shielded-csv-faucet-test-xstandin '
                       '|| { said faucet xstandin; exit 1; }\n', step)
-        self.assertIn('if ! systemctl restart glass-faucet-test-lightning; then', step)
+        self.assertIn('if ! systemctl restart shielded-csv-faucet-test-lightning; then', step)
         self.assertIn('::warning::Could not restart the staging Lightning payout service.', step)
         self.assertNotIn('127.0.0.1:9575/status', step)
         self.assertTrue(step.rstrip().endswith('  done\n  said faucet xstandin\n  exit 1\nREMOTE'), step[-100:])
@@ -816,23 +816,23 @@ class StagingSite(unittest.TestCase):
         # journal, the filter keeps what systemd says of the failure.
         said = step.split('--no-pager -o cat | ', 1)[1].split('\n', 1)[0]
         journal = '\n'.join([
-            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
-            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
-            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
-            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
-            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 1.',
-            'Stopped glass-faucet-test-faucet.service - Glass Coins staging faucet.',
-            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'Started shielded-csv-faucet-test-faucet.service - Shielded CSV staging faucet.',
+            'shielded-csv-faucet-test-faucet.service: Failed to locate executable /opt/shielded-csv-faucet-test/shielded_csv: No such file or directory',
+            'shielded-csv-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "shielded-csv-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'shielded-csv-faucet-test-faucet.service: Scheduled restart job, restart counter is at 1.',
+            'Stopped shielded-csv-faucet-test-faucet.service - Shielded CSV staging faucet.',
+            'Started shielded-csv-faucet-test-faucet.service - Shielded CSV staging faucet.',
             'Error: keyfile is not a valid wallet',
-            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
-            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 2.',
+            'shielded-csv-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            'shielded-csv-faucet-test-faucet.service: Scheduled restart job, restart counter is at 2.',
             'Error: keyfile is not a valid wallet',
         ]) + '\n'
         shown = subprocess.run(['bash', '-c', said], input=journal, capture_output=True, text=True)
         self.assertEqual(shown.stdout.splitlines(), [
-            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
-            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
-            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'shielded-csv-faucet-test-faucet.service: Failed to locate executable /opt/shielded-csv-faucet-test/shielded_csv: No such file or directory',
+            'shielded-csv-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "shielded-csv-faucet-test-faucet.service: Failed with result 'exit-code'.",
             'Error: keyfile is not a valid wallet',
         ])
 
@@ -841,19 +841,19 @@ class StagingSite(unittest.TestCase):
         choose = workflow_step("Choose this deploy's network", WORKFLOW)
         self.assertIn('https://mutinynet.com/api/blocks/tip/height', choose)
         # The record is read from the host, where reserve-marker.sh keeps it.
-        record = '/var/lib/glass-faucet-test-deploy/network-markers'
+        record = '/var/lib/shielded-csv-faucet-test-deploy/network-markers'
         self.assertIn(f"deploy \\\n  '[ ! -e {record} ] || cat {record}' \\\n  > \"$RUNNER_TEMP/staging-markers\"\n", choose)
         self.assertIn('markers=$dir/network-markers\n', (STAGING / 'reserve-marker.sh').read_text())
-        self.assertIn('python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \\\n'
+        self.assertIn('python3 deploy/staging/fresh-network.py deploy/staging/shielded_csv.toml \\\n'
                       '  "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \\\n'
-                      '  deploy/glass_coins.toml\n', choose)
+                      '  deploy/shielded_csv.toml\n', choose)
         order = [source.index(f'      - name: {name}\n') for name in
                  ['Set up ssh', "Choose this deploy's network", 'Build the web app',
                   'Copy the binary, config, units, app and Caddy site']]
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node.service']:
+        for unit in [STAGING / 'shielded-csv-faucet-test-node.service', ROOT / 'deploy/shieldedcsv-node.service']:
             self.assertIn('RestartPreventExitStatus=65 66 77 78\n', unit.read_text(), unit.name)
         # The L1 demo fails its deploy for either, with the data in place
         # (deploy/tests/test_main_node.py).

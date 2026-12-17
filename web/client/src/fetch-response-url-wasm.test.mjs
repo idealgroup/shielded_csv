@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // A host's own fetch (a wrapper, a mock) can answer with a Response it
 // built, whose `url` is empty. The compiled wallet reads such an answer as
@@ -31,7 +31,7 @@ test("WASM settles every call whatever a host's fetch answers", async () => {
     return answer(request);
   };
   try {
-    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
     const network = {
       publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local",
       publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100,
@@ -39,7 +39,7 @@ test("WASM settles every call whatever a host's fetch answers", async () => {
     // Without proof services, the gift's status is asked of its courier
     // alone, whose refusal reads "courier returned <status>: <body>".
     const settle = (on = network) => Promise.race([
-      GlassWallet.gift_status(on, GlassWallet.gift_secret()).then(() => "resolved", (error) => `rejected: ${error}`),
+      ShieldedCsvWallet.gift_status(on, ShieldedCsvWallet.gift_secret()).then(() => "resolved", (error) => `rejected: ${error}`),
       new Promise((resolve) => nativeTimeout(() => resolve("unsettled"), 5000)),
     ]);
     const settles = async (label) => {

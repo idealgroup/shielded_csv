@@ -29,7 +29,7 @@ DEPLOY_HOST {
 	handle_path /bridge/* {
 		reverse_proxy 127.0.0.1:9560
 	}
-	# glass lightning (glass-faucet-test-lightning.service): Lightning for coins.
+	# shielded_csv lightning (shielded-csv-faucet-test-lightning.service): Lightning for coins.
 	handle_path /lightning/* {
 		reverse_proxy 127.0.0.1:9575
 	}

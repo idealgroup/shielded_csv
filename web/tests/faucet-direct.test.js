@@ -4,17 +4,17 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import { JSDOM, VirtualConsole } from "jsdom";
-import init, { destination } from "../client/pkg/glass_faucet.js";
-import initWallet, { GlassWallet } from "../client/pkg/glass_wallet.js";
+import init, { destination } from "../client/pkg/shielded_csv_faucet.js";
+import initWallet, { ShieldedCsvWallet } from "../client/pkg/shielded_csv_wallet.js";
 
 const address = "3c".repeat(32);
 const courier = "https://dev-wallet.example/courier";
 const faucet = "https://dev-faucet.example/faucet";
-const pendingKey = "glass_direct_faucet_signin";
+const pendingKey = "shielded_csv_direct_faucet_signin";
 
 test("direct claim destinations are the network's own signed requests", async () => {
-  await init({ module_or_path: await readFile(new URL("../client/pkg/glass_faucet_bg.wasm", import.meta.url)) });
-  await initWallet({ module_or_path: await readFile(new URL("../client/pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await readFile(new URL("../client/pkg/shielded_csv_faucet_bg.wasm", import.meta.url)) });
+  await initWallet({ module_or_path: await readFile(new URL("../client/pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   // A wallet needs a browser store; nothing is fetched.
   globalThis.Window = class { static [Symbol.hasInstance](value) { return value === globalThis; } };
   globalThis.window = globalThis;
@@ -29,7 +29,7 @@ test("direct claim destinations are the network's own signed requests", async ()
     publisher: "http://publisher.invalid", courier, chain: "local", uniqueness_window: 200, max_anchor_age: 100,
     publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
   };
-  const { wallet } = await GlassWallet.create(network);
+  const { wallet } = await ShieldedCsvWallet.create(network);
   try {
     const request = await wallet.new_request();
     assert.match(request, /^rscsv1/);
@@ -54,7 +54,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
     plugins: [{
       name: "mock-claim-crypto",
       setup(builder) {
-        builder.onResolve({ filter: /glass_faucet(_bg\.wasm|\.js)$/ }, ({ path }) => ({ path, namespace: "claim" }));
+        builder.onResolve({ filter: /shielded_csv_faucet(_bg\.wasm|\.js)$/ }, ({ path }) => ({ path, namespace: "claim" }));
         builder.onLoad({ filter: /.*/, namespace: "claim" }, ({ path }) => ({
           contents: path.endsWith(".wasm") ? "export default ''" : `
             export default () => {};
@@ -80,7 +80,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   // What the mocked claim crypto asks the faucet for with a claim key, and
   // where that key's tokens are kept under the status's signing key.
   const blinded = (provider, key) => `blinded-${provider}-${key.slice(0, 4)}`;
-  const kept = (key, signing = "day-key") => `glass_direct_faucet_tokens_${signing}.${key.slice(0, 16)}`;
+  const kept = (key, signing = "day-key") => `shielded_csv_direct_faucet_tokens_${signing}.${key.slice(0, 16)}`;
   const waitFor = async find => {
     for (let i = 0; i < 100; i++) {
       const value = find();
@@ -107,7 +107,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
     window.navigator.locks = { request: async (_name, action) => action() };
     window.fetch = fetch;
     if (saved) {
-      window.localStorage.setItem("glass_direct_faucet_keys", JSON.stringify([{ key: saved.key, provider: "github", at: 1 }, ...(saved.stray ?? [])]));
+      window.localStorage.setItem("shielded_csv_direct_faucet_keys", JSON.stringify([{ key: saved.key, provider: "github", at: 1 }, ...(saved.stray ?? [])]));
       if (saved.pending) window.sessionStorage.setItem(pendingKey, saved.pending);
       if (saved.tokens) window.localStorage.setItem(kept(saved.key), JSON.stringify({ ...saved.tokens, owner: `day-key.${saved.key.slice(0, 16)}` }));
     }
@@ -137,7 +137,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
     assert.match(saved.key, /^[0-9a-f]{64}$/);
     assert.deepEqual(JSON.parse(saved.pending), { provider: "github", request: address, key: saved.key });
     // The sign-in's key is kept before the page leaves with it.
-    const keys = () => JSON.parse(window.localStorage.getItem("glass_direct_faucet_keys")).map(({ key, provider }) => ({ key, provider }));
+    const keys = () => JSON.parse(window.localStorage.getItem("shielded_csv_direct_faucet_keys")).map(({ key, provider }) => ({ key, provider }));
     assert.deepEqual(keys(), [{ key: saved.key, provider: "github" }]);
 
     // Back from the provider restores the page it left, which is free again.
@@ -229,8 +229,8 @@ test("direct sign-in preserves the destination and retries redemption after the 
     await waitFor(() => labels().includes("Claim with GitHub"));
     assert.deepEqual(labels(), ["Claim with GitHub", "Sign in with X"]);
     // An old key the faucet has nothing for is dropped; one with tokens stays.
-    await waitFor(() => JSON.parse(third.window.localStorage.getItem("glass_direct_faucet_keys")).length === 1);
-    assert.equal(JSON.parse(third.window.localStorage.getItem("glass_direct_faucet_keys"))[0].key, saved.key);
+    await waitFor(() => JSON.parse(third.window.localStorage.getItem("shielded_csv_direct_faucet_keys")).length === 1);
+    assert.equal(JSON.parse(third.window.localStorage.getItem("shielded_csv_direct_faucet_keys"))[0].key, saved.key);
 
     // An answered lookup is not made again, until the signing key changes:
     // then the new key's tokens are kept apart from the old key's.
@@ -269,7 +269,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
     const next = JSON.parse(await waitFor(() => window.sessionStorage.getItem(pendingKey)));
     assert.match(next.key, /^[0-9a-f]{64}$/);
     assert.notEqual(next.key, saved.key);
-    assert.deepEqual(JSON.parse(window.localStorage.getItem("glass_direct_faucet_keys")).map(entry => entry.key), [saved.key, next.key]);
+    assert.deepEqual(JSON.parse(window.localStorage.getItem("shielded_csv_direct_faucet_keys")).map(entry => entry.key), [saved.key, next.key]);
   } finally {
     fourth.window.close();
   }

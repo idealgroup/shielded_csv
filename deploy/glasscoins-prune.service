@@ -1,6 +1,0 @@
-[Unit]
-Description=Glass Coins: remove node data backups older than 7 days
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/glasscoins-prune

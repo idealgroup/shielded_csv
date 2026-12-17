@@ -11,7 +11,7 @@ uniqueness_window = 200
 
 # The genesis deposit, which funds the faucet: block 1 pays it to the
 # faucet's address. On the VPS, before the node first starts on a release,
-# the address `glass faucet address` prints for the faucet's wallet goes in
+# the address `shielded_csv faucet address` prints for the faucet's wallet goes in
 # place of FAUCET_ADDRESS (README.md).
 [genesis_deposit]
 recipient = "FAUCET_ADDRESS"
@@ -21,17 +21,17 @@ amount = 210000
 enable = true
 addr = "127.0.0.1:17680"
 interval = 1
-data_dir = "/var/lib/glass-pr269-node/publisher"
+data_dir = "/var/lib/shielded-csv-pr269-node/publisher"
 
 [vrpc]
 enable = true
 addr = "127.0.0.1:17681"
-data_dir = "/var/lib/glass-pr269-node/vrpc"
+data_dir = "/var/lib/shielded-csv-pr269-node/vrpc"
 
 [archive]
 enable = true
 addr = "127.0.0.1:17682"
-data_dir = "/var/lib/glass-pr269-node/archive"
+data_dir = "/var/lib/shielded-csv-pr269-node/archive"
 
 [validator]
 enable = true
@@ -39,7 +39,7 @@ addr = "127.0.0.1:17683"
 # The validator's one key, an XMSS service key (hex, 49 bytes): it signs
 # roots, blocks and receipts (under validator sequencing it is the
 # publisher), and wallets pin it. PLACEHOLDER: no key exists for this network
-# yet. Generate one offline with `glass node keygen --data-dir <data_dir>`
+# yet. Generate one offline with `shielded_csv node keygen --data-dir <data_dir>`
 # (docs/consensus.md, The validator key) and put the 98 hex digits it prints
 # here;
 # until then the node refuses to run the validator, and an app built from
@@ -51,9 +51,9 @@ service_key = "@VALIDATOR@"
 # also holds the bottom-subtree caches keygen --data-dir leaves (subtree-*,
 # public, rebuilt in about a minute when missing). The key file's directory
 # is the node's own: the node writes the key's used marker there.
-service_key_file = "/var/lib/glass-pr269-node/validator-key/validator-service.key"
+service_key_file = "/var/lib/shielded-csv-pr269-node/validator-key/validator-service.key"
 service_leaves = [0, 65536]
-data_dir = "/var/lib/glass-pr269-node/validator"
+data_dir = "/var/lib/shielded-csv-pr269-node/validator"
 block_time_ms = 1000
 
 [explorer]
@@ -63,7 +63,7 @@ addr = "127.0.0.1:17685"
 [bridge]
 enable = true
 addr = "127.0.0.1:17686"
-data_dir = "/var/lib/glass-pr269-node/bridge"
+data_dir = "/var/lib/shielded-csv-pr269-node/bridge"
 # The preview's Lightning payout service (preview-ln, which Caddy serves
 # under /lightning): the status names it, and the bridge does not start
 # without it.
@@ -77,6 +77,6 @@ addr = "127.0.0.1:17688"
 welcome_addr = "127.0.0.1:17689"
 welcome_amount = 2000
 welcome_budget = 210000
-data_dir = "/var/lib/glass-pr269-faucet"
+data_dir = "/var/lib/shielded-csv-pr269-faucet"
 url = "https://gift-preview.2-29-129-43.sslip.io/faucet"
 app = "https://gift-preview.2-29-129-43.sslip.io/faucet-page"

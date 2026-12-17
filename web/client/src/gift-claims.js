@@ -1,13 +1,13 @@
 // Gift recovery orchestration over the SDK and browser adapters.
 // Its saved account stays with the SDK until the destination verifies credit.
-const PENDING_GIFT_KEY = "glass_pending_gift";
-const PENDING_GIFT_PREFIX = "glass_pending_gift_";
+const PENDING_GIFT_KEY = "shielded_csv_pending_gift";
+const PENDING_GIFT_PREFIX = "shielded_csv_pending_gift_";
 // A legacy entry found to hold nothing on a network, by its address there:
 // the time it was found so.
-const LEGACY_ABSENT_PREFIX = "glass_legacy_gift_absent:";
+const LEGACY_ABSENT_PREFIX = "shielded_csv_legacy_gift_absent:";
 // How long that finding stands. A gift can land later than a claim waits.
 const LEGACY_ABSENT_MS = 24 * 60 * 60 * 1000;
-const SWEEP_KEYFILE_PREFIX = "glass_gift_";
+const SWEEP_KEYFILE_PREFIX = "shielded_csv_gift_";
 const GIFT_SECRET = /^[0-9a-f]{32}$/i;
 const GIFT_WAIT_MS = 15 * 60 * 1000;
 const GIFT_RETRY_MS = 5000;
@@ -18,7 +18,7 @@ export function isGiftSecret(value) {
 
 
 export function createGiftClaims({
-  storage, network, defaultCourier, walletDriver, ensureReady, glassWallet,
+  storage, network, defaultCourier, walletDriver, ensureReady, shieldedCsvWallet,
   takeRequest, createInvoice, withGiftLock, signSweep, now = Date.now,
   waitMs = GIFT_WAIT_MS, retryMs = GIFT_RETRY_MS, absentMs = LEGACY_ABSENT_MS,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -35,7 +35,7 @@ export function createGiftClaims({
   // at each render, so each is derived once.
   function giftAddress(secret) {
     let address = addresses.get(secret);
-    if (address === undefined) addresses.set(secret, (address = glassWallet.gift_address(network, secret)));
+    if (address === undefined) addresses.set(secret, (address = shieldedCsvWallet.gift_address(network, secret)));
     return address;
   }
 
@@ -134,7 +134,7 @@ export function createGiftClaims({
 
   async function giftStatus(secret) {
     await ensureReady();
-    return glassWallet.gift_status({ ...network, courier: defaultCourier }, secret);
+    return shieldedCsvWallet.gift_status({ ...network, courier: defaultCourier }, secret);
   }
 
   // Sweep the gift `secret` into the wallet `view` names, the one open as
@@ -167,7 +167,7 @@ export function createGiftClaims({
     let issued = (await takeRequest()) ?? (await createInvoice(view)).encoded_invoice;
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.
-    const lockName = `glass-gift-${giftAddress(secret)}`;
+    const lockName = `shielded-csv-gift-${giftAddress(secret)}`;
     let delivered = false;
     let alreadyReceived = false;
     // The coin the sweep paid into the wallet: how Activity tells a gift's
@@ -209,7 +209,7 @@ export function createGiftClaims({
         // lock before the new signature as before the first.
         let result;
         for (let round = 0; ; round++) {
-          const prepared = await glassWallet.prepare_gift_sweep(giftNetwork, secret);
+          const prepared = await shieldedCsvWallet.prepare_gift_sweep(giftNetwork, secret);
           if (prepared) {
             try {
               await signSweep(view, issued, prepared.recipient(), async (destination, w) => {
@@ -221,7 +221,7 @@ export function createGiftClaims({
             }
           }
           try {
-            result = await glassWallet.sweep_gift(giftNetwork, secret, 120_000);
+            result = await shieldedCsvWallet.sweep_gift(giftNetwork, secret, 120_000);
             break;
           } catch (e) {
             if (e?.giftCode !== "SweepUnsigned" || round > 0) throw e;
@@ -243,7 +243,7 @@ export function createGiftClaims({
         if (!credited) throw new Error("Gift delivered; waiting for your wallet to verify it");
         // Retain the gift keyfile until credit is verified, including across
         // reloads after delivery. The next retry must identify the same coin.
-        glassWallet.clear_gift(network, secret);
+        shieldedCsvWallet.clear_gift(network, secret);
         return true;
       };
       return withGiftLock(lockName, body);

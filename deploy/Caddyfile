@@ -64,7 +64,7 @@ https://DEPLOY_HOST {
 	handle_path /explorer-api/* {
 		reverse_proxy 127.0.0.1:8130
 	}
-	# glass faucet (glasscoins-faucet.service), when it runs.
+	# shielded_csv faucet (shieldedcsv-faucet.service), when it runs.
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:8140
 	}

@@ -1,4 +1,4 @@
-"""Read a node's glass_coins.toml for its web app, without a TOML package.
+"""Read a node's shielded_csv.toml for its web app, without a TOML package.
 
 The deploy scripts that build a web app's network.json from a node config
 (network-identity.py, staging/network-json.py) read it here, so that the app
@@ -215,7 +215,7 @@ def _service_key(config):
     if _SERVICE_KEY.fullmatch(service_key):
         return service_key.lower()
     raise SystemExit("[validator] service_key in the node config is not a service key: fill it "
-                     "with the 49 bytes (98 hex digits) `glass node keygen` printed")
+                     "with the 49 bytes (98 hex digits) `shielded_csv node keygen` printed")
 
 
 def _public_key(config, section):

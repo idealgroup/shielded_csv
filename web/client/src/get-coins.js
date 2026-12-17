@@ -102,7 +102,7 @@ export const FIRST = 0;
 // faucet's `campaign_days` changes: it makes new keys and enrolments then,
 // and a sign-in kept for the old ones is not this window's. Methods taking
 // a `window` also take a bare first day, for a window with no key named.
-export function createTokenStore({ storage, key = "glass_faucet_tokens" }) {
+export function createTokenStore({ storage, key = "shielded_csv_faucet_tokens" }) {
   const windowed = window => (window !== null && typeof window === "object" ? window : { start: window, key: undefined });
   const of = (entry, window) => entry?.campaign === windowed(window).start && entry?.key === windowed(window).key;
   const read = (owner, issuer) => {

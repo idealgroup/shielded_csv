@@ -1,4 +1,4 @@
-//! The Glass Coins wallet: the account state machine ([`Wallet`]), the
+//! The Shielded CSV wallet: the account state machine ([`Wallet`]), the
 //! clients it talks to (publisher, vRPC, archive), and [`WalletService`],
 //! which drives the payment flows over a platform-supplied
 //! [`Transport`](transport::Transport) and [`Storage`](storage::Storage).

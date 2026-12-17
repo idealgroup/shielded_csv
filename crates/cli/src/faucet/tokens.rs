@@ -25,7 +25,7 @@
 //!
 //! The tokens are Privacy Pass privately verifiable tokens (RFC 9578, token
 //! type `0x0001`), through the `privacypass` crate; the wallet's side is
-//! [`glass_wallet::faucet_tokens`]. A standard token carries no metadata, so
+//! [`shielded_csv_wallet::faucet_tokens`]. A standard token carries no metadata, so
 //! what a token is for is carried by its key: one for the first tokens and
 //! one for each day, all derived from the faucet's token secret.
 
@@ -43,10 +43,10 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use glass_wallet::faucet_tokens::{
+use shielded_csv_wallet::faucet_tokens::{
     DAY, DayKey, REQUEST_LEN, RESPONSE_LEN, Suite, TOKEN_LEN, challenge,
 };
-use glass_wallet::storage::{FileStorage, Storage};
+use shielded_csv_wallet::storage::{FileStorage, Storage};
 
 /// Day number from Unix seconds adjusted for the campaign start hour.
 pub fn day_of(now: u64) -> u32 {
@@ -98,14 +98,14 @@ impl Secret {
 
     /// The key that signs the campaign's first tokens.
     fn first_key(&self) -> VoprfServer<Suite> {
-        let seed = self.mac("glass faucet first key", &[]);
+        let seed = self.mac("shielded_csv faucet first key", &[]);
         VoprfServer::new_from_seed(&seed, b"PrivacyPass")
             .expect("a key derives from any 32-byte seed")
     }
 
     /// The key that signs `day`'s tokens.
     fn day_key(&self, day: u32) -> VoprfServer<Suite> {
-        let seed = self.mac("glass faucet day key", &[&day.to_le_bytes()]);
+        let seed = self.mac("shielded_csv faucet day key", &[&day.to_le_bytes()]);
         VoprfServer::new_from_seed(&seed, b"PrivacyPass")
             .expect("a day key derives from any 32-byte seed")
     }
@@ -116,7 +116,7 @@ impl Secret {
 /// cannot be tested against an account id.
 pub fn nullifier(secret: &Secret, provider: &str, user: &str) -> String {
     hex::encode(secret.mac(
-        "glass faucet nullifier",
+        "shielded_csv faucet nullifier",
         &[provider.as_bytes(), user.as_bytes()],
     ))
 }
@@ -898,7 +898,7 @@ impl Redeemer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_wallet::faucet_tokens::{DayToken, requests, tokens};
+    use shielded_csv_wallet::faucet_tokens::{DayToken, requests, tokens};
 
     const ISSUER: &str = "https://faucet.example";
     /// 2026-11-14.
@@ -912,7 +912,7 @@ mod tests {
 
     fn file(name: &str) -> FileStorage {
         let dir = std::env::temp_dir().join(format!(
-            "glass-faucet-tokens-{name}-{}-{}",
+            "shielded-csv-faucet-tokens-{name}-{}-{}",
             std::process::id(),
             rand::rng().random::<u64>()
         ));

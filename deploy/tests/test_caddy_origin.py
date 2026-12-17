@@ -71,7 +71,7 @@ if not os.environ.get('INSIDE_HOST'):
                 before = host.read()
                 result = self.run_client(host, stage, step, observation, 'https://new-origin.test', fail_old_outside=fail_old_outside)
                 self.assertEqual(result.returncode, 75, result.stderr)
-                self.assertNotIn('GLASS_CADDY_READY', result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY', result.stdout)
                 self.assertFalse(observation.exists(), 'the runner must not accept the new origin for the old record')
                 self.assertTrue(snapshot.exists())
                 self.assertEqual({path.name: path.read_bytes() for path in snapshot.iterdir()}, saved)
@@ -87,7 +87,7 @@ if not os.environ.get('INSIDE_HOST'):
             host, stage, snapshot, step, observation = self.pending(Path(tmp), 'https://example.test')
             result = self.run_client(host, stage, step, observation, 'https://example.test')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('GLASS_CADDY_READY', result.stdout)
+            self.assertIn('SHIELDED_CSV_CADDY_READY', result.stdout)
             self.assertEqual(json.loads(observation.read_text()), {
                 'url': 'https://example.test/network.json', 'phase': 'pending',
             })

@@ -1,23 +1,23 @@
 [package]
-name = "glass-cli"
-description = "Demo of the Glass Coins protocol: private payments settled in the Taproot annex of ordinary Bitcoin transactions"
+name = "shielded-csv-cli"
+description = "Demo of the Shielded CSV protocol: private payments settled in the Taproot annex of ordinary Bitcoin transactions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "glass"
-path = "src/bin/glass.rs"
+name = "shielded_csv"
+path = "src/bin/shielded_csv.rs"
 
 [[example]]
 name = "load_data"
 test = true
 
 [dependencies]
-glass-core.workspace = true
-glass-wallet.workspace = true
-glass-node.workspace = true
-glass-morps.workspace = true
+shielded-csv-core.workspace = true
+shielded-csv-wallet.workspace = true
+shielded-csv-node.workspace = true
+shielded-csv-morps.workspace = true
 rand.workspace = true
 secp256k1.workspace = true
 hex.workspace = true
@@ -36,7 +36,7 @@ privacypass.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-glass-core = { workspace = true, features = ["testing"] }
-glass-node = { workspace = true, features = ["testing"] }
+shielded-csv-core = { workspace = true, features = ["testing"] }
+shielded-csv-node = { workspace = true, features = ["testing"] }
 bitcoin.workspace = true
 bitcoincore-rpc.workspace = true

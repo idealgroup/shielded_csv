@@ -3,16 +3,16 @@
 //! messages). The courier sees only the envelope.
 //!
 //! The plaintext is one [`CourierMessage`] in the wire encoding
-//! ([`glass_core::wire`]): a variant tag, then its fields. A card or request
+//! ([`shielded_csv_core::wire`]): a variant tag, then its fields. A card or request
 //! is carried as its bech32m text, which holds its own signature.
 
-use glass_core::claim::coin::CoinHandoff;
-use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
-use glass_core::hash::{Digest, Untagged, hash};
-use glass_core::parameters::NetworkId;
-use glass_core::relations::{AccountProver, Mock};
-use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
-use glass_core::wire;
+use shielded_csv_core::claim::coin::CoinHandoff;
+use shielded_csv_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
+use shielded_csv_core::hash::{Digest, Untagged, hash};
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::relations::{AccountProver, Mock};
+use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
+use shielded_csv_core::wire;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
@@ -444,7 +444,7 @@ pub fn open_message_for<P: AccountProver>(
     CourierMessage::decode(&open(key, sender, &info, envelope)?)
 }
 
-const DIRECT_PREFIX: &str = "glass-handoff-v1:";
+const DIRECT_PREFIX: &str = "shielded-csv-handoff-v1:";
 const SALT_BYTES: usize = 16;
 const SELECTOR_BYTES: usize = 32;
 const DIRECT_HEADER: usize = SALT_BYTES + SELECTOR_BYTES;
@@ -620,8 +620,8 @@ impl std::str::FromStr for DetachedHandoff {
 mod tests {
     use super::*;
     use crate::request::Chain;
-    use glass_core::resource::id::IDSeed;
-    use glass_core::resource::value::Value;
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::value::Value;
 
     fn card(n: u8) -> (PaymentRequest, PrivateKey) {
         let key = IDSeed([n; 32]).mailbox_key(0);
@@ -631,7 +631,7 @@ mod tests {
         };
         let request = PaymentRequest::new(
             Chain::Local,
-            glass_core::parameters::NetworkId::unbound(),
+            shielded_csv_core::parameters::NetworkId::unbound(),
             opening,
             [n; 16],
         )
@@ -641,7 +641,7 @@ mod tests {
     }
 
     fn handoff() -> CoinHandoff {
-        let payment = glass_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
+        let payment = shielded_csv_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
         CoinHandoff::Coin(Box::new(payment.coin(0)))
     }
 

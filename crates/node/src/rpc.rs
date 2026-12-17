@@ -13,11 +13,11 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use glass_core::claim::sigil::Nullifier;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::ledger::serving::{ConsistencyRefusal, WithLedger};
-use glass_core::ledger::{NoLanding, SigilStore, StateRoot};
-use glass_core::vrpc::{self, MAX_CONSISTENCY_LEAVES, RootConsistencyResponse};
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::ledger::serving::{ConsistencyRefusal, WithLedger};
+use shielded_csv_core::ledger::{NoLanding, SigilStore, StateRoot};
+use shielded_csv_core::vrpc::{self, MAX_CONSISTENCY_LEAVES, RootConsistencyResponse};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service as _, service_fn};
@@ -71,7 +71,7 @@ pub fn parse_hex<const N: usize>(s: &str, what: &str) -> Result<[u8; N], Respons
 /// history, and `422` when they are further apart than one proof spans, a
 /// status of its own so a client can tell a gap no service will prove from
 /// roots another service may have. Nothing is that far apart today:
-/// [`MAX_CONSISTENCY_LEAVES`](glass_core::vrpc::MAX_CONSISTENCY_LEAVES) sets
+/// [`MAX_CONSISTENCY_LEAVES`](shielded_csv_core::vrpc::MAX_CONSISTENCY_LEAVES) sets
 /// no bound, for the reason given there.
 /// `?max_leaves=` on `GET /consistency-roots/{from}/{to}`: the most blocks
 /// the caller will take a proof across. A caller that would reject a longer

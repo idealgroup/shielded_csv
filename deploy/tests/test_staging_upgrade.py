@@ -18,7 +18,7 @@ NETWORK = 'ab' * 32
 ADDRESS = 'cd' * 32
 OLD_MARKER = '8bf6'
 OLD_NONCE = 'ef' * 32
-UNIT_FILES = [path.name for path in STAGING.glob('*.service')] + ['glass-faucet-test-ip-intel.timer']
+UNIT_FILES = [path.name for path in STAGING.glob('*.service')] + ['shielded-csv-faucet-test-ip-intel.timer']
 # The installed app's build of the wallet module, in the directory its content
 # names (web/build.mjs), which is what keep-sdk-builds.sh keeps.
 OLD_GLUE, OLD_WASM = b'old glue', b'old wasm'
@@ -35,8 +35,8 @@ class StagingUpgrade(unittest.TestCase):
             self.base / name for name in ('install', 'stage', 'units', 'caddy', 'bin', 'data')]
         self.calls = self.base / 'calls'
         self.permit = self.install / 'first-start'
-        self.installed = self.install / 'glass_coins.toml'
-        self.candidate = self.stage / 'glass_coins.toml'
+        self.installed = self.install / 'shielded_csv.toml'
+        self.candidate = self.stage / 'shielded_csv.toml'
         self.site = self.caddy / 'conf.d/faucet-test.caddy'
         for directory in [self.install / 'app/dist', self.stage, self.units, self.site.parent, self.bin]:
             directory.mkdir(parents=True)
@@ -45,8 +45,8 @@ class StagingUpgrade(unittest.TestCase):
         (self.install / 'app/dist/index.html').write_text('old app')
         (self.install / 'app/dist/network.json').write_text('old network JSON')
         (self.install / f'app/dist/sdk/{OLD_SDK}').mkdir(parents=True)
-        (self.install / f'app/dist/sdk/{OLD_SDK}/glass_wallet.js').write_bytes(OLD_GLUE)
-        (self.install / f'app/dist/sdk/{OLD_SDK}/glass_wallet_bg.wasm').write_bytes(OLD_WASM)
+        (self.install / f'app/dist/sdk/{OLD_SDK}/shielded_csv_wallet.js').write_bytes(OLD_GLUE)
+        (self.install / f'app/dist/sdk/{OLD_SDK}/shielded_csv_wallet_bg.wasm').write_bytes(OLD_WASM)
         shutil.copy(ROOT / 'deploy/keep-sdk-builds.sh', self.stage)
         # The builds deploys published, which root keeps outside the app.
         self.sdk_list = self.base / 'etc/sdk-builds'
@@ -58,7 +58,7 @@ class StagingUpgrade(unittest.TestCase):
             (self.stage / unit).write_text(f'new {unit}')
         (self.stage / 'site.caddy').write_text('new site')
         (self.stage / 'x-standin.mjs').write_text('new stand-in')
-        self.config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test/', f'{self.data}/')
+        self.config = (STAGING / 'shielded_csv.toml').read_text().replace('/var/lib/shielded-csv-faucet-test/', f'{self.data}/')
         installed = re.sub(r'(?m)^nonce = ".*"$', f'nonce = "{OLD_NONCE}"', self.config)
         installed = installed.replace('d3b6', OLD_MARKER).replace('3599933', '3633993')
         self.installed.write_text(installed.replace('FAUCET_ADDRESS', ADDRESS))
@@ -79,20 +79,20 @@ class StagingUpgrade(unittest.TestCase):
             path = self.data / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        self.stub(self.install / 'glass', 'old')
-        self.stub(self.stage / 'glass', 'new')
+        self.stub(self.install / 'shielded_csv', 'old')
+        self.stub(self.stage / 'shielded_csv', 'new')
         self.write_stub('systemctl', '''
 echo "systemctl $*" >> "$CALLS"
-if [[ $1 == start && $2 == glass-faucet-test-node && ${BAD_NODE:-0} == 1 ]] &&
-   grep -q 'BUILD=new' "$INSTALL/glass"; then exit 1; fi
+if [[ $1 == start && $2 == shielded-csv-faucet-test-node && ${BAD_NODE:-0} == 1 ]] &&
+   grep -q 'BUILD=new' "$INSTALL/shielded_csv"; then exit 1; fi
 for name in "$@"; do
   case $name in
-    glass-faucet-test-faucet|glass-faucet-test-lightning)
+    shielded-csv-faucet-test-faucet|shielded-csv-faucet-test-lightning)
       if [[ $1 == stop ]]; then touch "$CALLS.$name.unlocked"; fi
       if [[ $1 == start ]]; then rm -f "$CALLS.$name.unlocked"; fi ;;
   esac
 done
-if [[ $1 == is-failed && ${!#} == glass-faucet-test-lightning ]]; then exit 1; fi
+if [[ $1 == is-failed && ${!#} == shielded-csv-faucet-test-lightning ]]; then exit 1; fi
 exit 0
 ''')
         self.write_stub('curl', '''
@@ -122,12 +122,12 @@ if [[ ${!#} == network ]]; then
     printf '%s\n' "$NETWORK"
   fi
 elif [[ ${!#} == address ]]; then
-  [[ -f "$CALLS.glass-faucet-test-faucet.unlocked" ]]
+  [[ -f "$CALLS.shielded-csv-faucet-test-faucet.unlocked" ]]
   echo "verify faucet $BUILD" >> "$CALLS"
   [[ $BUILD != new || ${BAD_WALLET:-0} != 1 ]]
   cat "$DATA/faucet/wallet/wallet.bin"
 else
-  [[ ${!#} == balance && -f "$CALLS.glass-faucet-test-lightning.unlocked" ]]
+  [[ ${!#} == balance && -f "$CALLS.shielded-csv-faucet-test-lightning.unlocked" ]]
   echo "verify lightning $BUILD" >> "$CALLS"
   [[ $BUILD != new || ${BAD_LIGHTNING:-0} != 1 ]] || exit 1
   [[ $BUILD != old || ${BAD_PREVIOUS_LIGHTNING:-0} != 1 ]]
@@ -144,13 +144,13 @@ fi
         result = self.prepare(self.config.replace('mailbox_cap = 64', 'mailbox_cap = 96'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.candidate.write_text(self.candidate.read_text().replace(
-            '/run/glass-faucet-test-node/first-start', str(self.permit)))
+            '/run/shielded-csv-faucet-test-node/first-start', str(self.permit)))
         dist = self.base / 'dist'
         dist.mkdir()
         (dist / 'index.html').write_text('new app')
         (dist / 'network.json').write_text('new network JSON')
         (dist / 'sdk/cccc').mkdir(parents=True)
-        (dist / 'sdk/manifest.json').write_text('{"glue":"cccc/glass_wallet.js","wasm":"cccc/glass_wallet_bg.wasm","network":{}}')
+        (dist / 'sdk/manifest.json').write_text('{"glue":"cccc/shielded_csv_wallet.js","wasm":"cccc/shielded_csv_wallet_bg.wasm","network":{}}')
         with tarfile.open(self.stage / 'app-staging.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
         env = {**os.environ, 'INSTALL': str(self.install), 'CALLS': str(self.calls), 'NETWORK': NETWORK,
@@ -168,7 +168,7 @@ fi
     def test_same_network_updates_backend_routing_and_app_together(self):
         result = self.upgrade()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('BUILD=new', (self.install / 'glass').read_text())
+        self.assertIn('BUILD=new', (self.install / 'shielded_csv').read_text())
         self.assertIn('mailbox_cap = 96', self.installed.read_text())
         self.assertIn(f'marker = "{OLD_MARKER}"', self.installed.read_text())
         self.assertIn(f'nonce = "{OLD_NONCE}"', self.installed.read_text())
@@ -182,9 +182,9 @@ fi
                          sorted([OLD_SDK, 'cccc']))
         self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK, 'cccc'])
         calls = self.calls.read_text().splitlines()
-        self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start glass-faucet-test-node'))
-        self.assertIn('systemctl start glass-faucet-test-faucet', calls)
-        self.assertIn('systemctl start glass-faucet-test-lightning', calls)
+        self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start shielded-csv-faucet-test-node'))
+        self.assertIn('systemctl start shielded-csv-faucet-test-faucet', calls)
+        self.assertIn('systemctl start shielded-csv-faucet-test-lightning', calls)
         self.assertFalse(self.permit.exists())
 
     def test_consensus_change_requires_a_separate_staging_reset(self):
@@ -235,7 +235,7 @@ fi
 
     def assert_installed_release(self):
         self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK])
-        self.assertIn('BUILD=old', (self.install / 'glass').read_text())
+        self.assertIn('BUILD=old', (self.install / 'shielded_csv').read_text())
         self.assertIn('mailbox_cap = 64', self.installed.read_text())
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'old app')
         self.assertEqual([path.name for path in (self.install / 'app/dist/sdk').iterdir()], [OLD_SDK])
@@ -247,14 +247,14 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Could not open the existing staging Lightning wallet', result.stderr)
         self.assertIn('verify faucet old', self.calls.read_text())
-        self.assertNotIn('systemctl start glass-faucet-test-node', self.calls.read_text())
+        self.assertNotIn('systemctl start shielded-csv-faucet-test-node', self.calls.read_text())
         self.assert_installed_release()
 
     def test_failed_node_restart_restores_the_backend_and_app_as_a_set(self):
         result = self.upgrade(BAD_NODE='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
-        self.assertEqual(self.calls.read_text().count('systemctl start glass-faucet-test-node\n'), 2)
+        self.assertEqual(self.calls.read_text().count('systemctl start shielded-csv-faucet-test-node\n'), 2)
         self.assert_installed_release()
         # A rollback records nothing: the published builds are as they were.
         self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK])
@@ -264,7 +264,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('::warning::The staging Lightning payout service is unavailable', result.stderr)
         self.assertNotIn('Restoring the previous release', result.stderr)
-        self.assertIn('BUILD=new', (self.install / 'glass').read_text())
+        self.assertIn('BUILD=new', (self.install / 'shielded_csv').read_text())
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
         self.assertEqual(self.site.read_text(), 'new site')
 
@@ -281,7 +281,7 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('previous binary must be able to open its existing wallet', result.stderr)
         self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
-        self.assertNotIn('systemctl start glass-faucet-test-lightning', self.calls.read_text())
+        self.assertNotIn('systemctl start shielded-csv-faucet-test-lightning', self.calls.read_text())
         self.assert_installed_release()
 
     def test_https_warns_on_lightning_outage_and_rejects_the_wrong_network(self):
@@ -322,9 +322,9 @@ esac
         for step in ['Build the staging binary', 'Build the web app', 'Verify the candidate staging identity',
                      'Copy the binary, config, units, app and Caddy site']:
             self.assertNotIn(step, conditions)
-        self.assertIn('target/release/glass', workflow_step('Copy the binary, config, units, app and Caddy site', WORKFLOW))
+        self.assertIn('target/release/shielded_csv', workflow_step('Copy the binary, config, units, app and Caddy site', WORKFLOW))
         guard = workflow_step('Verify the candidate staging identity', WORKFLOW)
-        self.assertIn('GlassWallet.network_id(network) !== process.argv[2]', guard)
+        self.assertIn('ShieldedCsvWallet.network_id(network) !== process.argv[2]', guard)
         self.assertIn('"$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")"', guard)
 
 

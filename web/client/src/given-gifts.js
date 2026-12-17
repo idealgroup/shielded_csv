@@ -1,7 +1,7 @@
 // Giver-side gift links are cash. Never rewrite a shared array from a tab's
 // cached Activity state: that can erase another tab's newly funded gift.
-const LEGACY_KEY = "glass_gifts";
-const PREFIX = "glass_given_gift:";
+const LEGACY_KEY = "shielded_csv_gifts";
+const PREFIX = "shielded_csv_given_gift:";
 const SECRET = /^[0-9a-f]{32}$/;
 const ID = /^[a-z0-9-]+$/;
 const STATUSES = ["not_ready", "ready", "claimed"];
@@ -11,7 +11,7 @@ const TAKEN_BACK = ":taken_back";
 // this fixed-size, domain-tagged input keeps markers independent of array
 // positions without leaving the cash secret in their keys. This is a UI
 // storage identifier, not a protocol hash or credential.
-const LEGACY_DOMAIN = "glass gift id:";
+const LEGACY_DOMAIN = "shielded_csv gift id:";
 const SHA256_IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 const SHA256_K = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

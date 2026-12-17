@@ -29,7 +29,7 @@ test("a remote source is refused unpinned, and over plain http, before anything 
 });
 
 test("the hash of a remote source's build is given without a pin, and over http from this machine", async (t) => {
-  const files = { "manifest.json": fs.readFileSync(path.join(served, "manifest.json")), [`${hash.slice(0, 16)}/glass_wallet.js`]: glue, [`${hash.slice(0, 16)}/glass_wallet_bg.wasm`]: wasm };
+  const files = { "manifest.json": fs.readFileSync(path.join(served, "manifest.json")), [`${hash.slice(0, 16)}/shielded_csv_wallet.js`]: glue, [`${hash.slice(0, 16)}/shielded_csv_wallet_bg.wasm`]: wasm };
   t.mock.method(globalThis, "fetch", async (url) => {
     const body = files[new URL(url).pathname.replace(/^\/sdk\//, "")];
     return new Response(body, { status: body ? 200 : 404 });
@@ -47,7 +47,7 @@ test("nothing is read from outside the source, nor through a redirect", async (t
   });
   // A local source whose manifest names files elsewhere: refused before any request.
   const dir = path.join(root, "unused");
-  for (const glue of ["https://example.invalid/x.js", "../outside/glass_wallet.js", "file:///etc/passwd"]) {
+  for (const glue of ["https://example.invalid/x.js", "../outside/shielded_csv_wallet.js", "file:///etc/passwd"]) {
     const elsewhere = source(path.join(root, `elsewhere-${fetched.length}-${glue.length}`));
     const manifest = JSON.parse(fs.readFileSync(path.join(elsewhere, "manifest.json"), "utf8"));
     fs.writeFileSync(path.join(elsewhere, "manifest.json"), JSON.stringify({ ...manifest, glue }));

@@ -433,7 +433,7 @@ mod tests {
     /// the ledger's lock.
     #[test]
     fn a_reopened_history_is_indexed_before_any_lookup() {
-        let dir = std::env::temp_dir().join(format!("glass-root-index-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-root-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let leaves = 37u64;
         let (roots, counts) = {

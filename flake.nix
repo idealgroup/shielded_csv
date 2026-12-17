@@ -1,5 +1,5 @@
 {
-  description = "Glass Coins: native, browser wallet and web app toolchain";
+  description = "Shielded CSV: native, browser wallet and web app toolchain";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -62,7 +62,7 @@
             CC_wasm32_unknown_unknown = "${clang}/bin/clang";
             CFLAGS_wasm32_unknown_unknown = "-isystem ${wasiHeaders}/include/wasm32-wasip1";
             # Tells scripts/build-wasm.sh the toolchain is already here.
-            GLASS_WASM_ENV = "1";
+            SHIELDED_CSV_WASM_ENV = "1";
           };
         });
     };

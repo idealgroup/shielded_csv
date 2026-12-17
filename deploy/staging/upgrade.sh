@@ -4,24 +4,24 @@
 set -euo pipefail
 
 stage=$1
-root=${2:-/opt/glass-faucet-test}
+root=${2:-/opt/shielded-csv-faucet-test}
 units=${3:-/etc/systemd/system}
 caddy_dir=${4:-/etc/caddy}
-user=${5:-glass-faucet-test}
-permit=${6:-/run/glass-faucet-test-node/first-start}
+user=${5:-shielded-csv-faucet-test}
+permit=${6:-/run/shielded-csv-faucet-test-node/first-start}
 caddy=${7:-/usr/local/bin/caddy}
 # The wallet module builds published, which only root writes (keep-sdk-builds.sh).
-sdk_list=${8:-/etc/glass-faucet-test/sdk-builds}
-config=$root/glass_coins.toml
+sdk_list=${8:-/etc/shielded-csv-faucet-test/sdk-builds}
+config=$root/shielded_csv.toml
 site=$caddy_dir/conf.d/faucet-test.caddy
-node=glass-faucet-test-node
-faucet=glass-faucet-test-faucet
-lightning=glass-faucet-test-lightning
-app=glass-faucet-test-app
-xstandin=glass-faucet-test-xstandin
-timer=glass-faucet-test-ip-intel.timer
+node=shielded-csv-faucet-test-node
+faucet=shielded-csv-faucet-test-faucet
+lightning=shielded-csv-faucet-test-lightning
+app=shielded-csv-faucet-test-app
+xstandin=shielded-csv-faucet-test-xstandin
+timer=shielded-csv-faucet-test-ip-intel.timer
 services=("$faucet" "$lightning" "$node" "$app" "$xstandin")
-unit_files=("${services[@]/%/.service}" glass-faucet-test-ip-intel.service "$timer")
+unit_files=("${services[@]/%/.service}" shielded-csv-faucet-test-ip-intel.service "$timer")
 
 fail() { echo "$*" >&2; exit 1; }
 setting() { sed -n "/^\[$2\]\$/,/^\[/s/^$3 = \"\([^\"]*\)\"\$/\1/p" "$1"; }
@@ -87,8 +87,8 @@ start_lightning() {
     fi
 }
 restore_payouts() {
-    verify_faucet_wallet "$root/glass" "$config" && start_faucet || return 1
-    if verify_lightning_wallet "$root/glass" "$config"; then
+    verify_faucet_wallet "$root/shielded_csv" "$config" && start_faucet || return 1
+    if verify_lightning_wallet "$root/shielded_csv" "$config"; then
         start_lightning
     else
         echo '::warning::Lightning remains stopped. The previous binary must be able to open its existing wallet.' >&2
@@ -98,10 +98,10 @@ restore_payouts() {
 network=$(cat "$stage/staging-network-id")
 [[ $network =~ ^[0-9a-f]{64}$ ]] || fail "Missing the staging network identity."
 [[ $(sha256sum < "$config") == "$(cat "$stage/staging-config.sha256")" ]] \
-    && [[ $("$root/glass" faucet --config "$config" network) == "$network" ]] \
+    && [[ $("$root/shielded_csv" faucet --config "$config" network) == "$network" ]] \
     || fail "The staging network or config changed during the build. Retry the upgrade."
-candidate=$stage/glass_coins.toml
-[[ $("$stage/glass" faucet --config "$candidate" network) == "$network" ]] \
+candidate=$stage/shielded_csv.toml
+[[ $("$stage/shielded_csv" faucet --config "$candidate" network) == "$network" ]] \
     || fail "The candidate changes staging's network identity. For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
 [[ ! -e "$permit" && ! -L "$permit" ]] \
     && grep -qxF "ledger_start_permit = \"$permit\"" "$candidate" \
@@ -129,9 +129,9 @@ finish() {
     if [ "$status" -ne 0 ] && [ -n "$restore" ]; then
         echo 'The staging upgrade failed. Restoring the previous release.' >&2
         if systemctl stop "$timer" "${services[@]}" \
-            && cp -p "$transaction/old/glass" "$transaction/restored-glass" \
-            && mv -f "$transaction/restored-glass" "$root/glass" \
-            && cp -p "$transaction/old/glass_coins.toml" "$transaction/old/x-standin.mjs" "$root/" \
+            && cp -p "$transaction/old/shielded_csv" "$transaction/restored-shielded-csv" \
+            && mv -f "$transaction/restored-shielded-csv" "$root/shielded_csv" \
+            && cp -p "$transaction/old/shielded_csv.toml" "$transaction/old/x-standin.mjs" "$root/" \
             && cp -p "$transaction/old/"*.service "$transaction/old/$timer" "$units/" \
             && cp -p "$transaction/old/site.caddy" "$site" \
             && { [ ! -d "$transaction/old/app" ] \
@@ -173,7 +173,7 @@ test -s "$transaction/new/dist/network.json"
 sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app-staging.tar.gz")
 sh "$stage/keep-sdk-builds.sh" save "$root/app" "$transaction/sdk-builds" "$sdk_list"
 sh "$stage/keep-sdk-builds.sh" restore "$transaction/new" "$transaction/sdk-builds" "$sdk_list" "$sdk_build"
-cp -p "$root/glass" "$config" "$root/x-standin.mjs" "$transaction/old/"
+cp -p "$root/shielded_csv" "$config" "$root/x-standin.mjs" "$transaction/old/"
 cp -p "$site" "$transaction/old/site.caddy"
 for unit_file in "${unit_files[@]}"; do
     cp -p "$units/$unit_file" "$transaction/old/"
@@ -181,17 +181,17 @@ done
 # The private SSH stage cannot be read by the service user.
 chmod 755 "$transaction"
 install -d -m 755 "$transaction/check"
-install -m 755 "$stage/glass" "$transaction/check/glass"
-install -m 644 "$candidate" "$transaction/check/glass_coins.toml"
+install -m 755 "$stage/shielded_csv" "$transaction/check/shielded_csv"
+install -m 644 "$candidate" "$transaction/check/shielded_csv.toml"
 restart_previous=1
 systemctl stop "$faucet" "$lightning"
-verify_faucet_wallet "$transaction/check/glass" "$transaction/check/glass_coins.toml"
-verify_lightning_wallet "$transaction/check/glass" "$transaction/check/glass_coins.toml"
+verify_faucet_wallet "$transaction/check/shielded_csv" "$transaction/check/shielded_csv.toml"
+verify_lightning_wallet "$transaction/check/shielded_csv" "$transaction/check/shielded_csv.toml"
 
 restore=1
 systemctl stop "$timer" "${services[@]}"
-mv "$transaction/check/glass" "$root/glass"
-mv "$transaction/check/glass_coins.toml" "$config"
+mv "$transaction/check/shielded_csv" "$root/shielded_csv"
+mv "$transaction/check/shielded_csv.toml" "$config"
 install -m 644 "$stage/x-standin.mjs" "$root/x-standin.mjs"
 for unit_file in "${unit_files[@]}"; do
     install -m 644 "$stage/$unit_file" "$units/$unit_file"

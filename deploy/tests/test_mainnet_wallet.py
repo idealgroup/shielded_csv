@@ -21,7 +21,7 @@ import node_config  # noqa: E402
 PUBLIC = DEPLOY / "mainnet"
 MONITOR = DEPLOY / "mainnet-monitor"
 WORKFLOW = (ROOT / ".github/workflows/deploy-mainnet.yml").read_text()
-STAGING = (DEPLOY / "staging/glass_coins.toml").read_text()
+STAGING = (DEPLOY / "staging/shielded_csv.toml").read_text()
 ENV = {
     "MAINNET_WALLET_HOST": "wallet.example",
     "MAINNET_FAUCET_HOST": "claims.example",
@@ -49,7 +49,7 @@ class PublicWallet(unittest.TestCase):
             self.assertEqual(self.network.read_bytes(), self.local.read_bytes())
             return
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.config = (self.stage / "glass_coins_mainnet.toml").read_text()
+        self.config = (self.stage / "shielded_csv_mainnet.toml").read_text()
         self.site = (self.stage / "site.caddy").read_text()
         self.wallet = json.loads(self.network.read_text())
 
@@ -82,7 +82,7 @@ class PublicWallet(unittest.TestCase):
             self.assertEqual(node_config.integer(config, "courier", key), node_config.integer(STAGING, "courier", key))
         for section in ["publisher", "vrpc", "archive", "courier", "validator", "explorer", "faucet"]:
             self.assertIn("reverse_proxy " + node_config.setting(config, section, "addr"), self.site)
-        for bad in ["glass-faucet-test", "x-standin", "mutinynet.com", "DEPLOY_HOST", "FAUCET_HOST"]:
+        for bad in ["shielded-csv-faucet-test", "x-standin", "mutinynet.com", "DEPLOY_HOST", "FAUCET_HOST"]:
             self.assertTrue(bad not in self.site + self.config + self.network.read_text(), bad)
         self.assertNotIn("127.0.0.", self.network.read_text())
 
@@ -141,7 +141,7 @@ class PublicWallet(unittest.TestCase):
         self.build()
         self.assertIs(node_config.boolean(self.config, "bridge", "enable"), False)
         self.assertNotIn(("bridge", "addr"), node_config.read(self.config))
-        self.assertNotIn("GLASS_BRIDGE_PAYOUT_SECRET", WORKFLOW)
+        self.assertNotIn("SHIELDED_CSV_BRIDGE_PAYOUT_SECRET", WORKFLOW)
         self.assertNotIn("9541", self.site)
         self.assertNotIn("9570", self.site)
         self.assertNotIn("8332", self.site)
@@ -149,13 +149,13 @@ class PublicWallet(unittest.TestCase):
             self.assertRegex(self.site, rf"handle /{path}/status \{{\s+reverse_proxy 127\.0\.0\.3:9561")
         for route in ["bridge/gated-claims", "bridge/tokens/check", "lightning/payouts/*", "lightning/fee-quote"]:
             self.assertIn("/" + route, self.site)
-        self.assertNotIn("node-mainnet.env", (PUBLIC / "glass-mainnet-faucet.service").read_text())
+        self.assertNotIn("node-mainnet.env", (PUBLIC / "shielded-csv-mainnet-faucet.service").read_text())
         self.assertIn("FAUCET_WELCOME_URL=http://127.0.0.3:9541/welcome",
-                      (PUBLIC / "glass-mainnet-app.service").read_text())
+                      (PUBLIC / "shielded-csv-mainnet-app.service").read_text())
 
     def test_every_unit_that_holds_connections_raises_its_descriptor_limit(self):
-        units = [DEPLOY / "glasscoins-node-mainnet.service"] + [
-            PUBLIC / f"glass-mainnet-{name}.service" for name in ["app", "faucet", "payouts"]]
+        units = [DEPLOY / "shieldedcsv-node-mainnet.service"] + [
+            PUBLIC / f"shielded-csv-mainnet-{name}.service" for name in ["app", "faucet", "payouts"]]
         for unit in units:
             with self.subTest(unit=unit.name):
                 self.assertRegex(unit.read_text(), r"(?m)^LimitNOFILE=65536$")

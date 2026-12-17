@@ -514,7 +514,7 @@ pub struct PrivateKey(pub SecretKey);
 
 impl PrivateKey {
     /// The BIP32 child private key at `index` of `master` — the key rotation
-    /// used to advance the account state (see `glass_wallet`).
+    /// used to advance the account state (see `shielded_csv_wallet`).
     pub fn derive(master: &Xpriv, index: u32) -> Self {
         let child = master
             .derive_priv(SECP256K1, &[ChildNumber::Normal { index }])

@@ -44,7 +44,7 @@ use axum::response::{IntoResponse, Response};
 use oauth2::url::Url;
 use serde::Serialize;
 
-use glass_wallet::names::{MAX_HANDLE, display_name, normalise_handle};
+use shielded_csv_wallet::names::{MAX_HANDLE, display_name, normalise_handle};
 
 /// How long a found account is kept.
 pub const FOUND_SECS: u64 = 86_400;
@@ -64,7 +64,7 @@ pub const MAX_PICTURE_BYTES: usize = 512 << 10;
 /// A request's deadline.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// The User-Agent the service fetches with: a link preview, and says so.
-const USER_AGENT: &str = "glass-names-link-preview/1 (fetches X profile link-preview tags for \
+const USER_AGENT: &str = "shielded-csv-names-link-preview/1 (fetches X profile link-preview tags for \
                           a tip recipient's name and picture)";
 /// X's own host, and the one host its profile pictures are fetched from.
 const X_HOST: &str = "x.com";

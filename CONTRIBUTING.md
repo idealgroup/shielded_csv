@@ -59,16 +59,16 @@ in its header; the workflow fails otherwise.
 
 | Change | Focused starting command | What to inspect |
 | --- | --- | --- |
-| Hash / canonical encoding | `cargo test --locked -p glass-core hash::tests` | MORPS vectors, framing, domain separation; also test the changed serializer |
-| Consensus / persistence | `cargo test --locked -p glass-core ledger::` | Window expiry, empty blocks, identical node roots, malformed proofs, reopen/crash cases |
-| Relation / witness | `cargo test --locked -p glass-core relations::` | Valid chain and a rejected violating witness |
-| Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
-| Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry and stale re-sign, `pay`'s up-front checks, delivery failure, service events |
-| CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
-| Validator sequencing | `cargo test --locked -p glass-cli --test validator_sequencing` | Two wallets paying before anything is posted, a validator restart with unposted blocks, a scanning node rebuilt from batches, a lost batch posted again, payments linked to their transaction once it lands |
-| Faucet | `cargo test --locked -p glass-cli --lib --test faucet faucet` and `cargo test --locked -p glass-wallet --lib faucet_tokens` | A campaign's claim tokens per login and one wallet (a first token good any day and paid more, a day's token spent once and only that day), a late sign-in getting the days left, a restored wallet finding its sign-in, enrolment places by the day and the cap, an account made after the cutoff turned away, the welcome budget, the secret and records deleted when the campaign is over, a repeating campaign's windows (new keys and enrolments each window, a late request leaving the next window open, the welcome budget released again, a start finding another window's files or a changed `campaign_days`), records across a restart, login state and cookie, payout through the courier, an empty faucet; the wallet's seed-derived token requests and its check of the faucet's responses |
-| Withdrawals / bridge | `cargo test --locked -p glass-core claim::withdrawal -p glass-node bridge` and `cargo test --locked -p glass-cli --test wallet_service withdrawal --test cli_flow withdrawal` | Commitment domain, the bridge key kept with each withdrawal, a status missing a way to withdraw refused, policy refusals, a claim acknowledged then paid at depth, a dead sigil expiring, the bridge reopened from its log, the wallet's keyfile keeping the opening and outcome |
-| Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
+| Hash / canonical encoding | `cargo test --locked -p shielded-csv-core hash::tests` | MORPS vectors, framing, domain separation; also test the changed serializer |
+| Consensus / persistence | `cargo test --locked -p shielded-csv-core ledger::` | Window expiry, empty blocks, identical node roots, malformed proofs, reopen/crash cases |
+| Relation / witness | `cargo test --locked -p shielded-csv-core relations::` | Valid chain and a rejected violating witness |
+| Account state / keys | `cargo test --locked -p shielded-csv-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
+| Shared payment flow | `cargo test --locked -p shielded-csv-cli --test wallet_service` | Persistence before submit, retry and stale re-sign, `pay`'s up-front checks, delivery failure, service events |
+| CLI handoff | `cargo test --locked -p shielded-csv-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
+| Validator sequencing | `cargo test --locked -p shielded-csv-cli --test validator_sequencing` | Two wallets paying before anything is posted, a validator restart with unposted blocks, a scanning node rebuilt from batches, a lost batch posted again, payments linked to their transaction once it lands |
+| Faucet | `cargo test --locked -p shielded-csv-cli --lib --test faucet faucet` and `cargo test --locked -p shielded-csv-wallet --lib faucet_tokens` | A campaign's claim tokens per login and one wallet (a first token good any day and paid more, a day's token spent once and only that day), a late sign-in getting the days left, a restored wallet finding its sign-in, enrolment places by the day and the cap, an account made after the cutoff turned away, the welcome budget, the secret and records deleted when the campaign is over, a repeating campaign's windows (new keys and enrolments each window, a late request leaving the next window open, the welcome budget released again, a start finding another window's files or a changed `campaign_days`), records across a restart, login state and cookie, payout through the courier, an empty faucet; the wallet's seed-derived token requests and its check of the faucet's responses |
+| Withdrawals / bridge | `cargo test --locked -p shielded-csv-core claim::withdrawal -p shielded-csv-node bridge` and `cargo test --locked -p shielded-csv-cli --test wallet_service withdrawal --test cli_flow withdrawal` | Commitment domain, the bridge key kept with each withdrawal, a status missing a way to withdraw refused, policy refusals, a claim acknowledged then paid at depth, a dead sigil expiring, the bridge reopened from its log, the wallet's keyfile keeping the opening and outcome |
+| Publisher / HTTP / DA | `cargo test --locked -p shielded-csv-node` | Submit error classes, publisher identity, scanning and config |
 | Service latency, node memory | `load/profile.sh vrpc -e MODE=ramp` ([load/README.md](load/README.md)) | p95 per VU level against the thresholds, RSS and fds per run; needs k6 |
 | Flood resistance, concurrent users | `load/profile.sh flood <scenario>` ([load/README.md](load/README.md#floods)) | a legitimate wallet's latency and failures during each attack (exit 1 when it degrades); payments per user level; no k6 |
 
@@ -79,7 +79,7 @@ mechanical style; comments explain the code and constraints that are not visible
 from it. Avoid duplicating payment logic in the CLI or WASM wrapper.
 
 For a consensus benchmark, run
-`cargo run --locked --release -p glass-core --example snapshot_bench` and record
+`cargo run --locked --release -p shielded-csv-core --example snapshot_bench` and record
 hardware, parameters, and revision. Existing timing anecdotes are not a baseline
 for a different machine.
 
@@ -234,7 +234,7 @@ new network on the demo. A `CONSENSUS_VERSION` bump is one by itself: the
 version is part of the [network identity](docs/consensus.md#network-identity),
 which the deploy compares with the network the host runs. Any other such
 change needs a new `nonce` in
-[`deploy/glass_coins.toml`](deploy/glass_coins.toml) in the same pull request
+[`deploy/shielded_csv.toml`](deploy/shielded_csv.toml) in the same pull request
 (`openssl rand -hex 32`): a new ledger sidecar or publisher log format without
 a consensus bump, a new `KEYFILE_FORMAT` that does not read the format before
 it (the faucet's wallet is a keyfile; one that does, as
@@ -275,7 +275,7 @@ host, network, approval and manual workflow. Demo and staging resets apply
 only to Mutinynet.
 
 Use memory DA for development (the default in
-[the example config](config/glass_coins.example.toml)).
+[the example config](config/shielded_csv.example.toml)).
 [Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
 perform real external operations; running tests does not authorize either.
 `da = "bitcoin"` publishes on Bitcoin mainnet and pays its fees in real bitcoin from the
@@ -286,7 +286,7 @@ in the config). One ignored test starts its own `bitcoind` (it must be on the
 `PATH`) and takes a withdrawal through to a mined payout transaction:
 
 ```sh
-cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
+cargo test -p shielded-csv-cli --test regtest_withdrawal -- --ignored --nocapture
 ```
 
 ### Keeping testers' wallets

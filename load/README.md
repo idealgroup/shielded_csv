@@ -17,12 +17,12 @@ is integrated before using their numbers to size a host.
 
 ```sh
 nix develop                           # k6 (1.6 to 2.4 work); nix-shell -p jq heaptrack for the extras
-cargo build --release --locked -p glass-cli --bin glass --example load_data
+cargo build --release --locked -p shielded-csv-cli --bin shielded_csv --example load_data
 load/profile.sh vrpc -e MODE=ramp     # a fresh node, the vRPC script, RSS and fds in samples.csv
 load/table.sh load/runs/vrpc-*/summary.json
 ```
 
-`profile.sh <script> [k6 args]` starts `glass node --config load/node.toml`
+`profile.sh <script> [k6 args]` starts `shielded_csv node --config load/node.toml`
 (every service on loopback `18080`-`18130`, `B=200`, `A=100`, fd limit 1024 as
 systemd gives a service, the courier in `./courier` of the run directory),
 seeds a chain for the read services (`seed.js`, 3,000 sigils), runs the script
@@ -84,7 +84,7 @@ ports never share a node's config, courier files or snapshots.
 `load/node.toml`: validator sequencing as the L2 launch runs it, a ledger
 block every `block_time_ms` (2 s), batches to the memory DA, 1,637-byte
 receipts, under the validator's service key, which its `[validator]` section
-names by a placeholder until one is made with `glass node keygen`, as in
+names by a placeholder until one is made with `shielded_csv node keygen`, as in
 `load/node.toml`. `PORT_OFFSET` (default 0)
 moves every port, Caddy's `18400` too, and the URLs the runners give k6 and
 `flood`, so a run can sit beside a node that holds `18080`-`18130`
@@ -134,8 +134,8 @@ the mixed workload does not change which responses count as successful.
 
 ## Faucet
 
-`FAUCET=1 load/profile.sh faucet` runs `glass faucet` beside the node as a
-deployment does: `glass faucet address` makes its wallet, the rendered
+`FAUCET=1 load/profile.sh faucet` runs `shielded_csv faucet` beside the node as a
+deployment does: `shielded_csv faucet address` makes its wallet, the rendered
 config's `[genesis_deposit]` pays it, and the faucet credits block 1 when it
 starts. Its public API is on `18140` and its welcome listener on `18141`.
 The sign-in campaign starts today (UTC) for 14 days with no enrolment
@@ -193,7 +193,7 @@ batch to the last, and the recipients delivered to and the re-deliveries.
 That rate is the launch's real welcome throughput.
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+cargo build --release --locked -p shielded-csv-cli --bin shielded_csv --example load_data --example faucet_data
 FAUCET=1 PROFILER=none load/profile.sh faucet -e MODE=steady -e RATE=50 -e DURATION=20
 ```
 
@@ -318,7 +318,7 @@ p99, failures, `/create` outcomes, checks failed, backups full, KB a wallet
 and MB/s over the level's length (`step_secs`, which the run records).
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+cargo build --release --locked -p shielded-csv-cli --bin shielded_csv --example load_data --example faucet_data
 scripts/build-wasm.sh web/client/pkg  # then web/dist, as web/README.md builds it
 (cd web && npm ci && npm run build)
 NOFILE=65536 WEB_NOFILE=65536 FAUCET_NOFILE=65536 FAUCET=1 WEB=1 PROFILER=none load/profile.sh spike
@@ -434,7 +434,7 @@ because courier reads need fresh BIP340 signatures (a 300 s window) and the
 connection attacks need raw sockets. No k6 is needed:
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example flood
+cargo build --release --locked -p shielded-csv-cli --bin shielded_csv --example load_data --example flood
 PROFILER=none load/profile.sh flood baseline                 # the canary alone
 PROFILER=none load/profile.sh flood idle --conns 1100 --duration 45
 LOAD_STORE_MB=256 PROFILER=none load/profile.sh flood store-fill --conns 32

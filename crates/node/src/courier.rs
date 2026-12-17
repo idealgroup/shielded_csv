@@ -1,6 +1,6 @@
 //! Persistent, opaque proof mailboxes.
 //!
-//! Routes (see [`glass_core::courier`] for the signatures; every request
+//! Routes (see [`shielded_csv_core::courier`] for the signatures; every request
 //! but a post and the health check carries an `Authorization: Mailbox` header):
 //! - `GET /health` — liveness.
 //! - `POST /{mailbox}` — store an envelope behind the mailbox's opening,
@@ -10,7 +10,7 @@
 //! - `DELETE /{mailbox}/{id}` — delete it; idempotent.
 //! - `POST /list` — list many mailboxes at once.
 //! - `PUT /backup/{key}` — replace the account backup `key` names, signed
-//!   by that key (see [`glass_core::backup`]).
+//!   by that key (see [`shielded_csv_core::backup`]).
 //! - `GET /backup/{key}` — fetch it, signed by that key.
 
 use std::fs::{self, File};
@@ -27,13 +27,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use glass_core::backup::{backup_digest, verify_backup};
-use glass_core::claim::sigil::Signature;
-use glass_core::courier::{
+use shielded_csv_core::backup::{backup_digest, verify_backup};
+use shielded_csv_core::claim::sigil::Signature;
+use shielded_csv_core::courier::{
     PublicUrl, Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
 };
-use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
-use glass_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
+use shielded_csv_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
+use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
 use serde::Serialize;
 
 use crate::rpc::{OCTET_STREAM, parse_address};
@@ -1066,9 +1066,9 @@ async fn backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::backup::sign_backup;
-    use glass_core::courier::{authorization, open, sign};
-    use glass_core::resource::id::{IDSeed, PrivateKey};
+    use shielded_csv_core::backup::sign_backup;
+    use shielded_csv_core::courier::{authorization, open, sign};
+    use shielded_csv_core::resource::id::{IDSeed, PrivateKey};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ORIGIN: &str = "https://courier.test";
@@ -1077,7 +1077,7 @@ mod tests {
     fn scratch() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "glass-courier-{}-{}",
+            "shielded-csv-courier-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1276,7 +1276,7 @@ mod tests {
     }
 
     fn signed(seed: u8, previous: &Digest, backup: &[u8]) -> (PublicKey, Signature) {
-        let key = glass_core::resource::id::IDSeed([seed; 32]).backup_key();
+        let key = shielded_csv_core::resource::id::IDSeed([seed; 32]).backup_key();
         (
             key.derive_pubkey(),
             sign_backup(&key, ORIGIN, previous, backup),

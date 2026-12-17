@@ -55,7 +55,7 @@ async function wallet({ url = "https://wallet.test/", state, navigation } = {}) 
     browser, screens,
     backs: () => backs,
     steps: () => steps,
-    marker: () => browser.history.state?.glassScreen ?? null,
+    marker: () => browser.history.state?.shieldedCsvScreen ?? null,
     refuse(on) { refuse = on; },
     set: (n) => settle(() => render(n)),
     back: () => settle(() => browser.history.back(), true),
@@ -163,11 +163,11 @@ test("screen history: back over several entries closes a step for each", async (
 test("screen history: a load on a step's entry starts on the page's own, and its older entries open nothing", async () => {
   // The page loaded again on the entry of its second step, its first and
   // third around it.
-  const before = { glassScreen: { session: "earlier", depth: 2 } };
+  const before = { shieldedCsvScreen: { session: "earlier", depth: 2 } };
   const browser = new JSDOM("<body></body>", { url: "https://wallet.test/" }).window;
-  browser.history.pushState({ glassScreen: { session: "earlier", depth: 1 } }, "");
+  browser.history.pushState({ shieldedCsvScreen: { session: "earlier", depth: 1 } }, "");
   browser.history.pushState(before, "");
-  browser.history.pushState({ glassScreen: { session: "earlier", depth: 3 } }, "");
+  browser.history.pushState({ shieldedCsvScreen: { session: "earlier", depth: 3 } }, "");
   await new Promise((resolve) => { browser.addEventListener("popstate", resolve, { once: true }); browser.history.back(); });
   let backs = 0;
   const screens = createScreenHistory(browser, { back: () => { backs++; } });
@@ -184,7 +184,7 @@ test("screen history: a load on a step's entry starts on the page's own, and its
     assert.equal(browser.history.state, null);
     assert.equal(backs, 0, "nothing was open to step back");
     await new Promise((resolve) => { browser.addEventListener("popstate", resolve, { once: true }); browser.history.forward(); });
-    assert.equal(browser.history.state?.glassScreen?.depth, 1, "the old load's own entry was the first");
+    assert.equal(browser.history.state?.shieldedCsvScreen?.depth, 1, "the old load's own entry was the first");
   } finally { screens.dispose(); }
 });
 

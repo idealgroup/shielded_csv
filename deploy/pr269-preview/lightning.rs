@@ -109,7 +109,7 @@ impl PreviewPay {
         *issued = kept;
         self.lnd.knows(preimage);
         drop(issued);
-        Ok(glass_core::testing::lightning_invoice(
+        Ok(shielded_csv_core::testing::lightning_invoice(
             L1Network::Signet,
             preimage,
             now,
@@ -186,7 +186,7 @@ async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
         }
     });
     (
-        glass_cli::lightning::router(payouts.clone()).route("/examples", examples),
+        shielded_csv_cli::lightning::router(payouts.clone()).route("/examples", examples),
         payouts,
         lnd,
     )
@@ -206,7 +206,7 @@ async fn local_fee_preview() {
         courier: Some(cfg["courier"].as_str().unwrap().into()),
         chain: Chain::Local,
         validator: Some(
-            glass_core::xmss::PublicKey::from_bytes(
+            shielded_csv_core::xmss::PublicKey::from_bytes(
                 &hex::decode(cfg["validator"].as_str().unwrap()).unwrap(),
             )
             .unwrap(),
@@ -217,7 +217,7 @@ async fn local_fee_preview() {
         // The preview network's identity, as its node and wallet take it
         // from the same file: the nonce is part of it.
         consensus: Consensus::new(100, 200)
-            .with_sequencing(glass_core::parameters::Sequencing::Validator)
+            .with_sequencing(shielded_csv_core::parameters::Sequencing::Validator)
             .with_nonce(nonce),
         marker: cfg["marker"].as_str().unwrap().into(),
         unbound_for_testing: false,
@@ -225,7 +225,7 @@ async fn local_fee_preview() {
         withdraw: None,
         names: None,
     };
-    let (app, service, _) = app(network, Path::new("/var/lib/glass-pr269-ln")).await;
+    let (app, service, _) = app(network, Path::new("/var/lib/shielded-csv-pr269-ln")).await;
     let listen = tokio::net::TcpListener::bind("127.0.0.1:17687")
         .await
         .unwrap();
@@ -242,7 +242,7 @@ async fn local_fee_preview() {
 
 #[tokio::test]
 async fn preview_quotes_three_sats() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-preview-{}", rand::random::<u64>()));
     std::fs::create_dir(&dir).unwrap();
     let nodes = Nodes::spawn(&dir).await;
     let (app, _service, _) = app(nodes.network.clone(), &dir.join("ln")).await;
@@ -293,7 +293,7 @@ async fn example_invoice(app: Router) -> String {
 
 #[tokio::test]
 async fn an_issued_invoice_is_paid_after_a_restart() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-preview-{}", rand::random::<u64>()));
     std::fs::create_dir(&dir).unwrap();
     let nodes = Nodes::spawn(&dir).await;
     let (app, service, lnd) = self::app(nodes.network.clone(), &dir.join("ln")).await;
@@ -323,7 +323,7 @@ async fn an_issued_invoice_is_paid_after_a_restart() {
 
 #[tokio::test]
 async fn expired_invoices_are_forgotten() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-preview-{}", rand::random::<u64>()));
     let lnd = Arc::new(Lnd::default());
     let pay = PreviewPay::open(lnd.clone(), &dir).unwrap();
     pay.issue(None, 600).unwrap();
@@ -352,7 +352,7 @@ async fn expired_invoices_are_forgotten() {
 
 #[tokio::test]
 async fn an_unreadable_record_file_is_not_opened_as_empty() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-preview-{}", rand::random::<u64>()));
     let file = dir.join("preview-invoices");
     let open = || PreviewPay::open(Arc::new(Lnd::default()), &dir).map(|_| ());
     open().expect("a missing file is a fresh store");
@@ -380,7 +380,7 @@ async fn an_unreadable_record_file_is_not_opened_as_empty() {
 
 #[tokio::test]
 async fn a_failed_record_issues_nothing_and_the_next_issue_works() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-preview-{}", rand::random::<u64>()));
     let lnd = Arc::new(Lnd::default());
     let pay = PreviewPay::open(lnd.clone(), &dir).unwrap();
     pay.issue(None, 600).unwrap();

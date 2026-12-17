@@ -10,7 +10,7 @@ import unittest
 from deploy_test_support import ROOT
 
 MAIN_INPUTS = ['web/client/network.json', 'deploy/Caddyfile', 'deploy/faucet.caddy',
-               'deploy/glass_coins.toml', 'deploy/configure-main-faucet.py',
+               'deploy/shielded_csv.toml', 'deploy/configure-main-faucet.py',
                'deploy/network-identity.py', 'deploy/node_config.py']
 
 
@@ -46,12 +46,12 @@ class MainFaucet(unittest.TestCase):
                 self.assertEqual(network['faucet'].startswith(network['faucet_wallet_origin'] + '/'), enabled == 'false')
                 for key, value in original.items():
                     self.assertEqual(network[key], value, 'unrelated network settings must be retained')
-                config = (root / 'deploy/glass_coins.toml').read_text()
+                config = (root / 'deploy/shielded_csv.toml').read_text()
                 self.assertIn(f'url = "{origin}/faucet"', config)
                 self.assertIn(f'app = "{page}"', config)
                 self.assertIn('issuer = "https://DEPLOY_HOST/faucet"', config)
                 self.assertIn('welcome_addr = "127.0.0.1:8141"', config)
-                self.assertIn('data_dir = "/var/lib/glasscoins/faucet"', config)
+                self.assertIn('data_dir = "/var/lib/shieldedcsv/faucet"', config)
                 self.assertNotRegex(config, r'(?m)^\[faucet\.github\]$', 'only the gated workflow step appends providers')
                 self.assertNotRegex(config, r'(?m)^\[faucet\.x\]$')
                 caddy = (root / 'deploy/Caddyfile').read_text()
@@ -70,10 +70,10 @@ class MainFaucet(unittest.TestCase):
                                          capture_output=True, text=True)
                 self.assertEqual(browser.returncode, 0, browser.stderr)
                 self.assertEqual(browser.stdout.strip(), '0')
-        app_unit = (ROOT / 'deploy/glasscoins-app.service').read_text()
+        app_unit = (ROOT / 'deploy/shieldedcsv-app.service').read_text()
         self.assertIn('Environment=FAUCET_WELCOME_URL=http://127.0.0.1:8141/welcome', app_unit)
-        faucet_unit = (ROOT / 'deploy/glasscoins-faucet.service').read_text()
-        self.assertIn('ExecStart=/usr/local/bin/glass faucet --config /etc/glasscoins/glass_coins.toml', faucet_unit)
+        faucet_unit = (ROOT / 'deploy/shieldedcsv-faucet.service').read_text()
+        self.assertIn('ExecStart=/usr/local/bin/shielded_csv faucet --config /etc/shieldedcsv/shielded_csv.toml', faucet_unit)
 
     def test_invalid_modes_and_hosts_are_rejected_before_any_output_changes(self):
         cases = [('wallet.shieldedcsv.com', 'faucet.shieldedcsv.com', mode)

@@ -411,7 +411,7 @@ mod tests {
     /// from disk.
     #[test]
     fn a_consistency_proof_spans_no_more_than_its_bound() {
-        let dir = std::env::temp_dir().join(format!("glass-serving-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-serving-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for dir in [None, Some(dir.clone())] {
             let (ledger, roots) = ledger(9, dir);
@@ -591,7 +591,7 @@ mod tests {
     /// from the retained blocks again when the file is no use.
     #[test]
     fn a_missing_snapshot_is_made_without_the_ledger() {
-        let dir = std::env::temp_dir().join(format!("glass-serving-tiles-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-serving-tiles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let fresh = sigil(10_000).nullifier();
         for dir in [None, Some(dir.clone())] {

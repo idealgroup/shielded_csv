@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // The compiled wallet's instance: what the browser binds every view to. The
 // same keyfile reopened keeps it; a restore from the words, or an import of
@@ -40,9 +40,9 @@ test("WASM instance: kept by reopen and open, fresh after a restore or an import
   };
   const wallets = [];
   try {
-    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
     const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", backup: "http://backup.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
-    const original = (await GlassWallet.create(network)).wallet;
+    const original = (await ShieldedCsvWallet.create(network)).wallet;
     wallets.push(original);
     const identity = original.identity();
     const instance = original.instance();
@@ -54,21 +54,21 @@ test("WASM instance: kept by reopen and open, fresh after a restore or an import
     wallets.push(reopened);
     assert.equal(reopened.instance(), instance, "a reload of the keyfile keeps it");
     await reopened.new_request();
-    const opened = await GlassWallet.open(network);
+    const opened = await ShieldedCsvWallet.open(network);
     wallets.push(opened);
     assert.equal(opened.instance(), instance, "so does another tab's open, after a save");
 
-    const file = Uint8Array.from(Buffer.from(saved.get("glass_wallet_keyfile"), "hex"));
-    const checked = GlassWallet.checked_keyfile(network, file, true);
-    assert.notEqual(checked, saved.get("glass_wallet_keyfile"), "an import is re-encoded");
-    GlassWallet.import_keyfile(network, file, true);
-    const imported = await GlassWallet.open(network);
+    const file = Uint8Array.from(Buffer.from(saved.get("shielded_csv_wallet_keyfile"), "hex"));
+    const checked = ShieldedCsvWallet.checked_keyfile(network, file, true);
+    assert.notEqual(checked, saved.get("shielded_csv_wallet_keyfile"), "an import is re-encoded");
+    ShieldedCsvWallet.import_keyfile(network, file, true);
+    const imported = await ShieldedCsvWallet.open(network);
     wallets.push(imported);
     assert.equal(imported.identity(), identity);
     assert.notEqual(imported.instance(), instance, "the same file imported is another copy");
 
-    await GlassWallet.restore(network, words, true);
-    const restored = await GlassWallet.open(network);
+    await ShieldedCsvWallet.restore(network, words, true);
+    const restored = await ShieldedCsvWallet.open(network);
     wallets.push(restored);
     assert.equal(restored.identity(), identity);
     assert.notEqual(restored.instance(), instance, "a restore from the words is another copy");

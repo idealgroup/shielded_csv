@@ -274,7 +274,7 @@ health() {
 }
 accept() {
   local decision
-  printf 'GLASS_CADDY_READY\n'
+  printf 'SHIELDED_CSV_CADDY_READY\n'
   if ! IFS= read -r -t "${CADDY_ACCEPT_TIMEOUT:-120}" decision || [ "$decision" != accept ]; then
     echo 'Caddy outside HTTPS acceptance failed or disconnected' >&2
     return 1
@@ -296,7 +296,7 @@ sweep() {
 # A separate shell keeps failed recovery fatal even when its caller handles it.
 if [ "${1:-}" = recover ] || [ "${1:-}" = _recover ]; then
   if [ "$1" = recover ]; then
-    exec 9>"${CADDY_LOCK_FILE:-/run/lock/glasscoins-caddy.lock}"
+    exec 9>"${CADDY_LOCK_FILE:-/run/lock/shieldedcsv-caddy.lock}"
     flock 9
     source "$(dirname "$script")/recover-l2-caddy.sh"
     recover_l2_caddy "$(dirname "$config")" "$binary"
@@ -316,7 +316,7 @@ version=$3
 checksum=$4
 health_origin=$5
 [[ "$health_origin" = https://* ]] || exit 64
-exec 9>"${CADDY_LOCK_FILE:-/run/lock/glasscoins-caddy.lock}"
+exec 9>"${CADDY_LOCK_FILE:-/run/lock/shieldedcsv-caddy.lock}"
 flock 9
 source "$(dirname "$script")/recover-l2-caddy.sh"
 recover_l2_caddy "$(dirname "$config")" "$binary"

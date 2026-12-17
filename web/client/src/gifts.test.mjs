@@ -41,7 +41,7 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
       setItem: (key, value) => stored.set(key, value),
       removeItem: (key) => stored.delete(key),
     },
-    GlassWallet: {
+    ShieldedCsvWallet: {
       gift_address: (_network, secret) => secret === SECRET_A ? "address-a" : "address-b",
       // `sweep_gift` never signs: the tests' `sweep` is handed the request
       // the sweep was signed to, for those that look at its destination.
@@ -57,10 +57,10 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
         }
         const coin = args[1] === SECRET_A ? COIN_A : COIN_B;
         if (result.delivered) sent.add(coin);
-        stored.set(`glass_gift_${args[1] === SECRET_A ? "address-a" : "address-b"}`, "saved gift state");
+        stored.set(`shielded_csv_gift_${args[1] === SECRET_A ? "address-a" : "address-b"}`, "saved gift state");
         return { coin, ...result };
       },
-      clear_gift: (_network, secret) => stored.delete(`glass_gift_${secret === SECRET_A ? "address-a" : "address-b"}`),
+      clear_gift: (_network, secret) => stored.delete(`shielded_csv_gift_${secret === SECRET_A ? "address-a" : "address-b"}`),
       prepare_gift_sweep: async (_network, secret) => signed.has(secret) ? null : {
         recipient: () => null,
         sign: async (request) => { signed.add(secret); signedTo.set(secret, request); },
@@ -81,11 +81,11 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     // the wallet here holds, unless a test says otherwise.
     signSweep: async (issued, recipient, sign) => sign(recipient ?? issued),
   };
-  context.GlassWallet.gift_status = () => context.giftStatus();
+  context.ShieldedCsvWallet.gift_status = () => context.giftStatus();
   const claims = createGiftClaims({
     storage: context.localStorage, network: context.network, defaultCourier: courier,
     walletDriver: { bound: (...args) => context.bound(...args) },
-    ensureReady: context.ensureReady, glassWallet: context.GlassWallet,
+    ensureReady: context.ensureReady, shieldedCsvWallet: context.ShieldedCsvWallet,
     takeRequest: context.takeIssuedRequest,
     createInvoice: async () => { throw new Error("an ahead request is available"); },
     withGiftLock: (name, body) => context.navigator.locks ? context.navigator.locks.request(name, body) : body(),
@@ -116,7 +116,7 @@ function giftGiver(context) {
     locked: context.serialized, getWallet: context.requireWallet, viewOf: () => giver,
     publicationRetries: { record: () => {} },
     ensureReady: context.ensureReady, defaultCourier: context.DEFAULT_COURIER,
-    giftSecret: () => context.GlassWallet.gift_secret(),
+    giftSecret: () => context.ShieldedCsvWallet.gift_secret(),
   });
   return (...args) => giveGift(giver, ...args);
 }
@@ -128,14 +128,14 @@ test("an unlanded gift times out and retains its recovery state", async () => {
   const context = giftContext({ stored, now: () => now, sweep: async () => {
     attempts++;
     assert.ok(attempts < 4, "must stop retrying once the deadline expires");
-    stored.set("glass_gift_address-a", "saved gift state");
+    stored.set("shielded_csv_gift_address-a", "saved gift state");
     now += 120_000;
     return { delivered: false };
   } });
   await assert.rejects(context.sweepGift(SECRET_A, () => {}), /still landing/);
   assert.equal(attempts, 2);
   assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
-  assert.equal(stored.get("glass_gift_address-a"), "saved gift state");
+  assert.equal(stored.get("shielded_csv_gift_address-a"), "saved gift state");
 });
 
 test("overlapping gifts retain independent recovery entries across reload", async () => {
@@ -183,7 +183,7 @@ test("a network without a courier fails before starting a sweep", async () => {
 });
 
 test("a legacy gift interrupted before its first sweep keyfile resumes after reload", async () => {
-  const stored = new Map([["glass_pending_gift", SECRET_A]]);
+  const stored = new Map([["shielded_csv_pending_gift", SECRET_A]]);
   const recovered = giftContext({ stored, sweep: async () => ({ delivered: true }) });
   let checks = 0;
   recovered.giftStatus = async () => {
@@ -200,28 +200,28 @@ test("a legacy gift interrupted before its first sweep keyfile resumes after rel
 });
 
 test("an empty sweep cannot discard a legacy secret with no network label", async () => {
-  const stored = new Map([["glass_pending_gift", SECRET_A]]);
+  const stored = new Map([["shielded_csv_pending_gift", SECRET_A]]);
   const context = giftContext({ stored, sweep: async () => {
     throw Object.assign(new Error("empty"), { giftCode: "NothingToSweep" });
   } });
   await assert.rejects(context.claimGift(SECRET_A), /has not arrived/);
-  assert.equal(stored.get("glass_pending_gift"), SECRET_A);
+  assert.equal(stored.get("shielded_csv_pending_gift"), SECRET_A);
   // Found empty here, it is no longer resumed on this network as the page
   // opens, and is still pending on any other.
   assert.deepEqual(giftContext({ stored }).pendingGifts(), []);
   const elsewhere = giftContext({ stored });
-  elsewhere.GlassWallet.gift_address = (_network, secret) => "other-" + secret;
+  elsewhere.ShieldedCsvWallet.gift_address = (_network, secret) => "other-" + secret;
   assert.deepEqual(elsewhere.pendingGifts(), [SECRET_A]);
 });
 
 test("a legacy gift set aside is claimed from its link and then forgotten", async () => {
-  const stored = new Map([["glass_pending_gift", SECRET_A]]);
+  const stored = new Map([["shielded_csv_pending_gift", SECRET_A]]);
   const waiting = giftContext({ stored, sweep: async () => ({ delivered: true }) });
   waiting.giftStatus = async () => ({ status: "not_ready" });
   await assert.rejects(waiting.claimGift(SECRET_A), /has not arrived/);
   assert.deepEqual(waiting.pendingGifts(), []);
   // A courier that does not answer decides nothing: the entry stays pending.
-  const silent = new Map([["glass_pending_gift", SECRET_B]]);
+  const silent = new Map([["shielded_csv_pending_gift", SECRET_B]]);
   const unanswered = giftContext({ stored: silent, sweep: async () => ({ delivered: true }) });
   unanswered.giftStatus = async () => { throw new Error("courier unavailable"); };
   await assert.rejects(unanswered.claimGift(SECRET_B), /still landing/);
@@ -235,7 +235,7 @@ test("a legacy gift set aside is claimed from its link and then forgotten", asyn
 test("a legacy gift set aside is looked for again after a day, or once a sweep of it is saved", async () => {
   const HOUR = 60 * 60 * 1000;
   let now = 1_000_000;
-  const stored = new Map([["glass_pending_gift", SECRET_A]]);
+  const stored = new Map([["shielded_csv_pending_gift", SECRET_A]]);
   const opened = (sweep) => giftContext({ stored, now: () => now, sweep });
   const waiting = opened(async () => ({ delivered: true }));
   waiting.giftStatus = async () => { now += 60_000; return { status: "not_ready" }; };
@@ -254,22 +254,22 @@ test("a legacy gift set aside is looked for again after a day, or once a sweep o
   // after the sweep saved its account and before the coin was delivered.
   const interrupted = opened(async () => { now += 200_000; return { delivered: false }; });
   await assert.rejects(interrupted.claimGift(SECRET_A), /still landing/);
-  assert.equal(stored.get("glass_gift_address-a"), "saved gift state");
+  assert.equal(stored.get("shielded_csv_gift_address-a"), "saved gift state");
   assert.deepEqual(opened().pendingGifts(), [SECRET_A]);
   // The saved sweep is resumed whatever was found before it.
-  stored.set("glass_legacy_gift_absent:address-a", String(now));
+  stored.set("shielded_csv_legacy_gift_absent:address-a", String(now));
   assert.deepEqual(opened().pendingGifts(), [SECRET_A]);
-  stored.delete("glass_gift_address-a");
+  stored.delete("shielded_csv_gift_address-a");
   assert.deepEqual(opened().pendingGifts(), []);
 });
 
 test("a marker change preserves pending gifts for the original network", async () => {
-  const stored = new Map([["glass_pending_gift", SECRET_A], ["glass_gift_address-a", "saved sweep"]]);
+  const stored = new Map([["shielded_csv_pending_gift", SECRET_A], ["shielded_csv_gift_address-a", "saved sweep"]]);
   const old = giftContext({ stored, sweep: async () => ({ delivered: true }) });
   old.rememberGift(SECRET_B);
   let sweepAttempts = 0;
   const current = giftContext({ stored, sweep: async () => { sweepAttempts++; return { delivered: false }; } });
-  current.GlassWallet.gift_address = (_network, secret) => "new-" + secret;
+  current.ShieldedCsvWallet.gift_address = (_network, secret) => "new-" + secret;
   current.giftStatus = async () => ({ status: "not_ready" });
   assert.deepEqual(current.pendingGifts(), [SECRET_A]);
   await assert.rejects(current.claimGift(SECRET_A), /has not arrived/);
@@ -333,14 +333,14 @@ test("a given gift's link is offered only on the network it was made on", async 
   // address, and a record from before this was kept says nothing of where
   // it was made: neither link is offered.
   const restarted = giftContext();
-  restarted.GlassWallet.gift_address = (_network, secret) => "new-" + secret;
+  restarted.ShieldedCsvWallet.gift_address = (_network, secret) => "new-" + secret;
   assert.equal(restarted.givenHere(record), false);
   assert.equal(made.givenHere({ secret: SECRET_A }), false);
   // Before the wasm can derive the address it cannot be told either way:
   // that is not "another network", and the row offers nothing meanwhile.
   // A record without an address is known not to be offered even then.
   const loading = giftContext();
-  loading.GlassWallet.gift_address = () => { throw new Error("wasm not loaded"); };
+  loading.ShieldedCsvWallet.gift_address = () => { throw new Error("wasm not loaded"); };
   assert.equal(loading.givenHere(record), undefined);
   assert.equal(loading.givenHere({ secret: SECRET_A }), false);
   // Unknown offers its link greyed, and no row removes a gift.
@@ -403,7 +403,7 @@ test("a gift's address is derived once, however often its row is drawn", () => {
   const context = giftContext();
   let derived = 0;
   let loaded = false;
-  context.GlassWallet.gift_address = (_network, secret) => {
+  context.ShieldedCsvWallet.gift_address = (_network, secret) => {
     if (!loaded) throw new Error("wasm is not loaded");
     derived++;
     return secret === SECRET_A ? "address-a" : "address-b";
@@ -498,7 +498,7 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
   const stored = new Map();
   const context = vm.createContext({
     ensureReady: async () => {}, DEFAULT_COURIER: "https://courier.example",
-    GlassWallet: { gift_secret: () => SECRET_A },
+    ShieldedCsvWallet: { gift_secret: () => SECRET_A },
     serialized: async (fn) => fn(),
     requireWallet: () => ({
       history: () => {
@@ -555,7 +555,7 @@ test("destination receive failures retain gift recovery and succeed after reload
   context.network.courier = "https://custom.example";
   await assert.rejects(context.sweepGift(SECRET_A, () => {}), /validator unavailable/);
   assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
-  assert.equal(stored.has("glass_gift_address-a"), true);
+  assert.equal(stored.has("shielded_csv_gift_address-a"), true);
 
   const reloaded = giftContext({ stored, sweep });
   // A delivered gift's nullifier is already on-ledger. Its retained account
@@ -564,7 +564,7 @@ test("destination receive failures retain gift recovery and succeed after reload
   const result = await reloaded.sweepGift(SECRET_A, () => {});
   assert.equal(result.alreadyReceived, false);
   assert.deepEqual(Array.from(reloaded.pendingGifts()), []);
-  assert.equal(stored.has("glass_gift_address-a"), false);
+  assert.equal(stored.has("shielded_csv_gift_address-a"), false);
 });
 
 test("a deferred gift receipt is not success and unrelated credits do not complete it", async () => {
@@ -578,7 +578,7 @@ test("a deferred gift receipt is not success and unrelated credits do not comple
   const context = giftContext({ stored, wallet, sweep: async () => ({ delivered: true }) });
   await assert.rejects(context.sweepGift(SECRET_A, () => {}), /waiting.*verify/);
   assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
-  assert.equal(stored.has("glass_gift_address-a"), true);
+  assert.equal(stored.has("shielded_csv_gift_address-a"), true);
 });
 
 test("gift receipt uses the default courier and verifies the exact credited coin", async () => {
@@ -619,7 +619,7 @@ test("claimed status cannot discard another tab's unfinished credit recovery", a
   context.navigator.locks = { request: async (_name, body) => {
     // The other tab's sweep landed while this tab waited for the gift lock,
     // but its destination credit has not completed yet.
-    stored.set("glass_gift_address-a", "saved gift state");
+    stored.set("shielded_csv_gift_address-a", "saved gift state");
     return body();
   } };
   const result = await context.sweepGift(SECRET_A, () => {});
@@ -666,7 +666,7 @@ test("an unrelated payment between wallet turns cannot make a rejected gift look
   };
   const context = vm.createContext({
     ensureReady: async () => {}, DEFAULT_COURIER: "https://courier.example",
-    GlassWallet: { gift_secret: () => SECRET_A }, serialized,
+    ShieldedCsvWallet: { gift_secret: () => SECRET_A }, serialized,
     requireWallet: () => w,
   });
   await assert.rejects(giftGiver(context)(4, () => {}), /previous payment still pending/);
@@ -679,7 +679,7 @@ test("a gift made before submit failure still returns its recovery link", async 
   let turns = 0;
   const context = vm.createContext({
     ensureReady: async () => {}, DEFAULT_COURIER: "https://courier.example",
-    GlassWallet: { gift_secret: () => SECRET_A },
+    ShieldedCsvWallet: { gift_secret: () => SECRET_A },
     serialized: async (fn) => { turns++; return fn(); },
     requireWallet: () => ({
       history: () => history,
@@ -701,12 +701,12 @@ test("a permanent publisher refusal stops gift polling and retains signed recove
   const error = Object.assign(new Error("publisher needs durable storage"), { publisherCode: "PersistenceRequired" });
   const context = giftContext({ stored, sweep: async () => {
     attempts++;
-    stored.set("glass_gift_address-a", "signed pending gift state");
+    stored.set("shielded_csv_gift_address-a", "signed pending gift state");
     throw error;
   } });
   await assert.rejects(context.sweepGift(SECRET_A, () => {}), (failure) => failure === error);
   assert.equal(attempts, 1, "operator action is required, so polling cannot help");
-  assert.equal(stored.get("glass_gift_address-a"), "signed pending gift state");
+  assert.equal(stored.get("shielded_csv_gift_address-a"), "signed pending gift state");
   assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
 });
 
@@ -736,7 +736,7 @@ test("a sweep not yet signed checks its destination under the wallet's lock, eve
   // before signing anything. The wallet that issued the destination was
   // removed since, and another is open: the sweep is signed to that one's
   // fresh request, within one hold of its lock.
-  stored.set("glass_gift_address-a", "account saved, nothing signed");
+  stored.set("shielded_csv_gift_address-a", "account saved, nothing signed");
   let held = 0;
   context.signSweep = async (_issued, recipient, sign) => {
     assert.equal(recipient, null);
@@ -785,8 +785,8 @@ test("gift preflight and signed delivery run outside the wallet lock", async () 
     delivered = true;
     return result;
   } });
-  const prepare = context.GlassWallet.prepare_gift_sweep;
-  context.GlassWallet.prepare_gift_sweep = async (...args) => {
+  const prepare = context.ShieldedCsvWallet.prepare_gift_sweep;
+  context.ShieldedCsvWallet.prepare_gift_sweep = async (...args) => {
     assert.equal(held, false);
     steps.push("prepare");
     return prepare(...args);
@@ -801,10 +801,10 @@ test("gift preflight and signed delivery run outside the wallet lock", async () 
 });
 
 test("an unsigned payment for a removed destination is kept without publication", async () => {
-  const stored = new Map([["glass_gift_address-a", "unsigned payment"]]);
+  const stored = new Map([["shielded_csv_gift_address-a", "unsigned payment"]]);
   const context = giftContext({ stored, sweep: async () => assert.fail("unexpected publication") });
   let freed = false;
-  context.GlassWallet.prepare_gift_sweep = async () => ({
+  context.ShieldedCsvWallet.prepare_gift_sweep = async () => ({
     recipient: () => "removed-destination",
     sign: () => assert.fail("unexpected signature"),
     free: () => { freed = true; },
@@ -815,7 +815,7 @@ test("an unsigned payment for a removed destination is kept without publication"
   };
   await assert.rejects(context.claimGift(SECRET_A), /Restore the receiving wallet/);
   assert.equal(freed, true);
-  assert.equal(stored.get("glass_gift_address-a"), "unsigned payment");
+  assert.equal(stored.get("shielded_csv_gift_address-a"), "unsigned payment");
   assert.deepEqual(context.pendingGifts(), [SECRET_A]);
 });
 

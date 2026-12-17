@@ -1,12 +1,12 @@
 //! Every transition of three wallet histories (`tests/history`), filled as
-//! a MORPS step from glass-core's witnesses (`glass_morps::step`): each
-//! fills exactly where Mock accepts, its `σ` glass-core's statement, and a
+//! a MORPS step from shielded-csv-core's witnesses (`shielded_csv_morps::step`): each
+//! fills exactly where Mock accepts, its `σ` shielded-csv-core's statement, and a
 //! witness made false by one edit is refused by both. No key is generated.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use glass_core::{
+use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
     hash::Digest,
@@ -24,7 +24,7 @@ use glass_core::{
     },
     resource::value::Value,
 };
-use glass_morps::step;
+use shielded_csv_morps::step;
 use morps_scsv::{Network, Params};
 
 mod history;
@@ -383,11 +383,11 @@ const COMMON: [Kind; 6] = [
     Kind::Ratchet,
 ];
 
-/// (a) The uncontested history fills every transition as glass-core
+/// (a) The uncontested history fills every transition as shielded-csv-core
 /// states it, the finalised Prepare after the Ratchet and the Receive of
 /// the coin it re-delivers among them.
 #[test]
-fn an_uncontested_history_fills_as_glass_core_states_it() {
+fn an_uncontested_history_fills_as_shielded_csv_core_states_it() {
     let outcome = history::uncontested(&Shadow, B);
     let ([sigil, finalised], [to_bob, to_carol]) =
         (outcome.prepared.as_slice(), outcome.received.as_slice())

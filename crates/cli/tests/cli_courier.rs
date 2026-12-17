@@ -1,8 +1,8 @@
 //! Courier delivery and pulls driven through the wallet binary.
 
-use glass_morps::network::NetworkProver;
-use glass_node::validator::{self as validator_server, ValidatorLedger};
-use glass_node::vrpc as vrpc_server;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::validator::{self as validator_server, ValidatorLedger};
+use shielded_csv_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -10,21 +10,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use secp256k1::SecretKey;
 
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::resource::value::Value;
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_node::courier::{CourierLimits, CourierStore};
-use glass_node::da::memory::MemoryDa;
-use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_wallet::Wallet;
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_node::courier::{CourierLimits, CourierStore};
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+use shielded_csv_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use shielded_csv_wallet::Wallet;
 use tokio::sync::Mutex;
 
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
-const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const WINDOW: u32 = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
 /// The prover the binary runs on these Mock networks.
-const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+const PROVER: NetworkProver = NetworkProver::Mock(shielded_csv_core::relations::Mock {
     uniqueness_window: WINDOW,
 });
 
@@ -49,8 +49,8 @@ fn offline_flags() -> Vec<String> {
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
-    let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
-    let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
+    let network = on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
+    let genesis = shielded_csv_core::ledger::LedgerRef::genesis_of(&network);
     Wallet::generate_at_with_prover(rng, genesis, PROVER)
         .unwrap()
         .on_network(network)
@@ -59,11 +59,11 @@ fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
 /// Configure the binary's network with its pinned publisher, consensus
 /// window and default DA marker.
 fn on_the_binarys_network(
-    config: glass_core::ledger::LedgerConfig,
-) -> glass_core::ledger::LedgerConfig {
-    glass_core::ledger::LedgerConfig {
-        consensus: glass_core::parameters::Consensus::new(
-            glass_core::parameters::MAX_ANCHOR_AGE,
+    config: shielded_csv_core::ledger::LedgerConfig,
+) -> shielded_csv_core::ledger::LedgerConfig {
+    shielded_csv_core::ledger::LedgerConfig {
+        consensus: shielded_csv_core::parameters::Consensus::new(
+            shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             WINDOW,
         ),
         unbound_for_testing: false,
@@ -91,17 +91,17 @@ struct Nodes {
 impl Nodes {
     async fn spawn() -> Self {
         let da = MemoryDa::default();
-        let validator = glass_core::testing::validator_key(5);
+        let validator = shielded_csv_core::testing::validator_key(5);
         let validator_hex = hex::encode(validator.service_key().to_bytes());
         let vrpc = Arc::new(Mutex::new({
             let config = VrpcConfig {
                 uniqueness_window: WINDOW,
-                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
                 retention: 2 * WINDOW,
             };
             FullVrpc::with_ledger(
                 config,
-                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
                     FullVrpc::ledger_config(config),
                 ))),
             )
@@ -113,20 +113,20 @@ impl Nodes {
                 max_bundle_size: 4,
                 max_queue: 10_000,
                 uniqueness_window: WINDOW,
-                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             };
             Publisher::with_ledger(
                 da.clone(),
                 config,
                 PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
-                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_binarys_network(
-                    Publisher::<MemoryDa, glass_core::ledger::Pruned>::validator_config(config),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
+                    Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(config),
                 ))),
             )
         }));
         let vrpc_url = serve(vrpc_server::router(
             vrpc.clone(),
-            glass_node::publications::PublicationIndex::default(),
+            shielded_csv_node::publications::PublicationIndex::default(),
             Default::default(),
         ))
         .await;
@@ -134,7 +134,7 @@ impl Nodes {
         let courier_dir = scratch("courier-store");
         let courier =
             Arc::new(CourierStore::open(courier_dir.clone(), CourierLimits::default()).unwrap());
-        let courier_url = glass_node::testing::spawn_courier(courier.clone()).await;
+        let courier_url = shielded_csv_node::testing::spawn_courier(courier.clone()).await;
         Self {
             courier,
             courier_url,
@@ -207,7 +207,7 @@ fn scratch(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "glass-cli-courier-{}-{id}-{name}",
+        "shielded-csv-cli-courier-{}-{id}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -215,8 +215,8 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Run `glass wallet --keyfile <keyfile> <flags…> <args…>`.
-async fn glass(
+/// Run `shielded_csv wallet --keyfile <keyfile> <flags…> <args…>`.
+async fn shielded_csv(
     dir: &Path,
     keyfile: &Path,
     flags: &[String],
@@ -227,14 +227,14 @@ async fn glass(
     let mut all: Vec<String> = flags.to_vec();
     all.extend(args.iter().map(|s| s.to_string()));
     tokio::task::spawn_blocking(move || {
-        let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+        let output = Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .current_dir(&dir)
             .arg("wallet")
             .arg("--keyfile")
             .arg(&keyfile)
             .args(&all)
             .output()
-            .expect("the glass binary runs");
+            .expect("the shielded_csv binary runs");
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -253,7 +253,7 @@ fn load(path: &Path) -> Wallet<NetworkProver> {
 /// payer is given in place of a bare address.
 fn request_to(wallet: &Wallet<NetworkProver>) -> String {
     wallet
-        .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
+        .signed_request(shielded_csv_wallet::request::Chain::Local, 0, None, None, None)
         .unwrap()
         .encode()
         .unwrap()
@@ -290,11 +290,11 @@ async fn courier_delivery_and_receive_through_the_binary() {
     }
     let flags = nodes.flags();
     // Bob's request names his courier; Alice delivers there.
-    let (ok, to, err) = glass(&dir, &bob_key, &flags, &["address"]).await;
+    let (ok, to, err) = shielded_csv(&dir, &bob_key, &flags, &["address"]).await;
     assert!(ok, "{err}");
     let to = to.trim().to_owned();
     assert!(to.starts_with("rscsv1"), "{to}");
-    let (ok, out, err) = glass(
+    let (ok, out, err) = shielded_csv(
         &dir,
         &alice_key,
         &flags,
@@ -303,27 +303,27 @@ async fn courier_delivery_and_receive_through_the_binary() {
     .await;
     assert!(ok, "{err}");
     let code = code_from(&out);
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
     nodes.flush_and_scan().await;
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
     assert!(err.contains("handed over to the courier"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
-        glass_wallet::Status::Delivered
+        shielded_csv_wallet::Status::Delivered
     );
-    let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
+    let (ok, proof, err) = shielded_csv(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     assert!(
         proof
-            .parse::<glass_wallet::message::DetachedHandoff>()
+            .parse::<shielded_csv_wallet::message::DetachedHandoff>()
             .is_ok()
     );
     let mut forged = load(&alice_key).coin_proof(&code.parse().unwrap()).unwrap();
-    if let glass_core::relations::prepare::PrepareStatement::Finalised(finalisation) =
+    if let shielded_csv_core::relations::prepare::PrepareStatement::Finalised(finalisation) =
         &mut forged.prepared.statement
     {
         finalisation.published.root = [0xab; 32];
@@ -352,12 +352,12 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .courier
         .post(
             &bob.opening().mailbox(),
-            &glass_wallet::message::seal_message_for(
+            &shielded_csv_wallet::message::seal_message_for(
                 "rscsv",
                 &bob.opening_at(0),
                 None,
-                &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: glass_core::claim::coin::CoinHandoff::Coin(Box::new(forged)),
+                &shielded_csv_wallet::message::CourierMessage::Handoff {
+                    handoff: shielded_csv_core::claim::coin::CoinHandoff::Coin(Box::new(forged)),
                 },
             )
             .unwrap(),
@@ -370,19 +370,19 @@ async fn courier_delivery_and_receive_through_the_binary() {
             .post(&bob.opening().mailbox(), body, first)
             .unwrap();
     }
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     assert!(err.contains("deferred 1"), "{err}");
     assert!(out.contains("received 3; balance is now 3"), "{out}");
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("nothing new at the courier"), "{out}");
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
     assert!(err.contains("handed over to the courier"), "{err}");
     // A request without a courier uses a detached handoff.
     let carol_hex = request_to(&carol);
-    let (ok, out, err) = glass(
+    let (ok, out, err) = shielded_csv(
         &dir,
         &alice_key,
         &flags,
@@ -391,21 +391,21 @@ async fn courier_delivery_and_receive_through_the_binary() {
     .await;
     assert!(ok, "{err}");
     let carol_code = code_from(&out);
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
     nodes.flush_and_scan().await;
-    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("for a manual handoff"), "{out}");
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &carol_code]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["deliver", &carol_code]).await;
     assert!(!ok);
     assert!(err.contains("names no courier"), "{err}");
     for key in [&bob_key, &carol_key] {
-        let (ok, out, err) = glass(&dir, key, &flags, &["receive"]).await;
+        let (ok, out, err) = shielded_csv(&dir, key, &flags, &["receive"]).await;
         assert!(ok, "{err}");
         assert!(out.contains("nothing new at the courier"), "{out}");
     }
-    let (ok, _, err) = glass(&dir, &bob_key, &offline_flags(), &["receive"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &bob_key, &offline_flags(), &["receive"]).await;
     assert!(!ok);
     assert!(err.contains("courier is required"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(3));
@@ -433,7 +433,7 @@ async fn bob_paid_behind_a_limit(
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let lists = Arc::new(AtomicUsize::new(0));
     let counted = lists.clone();
-    let limited = glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+    let limited = shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
         router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let refused = (req.method() == axum::http::Method::POST
@@ -467,7 +467,7 @@ async fn bob_paid_behind_a_limit(
     for &(index, amount) in payments {
         let to = bob
             .signed_request(
-                glass_wallet::request::Chain::Local,
+                shielded_csv_wallet::request::Chain::Local,
                 index,
                 Some(limited.clone()),
                 None,
@@ -476,7 +476,7 @@ async fn bob_paid_behind_a_limit(
             .unwrap()
             .encode()
             .unwrap();
-        let (ok, out, err) = glass(
+        let (ok, out, err) = shielded_csv(
             dir,
             &alice_key,
             &flags,
@@ -487,14 +487,14 @@ async fn bob_paid_behind_a_limit(
         codes.push(code_from(&out));
     }
     if !codes.is_empty() {
-        let (ok, _, err) = glass(dir, &alice_key, &flags, &["publish"]).await;
+        let (ok, _, err) = shielded_csv(dir, &alice_key, &flags, &["publish"]).await;
         assert!(ok, "{err}");
         nodes.flush_and_scan().await;
-        let (ok, _, err) = glass(dir, &alice_key, &flags, &["ratchet"]).await;
+        let (ok, _, err) = shielded_csv(dir, &alice_key, &flags, &["ratchet"]).await;
         assert!(ok, "{err}");
     }
     for code in &codes {
-        let (ok, _, err) = glass(dir, &alice_key, &flags, &["deliver", code]).await;
+        let (ok, _, err) = shielded_csv(dir, &alice_key, &flags, &["deliver", code]).await;
         assert!(ok, "{err}");
         assert!(err.contains("handed over to the courier"), "{err}");
     }
@@ -518,7 +518,7 @@ async fn receive_waits_out_a_courier_limiting_its_listing() {
         rate_limited(matches!(n, 0 | 2))
     })
     .await;
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     assert_eq!(
         out.matches("received 2; balance is now 2").count(),
@@ -542,7 +542,7 @@ async fn receive_stops_waiting_for_a_courier_that_never_lists() {
     let dir = scratch("stalled");
     let (bob_key, flags, lists) =
         bob_paid_behind_a_limit(&mut nodes, &dir, &[], |_| rate_limited(true)).await;
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     // No mailbox was checked: nothing received is not nothing new.
     assert!(!out.contains("nothing new at the courier"), "{out}");
@@ -568,12 +568,12 @@ async fn introductions_and_requests_report_an_incomplete_pull() {
         })
     })
     .await;
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["contact", "introductions"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["contact", "introductions"]).await;
     assert!(ok, "{err}");
     assert!(!out.contains("no introductions waiting"), "{out}");
     assert!(out.contains("pull incomplete"), "{out}");
     assert!(err.contains("could not reach courier"), "{err}");
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["request", "list"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["request", "list"]).await;
     assert!(ok, "{err}");
     assert_eq!(out, "no requests waiting");
     assert!(err.contains("could not reach courier"), "{err}");
@@ -600,7 +600,7 @@ async fn receive_fails_on_a_later_pull_after_printing_the_earlier_credits() {
             rate_limited(n == 1)
         })
         .await;
-    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    let (ok, out, err) = shielded_csv(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(!ok, "{out}");
     assert!(err.contains("Error: keyfile storage"), "{err}");
     assert_eq!(
@@ -625,16 +625,16 @@ async fn a_wallet_is_restored_from_its_words_through_the_binary() {
     let dir = scratch("restore");
     let (keyfile, restored) = (dir.join("wallet.bin"), dir.join("restored.bin"));
     let flags = nodes.flags();
-    let (ok, _, err) = glass(&dir, &keyfile, &flags, &["init"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &keyfile, &flags, &["init"]).await;
     assert!(ok, "{err}");
-    let (ok, _, err) = glass(&dir, &keyfile, &flags, &["mint", "--amount", "4"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &keyfile, &flags, &["mint", "--amount", "4"]).await;
     assert!(ok, "{err}");
     assert!(!err.contains("backup"), "{err}");
     let words = load(&keyfile).mnemonic().unwrap().to_string();
 
     let (cwd, into) = (dir.clone(), restored.clone());
     let output = tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_glass"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .current_dir(cwd)
             .arg("wallet")
             .arg("--keyfile")
@@ -645,7 +645,7 @@ async fn a_wallet_is_restored_from_its_words_through_the_binary() {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("the glass binary runs");
+            .expect("the shielded_csv binary runs");
         use std::io::Write;
         writeln!(child.stdin.take().unwrap(), "{words}").unwrap();
         child.wait_with_output().unwrap()
@@ -684,7 +684,7 @@ async fn contacts_and_requests_through_the_binary() {
     }
     let flags = nodes.flags();
     let run = async |keyfile: &Path, args: &[&str]| {
-        let (ok, out, err) = glass(&dir, keyfile, &flags, args).await;
+        let (ok, out, err) = shielded_csv(&dir, keyfile, &flags, args).await;
         assert!(ok, "{args:?}: {err}");
         out
     };
@@ -757,7 +757,7 @@ async fn contacts_and_requests_through_the_binary() {
         run(&alice_key, &["contact", "list"]).await,
         "no contacts yet"
     );
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["contact", "remove", "0"]).await;
+    let (ok, _, err) = shielded_csv(&dir, &alice_key, &flags, &["contact", "remove", "0"]).await;
     assert!(!ok && err.contains("no contact 0"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
@@ -777,7 +777,7 @@ async fn requests_are_listed_and_dismissed_through_a_courier_outage() {
     let store = Arc::new(CourierStore::open(store_dir.clone(), CourierLimits::default()).unwrap());
     let down = Arc::new(AtomicBool::new(false));
     let flag = down.clone();
-    let url = glass_node::testing::spawn_courier_with(store, move |router| {
+    let url = shielded_csv_node::testing::spawn_courier_with(store, move |router| {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let down = flag.load(Ordering::SeqCst);
@@ -801,7 +801,7 @@ async fn requests_are_listed_and_dismissed_through_a_courier_outage() {
     assert_eq!(flags[0], "--courier");
     flags[1] = url;
     let run = async |keyfile: &Path, args: &[&str]| {
-        let (ok, out, err) = glass(&dir, keyfile, &flags, args).await;
+        let (ok, out, err) = shielded_csv(&dir, keyfile, &flags, args).await;
         assert!(ok, "{args:?}: {err}");
         (out, err)
     };

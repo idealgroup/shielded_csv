@@ -1,7 +1,7 @@
 use super::*;
 use crate::da::memory::{MemoryBlock, MemoryHandle, MemoryScanner};
-use glass_core::ledger::{LedgerRef, StateRoot};
-use glass_core::testing::{
+use shielded_csv_core::ledger::{LedgerRef, StateRoot};
+use shielded_csv_core::testing::{
     bundle, genesis_roots, sigil, sigil_anchored, test_publisher, validator_key,
 };
 use std::convert::Infallible;
@@ -129,7 +129,7 @@ impl NullifierDa for HighTipDa {
 #[tokio::test]
 async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
     let deployed: Config =
-        toml::from_str(include_str!("../../../deploy/glass_coins.toml")).unwrap();
+        toml::from_str(include_str!("../../../deploy/shielded_csv.toml")).unwrap();
     let mut cfg = settings(0, None);
     cfg.scan_start_height = deployed.scan_start_height;
     assert_eq!(cfg.scan_start_height, None);
@@ -147,7 +147,7 @@ async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
 
 #[tokio::test]
 async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
-    let dir = std::env::temp_dir().join(format!("glass-unset-origin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-unset-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.scan_start_height = None;
@@ -194,7 +194,7 @@ async fn unset_origin_on_an_empty_chain_scans_its_first_publication() {
 
 #[tokio::test]
 async fn unset_empty_origin_survives_restart_before_the_first_publication() {
-    let dir = std::env::temp_dir().join(format!("glass-empty-unset-origin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-empty-unset-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.scan_start_height = None;
@@ -325,7 +325,7 @@ async fn a_configured_network_height_skips_earlier_publications() {
 
 #[tokio::test]
 async fn restart_replays_publications_mined_during_downtime() {
-    let dir = std::env::temp_dir().join(format!("glass-bootstrap-restart-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-bootstrap-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let first = bundle(&[sigil(20)]);
@@ -617,7 +617,7 @@ async fn network_height_cannot_skip_past_the_next_da_block() {
 
 #[test]
 fn startup_stale_scan_exits_65() {
-    const CHILD: &str = "GLASS_TEST_STARTUP_STALE_SCAN";
+    const CHILD: &str = "SHIELDED_CSV_TEST_STARTUP_STALE_SCAN";
     if let Ok(case) = std::env::var(CHILD) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(async {
@@ -693,8 +693,8 @@ async fn startup_waits_for_an_empty_lagging_backend() {
 /// is replaced.
 #[tokio::test]
 async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
-    use glass_core::ledger::batch::Batch;
-    let dir = std::env::temp_dir().join(format!("glass-l2-origin-{}", std::process::id()));
+    use shielded_csv_core::ledger::batch::Batch;
+    let dir = std::env::temp_dir().join(format!("shielded-csv-l2-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let key = std::sync::Arc::new(validator_key(5));
     let mut cfg = settings(0, Some(dir.clone()));
@@ -748,7 +748,7 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
 /// is found again, at the cost of the whole chain. The node says so.
 #[tokio::test]
 async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() {
-    let dir = std::env::temp_dir().join(format!("glass-l2-no-origin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-l2-no-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let key = std::sync::Arc::new(validator_key(5));
     let mut cfg = settings(0, Some(dir.clone()));
@@ -854,9 +854,9 @@ async fn a_fresh_validator_follower_requires_a_replay_origin() {
 
 #[tokio::test]
 async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
-    let dir = std::env::temp_dir().join(format!("glass-replay-reorg-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-replay-reorg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1016,7 +1016,7 @@ async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
 /// the log as found.
 #[test]
 fn startup_over_a_publisher_log_of_another_version_exits_66() {
-    const CHILD: &str = "GLASS_TEST_STARTUP_OTHER_VERSION_LOG";
+    const CHILD: &str = "SHIELDED_CSV_TEST_STARTUP_OTHER_VERSION_LOG";
     let line = b"{\"event\":\"reconciled\",\"through\":null}\n";
     if let Ok(dir) = std::env::var(CHILD) {
         let mut settings = settings(0, Some(PathBuf::from(dir)));
@@ -1033,7 +1033,7 @@ fn startup_over_a_publisher_log_of_another_version_exits_66() {
         let _ = build_services(&settings, MemoryDa::default(), &LedgerStart::Unguarded);
         panic!("a log of another version must exit");
     }
-    let dir = std::env::temp_dir().join(format!("glass-exit-66-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-exit-66-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("bundles.jsonl"), line).unwrap();
@@ -1085,7 +1085,7 @@ fn a_publisher_log_of_another_version_has_its_own_exit_status() {
 
 #[tokio::test]
 async fn too_late_follower_origin_reports_the_missing_first_block() {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
     let mut cfg = settings(1, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1117,7 +1117,7 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
 
 #[tokio::test]
 async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1132,7 +1132,7 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
         .sequence_block(&[sigil(901)], &validator_key(5))
         .unwrap()
         .unwrap();
-    let copied = glass_core::ledger::batch::L2Block {
+    let copied = shielded_csv_core::ledger::batch::L2Block {
         ordinal: 99,
         ..first.clone()
     };
@@ -1151,7 +1151,7 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
 /// the rewind point and leaves orphaned locations looking confirmed forever.
 #[tokio::test]
 async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     for (case, restart, advance_replay, replacement_tip) in [
         (0, false, false, 101),
         (1, true, false, 101),
@@ -1162,7 +1162,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         (6, true, true, 90),
     ] {
         let dir = std::env::temp_dir().join(format!(
-            "glass-replay-live-chain-{case}-{}",
+            "shielded-csv-replay-live-chain-{case}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1378,7 +1378,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
 
 #[tokio::test]
 async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block() {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1494,10 +1494,10 @@ async fn chain_classification_preserves_fork_lag_stale_and_retry_boundaries() {
 }
 
 async fn replay_reorg_before_explicit_origin(restart: bool) {
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
     let dir = restart
-        .then(|| std::env::temp_dir().join(format!("glass-replay-origin-{}", std::process::id())));
+        .then(|| std::env::temp_dir().join(format!("shielded-csv-replay-origin-{}", std::process::id())));
     if let Some(dir) = &dir {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1631,7 +1631,7 @@ fn version_six_replay_state_is_refused_without_changing_files() {
         }
         result
     }
-    let dir = std::env::temp_dir().join(format!("glass-replay-v6-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-replay-v6-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let config = LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
@@ -1669,16 +1669,16 @@ fn version_six_replay_state_is_refused_without_changing_files() {
 #[tokio::test]
 async fn a_deferred_validator_block_holds_the_closing_point_back() {
     use crate::bridge::{Bridge, BridgeConfig};
-    use glass_core::claim::coin::{Coin, CoinHandoff};
-    use glass_core::claim::sigil::PublisherKey;
-    use glass_core::claim::withdrawal::{
+    use shielded_csv_core::claim::coin::{Coin, CoinHandoff};
+    use shielded_csv_core::claim::sigil::PublisherKey;
+    use shielded_csv_core::claim::withdrawal::{
         BridgeKey, WithdrawalClaim, WithdrawalOpening, WithdrawalPolicy, WithdrawalWindow,
     };
-    use glass_core::ledger::LedgerRef;
-    use glass_core::ledger::batch::Batch;
-    use glass_core::relations::Mock;
-    use glass_core::resource::id::IDSeed;
-    use glass_core::resource::value::Value;
+    use shielded_csv_core::ledger::LedgerRef;
+    use shielded_csv_core::ledger::batch::Batch;
+    use shielded_csv_core::relations::Mock;
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::value::Value;
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1703,7 +1703,7 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
         amount: Value(5_000),
         anchor: StateRoot::empty(),
     };
-    let pending = glass_core::testing::pending_coins(
+    let pending = shielded_csv_core::testing::pending_coins(
         IDSeed([5; 32]),
         &[coin],
         window,
@@ -1745,7 +1745,7 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     let bridge = Bridge::open(
         BridgeConfig {
             key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
-            receipt_key: glass_core::claim::sigil::ReceiptKey::L1(receipts.public()),
+            receipt_key: shielded_csv_core::claim::sigil::ReceiptKey::L1(receipts.public()),
             depth: 1,
             policy: WithdrawalPolicy::default(),
             lightning: "http://127.0.0.1:8160".into(),
@@ -1797,8 +1797,8 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
 /// the one [`withdrawal_coin`] signs with.
 async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge::Bridge<Pruned> {
     use crate::bridge::{Bridge, BridgeConfig};
-    use glass_core::claim::sigil::PublisherKey;
-    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
+    use shielded_csv_core::claim::sigil::PublisherKey;
+    use shielded_csv_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
     let Some(WindowHandle::Pruned(vrpc)) = services.vrpc.clone() else {
         panic!("the fixture serves a pruned vRPC");
     };
@@ -1806,7 +1806,7 @@ async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge
     Bridge::open(
         BridgeConfig {
             key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
-            receipt_key: glass_core::claim::sigil::ReceiptKey::L1(receipts.public()),
+            receipt_key: shielded_csv_core::claim::sigil::ReceiptKey::L1(receipts.public()),
             depth: 1,
             policy: WithdrawalPolicy::default(),
             lightning: "http://127.0.0.1:8160".into(),
@@ -1822,7 +1822,7 @@ async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge
 
 /// When [`closing_bridge`]'s point falls due: six hours into 2026 (UTC).
 fn closing_due() -> u64 {
-    u64::from(glass_core::date::parse_date("2026-01-01").unwrap()) * 86_400
+    u64::from(shielded_csv_core::date::parse_date("2026-01-01").unwrap()) * 86_400
         + crate::bridge::CLAIM_GRACE_SECS
 }
 
@@ -1832,15 +1832,15 @@ fn closing_due() -> u64 {
 fn withdrawal_coin(
     tag: u8,
 ) -> (
-    glass_core::claim::withdrawal::WithdrawalClaim,
-    glass_core::claim::sigil::Sigil,
+    shielded_csv_core::claim::withdrawal::WithdrawalClaim,
+    shielded_csv_core::claim::sigil::Sigil,
 ) {
-    use glass_core::claim::coin::{Coin, CoinHandoff};
-    use glass_core::claim::sigil::PublisherKey;
-    use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening};
-    use glass_core::ledger::LedgerRef;
-    use glass_core::resource::id::IDSeed;
-    use glass_core::resource::value::Value;
+    use shielded_csv_core::claim::coin::{Coin, CoinHandoff};
+    use shielded_csv_core::claim::sigil::PublisherKey;
+    use shielded_csv_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening};
+    use shielded_csv_core::ledger::LedgerRef;
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::value::Value;
     let receipts = PublisherKey::new(secp256k1::SecretKey::from_slice(&[9; 32]).unwrap());
     let mut script = vec![0x00, 0x14];
     script.extend_from_slice(&[tag; 20]);
@@ -1854,7 +1854,7 @@ fn withdrawal_coin(
         amount: Value(5_000),
         anchor: StateRoot::empty(),
     };
-    let pending = glass_core::testing::pending_coins(
+    let pending = shielded_csv_core::testing::pending_coins(
         IDSeed([tag; 32]),
         &[coin],
         Consensus::new(8, 8).uniqueness_window,
@@ -1875,7 +1875,7 @@ fn withdrawal_coin(
 /// The ordinal of the ledger block that accepted `sigil`.
 async fn accepted_at<D: NullifierDa>(
     services: &Services<D>,
-    sigil: &glass_core::claim::sigil::Sigil,
+    sigil: &shielded_csv_core::claim::sigil::Sigil,
 ) -> u64 {
     let Some(WindowHandle::Pruned(vrpc)) = services.vrpc.clone() else {
         panic!("the fixture serves a pruned vRPC");
@@ -2050,7 +2050,7 @@ async fn a_coin_moved_later_by_a_reorganisation_still_counts_by_its_carrier() {
 #[tokio::test]
 async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
     use crate::bridge::SubmitError;
-    use glass_core::ledger::batch::Batch;
+    use shielded_csv_core::ledger::batch::Batch;
     let due = closing_due();
     let (late, late_sigil) = withdrawal_coin(1);
     let (early, early_sigil) = withdrawal_coin(2);
@@ -2111,7 +2111,7 @@ async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
 /// for a block.
 #[tokio::test]
 async fn a_restart_at_the_tip_recovers_the_closing_point_evidence() {
-    let dir = std::env::temp_dir().join(format!("glass-closing-restart-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);
@@ -2209,7 +2209,7 @@ impl NullifierDa for BodilessDa {
 /// still lets the bridge resolve its close at once.
 #[tokio::test]
 async fn a_restart_at_the_tip_dates_the_cursor_by_its_header() {
-    let dir = std::env::temp_dir().join(format!("glass-closing-header-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-header-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);
@@ -2251,7 +2251,7 @@ async fn a_restart_at_the_tip_dates_the_cursor_by_its_header() {
 #[tokio::test]
 async fn an_undated_legacy_index_is_dated_before_claims_are_judged() {
     use crate::bridge::SubmitError;
-    let dir = std::env::temp_dir().join(format!("glass-closing-legacy-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-legacy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);
@@ -2364,7 +2364,7 @@ impl NullifierDa for HeaderFailsDa {
 #[tokio::test]
 async fn an_undatable_legacy_carrier_does_not_hold_up_the_others() {
     use crate::bridge::SubmitError;
-    let dir = std::env::temp_dir().join(format!("glass-undatable-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-undatable-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let coins: Vec<_> = (1..=3).map(withdrawal_coin).collect();
@@ -2444,7 +2444,7 @@ async fn an_undatable_legacy_carrier_does_not_hold_up_the_others() {
 /// and the other carriers are dated meanwhile.
 #[tokio::test]
 async fn a_held_header_lookup_does_not_hold_up_the_scan() {
-    let dir = std::env::temp_dir().join(format!("glass-held-header-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-held-header-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let da = HeaderFailsDa {

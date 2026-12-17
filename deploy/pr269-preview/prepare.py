@@ -13,7 +13,7 @@ def main():
     parser.add_argument("output", type=Path, help="new local package directory")
     parser.add_argument("release", help="absolute destination directory on the VPS")
     args = parser.parse_args()
-    if not re.fullmatch(r"/opt/glass-gift-preview/release-[a-zA-Z0-9.-]+", args.release):
+    if not re.fullmatch(r"/opt/shielded-csv-gift-preview/release-[a-zA-Z0-9.-]+", args.release):
         parser.error("expected a PR preview release path")
 
     templates = Path(__file__).resolve().parent

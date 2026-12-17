@@ -1,8 +1,8 @@
-# Glass Coins
+# Shielded CSV
 
 **A private payment protocol whose entire on-chain footprint is one nullifier**
 
-Glass Coins keeps balances, amounts, addresses and the payment graph off-chain.
+Shielded CSV keeps balances, amounts, addresses and the payment graph off-chain.
 Payments are validated by the payer and the payee, client-side; the only thing
 that ever reaches Bitcoin is a small *sigil* tucked into the Taproot
 annex of an ordinary transaction, which nullifies an account's publication key
@@ -26,18 +26,18 @@ version [rust-toolchain.toml](rust-toolchain.toml) pins, which CI also uses.
 ```sh
 cargo build --release
 
-# glass reads glass_coins.toml from the working directory, so put one there
-cp config/glass_coins.example.toml glass_coins.toml
+# shielded_csv reads shielded_csv.toml from the working directory, so put one there
+cp config/shielded_csv.example.toml shielded_csv.toml
 
 # which roles a node runs — payment intake, proof serving, archive — is
 # toggled per section in that file
-./target/release/glass node
+./target/release/shielded_csv node
 ```
 
 ```sh
 # ...and in another terminal
-ALICE="./target/release/glass wallet --keyfile .data/alice.bin"
-BOB="./target/release/glass wallet --keyfile .data/bob.bin"
+ALICE="./target/release/shielded_csv wallet --keyfile .data/alice.bin"
+BOB="./target/release/shielded_csv wallet --keyfile .data/bob.bin"
 
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
@@ -50,14 +50,14 @@ $BOB receive                            # pull proofs from the courier
 $ALICE balance && $BOB balance
 ```
 
-`glass wallet --help` documents the rest (each payment-flow step,
+`shielded_csv wallet --help` documents the rest (each payment-flow step,
 `update-ledger-state`, `status`, diversified addresses, endpoint overrides, and
 `contact` and `request` for introducing wallets to each other and asking a contact
 to pay).
 
-Configuration is one `glass_coins.toml`, bitcoin.conf style, read from the
+Configuration is one `shielded_csv.toml`, bitcoin.conf style, read from the
 working directory unless `--config` points elsewhere, with CLI flags taking
-precedence. See [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
+precedence. See [`config/shielded_csv.example.toml`](config/shielded_csv.example.toml).
 Switching `da = "memory"` to `da = "mutinynet"` and supplying a funded key
 publishes to a real chain. [`config/mutinynet.toml`](config/mutinynet.toml) is a
 ready-made [Mutinynet](https://mutinynet.com/) setup. `da = "regtest"` uses a
@@ -82,7 +82,7 @@ balance out of thin air) and no fee handling.
 
 ## Links
 
-- [Glass Coins protocol specification](docs/spec.md) — also published as a book: `mdbook serve docs` (see [Contributing](CONTRIBUTING.md))
+- [Shielded CSV protocol specification](docs/spec.md) — also published as a book: `mdbook serve docs` (see [Contributing](CONTRIBUTING.md))
 - [API.md](API.md) — the services' HTTP endpoints
 - [Architecture](docs/architecture.md) and [implementation status](docs/status.md)
 - [Contributing](CONTRIBUTING.md) — build, test, and review guidance

@@ -211,16 +211,16 @@ export function payoutServer(wallet, network, policy, fetch = globalThis.fetch, 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sdk = pathToFileURL(process.cwd() + "/dist/sdk/");
   const { glue, wasm, network } = JSON.parse(await readFile(new URL("manifest.json", sdk), "utf8"));
-  requireMatch(/^[a-f0-9]{16}\/glass_wallet\.js$/.test(glue)
+  requireMatch(/^[a-f0-9]{16}\/shielded_csv_wallet\.js$/.test(glue)
     && wasm === glue.replace(/\.js$/, "_bg.wasm"));
   const module = await import(new URL(glue, sdk));
   await module.default({ module_or_path: await readFile(new URL(wasm, sdk)) });
-  const policy = JSON.parse(await readFile("/etc/glasscoins/payouts-mainnet.json", "utf8"));
+  const policy = JSON.parse(await readFile("/etc/shieldedcsv/payouts-mainnet.json", "utf8"));
   if (process.argv[2] === "--check") {
-    for (const note of await preflight(module.GlassWallet, network, policy, process.argv[3], fetch)) {
+    for (const note of await preflight(module.ShieldedCsvWallet, network, policy, process.argv[3], fetch)) {
       console.error(note);
     }
   } else {
-    payoutServer(module.GlassWallet, network, policy).listen(9561, host);
+    payoutServer(module.ShieldedCsvWallet, network, policy).listen(9561, host);
   }
 }

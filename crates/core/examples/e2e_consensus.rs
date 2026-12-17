@@ -5,7 +5,7 @@
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.
 
-use glass_core::{
+use shielded_csv_core::{
     ledger::LedgerRef,
     resource::{
         id::{ID, IDSeed},

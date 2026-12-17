@@ -11,7 +11,7 @@ test("the independent faucet page cannot load or create a wallet", async () => {
   });
   const inputs = Object.keys(result.metafile.inputs);
   assert.ok(inputs.some(input => input.endsWith("faucet-tab.js")));
-  assert.ok(inputs.some(input => input.endsWith("glass_faucet_bg.wasm")));
-  assert.equal(inputs.some(input => input.includes("client-wallet") || input.includes("glass_wallet")), false,
+  assert.ok(inputs.some(input => input.endsWith("shielded_csv_faucet_bg.wasm")));
+  assert.equal(inputs.some(input => input.includes("client-wallet") || input.includes("shielded_csv_wallet")), false,
     "direct claims must use the claim-only module without linking the wallet SDK");
 });

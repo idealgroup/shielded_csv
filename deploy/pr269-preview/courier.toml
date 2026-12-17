@@ -4,7 +4,7 @@ sequencing = "validator"
 enable = true
 addr = "127.0.0.1:17691"
 url = "@COURIER_URL@"
-data_dir = "/var/lib/glass-pr269-courier"
+data_dir = "/var/lib/shielded-csv-pr269-courier"
 store_cap_mb = 64
 backup_cap_mb = 16
 [validator]

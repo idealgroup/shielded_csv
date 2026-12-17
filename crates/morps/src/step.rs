@@ -1,11 +1,11 @@
-//! Each transition's step from glass-core's witnesses: the witness
+//! Each transition's step from shielded-csv-core's witnesses: the witness
 //! converted to `morps_scsv::transition`'s and filled by its builder
 //! (`docs/morps.md` §8). A step is refused by the first rule its witness
 //! breaks, and by [`SIGMA`] where the filled `σ` is not the statement
-//! glass-core computes for the claimed output: the check that the two
+//! shielded-csv-core computes for the claimed output: the check that the two
 //! implementations of every record and tree agree.
 
-use glass_core::{
+use shielded_csv_core::{
     account::{AccountRecord, Finalisation, Mode as CoreMode},
     claim::{
         coin::{Coin, PendingRoot},
@@ -49,7 +49,7 @@ pub struct Rules {
     pub net: Network,
 }
 
-/// The refusal of a step whose `σ` is not glass-core's statement.
+/// The refusal of a step whose `σ` is not shielded-csv-core's statement.
 pub const SIGMA: &str = "the step's statement is not the claimed state's";
 
 /// A refused witness, by its rule.
@@ -367,7 +367,7 @@ pub fn exclude<P: AccountProver>(
     )
 }
 
-/// Disprove over `step`'s slots, from `state` to `claimed`, glass-core's
+/// Disprove over `step`'s slots, from `state` to `claimed`, shielded-csv-core's
 /// slots padded to [`ENTRIES`] with empty ones
 /// (`docs/shielded-csv-sigil-mac.md` §6.3).
 pub fn disprove<P: AccountProver>(
@@ -496,7 +496,7 @@ pub fn receive_deposit<P: AccountProver>(
 }
 
 /// Prepare `account`'s sigil, or re-state one of its finalisations, under
-/// `witness`: glass-core's statement and the step, which must state it
+/// `witness`: shielded-csv-core's statement and the step, which must state it
 /// (`docs/shielded-csv-sigil-mac.md` §6.4). A finalisation opens no MAC
 /// key, so its `k` is zero; its anchor is unread.
 pub fn prepare<P: AccountProver>(

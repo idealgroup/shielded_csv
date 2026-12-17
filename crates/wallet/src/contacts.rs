@@ -5,9 +5,9 @@
 //! their messages. Everything here is persisted in the keyfile and its
 //! backup.
 
-use glass_core::hash::Digest;
-use glass_core::resource::id::{Address, MailboxId, MailboxOpening, PublicKey};
-use glass_core::resource::value::Value;
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::resource::id::{Address, MailboxId, MailboxOpening, PublicKey};
+use shielded_csv_core::resource::value::Value;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use crate::request::PaymentRequest;
@@ -183,7 +183,7 @@ pub struct Card(pub PaymentRequest);
 
 impl Card {
     /// Whether its amount, if any, is at most
-    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY): only a keyfile or
+    /// [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY): only a keyfile or
     /// backup saved before request amounts were bounded holds one that is
     /// not ([`Contacts::drop_unpayable_requests`]).
     pub(crate) fn is_payable(&self) -> bool {
@@ -1647,7 +1647,7 @@ impl Contacts {
     }
 
     /// Drop the requests received and sent that ask more than
-    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY), which no coin can
+    /// [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY), which no coin can
     /// pay; dropping them all also drops any past 2^53 - 1, which a front end
     /// could not list. Only a keyfile or backup saved before request amounts
     /// were bounded holds one, since nothing reads or signs one now
@@ -1789,8 +1789,8 @@ fn keep_newest(list: &mut Vec<Digest>, hash: Digest, kept: usize) {
 mod tests {
     use super::*;
     use crate::request::Chain;
-    use glass_core::parameters::NetworkId;
-    use glass_core::resource::id::{IDSeed, MailboxOpening};
+    use shielded_csv_core::parameters::NetworkId;
+    use shielded_csv_core::resource::id::{IDSeed, MailboxOpening};
 
     fn card(n: u8) -> PaymentRequest {
         let key = IDSeed([n; 32]).mailbox_key(0);

@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 
 const pkg = new URL("../../web/client/pkg/", import.meta.url);
-export const glue = fs.readFileSync(new URL("glass_wallet.js", pkg));
-export const wasm = fs.readFileSync(new URL("glass_wallet_bg.wasm", pkg));
+export const glue = fs.readFileSync(new URL("shielded_csv_wallet.js", pkg));
+export const wasm = fs.readFileSync(new URL("shielded_csv_wallet_bg.wasm", pkg));
 // As web/build.mjs names the build: the SHA-256 of the two files' own SHA-256s, in hex, each followed by a newline.
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 export const buildHash = (glue, wasm) => sha256(`${sha256(glue)}\n${sha256(wasm)}\n`);
@@ -24,9 +24,9 @@ export const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "wallet-sdk-test
 export function source(dir, files = { glue, wasm }) {
   const build = hash.slice(0, 16);
   fs.mkdirSync(path.join(dir, build), { recursive: true });
-  fs.writeFileSync(path.join(dir, build, "glass_wallet.js"), files.glue);
-  fs.writeFileSync(path.join(dir, build, "glass_wallet_bg.wasm"), files.wasm);
-  fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ glue: `${build}/glass_wallet.js`, wasm: `${build}/glass_wallet_bg.wasm`, network }));
+  fs.writeFileSync(path.join(dir, build, "shielded_csv_wallet.js"), files.glue);
+  fs.writeFileSync(path.join(dir, build, "shielded_csv_wallet_bg.wasm"), files.wasm);
+  fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ glue: `${build}/shielded_csv_wallet.js`, wasm: `${build}/shielded_csv_wallet_bg.wasm`, network }));
   return dir;
 }
 

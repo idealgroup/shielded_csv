@@ -10,7 +10,7 @@ import node_config
 
 RESET = "For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
 # A missing permit makes the node's own checkpoint check mandatory.
-PERMIT = "/run/glass-faucet-test-node/first-start"
+PERMIT = "/run/shielded-csv-faucet-test-node/first-start"
 
 
 def prepare(installed_path, candidate_path):

@@ -114,7 +114,7 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
         try:
             readable,_,_=select.select([process.stdout],[],[],20)
             self.assertTrue(readable,'host helper did not reach outside acceptance')
-            self.assertEqual(process.stdout.readline(),'GLASS_CADDY_READY\n')
+            self.assertEqual(process.stdout.readline(),'SHIELDED_CSV_CADDY_READY\n')
         finally:
             if process.poll() is None: process.kill()
             _,error=process.communicate(timeout=10)
@@ -443,7 +443,7 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
                 host,_,snapshot,script,old=self.fixture(Path(tmp))
                 result=host.run(script,input=decision)
                 self.assertNotEqual(result.returncode,0)
-                self.assertIn('GLASS_CADDY_READY',result.stdout)
+                self.assertIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 self.originals(host,old)
                 self.assertEqual(host.read()['caddy_runtime_config'],'old config')
                 self.assertTrue(host.read()['caddy_active']); self.assertFalse(snapshot.exists())
@@ -721,7 +721,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_invocation'],'1'*32)
                 self.assertEqual(host.read()['caddy_runtime_config'],'old config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload']))
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 self.assertFalse(snapshot.exists())
 
     def test_invalid_activity_query_output_preserves_old_files_and_live_runtime(self):
@@ -736,7 +736,7 @@ if not os.environ.get('INSIDE_HOST'):
                     self.assertEqual(host.read()['caddy_invocation'],'1'*32)
                     self.assertEqual(host.read()['caddy_runtime_config'],'old config')
                     self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload']))
-                    self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                    self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                     self.assertFalse(snapshot.exists())
 
     def test_mock_start_does_not_replace_an_already_active_generation(self):
@@ -766,7 +766,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(result.returncode,75,result.stderr)
                 self.assertIn('original origin',result.stderr)
                 self.assertIn('recover',result.stderr)
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 self.assertFalse(any(c[0] in ['curl','systemctl'] for c in host.read()['calls']))
                 self.assertEqual({p.name:p.read_bytes() for p in snapshot.iterdir()},saved)
                 self.originals(host,installed)
@@ -796,7 +796,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 state=host.read(); state['calls']=[]; host.state.write_text(json.dumps(state))
                 result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
                 self.originals(host,installed)
@@ -827,7 +827,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
 
     def test_initial_identity_query_failure_does_not_publish_or_mutate(self):
         failures=[dict(FAIL_INVOCATION_QUERY='1'),dict(INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT='malformed')]
@@ -842,7 +842,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'old config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 self.assertFalse(snapshot.exists())
 
     def test_prepared_recovery_identity_query_failure_leaves_record_for_retry(self):
@@ -888,7 +888,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
                 self.originals(host,installed)
                 self.assertEqual(host.read()['caddy_invocation'],candidate)
@@ -923,7 +923,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertTrue(host.read()['caddy_active'])
                 self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['restart'])
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertNotIn('start',self.actions(host)); self.assertNotIn('stop',self.actions(host))
@@ -966,7 +966,7 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertEqual(host.read()['caddy_runtime_config'],'new config')
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertEqual(sum(c[0]=='curl' for c in host.read()['calls']),1)
-                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertNotIn('SHIELDED_CSV_CADDY_READY',result.stdout)
                 result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
                 self.originals(host,installed)
                 self.assertEqual(host.read()['caddy_invocation'],candidate)

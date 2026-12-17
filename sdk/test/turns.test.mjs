@@ -58,10 +58,10 @@ const calls = {
     store(words, name);
   },
 };
-const GlassWallet = new Proxy(function GlassWallet() {}, {
+const ShieldedCsvWallet = new Proxy(function ShieldedCsvWallet() {}, {
   get: (_, key) => (key === "prototype" ? prototype : calls[key] ?? (() => {})),
 });
-const module = { GlassWallet };
+const module = { ShieldedCsvWallet };
 const options = (name) => ({ module, network, name, sync: false });
 
 test("initialize opens the wallet its words name, not one stored meanwhile", async (t) => {

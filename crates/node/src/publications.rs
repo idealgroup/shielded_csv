@@ -39,12 +39,12 @@ use hex::FromHex;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::{parse_nullifier, reading};
-use glass_core::claim::sigil::{PublisherId, decode_bundle};
-use glass_core::hash::{Digest, Untagged, hash};
-use glass_core::ledger::batch::{Batch, CarriedBlock};
-use glass_core::ledger::sigil_log::SigilRecord;
-use glass_core::ledger::{Ledger, LedgerRef, SigilStore, StateRoot};
-use glass_core::parameters::Sequencing;
+use shielded_csv_core::claim::sigil::{PublisherId, decode_bundle};
+use shielded_csv_core::hash::{Digest, Untagged, hash};
+use shielded_csv_core::ledger::batch::{Batch, CarriedBlock};
+use shielded_csv_core::ledger::sigil_log::SigilRecord;
+use shielded_csv_core::ledger::{Ledger, LedgerRef, SigilStore, StateRoot};
+use shielded_csv_core::parameters::Sequencing;
 
 /// The canonical ledger facts needed to distinguish individual sigil
 /// locations from publication of a complete block.
@@ -528,10 +528,10 @@ struct FrontMarks {
 
 /// How many of the newest dated DA blocks the scan's marks keep
 /// ([`FrontMarks::dated`]): one more than the deepest reorganisation the
-/// node repairs ([`glass_core::ledger::SCAN_TRAIL_LEN`]), so a rewind still
+/// node repairs ([`shielded_csv_core::ledger::SCAN_TRAIL_LEN`]), so a rewind still
 /// finds the newest date below its fork. A rewind below all of them forgets
 /// the dates, and the replacement branch shows its own.
-const DATES_KEPT: usize = glass_core::ledger::SCAN_TRAIL_LEN + 1;
+const DATES_KEPT: usize = shielded_csv_core::ledger::SCAN_TRAIL_LEN + 1;
 
 impl FrontMarks {
     fn date(&mut self, height: u32, time: u64) {
@@ -1014,8 +1014,8 @@ impl PublicationIndex {
                     .iter()
                     .map(|tx| tx.nullifiers.len())
                     .sum::<usize>()
-                    * glass_core::claim::sigil::SIGIL_BYTES
-                    + glass_core::ledger::batch::BLOCK_OVERHEAD;
+                    * shielded_csv_core::claim::sigil::SIGIL_BYTES
+                    + shielded_csv_core::ledger::batch::BLOCK_OVERHEAD;
                 let fits = bytes == 0 || bytes + size <= crate::publisher::MAX_BATCH_BYTES;
                 bytes += size;
                 fits
@@ -1301,9 +1301,9 @@ async fn publications_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::ledger::{Archival, LedgerConfig};
-    use glass_core::parameters::Consensus;
-    use glass_core::testing::{bundle, sigil, test_publisher};
+    use shielded_csv_core::ledger::{Archival, LedgerConfig};
+    use shielded_csv_core::parameters::Consensus;
+    use shielded_csv_core::testing::{bundle, sigil, test_publisher};
 
     struct TestLedger(Vec<(SigilRecord, StateRoot)>);
 
@@ -2016,7 +2016,7 @@ mod tests {
         Ledger::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(sequencing),
             publisher: Some(test_publisher().public()),
-            validator: Some(glass_core::testing::test_validator().service_key()),
+            validator: Some(shielded_csv_core::testing::test_validator().service_key()),
             ..LedgerConfig::new(8)
         })
     }
@@ -2167,12 +2167,12 @@ mod tests {
         let block = ledger
             .sequence_block(
                 &[sigil(1), sigil(2)],
-                &glass_core::testing::test_validator(),
+                &shielded_csv_core::testing::test_validator(),
             )
             .unwrap()
             .unwrap();
         let partial = Batch::encode_blocks(
-            &[glass_core::testing::rebodied(&block, vec![block.sigils[0]])],
+            &[shielded_csv_core::testing::rebodied(&block, vec![block.sigils[0]])],
             &ledger,
         );
         assert!(
@@ -2268,7 +2268,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
-            .sequence_block(&[sigil(1)], &glass_core::testing::test_validator())
+            .sequence_block(&[sigil(1)], &shielded_csv_core::testing::test_validator())
             .unwrap()
             .unwrap();
         let payload = Batch::encode_blocks(std::slice::from_ref(&block), &ledger);
@@ -2404,9 +2404,9 @@ mod tests {
     }
     #[test]
     fn pruned_catch_up_indexes_every_block_beyond_retention_and_after_reopen() {
-        use glass_core::ledger::Pruned;
-        use glass_core::ledger::batch::Batch;
-        use glass_core::testing::{sigil_anchored, test_validator};
+        use shielded_csv_core::ledger::Pruned;
+        use shielded_csv_core::ledger::batch::Batch;
+        use shielded_csv_core::testing::{sigil_anchored, test_validator};
         let config = LedgerConfig {
             consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
             validator: Some(test_validator().service_key()),
@@ -2424,7 +2424,7 @@ mod tests {
             );
         }
         let payload = Batch::encode_blocks(&blocks, &source);
-        let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shielded-csv-pruned-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
         ledger.commit_block(9, [9; 32], [&payload]).unwrap();
@@ -2443,7 +2443,7 @@ mod tests {
                 );
                 assert!(index.publications_at(&block.root).is_some());
             }
-            let forged = glass_core::testing::rebodied(&blocks[0], vec![sigil(999)]);
+            let forged = shielded_csv_core::testing::rebodied(&blocks[0], vec![sigil(999)]);
             assert_eq!(ledger.carried_block_root(&(&forged).into()), None);
             drop(ledger);
             ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
@@ -2461,11 +2461,11 @@ mod tests {
         n: u128,
     ) -> (
         LedgerConfig,
-        Vec<glass_core::ledger::batch::L2Block>,
-        Ledger<glass_core::ledger::Pruned>,
+        Vec<shielded_csv_core::ledger::batch::L2Block>,
+        Ledger<shielded_csv_core::ledger::Pruned>,
     ) {
-        use glass_core::ledger::Pruned;
-        use glass_core::testing::{sigil_anchored, test_validator};
+        use shielded_csv_core::ledger::Pruned;
+        use shielded_csv_core::testing::{sigil_anchored, test_validator};
         let config = LedgerConfig {
             consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
             validator: Some(test_validator().service_key()),
@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn a_catch_up_larger_than_retention_is_indexed_whole() {
-        use glass_core::ledger::Pruned;
+        use shielded_csv_core::ledger::Pruned;
         let (config, blocks, source) = sequenced(6);
         let payloads = [
             Batch::encode_blocks(&blocks[..3], &source),
@@ -2525,7 +2525,7 @@ mod tests {
     /// the block's.
     #[test]
     fn a_pruned_node_confirms_a_repost_of_a_block_past_retention() {
-        use glass_core::ledger::Pruned;
+        use shielded_csv_core::ledger::Pruned;
         let (config, blocks, source) = sequenced(4);
         let payload = [Batch::encode_blocks(&blocks, &source)];
         fn scan_both<I: SigilStore>(
@@ -2555,7 +2555,7 @@ mod tests {
     /// gets the new location.
     #[test]
     fn a_repost_after_a_reorganisation_relocates_blocks_past_retention() {
-        use glass_core::ledger::Pruned;
+        use shielded_csv_core::ledger::Pruned;
         let (config, blocks, source) = sequenced(4);
         let payload = [Batch::encode_blocks(&blocks, &source)];
         let mut ledger = Ledger::<Pruned>::new(config);
@@ -2580,8 +2580,8 @@ mod tests {
     /// blocks, it indexes every one.
     #[test]
     fn a_pruned_validator_indexes_a_late_batch_of_more_than_retention() {
-        use glass_core::ledger::Pruned;
-        use glass_core::testing::{sigil_anchored, test_validator};
+        use shielded_csv_core::ledger::Pruned;
+        use shielded_csv_core::testing::{sigil_anchored, test_validator};
         let (config, _, _) = sequenced(0);
         let mut validator = Ledger::<Pruned>::new(config);
         let blocks: Vec<_> = (1..=5)
@@ -2607,10 +2607,10 @@ mod tests {
     /// attributed to another publisher: on a pruned node as on an archive.
     #[test]
     fn an_l1_block_past_retention_is_complete_only_in_an_exact_copy() {
-        use glass_core::claim::sigil::{AccountStateCommitment, encode_bundle};
-        use glass_core::ledger::Pruned;
-        use glass_core::resource::id::IDSeed;
-        use glass_core::testing::{publisher_key, sigil_anchored};
+        use shielded_csv_core::claim::sigil::{AccountStateCommitment, encode_bundle};
+        use shielded_csv_core::ledger::Pruned;
+        use shielded_csv_core::resource::id::IDSeed;
+        use shielded_csv_core::testing::{publisher_key, sigil_anchored};
         fn check<I: SigilStore>(mut ledger: Ledger<I>) {
             let mut first = [sigil(1), sigil(2)];
             // In the bundle's publication order.

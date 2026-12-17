@@ -57,7 +57,7 @@ Every object a transition opens is a 128-byte payload under `H`, laid out in
 
 ### 1.2 Hashes outside the proofs keep their format
 
-`glass_core::hash::hash_bytes` (the overwrite duplex) stays for every digest
+`shielded_csv_core::hash::hash_bytes` (the overwrite duplex) stays for every digest
 that no transition opens:
 - seed derivations: salt, address blinds, BIP32 entropy, contact, backup,
   cipher and faucet keys;
@@ -146,7 +146,7 @@ zero. "kind" is bytes 120–127, holding `shielded-csv.md` §1.3's kind word
 (`"SCSV"`, version, kind byte). Integers are little-endian `u64`. Digests sit
 at offsets that are multiples of 32. New kind bytes are marked *new*.
 
-### 3.1 Ledger (`glass_core::ledger`)
+### 3.1 Ledger (`shielded_csv_core::ledger`)
 
 **Block leaf** (`H_BLOCK`, kind `0x02`), one per L2 block at its ordinal:
 
@@ -184,7 +184,7 @@ proof: consensus for a sigil's anchor, a wallet for a coin's publication
 root before `Receive`, and the bridge. A false reference mints nothing; it
 strands the account that took it.
 
-### 3.2 Account ID and address (`glass_core::resource::id`)
+### 3.2 Account ID and address (`shielded_csv_core::resource::id`)
 
 | object | bytes | field | today |
 | --- | --- | --- | --- |
@@ -198,7 +198,7 @@ strands the account that took it.
 The field order is today's. `Address` changes only its hash call, and
 `IDSeed::identity` also takes the first key's digest in place of the key. Salt, blinds and keys are derived as today (§1.2).
 
-### 3.3 State commitment (`glass_core::state::account`)
+### 3.3 State commitment (`shielded_csv_core::state::account`)
 
 $$ \mathsf{cm}(\sigma) = \mathsf{H}_{\mathtt{ACCOUNT}}(\mathsf{keys} \Vert \mathsf{ledger} \Vert \mathsf{coins} \Vert \mathsf{blind}) $$
 
@@ -260,7 +260,7 @@ finalisation once `Exclude` has moved it.
 `AccountState::hash()` feeds only the wallet's tag derivation (§3.4). It
 stays a `hash_bytes` and is not in circuit.
 
-### 3.4 Coins (`glass_core::claim::coin`)
+### 3.4 Coins (`shielded_csv_core::claim::coin`)
 
 | object | bytes | field | today |
 | --- | --- | --- | --- |
@@ -320,7 +320,7 @@ insert in arrival order (`shielded-csv.md` §7.1). Its leaf is the gap leaf
 none. The empty set is the sentinel leaf alone, `n = 1`. The wallet already
 keeps `received_coins` in order, which is what rebuilds the root.
 
-### 3.5 Nullifier and sigil (`glass_core::claim::sigil`)
+### 3.5 Nullifier and sigil (`shielded_csv_core::claim::sigil`)
 
 **Nullifier.** For any signature scheme `(Gen, Sign, Verify)`:
 
@@ -370,7 +370,7 @@ under its own kind (`0x16` *new*), the root of `ℓ` at 0–31 and its count at
 32–39, with `sd` and `publisher` zero. There is
 no key and no signature.
 
-### 3.6 Gap tree (`glass_core::ledger`, replacing `smt`)
+### 3.6 Gap tree (`shielded_csv_core::ledger`, replacing `smt`)
 
 One structure serves the uniqueness window and an account's received set.
 The gap leaf `H_GAP` (`0x04`) is `key` at 0–31 and `next` at 32–63. Keys are
@@ -392,7 +392,7 @@ window of `B` blocks of up to 4^8 sigils needs depth $$ 8 + \log_4 B $$, so
 depth 10: `Exclude` is 136 hashes in `A`'s class of 256
 (`shielded-csv-relations.md` §4).
 
-### 3.7 Prepared sigil statement (`glass_core::relations`)
+### 3.7 Prepared sigil statement (`shielded_csv_core::relations`)
 
 | statement | bytes | field | today |
 | --- | --- | --- | --- |
@@ -415,7 +415,7 @@ opened as exactly one of:
 The kind word keeps them apart (`shielded-csv.md` §1.3). The other kinds are
 hygiene.
 
-### 3.9 Withdrawal commitment (`glass_core::claim::withdrawal`)
+### 3.9 Withdrawal commitment (`shielded_csv_core::claim::withdrawal`)
 
 $$ w = \mathrm{SHA3\text{-}256}(\mathtt{0x0e} \Vert \mathrm{len}(s)_{\mathrm{le16}} \Vert s \Vert r \Vert \mathtt{0x15}) . $$
 
@@ -743,7 +743,7 @@ to a preimage, a format or a relation bumps `CONSENSUS_VERSION`
 (`crates/core/src/parameters.rs`), from 11 to 12, and carries compatibility
 reasoning and regression evidence.
 
-### 5.1 `glass-core`
+### 5.1 `shielded-csv-core`
 
 **`hash.rs`**
 - Add:
@@ -836,7 +836,7 @@ new proofs. There is no new endpoint.
 **`Cargo.toml`**: remove `ckb-merkle-mountain-range`, `sparse-merkle-tree`
 (and with it the unused `blake2b-rs`) and `merkle-cbt`.
 
-### 5.2 `glass-wallet`
+### 5.2 `shielded-csv-wallet`
 
 `wallet.rs`:
 - `KEYFILE_FORMAT` bumped.
@@ -851,7 +851,7 @@ its anchor is the tip, the last run finalising, where today it passes the
 range to `prepare_sigil`. It sends in batches of 16 and fills unused slots
 with fillers (§3.4).
 
-### 5.3 `glass-node`, `glass-cli`, `glass-wallet-wasm`, `web/`
+### 5.3 `shielded-csv-node`, `shielded-csv-cli`, `shielded-csv-wallet-wasm`, `web/`
 
 - No change of their own beyond following the core types.
 - Regenerate the fixtures `pending-current.json` and the current pending
@@ -959,7 +959,7 @@ Docs: `shielded-csv.md` §§3–9 and §11 follow §§3–4 here, and
 AGENTS §8 asks that a second implementation be checked against the first.
 - **Known answers shared by both repositories:** one payload per kind, its
   digest, and each tree's empty root and `StateRoot::genesis`. These are
-  computed once in Python with `hashlib` and pinned in `glass_core::hash`
+  computed once in Python with `hashlib` and pinned in `shielded_csv_core::hash`
   tests and `morps-scsv` tests.
 - **Shared fixtures:** a shielded_csv `testing` history serialized as plain
   witnesses (states, coins, tiles, paths), read by a `morps-scsv` test that

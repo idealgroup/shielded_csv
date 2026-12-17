@@ -795,7 +795,7 @@ async function prepare(options) {
           // Copies an earlier version imported the module from: nothing is run from this directory now.
           try {
             for (const old of fs.readdirSync(cache)) {
-              if (/^glass_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old), { force: true });
+              if (/^shielded_csv_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old), { force: true });
             }
           } catch {}
           let glue, wasm;
@@ -812,7 +812,7 @@ async function prepare(options) {
           // From memory: the bytes just read (and checked, if pinned) are
           // the ones that run, and nothing on disk can stand in for them.
           const module = await import(`data:text/javascript;base64,${glue.toString("base64")}`);
-          if (typeof module.GlassWallet?.use_storage !== "function") {
+          if (typeof module.ShieldedCsvWallet?.use_storage !== "function") {
             throw new Error(`the wallet module at ${source} does not take a storage yet: it cannot run outside a browser`);
           }
           await module.default({ module_or_path: wasm });

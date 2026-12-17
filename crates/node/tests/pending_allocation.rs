@@ -1,11 +1,11 @@
 //! The public pending reader must not load signed batch history. Measure the
 //! actual production source after a real sequencer log survives a ledger reset.
-use glass_core::ledger::{Ledger, LedgerConfig, Pruned, share};
-use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::testing::{sigil, sigil_anchored, test_validator};
-use glass_node::da::memory::MemoryDa;
-use glass_node::explorer::pending_from;
-use glass_node::publisher::{Publisher, PublisherConfig};
+use shielded_csv_core::ledger::{Ledger, LedgerConfig, Pruned, share};
+use shielded_csv_core::parameters::{Consensus, Sequencing};
+use shielded_csv_core::testing::{sigil, sigil_anchored, test_validator};
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::explorer::pending_from;
+use shielded_csv_node::publisher::{Publisher, PublisherConfig};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::Arc;
@@ -63,7 +63,7 @@ fn sequencer(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
 #[tokio::test]
 async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reopened() {
     let base =
-        std::env::temp_dir().join(format!("glass-pending-allocation-{}", std::process::id()));
+        std::env::temp_dir().join(format!("shielded-csv-pending-allocation-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("validator");
     let da = MemoryDa::default();
@@ -154,7 +154,7 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
     let mut l1 = Publisher::with_ledger(
         l1_da.clone(),
         config(2),
-        glass_core::testing::test_publisher(),
+        shielded_csv_core::testing::test_publisher(),
         share(Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8),
             ..LedgerConfig::new(8)

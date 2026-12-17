@@ -48,7 +48,7 @@ impl Chain {
         self.mined += 1;
         let mut preimage = prev_hash.to_vec();
         preimage.extend_from_slice(&self.mined.to_le_bytes());
-        let hash = glass_core::hash::hash(glass_core::hash::Untagged, &[&preimage]);
+        let hash = shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&preimage]);
         self.blocks.push(MemoryBlock {
             height,
             hash,

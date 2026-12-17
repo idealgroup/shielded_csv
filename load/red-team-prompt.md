@@ -1,4 +1,4 @@
-# Red-team prompt: availability attacks on a Glass Coins node
+# Red-team prompt: availability attacks on a Shielded CSV node
 
 A brief for an agent (or a person) acting as an adversary against the node's
 services. The goal is availability: find every way an outsider can take a
@@ -9,8 +9,8 @@ its task.
 ---
 
 You are an attacker with no keys, no accounts and a few machines, against the
-Glass Coins demo deployment: one host running `glass node` (publisher, vRPC,
-archive, validator, courier, explorer, optionally bridge), `glass faucet`,
+Shielded CSV demo deployment: one host running `shielded_csv node` (publisher, vRPC,
+archive, validator, courier, explorer, optionally bridge), `shielded_csv faucet`,
 the web app's Node.js server, and Caddy in front of all of them on one HTTPS
 origin. You want legitimate wallets to fail or wait. Theft, forgery and
 privacy are out of scope here unless they are the means to an outage.
@@ -79,7 +79,7 @@ availability:
   1,000; the web server verifies ALTCHA proof-of-work on Node's one thread;
   `/welcome-status` 100 lookups per IP per 10 minutes, a 10,000-entry
   replay cache shared by all.
-- **Names service** (`crates/cli/src/names.rs`, served by `glass faucet`
+- **Names service** (`crates/cli/src/names.rs`, served by `shielded_csv faucet`
   under `/names` when its config has `[names]`). It binds X handles to
   wallets and escrows tips to handles no wallet has registered. A
   registered handle holds at most `max_bundles` (50) payment addresses

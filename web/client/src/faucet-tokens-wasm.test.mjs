@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // The compiled binding's side of the faucet's claim tokens: the requests a
 // sign-in sends derive from the seed, so the same wallet makes the same ones
@@ -22,7 +22,7 @@ test("WASM token requests are the wallet's own, repeatable, and complete only fr
     removeItem: (key) => saved.delete(key),
   };
   globalThis.fetch = async () => { throw new Error("offline"); };
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   // Two valid compressed P-384 points stand in for day keys: the generator
   // and its negation.
@@ -30,7 +30,7 @@ test("WASM token requests are the wallet's own, repeatable, and complete only fr
   const keys = [{ day: 20771, key: `03${point}` }, { day: 20772, key: `02${point}` }];
   const issuer = "https://faucet.test";
 
-  const wallet = (await GlassWallet.create(network)).wallet;
+  const wallet = (await ShieldedCsvWallet.create(network)).wallet;
   const asked = wallet.faucet_token_requests(issuer, "github", keys);
   // Two `TokenRequest`s: type 0x0001, a key id byte and a 49-byte point.
   assert.match(asked, /^[0-9a-f]{208}$/);
@@ -40,7 +40,7 @@ test("WASM token requests are the wallet's own, repeatable, and complete only fr
   assert.notEqual(wallet.faucet_token_requests(issuer, "x", keys), asked);
   assert.notEqual(wallet.faucet_token_requests("https://other.test", "github", keys), asked);
   wallet.free();
-  const reopened = await GlassWallet.open(network);
+  const reopened = await ShieldedCsvWallet.open(network);
   assert.equal(reopened.faucet_token_requests(issuer, "github", keys), asked);
 
   assert.throws(() => reopened.faucet_token_requests(issuer, "github", []), /no token keys/);
@@ -52,7 +52,7 @@ test("WASM token requests are the wallet's own, repeatable, and complete only fr
 
   // Another wallet makes other requests.
   saved = stores[1];
-  const other = (await GlassWallet.create(network)).wallet;
+  const other = (await ShieldedCsvWallet.create(network)).wallet;
   assert.notEqual(other.faucet_token_requests(issuer, "github", keys), asked);
   other.free();
 });

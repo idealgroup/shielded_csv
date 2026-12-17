@@ -62,7 +62,7 @@ test("a checked build is kept in the directory, and a later start runs it from t
   // code), but fetched again from the source while that has it.
   fs.appendFileSync(path.join(cache, `${hash}.js`), "\nprocess.exitCode = 42;\n");
   const tampered = await child("open", { options: gone });
-  assert.match(tampered.message, /ENOENT.*gone\/[0-9a-f]{16}\/glass_wallet/);
+  assert.match(tampered.message, /ENOENT.*gone\/[0-9a-f]{16}\/shielded_csv_wallet/);
   const fetched = await child("open", { options: pinned });
   assert.equal(fetched.ok, true, fetched.message);
   assert.equal(fs.readFileSync(path.join(cache, `${hash}.js`)).equals(glue), true);

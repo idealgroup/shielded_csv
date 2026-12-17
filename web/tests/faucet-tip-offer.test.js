@@ -11,7 +11,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 const address = "3c".repeat(32);
 const courier = "https://dev-wallet.example/courier";
 const faucet = "https://dev-faucet.example/faucet";
-const pendingKey = "glass_direct_faucet_signin";
+const pendingKey = "shielded_csv_direct_faucet_signin";
 const key = "ab".repeat(32);
 const code = "AbC-d_e012345678901";
 // The faucet's return, labelled with the origin of the names service that
@@ -31,7 +31,7 @@ async function page() {
     plugins: [{
       name: "mock-claim-crypto",
       setup(builder) {
-        builder.onResolve({ filter: /glass_faucet(_bg\.wasm|\.js)$/ }, ({ path }) => ({ path, namespace: "claim" }));
+        builder.onResolve({ filter: /shielded_csv_faucet(_bg\.wasm|\.js)$/ }, ({ path }) => ({ path, namespace: "claim" }));
         builder.onLoad({ filter: /.*/, namespace: "claim" }, ({ path }) => ({
           contents: path.endsWith(".wasm") ? "export default ''" : `
             export default () => {};
@@ -62,7 +62,7 @@ async function returned({ query, pending, withNames = true }) {
     if (url === `${faucet}/tokens`) return Response.json({ start: 100, tokens: "signed" });
     return Response.json({ outcome: "paid" });
   };
-  window.localStorage.setItem("glass_direct_faucet_keys", JSON.stringify([{ key, provider: pending.provider, at: 1 }]));
+  window.localStorage.setItem("shielded_csv_direct_faucet_keys", JSON.stringify([{ key, provider: pending.provider, at: 1 }]));
   window.sessionStorage.setItem(pendingKey, JSON.stringify({ request: address, key, ...pending }));
   window.eval(await page());
   for (let i = 0; i < 100 && !window.document.body.textContent.includes("Coins on the way"); i++) await delay(10);

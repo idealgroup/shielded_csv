@@ -1,4 +1,4 @@
-//! HTTP client for a validator's REST API (served by `glass_node::validator`).
+//! HTTP client for a validator's REST API (served by `shielded_csv_node::validator`).
 //!
 //! The one place a wallet handles a signed root. Proofs come hash-only from
 //! any vRPC or archive; the root one verifies under is brought here, with
@@ -8,10 +8,10 @@
 
 use crate::rpc::HttpClient;
 use crate::transport::SharedTransport;
-use glass_core::ledger::StateRoot;
-use glass_core::parameters::{Consensus, ConsensusMismatch, NetworkId};
-use glass_core::validator::{AttestedRoot, RootAttestation, SignedRoot};
-use glass_core::xmss;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::parameters::{Consensus, ConsensusMismatch, NetworkId};
+use shielded_csv_core::validator::{AttestedRoot, RootAttestation, SignedRoot};
+use shielded_csv_core::xmss;
 
 pub use crate::rpc::ClientError;
 
@@ -148,7 +148,7 @@ impl ValidatorClient {
 
     /// `root` attested: by `relayed` when it is the pinned validator's
     /// signature over exactly `root`, made for the wallet's network — what a proof service serves beside
-    /// its proof (an [`AttestedResponse`](glass_core::validator::AttestedResponse)), sparing
+    /// its proof (an [`AttestedResponse`](shielded_csv_core::validator::AttestedResponse)), sparing
     /// the round trip — else by asking the validator ([`Self::attest`]).
     pub async fn attest_relayed(
         &self,
@@ -188,17 +188,17 @@ impl ValidatorClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::ledger::{Ledger, LedgerConfig, Pruned, share};
-    use glass_core::testing::{bundle, sigil, validator_key};
-    use glass_node::testing::spawn_router;
-    use glass_node::validator::{ValidatorLedger, router};
+    use shielded_csv_core::ledger::{Ledger, LedgerConfig, Pruned, share};
+    use shielded_csv_core::testing::{bundle, sigil, validator_key};
+    use shielded_csv_node::testing::spawn_router;
+    use shielded_csv_node::validator::{ValidatorLedger, router};
 
     /// A wallet rejects genuine root signatures under a different DA marker,
     /// even when the validator key and consensus match. Check signatures
     /// fetched from the validator and signatures relayed by a proof server.
     #[tokio::test]
     async fn a_root_signed_for_an_abandoned_history_is_not_attested() {
-        use glass_core::testing::sigil_anchored;
+        use shielded_csv_core::testing::sigil_anchored;
         let key = std::sync::Arc::new(validator_key(3));
         let config = |marker| LedgerConfig {
             marker,
@@ -214,7 +214,7 @@ mod tests {
             1,
             [bundle(&[sigil_anchored(
                 1,
-                glass_core::ledger::LedgerRef::genesis_of(&dead_network),
+                shielded_csv_core::ledger::LedgerRef::genesis_of(&dead_network),
             )])],
         );
         let dead_tip = dead.lock().unwrap().root();
@@ -458,7 +458,7 @@ mod tests {
             .filter_map(|at| {
                 let mut bytes = bytes.clone();
                 bytes[at] ^= 1;
-                let signature = glass_core::xmss::Signature::from_bytes(&bytes).ok()?;
+                let signature = shielded_csv_core::xmss::Signature::from_bytes(&bytes).ok()?;
                 Some(SignedRoot {
                     signature,
                     ..signed.clone()
@@ -486,14 +486,14 @@ mod tests {
     /// endpoint at one must not read as a validator that is behind.
     #[tokio::test]
     async fn an_endpoint_that_is_not_a_validator_is_told_apart() {
-        use glass_core::vrpc::{Vrpc, VrpcConfig};
+        use shielded_csv_core::vrpc::{Vrpc, VrpcConfig};
 
         let vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
-        let base = spawn_router(glass_node::vrpc::router(
+        let base = spawn_router(shielded_csv_node::vrpc::router(
             std::sync::Arc::new(tokio::sync::Mutex::new(vrpc)),
             Default::default(),
             Default::default(),
@@ -502,7 +502,7 @@ mod tests {
         let client = ValidatorClient::new(
             &base,
             validator_key(3).service_key(),
-            glass_core::parameters::Consensus::DEFAULT,
+            shielded_csv_core::parameters::Consensus::DEFAULT,
             NetworkId::unbound(),
         );
         assert!(matches!(

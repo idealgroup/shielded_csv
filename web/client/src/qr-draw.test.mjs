@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
 import jsQR from "jsqr";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // The encoder's own drawing, rasterized: each dark module is a rectangle
 // subpath of the one fill.
@@ -42,13 +42,13 @@ test("a payment link's QR reads back, and its request parses", async () => {
   globalThis.window = globalThis;
   const saved = new Map();
   globalThis.localStorage = { getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: (k) => saved.delete(k) };
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
-  GlassWallet.clear_keyfile();
-  const { wallet } = await GlassWallet.create(network);
+  ShieldedCsvWallet.clear_keyfile();
+  const { wallet } = await ShieldedCsvWallet.create(network);
   try {
     const request = await wallet.new_request();
-    const { address } = GlassWallet.parse_request(network, request);
+    const { address } = ShieldedCsvWallet.parse_request(network, request);
     for (const text of [request, wallet.with_terms(request, 5n, "Rent for November, thanks a lot!")]) {
       const link = `https://wallet.test/#pay=${text}`;
       const plan = qrPlan(link);
@@ -60,8 +60,8 @@ test("a payment link's QR reads back, and its request parses", async () => {
       // The request is in capitals in the code; the link's start is as it was.
       assert.equal(read.data, `https://wallet.test/#pay=${text.toUpperCase()}`);
       const scanned = new URLSearchParams(new URL(read.data).hash.slice(1)).get("pay");
-      assert.equal(GlassWallet.parse_request(network, scanned).address, address);
-      assert.deepEqual(GlassWallet.parse_request(network, scanned), GlassWallet.parse_request(network, text));
+      assert.equal(ShieldedCsvWallet.parse_request(network, scanned).address, address);
+      assert.deepEqual(ShieldedCsvWallet.parse_request(network, scanned), ShieldedCsvWallet.parse_request(network, text));
     }
     // A contact's card, a bare request, reads back the same way.
     const card = await wallet.public_card();
@@ -69,7 +69,7 @@ test("a payment link's QR reads back, and its request parses", async () => {
     assert.equal(cardPlan.ecLevel, "M");
     const cardRead = jsQR(rasterize(cardPlan, 800), 800, 800, { inversionAttempts: "dontInvert" });
     assert.equal(cardRead.data, card.toUpperCase());
-    assert.equal(GlassWallet.parse_request(network, cardRead.data).address, GlassWallet.parse_request(network, card).address);
+    assert.equal(ShieldedCsvWallet.parse_request(network, cardRead.data).address, ShieldedCsvWallet.parse_request(network, card).address);
     // Anything else stays bytes at level H.
     assert.deepEqual(qrPlan("https://wallet.test/#gift=abc"), { text: "https://wallet.test/#gift=abc", ecLevel: "H" });
   } finally {

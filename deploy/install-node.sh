@@ -8,7 +8,7 @@
 # scans, and it pays the genesis deposit (`[genesis_deposit] recipient,
 # amount`) to the faucet's wallet. Neither the deposit nor block 1's height
 # is part of the network identity wallets check (the consensus version and
-# settings, the marker, the pinned keys and the config's `nonce`, as `glass
+# settings, the marker, the pinned keys and the config's `nonce`, as `shielded_csv
 # faucet network` prints it): a node that started over under the same
 # identity, or paid another recipient, would build a ledger the network's
 # wallets accept and that holds none of their coins. So a network, once
@@ -20,7 +20,7 @@
 # The node holds it on every start (a boot, a manual start or restart, the
 # unit's automatic restarts, a deploy's): it starts a ledger from nothing
 # only under a start permit. The config's top-level `ledger_start_permit`
-# names the permit's file, /var/lib/glasscoins/permit/first-start
+# names the permit's file, /var/lib/shieldedcsv/permit/first-start
 # (<permit>). A node whose ledger has no checkpoint goes on only if
 # <permit> holds exactly the config's nonce; otherwise it writes nothing and
 # exits 77, which the unit does not restart. A node that does start a
@@ -37,12 +37,12 @@
 # initialisation ends a permit.
 #
 # This script holds it on every deploy, with two files in a directory of
-# root's (/var/lib/glasscoins-deploy, <record dir>) that no service writes
+# root's (/var/lib/shieldedcsv-deploy, <record dir>) that no service writes
 # and no move of a data directory takes along.
 #
 # <record dir>/network records the network the host runs, four lines:
 #
-#   network=<its identity, as `glass faucet network` prints it>
+#   network=<its identity, as `shielded_csv faucet network` prints it>
 #   nonce=<the config's nonce>
 #   recipient=<the faucet address the genesis deposit pays>
 #   amount=<the genesis deposit's amount>
@@ -73,22 +73,22 @@
 #   leaf stores) are outside the node's, the faucet's and the permit's
 #   directories: a new network keeps them, since a key file beside fresh
 #   leaf stores would sign its used leaves again.
-# - The staged network's identity (the staged binary's `glass faucet
+# - The staged network's identity (the staged binary's `shielded_csv faucet
 #   network` over the staged config) is on the retired list: refused.
 # - It is the record's (the recorded network): the amount must be the
 #   record's.
-# - GLASS_REQUIRE_EXISTING_NETWORK=1 requires a matching record. The
+# - SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=1 requires a matching record. The
 #   workflow sets it unless the operator requests reset_network=true.
 #
 # Until every check has passed, the staged binary is installed only as
-# <bin>/glass.new, which no unit runs, and a refused deploy removes it: the
+# <bin>/shielded_csv.new, which no unit runs, and a refused deploy removes it: the
 # faucet and the node, if a reboot starts them, run the binary and config
 # they ran before, so the faucet's own start never sets aside a wallet the
 # record names because a new binary cannot read it.
 #
 # The recorded network. The recipient is filled in from the record, never
 # from the wallet, and before the node restarts the faucet's wallet must
-# still be the one it pays: `glass faucet address` prints the recorded
+# still be the one it pays: `shielded_csv faucet address` prints the recorded
 # recipient. The faucet stops for this check to release its wallet lock.
 # If the check fails, the previously running faucet is started again only
 # if the installed binary and config still verify the recorded wallet.
@@ -103,7 +103,7 @@
 # verifying its wallet with the restored binary and config.
 #
 # No record, or another identity: a new network, which a deploy starts only
-# because the identity changed, by a new nonce in deploy/glass_coins.toml or
+# because the identity changed, by a new nonce in deploy/shielded_csv.toml or
 # a CONSENSUS_VERSION bump. In this order:
 #
 # 1. The record's identity, if there is a record, is added to the retired list
@@ -116,9 +116,9 @@
 # 4. The node's data, all but the courier's directory (mailboxes and account
 #    backups are not ledger data, and the courier opens its directory
 #    whatever the ledger holds), moves to <node dir>.bak-<UTC stamp>, and the
-#    faucet's directory to <faucet dir>.bak-<the same stamp>; glasscoins-prune
+#    faucet's directory to <faucet dir>.bak-<the same stamp>; shieldedcsv-prune
 #    removes both after 7 days. <permit dir> is neither, and is not one of
-#    the backups glasscoins-prune matches.
+#    the backups shieldedcsv-prune matches.
 # 5. A new faucet wallet is made.
 # 6. <permit> is written with the config's nonce (a temporary file owned by the
 #    services' user, synced, renamed, the directory synced).
@@ -176,21 +176,21 @@
 set -euo pipefail
 stage=$1
 hex='^[0-9a-f]{64}$'
-etc=${GLASS_ETC:-/etc/glasscoins}
-config=$etc/glass_coins.toml
-record_dir=${GLASS_RECORD_DIR:-/var/lib/glasscoins-deploy}
+etc=${SHIELDED_CSV_ETC:-/etc/shieldedcsv}
+config=$etc/shielded_csv.toml
+record_dir=${SHIELDED_CSV_RECORD_DIR:-/var/lib/shieldedcsv-deploy}
 record=$record_dir/network
 retired=$record_dir/retired-networks
-permit_dir=${GLASS_PERMIT_DIR:-/var/lib/glasscoins/permit}
+permit_dir=${SHIELDED_CSV_PERMIT_DIR:-/var/lib/shieldedcsv/permit}
 permit=$permit_dir/first-start
-node_dir=${GLASS_NODE_DIR:-/var/lib/glasscoins/node}
-bin_dir=${GLASS_BIN_DIR:-/usr/local/bin}
-unit_dir=${GLASS_UNIT_DIR:-/etc/systemd/system}
-user=${GLASS_USER:-glasscoins}
-group=${GLASS_GROUP:-glasscoins}
-node=glasscoins-node
-faucet=glasscoins-faucet
-staged=$stage/glass_coins.toml
+node_dir=${SHIELDED_CSV_NODE_DIR:-/var/lib/shieldedcsv/node}
+bin_dir=${SHIELDED_CSV_BIN_DIR:-/usr/local/bin}
+unit_dir=${SHIELDED_CSV_UNIT_DIR:-/etc/systemd/system}
+user=${SHIELDED_CSV_USER:-shieldedcsv}
+group=${SHIELDED_CSV_GROUP:-shieldedcsv}
+node=shieldedcsv-node
+faucet=shieldedcsv-faucet
+staged=$stage/shielded_csv.toml
 candidate=$config.new
 
 fail() {
@@ -260,20 +260,20 @@ write_record() {
   install -d -m 700 "$record_dir"
   printf 'network=%s\nnonce=%s\nrecipient=%s\namount=%s\n' "$@" | replace "$record"
 }
-new_network="A new network is started only under a new network identity: a CONSENSUS_VERSION bump, or a new nonce in deploy/glass_coins.toml (openssl rand -hex 32)."
-require_existing=${GLASS_REQUIRE_EXISTING_NETWORK-0}
+new_network="A new network is started only under a new network identity: a CONSENSUS_VERSION bump, or a new nonce in deploy/shielded_csv.toml (openssl rand -hex 32)."
+require_existing=${SHIELDED_CSV_REQUIRE_EXISTING_NETWORK-0}
 case "$require_existing" in
   0|1) ;;
-  *) fail "GLASS_REQUIRE_EXISTING_NETWORK must be 0 or 1. Nothing was changed." ;;
+  *) fail "SHIELDED_CSV_REQUIRE_EXISTING_NETWORK must be 0 or 1. Nothing was changed." ;;
 esac
 
 # Everything that can be checked is checked before anything on the host
 # stops, moves or is installed.
 nonce=$(top "$staged" nonce)
 [[ $nonce =~ $hex ]] \
-  || fail "deploy/glass_coins.toml sets no nonce of 32 bytes in lower-case hex: the main network must name its nonce. Nothing was changed."
+  || fail "deploy/shielded_csv.toml sets no nonce of 32 bytes in lower-case hex: the main network must name its nonce. Nothing was changed."
 [ "$(top "$staged" ledger_start_permit)" = "$permit" ] \
-  || fail "deploy/glass_coins.toml does not set ledger_start_permit = \"$permit\" before its first table: the node starts a ledger from nothing only under the permit this deploy writes there. Nothing was changed."
+  || fail "deploy/shielded_csv.toml does not set ledger_start_permit = \"$permit\" before its first table: the node starts a ledger from nothing only under the permit this deploy writes there. Nothing was changed."
 [ "$(setting "$staged" genesis_deposit recipient)" = '"FAUCET_ADDRESS"' ] \
   || fail "[genesis_deposit] recipient is not FAUCET_ADDRESS, which the deploy fills. Nothing was changed."
 amount=$(setting "$staged" genesis_deposit amount)
@@ -324,15 +324,15 @@ done
 # The identity the staged binary gives the staged config, the one its
 # wallets will check. Run as root, who alone can read the stage; it opens no
 # wallet and writes nothing.
-network=$("$stage/glass" faucet --config "$staged" network) \
-  || fail "glass faucet network refused the staged config. Nothing was changed."
-[[ $network =~ $hex ]] || fail "glass faucet network printed no network identity. Nothing was changed."
+network=$("$stage/shielded_csv" faucet --config "$staged" network) \
+  || fail "shielded_csv faucet network refused the staged config. Nothing was changed."
+[[ $network =~ $hex ]] || fail "shielded_csv faucet network printed no network identity. Nothing was changed."
 if [ -e "$retired" ]; then
   if grep -qvE "$hex" "$retired" || [ -n "$(sort "$retired" | uniq -d)" ]; then
     fail "$retired is not a list of network identities, one per line, each once, so which networks this host has run is unknown. Nothing was changed."
   fi
   if grep -qxF "$network" "$retired"; then
-    fail "The network $network (nonce $nonce) named a network this host ran before (it is in $retired). Starting it again would give that network's wallets a different ledger under the identity they hold. Nothing was changed. A new network needs an identity never used before: a nonce never used before, drawn for deploy/glass_coins.toml with openssl rand -hex 32."
+    fail "The network $network (nonce $nonce) named a network this host ran before (it is in $retired). Starting it again would give that network's wallets a different ledger under the identity they hold. Nothing was changed. A new network needs an identity never used before: a nonce never used before, drawn for deploy/shielded_csv.toml with openssl rand -hex 32."
   fi
 fi
 recorded=
@@ -343,7 +343,7 @@ if [ -e "$record" ]; then
   [ "$r_network" != "$network" ] || recorded=1
 fi
 if [ "$require_existing" = 1 ] && { [ -z "$recorded" ] || [ "$nonce" != "$r_nonce" ]; }; then
-  fail "GLASS_REQUIRE_EXISTING_NETWORK=1 requires a recorded network matching the staged identity and nonce. Nothing was changed. For an intentional new network, dispatch Deploy from main with reset_network=true. $new_network"
+  fail "SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=1 requires a recorded network matching the staged identity and nonce. Nothing was changed. For an intentional new network, dispatch Deploy from main with reset_network=true. $new_network"
 fi
 if [ -n "$recorded" ] && [ "$amount" != "$r_amount" ]; then
   fail "[genesis_deposit] amount is $amount, but the network this host runs ($network) was started with $r_amount: a started network keeps its genesis deposit. Nothing was changed. $new_network"
@@ -352,7 +352,7 @@ fi
 # The staged binary and config, which the services' user can run and read
 # for the faucet's wallet, until they are moved into place: until then no
 # unit runs either (see above).
-new_glass=$bin_dir/glass.new
+new_shielded_csv=$bin_dir/shielded_csv.new
 previous=
 restore_on_failure=
 release_restored=
@@ -363,21 +363,21 @@ finish() {
     if ! restore_release; then
       if [ -z "$release_restored" ]; then
         echo "Could not restore the installed main release files. Their snapshot is in $previous." >&2
-        rm -f "$candidate" "$new_glass"
+        rm -f "$candidate" "$new_shielded_csv"
         exit "$result"
       fi
       echo "Restored the previous main release files, but could not resume all previously running services." >&2
     fi
   fi
   [ -z "$previous" ] || rm -rf -- "$previous"
-  rm -f "$candidate" "$new_glass"
+  rm -f "$candidate" "$new_shielded_csv"
   exit "$result"
 }
 trap finish EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-install -m 755 "$stage/glass" "$new_glass"
+install -m 755 "$stage/shielded_csv" "$new_shielded_csv"
 install -d -m 755 "$etc"
 install -m 644 "$staged" "$candidate"
 
@@ -385,11 +385,11 @@ if [ -n "$recorded" ]; then
   faucet_was_active=
   verify_installed_network() {
     local installed_network
-    [ -r "$config" ] && [ -x "$bin_dir/glass" ] \
+    [ -r "$config" ] && [ -x "$bin_dir/shielded_csv" ] \
       && [ "$(top "$config" nonce)" = "$r_nonce" ] \
       && [ "$(setting "$config" genesis_deposit recipient)" = "\"$r_recipient\"" ] \
       && [ "$(setting "$config" genesis_deposit amount)" = "$r_amount" ] \
-      && installed_network=$("$bin_dir/glass" faucet --config "$config" network) \
+      && installed_network=$("$bin_dir/shielded_csv" faucet --config "$config" network) \
       && [ "$installed_network" = "$r_network" ]
   }
   restore_faucet() {
@@ -402,7 +402,7 @@ if [ -n "$recorded" ]; then
     dir=${dir#\"}
     dir=${dir%\"}
     if [[ $dir != /* ]] || [ ! -s "$dir/wallet/wallet.bin" ] \
-      || ! installed_address=$(as_service "$bin_dir/glass" faucet --config "$config" address) \
+      || ! installed_address=$(as_service "$bin_dir/shielded_csv" faucet --config "$config" address) \
       || [ "$installed_address" != "$r_recipient" ]; then
       echo "The installed binary and config could not verify the recorded faucet wallet. The faucet remains stopped." >&2
       return 1
@@ -425,9 +425,9 @@ if [ -n "$recorded" ]; then
     # Use the prior binary, config, units and environment as a set. The
     # previous node must resume its own checkpoint without a start permit.
     systemctl stop "$node" \
-      && cp -p "$previous/glass" "$new_glass" \
-      && mv -f "$new_glass" "$bin_dir/glass" \
-      && cp -p "$previous/glass_coins.toml" "$candidate" \
+      && cp -p "$previous/shielded_csv" "$new_shielded_csv" \
+      && mv -f "$new_shielded_csv" "$bin_dir/shielded_csv" \
+      && cp -p "$previous/shielded_csv.toml" "$candidate" \
       && mv -f "$candidate" "$config" \
       && sync "$config" "$etc" \
       && cp -p "$previous/node.env" "$etc/node.env" \
@@ -469,15 +469,15 @@ if [ -n "$recorded" ]; then
     && [ "$(systemctl show -p LoadState --value "$faucet")" != not-found ]; then
     fail "Could not stop $faucet to check the wallet. Nothing was changed."
   fi
-  address=$(as_service "$new_glass" faucet --config "$candidate" address) \
-    || refuse "glass faucet address failed"
-  [ "$address" = "$r_recipient" ] || refuse "glass faucet address printed ${address:-nothing}"
+  address=$(as_service "$new_shielded_csv" faucet --config "$candidate" address) \
+    || refuse "shielded_csv faucet address failed"
+  [ "$address" = "$r_recipient" ] || refuse "shielded_csv faucet address printed ${address:-nothing}"
   if node_ready && verify_installed_network \
     && [ "$(top "$config" ledger_start_permit)" = "$permit" ] \
     && [ ! -e "$permit" ] && [ ! -L "$permit" ]; then
     previous=$(mktemp -d "$record_dir/.previous-release.XXXXXXXXXX") \
       || refuse "could not make space for rollback files"
-    cp -p "$bin_dir/glass" "$config" "$etc/node.env" "$unit_dir/$node.service" "$previous/" \
+    cp -p "$bin_dir/shielded_csv" "$config" "$etc/node.env" "$unit_dir/$node.service" "$previous/" \
       || refuse "could not save the installed node release for rollback"
     if [ -e "$unit_dir/$faucet.service" ]; then
       cp -p "$unit_dir/$faucet.service" "$previous/" \
@@ -521,9 +521,9 @@ else
     echo "the faucet of the network before is in $faucet_dir.bak-$stamp"
   fi
   install -d -o "$user" -g "$group" "$node_dir" "$faucet_dir"
-  address=$(as_service "$new_glass" faucet --config "$candidate" address) \
-    || fail "glass faucet address could not make the new network's faucet wallet"
-  [[ $address =~ $hex ]] || fail "glass faucet address printed no address"
+  address=$(as_service "$new_shielded_csv" faucet --config "$candidate" address) \
+    || fail "shielded_csv faucet address could not make the new network's faucet wallet"
+  [[ $address =~ $hex ]] || fail "shielded_csv faucet address printed no address"
   # The permit for the node to initialise the new network's ledger, before
   # the record: a recorded network whose ledger the node has not
   # initialised always has its permit. The node removes it once the ledger's
@@ -536,7 +536,7 @@ else
   echo "recorded the new network: $network, nonce $nonce, genesis deposit to $address; the node initialises its ledger under $permit"
 fi
 
-mv "$new_glass" "$bin_dir/glass"
+mv "$new_shielded_csv" "$bin_dir/shielded_csv"
 
 filled=$(sed "/^\[genesis_deposit\]\$/,/^\[/s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$candidate")
 printf '%s\n' "$filled" > "$candidate"
@@ -544,7 +544,7 @@ printf '%s\n' "$filled" > "$candidate"
 mv "$candidate" "$config"
 sync "$config" "$etc"
 install -m 640 -g "$group" "$stage/node.env" "$etc/node.env"
-install -m 644 "$stage/glasscoins-node.service" "$stage/glasscoins-faucet.service" "$unit_dir/"
+install -m 644 "$stage/shieldedcsv-node.service" "$stage/shieldedcsv-faucet.service" "$unit_dir/"
 rm "$stage/node.env"
 systemctl daemon-reload
 systemctl enable "$node"
@@ -558,7 +558,7 @@ if [ -n "$recorded" ]; then
     else
       why="exit status ${status:-unknown}"
     fi
-    fail "glasscoins-node is not healthy ($why). Nothing was reset: a deploy never starts a started network over. Its data in $node_dir, the faucet's wallet and $record are left in place, and no new wallet or start permit was made. $new_network"
+    fail "shieldedcsv-node is not healthy ($why). Nothing was reset: a deploy never starts a started network over. Its data in $node_dir, the faucet's wallet and $record are left in place, and no new wallet or start permit was made. $new_network"
   fi
 else
   run_node start || fail "the new network's node is not healthy (exit status $(node_status)). Its record and its start permit ($permit) are in place: unless it has stopped for good, the unit restarts it until it initialises the ledger and consumes the permit, and the next deploy of $network resumes it, or initialises it under the same permit. $new_network"

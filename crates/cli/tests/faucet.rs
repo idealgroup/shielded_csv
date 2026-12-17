@@ -19,30 +19,30 @@ use secp256k1::SecretKey;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use glass_core::claim::deposit::GenesisDeposit;
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{Ledger, LedgerConfig, share};
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-use glass_core::relations::Mock;
-use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_morps::network::NetworkProver;
-use glass_node::config::{FaucetSection, ProviderSection};
-use glass_node::courier::{CourierLimits, CourierStore};
-use glass_node::da::memory::MemoryDa;
-use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_node::testing::spawn_router;
-use glass_node::validator::{self as validator_server, ValidatorLedger};
-use glass_wallet::request::Chain;
-use glass_wallet::service::{Origin, Recipient};
-use glass_wallet::storage::MemoryStorage;
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, WalletService};
+use shielded_csv_core::claim::deposit::GenesisDeposit;
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::ledger::{Ledger, LedgerConfig, share};
+use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use shielded_csv_core::relations::Mock;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::validator::ValidatorKey;
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::config::{FaucetSection, ProviderSection};
+use shielded_csv_node::courier::{CourierLimits, CourierStore};
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+use shielded_csv_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use shielded_csv_node::testing::spawn_router;
+use shielded_csv_node::validator::{self as validator_server, ValidatorLedger};
+use shielded_csv_wallet::request::Chain;
+use shielded_csv_wallet::service::{Origin, Recipient};
+use shielded_csv_wallet::storage::MemoryStorage;
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus};
-use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
+use shielded_csv_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus};
+use shielded_csv_wallet::faucet_tokens::{self, DayKey, DayToken};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 /// The prover of every network here: Mock, as `Consensus::new` names.
@@ -116,7 +116,7 @@ fn offline_network() -> Network {
 }
 
 fn validator_key() -> ValidatorKey {
-    glass_core::testing::validator_key(5)
+    shielded_csv_core::testing::validator_key(5)
 }
 
 fn publisher_key() -> PublisherKey {
@@ -135,7 +135,7 @@ async fn funded(
         data_dir: Some(data_dir.to_owned()),
         ..Default::default()
     };
-    let recipient = glass_cli::faucet::address(offline_network(), PROVER, &section)
+    let recipient = shielded_csv_cli::faucet::address(offline_network(), PROVER, &section)
         .await
         .unwrap();
     let deposit = GenesisDeposit {
@@ -187,7 +187,7 @@ impl Nodes {
         let network = Network {
             publisher: spawn_router(publisher_server::router(publisher.clone())).await,
             vrpc: Some(
-                spawn_router(glass_node::vrpc::router(
+                spawn_router(shielded_csv_node::vrpc::router(
                     vrpc.clone(),
                     Default::default(),
                     Default::default(),
@@ -196,7 +196,7 @@ impl Nodes {
             ),
             archive: None,
             backup: None,
-            courier: Some(glass_node::testing::spawn_courier(courier.clone()).await),
+            courier: Some(shielded_csv_node::testing::spawn_courier(courier.clone()).await),
             chain: Chain::Local,
             validator: Some(pinned),
             publisher_key: Some(publisher_key.public().0),
@@ -530,7 +530,7 @@ async fn wallet(network: &Network) -> WalletService<NetworkProver> {
 /// The keys of the mailboxes `request` issued, by address: what lets a layer
 /// over the courier read the handoffs posted to them, which are sealed.
 static MAILBOX_KEYS: std::sync::OnceLock<
-    StdMutex<HashMap<[u8; 32], glass_core::resource::id::PrivateKey>>,
+    StdMutex<HashMap<[u8; 32], shielded_csv_core::resource::id::PrivateKey>>,
 > = std::sync::OnceLock::new();
 
 /// A new payment request of `wallet`, whose mailbox `posted_proof` can read.
@@ -548,11 +548,11 @@ async fn request(wallet: &mut WalletService<NetworkProver>) -> String {
 
 /// The coin proof a courier post carries, if it is a handoff to a mailbox
 /// `request` issued: the opening, then the sealed message.
-fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin<NetworkProver>>> {
-    use glass_core::claim::coin::CoinHandoff;
-    use glass_wallet::message::{CourierMessage, open_message_for};
+fn posted_proof(body: &[u8]) -> Option<Box<shielded_csv_core::relations::coin::SentCoin<NetworkProver>>> {
+    use shielded_csv_core::claim::coin::CoinHandoff;
+    use shielded_csv_wallet::message::{CourierMessage, open_message_for};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
-    let opening = glass_core::resource::id::MailboxOpening::from_bytes(opening).ok()?;
+    let opening = shielded_csv_core::resource::id::MailboxOpening::from_bytes(opening).ok()?;
     let key = *MAILBOX_KEYS
         .get()?
         .lock()
@@ -568,7 +568,7 @@ fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_faucet_runs_dry() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), AMOUNT * 5 / 2).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -600,7 +600,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::builder()
@@ -870,7 +870,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
 /// is taken only while there is a place for it today.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_token_pays_more_and_places_open_by_the_day() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-first-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-first-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 10_000).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -901,7 +901,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::builder()
@@ -955,7 +955,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
 /// token secret and the records of who enrolled are deleted, and stay so.
 #[tokio::test]
 async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-over-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-over-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, None).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -985,7 +985,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .unwrap(),
-                faucet: spawn_router(glass_cli::faucet::router(faucet)).await,
+                faucet: spawn_router(shielded_csv_cli::faucet::router(faucet)).await,
             }
         }
     };
@@ -1065,7 +1065,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
 /// afresh; a restart within the window keeps them.
 #[tokio::test]
 async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-repeat-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-repeat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, None).await;
     let section = |name: &str, start: u32, repeat: Option<bool>| FaucetSection {
@@ -1089,7 +1089,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
             let faucet = Arc::new(Faucet::open(network, PROVER, &section, None).await.unwrap());
             let browser = Browser {
                 http: reqwest::Client::new(),
-                faucet: spawn_router(glass_cli::faucet::router(faucet)).await,
+                faucet: spawn_router(shielded_csv_cli::faucet::router(faucet)).await,
             };
             browser.status().await
         }
@@ -1254,7 +1254,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
 /// released each day of the campaign.
 #[tokio::test]
 async fn welcomes_stop_at_the_days_share_of_their_budget() {
-    let dir = std::env::temp_dir().join(format!("glass-welcome-budget-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-budget-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let section = |budget: u64| FaucetSection {
@@ -1320,14 +1320,14 @@ async fn welcomes_stop_at_the_days_share_of_their_budget() {
 }
 
 const WELCOME: u64 = 5;
-/// The deployed faucet's welcome amount (deploy/glass_coins.toml).
+/// The deployed faucet's welcome amount (deploy/shielded_csv.toml).
 const DEPLOYED_WELCOME: u64 = 2;
 
 /// The deployed network's genesis deposit, the faucet's whole balance
-/// (deploy/glass_coins.toml).
+/// (deploy/shielded_csv.toml).
 const DEPLOYED_TOTAL: u64 = 2_100_000_000_000_000;
 
-/// The deployed faucet's welcomes (deploy/glass_coins.toml, social sign-in
+/// The deployed faucet's welcomes (deploy/shielded_csv.toml, social sign-in
 /// off as on main): ₿ 2 a welcome and no welcome budget, so nothing but its
 /// queue and batches bounds them.
 fn deployed_section(dir: &std::path::Path) -> FaucetSection {
@@ -1351,9 +1351,9 @@ fn deployed_section(dir: &std::path::Path) -> FaucetSection {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "red team: pays 1,000 welcomes (about 80 s); run with --ignored"]
 async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
-    use glass_cli::faucet::WELCOME_BATCH;
+    use shielded_csv_cli::faucet::WELCOME_BATCH;
 
-    let dir = std::env::temp_dir().join(format!("glass-welcome-drain-one-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-drain-one-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
@@ -1366,7 +1366,7 @@ async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
         .await
         .unwrap(),
     );
-    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    let welcomes = spawn_router(shielded_csv_cli::faucet::welcome_router(faucet.clone())).await;
 
     let mut attacker = wallet(&nodes.network).await;
     let mut taken = Vec::new();
@@ -1413,10 +1413,10 @@ async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
 /// only. A batch of them each sweep their welcome to one wallet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
-    use glass_cli::faucet::WELCOME_BATCH;
-    use glass_wallet::service::Recipient;
+    use shielded_csv_cli::faucet::WELCOME_BATCH;
+    use shielded_csv_wallet::service::Recipient;
 
-    let dir = std::env::temp_dir().join(format!("glass-welcome-drain-many-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-drain-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
@@ -1429,7 +1429,7 @@ async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
         .await
         .unwrap(),
     );
-    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    let welcomes = spawn_router(shielded_csv_cli::faucet::welcome_router(faucet.clone())).await;
 
     let mut sybils = Vec::new();
     for _ in 0..WELCOME_BATCH {
@@ -1511,7 +1511,7 @@ async fn welcome_status(url: &str, request: &str) -> (StatusCode, serde_json::Va
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
-    let dir = std::env::temp_dir().join(format!("glass-welcome-status-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-status-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), WELCOME).await;
     let section = FaucetSection {
@@ -1527,12 +1527,12 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
             .await
             .unwrap(),
     );
-    let public = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
-    let listener = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    let public = spawn_router(shielded_csv_cli::faucet::router(faucet.clone())).await;
+    let listener = spawn_router(shielded_csv_cli::faucet::welcome_router(faucet.clone())).await;
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
     let parsed =
-        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
             .unwrap();
     let private_only = reqwest::Client::new()
         .post(format!("{public}/welcome-status"))
@@ -1605,7 +1605,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcomes_queue_on_loopback_and_go_out_together() {
-    let dir = std::env::temp_dir().join(format!("glass-welcome-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), WELCOME * 9 / 2).await;
     let section = |welcome_addr: &str, data_dir: &str| FaucetSection {
@@ -1642,8 +1642,8 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         .await
         .unwrap(),
     );
-    let public = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
-    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    let public = spawn_router(shielded_csv_cli::faucet::router(faucet.clone())).await;
+    let welcomes = spawn_router(shielded_csv_cli::faucet::welcome_router(faucet.clone())).await;
     // The public API, which Caddy proxies, takes no welcome.
     let (status, _) = welcome(&public, "anything").await;
     assert!(
@@ -1800,14 +1800,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
-/// `glass faucet address` makes the faucet's wallet only where there is no
+/// `shielded_csv faucet address` makes the faucet's wallet only where there is no
 /// keyfile, and prints the same address on every run. A keyfile it cannot
 /// open as this network's current-format wallet (an older format, another
 /// network's) is refused and left as it is: the deposit pays that wallet, so
 /// nothing is set aside and no other wallet made in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn faucet_address_never_sets_a_wallet_aside() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-address-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-address-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let data_dir = dir.join("faucet");
     // Bound, as a deployed network is, so that the marker is part of its
@@ -1821,10 +1821,10 @@ async fn faucet_address_never_sets_a_wallet_aside() {
         data_dir: Some(data_dir.clone()),
         ..Default::default()
     };
-    let made = glass_cli::faucet::address(network(""), PROVER, &section)
+    let made = shielded_csv_cli::faucet::address(network(""), PROVER, &section)
         .await
         .unwrap();
-    let again = glass_cli::faucet::address(network(""), PROVER, &section)
+    let again = shielded_csv_cli::faucet::address(network(""), PROVER, &section)
         .await
         .unwrap();
     assert_eq!(made, again);
@@ -1841,7 +1841,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let before = entries();
 
     // Another network's: the same keys and settings under another marker.
-    let refused = glass_cli::faucet::address(network("5c06"), PROVER, &section).await;
+    let refused = shielded_csv_cli::faucet::address(network("5c06"), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("another network's wallet"));
     assert!(message.contains("was made on another network"), "{message}");
     assert!(message.contains("genesis deposit pays"), "{message}");
@@ -1853,7 +1853,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let mut newer = saved.clone();
     newer[0] += 1;
     std::fs::write(&keyfile, &newer).unwrap();
-    let refused = glass_cli::faucet::address(network(""), PROVER, &section).await;
+    let refused = shielded_csv_cli::faucet::address(network(""), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("a newer wallet"));
     assert!(
         message.contains("keyfile is not a valid wallet"),
@@ -1866,7 +1866,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     let mut older = saved.clone();
     older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
-    let refused = glass_cli::faucet::address(network(""), PROVER, &section).await;
+    let refused = shielded_csv_cli::faucet::address(network(""), PROVER, &section).await;
     let message = format!("{:#}", refused.expect_err("an older wallet"));
     assert!(
         message.contains("was saved by an older version"),
@@ -1879,7 +1879,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     // Restored, it is read again: the same address.
     std::fs::write(&keyfile, &saved).unwrap();
     assert_eq!(
-        glass_cli::faucet::address(network(""), PROVER, &section)
+        shielded_csv_cli::faucet::address(network(""), PROVER, &section)
             .await
             .unwrap(),
         made
@@ -1893,7 +1893,7 @@ async fn faucet_address_never_sets_a_wallet_aside() {
 /// `data_dir`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposit() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-older-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-older-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let parent = dir.join("state");
     let data_dir = parent.join("faucet");
@@ -1970,7 +1970,7 @@ async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposi
             .await
             .unwrap(),
     );
-    let url = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
+    let url = spawn_router(shielded_csv_cli::faucet::router(faucet.clone())).await;
     let status: serde_json::Value = reqwest::get(format!("{url}/status"))
         .await
         .unwrap()
@@ -2017,7 +2017,7 @@ async fn welcome_retry_after_restart_does_not_pay_twice() {
 
 async fn welcome_retry_after_restart(failed_submit: bool) {
     let dir = std::env::temp_dir().join(format!(
-        "glass-welcome-retry-{}-{failed_submit}",
+        "shielded-csv-welcome-retry-{}-{failed_submit}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2063,7 +2063,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         .await
         .unwrap();
     let mut changed =
-        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
             .unwrap();
     changed.memo = Some("retry with a different memo".into());
     let changed = recipient.resign(&changed).unwrap();
@@ -2132,7 +2132,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
 /// a payee a claim paid since it was queued, and later retries are paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
-    let dir = std::env::temp_dir().join(format!("glass-welcome-claim-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-claim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let total = AMOUNT + 2 * WELCOME;
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), total).await;
@@ -2159,7 +2159,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::builder()
@@ -2199,7 +2199,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
 /// start, and pays a user from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-genesis-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-genesis-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * WELCOME).await;
     {
@@ -2207,9 +2207,9 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
         let ledger = vrpc.ledger().lock().unwrap();
         assert_eq!(ledger.history_leaf_count(), 2, "genesis and block 1");
         let network = ledger.network();
-        let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
+        let genesis = shielded_csv_core::ledger::LedgerRef::genesis_of(&network);
         let inclusion = ledger
-            .prove_nullifier_inclusion(&glass_core::claim::deposit::nullifier(&genesis))
+            .prove_nullifier_inclusion(&shielded_csv_core::claim::deposit::nullifier(&genesis))
             .unwrap();
         assert_eq!(inclusion.block.ordinal, 1);
         assert_eq!(inclusion.record, deposit.record(&network));
@@ -2228,11 +2228,11 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
         .unwrap();
     drop(faucet);
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
+    let payer = shielded_csv_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     assert_eq!(payer.balance(), Value(3 * WELCOME));
     assert!(matches!(
         payer.received_coins(),
-        [glass_core::claim::coin::Received::Deposit(_)]
+        [shielded_csv_core::claim::coin::Received::Deposit(_)]
     ));
     // Opened again, it credits nothing twice.
     let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
@@ -2250,7 +2250,7 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
     assert_eq!(user.balance(), Value(WELCOME));
     drop(faucet);
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
+    let payer = shielded_csv_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     assert_eq!(payer.balance(), Value(2 * WELCOME));
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
@@ -2261,7 +2261,7 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
 /// and repeated recovery never creates another transfer or credits it twice.
 #[tokio::test]
 async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
-    let dir = std::env::temp_dir().join(format!("glass-welcome-expiry-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-expiry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let section = FaucetSection {
@@ -2275,7 +2275,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
     let opening =
-        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
+        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
             .unwrap()
             .opening;
     let address = opening.mailbox();
@@ -2359,7 +2359,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     assert_eq!(recipient.history()[0].coin, coin);
     // Inspect only public transfer metadata; never print the keyfile.
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
-    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
+    let payer = shielded_csv_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
     // The genesis deposit, then the one welcome.
     assert_eq!(payer.history().len(), 3);
     assert_eq!(payer.history()[1].coin, coin);
@@ -2373,7 +2373,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
 async fn slow_recovery_upload_does_not_block_new_welcomes() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Notify;
-    let dir = std::env::temp_dir().join(format!("glass-slow-recovery-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-slow-recovery-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let gate = Arc::new(AtomicBool::new(false));
@@ -2383,7 +2383,7 @@ async fn slow_recovery_upload_does_not_block_new_welcomes() {
     let release = Arc::new(Notify::new());
     let (g, s, r) = (gate.clone(), started.clone(), release.clone());
     nodes.network.courier = Some(
-        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
             router.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let (g, s, r) = (g.clone(), s.clone(), r.clone());
@@ -2483,7 +2483,7 @@ async fn slow_recovery_upload_does_not_block_new_welcomes() {
 async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = std::env::temp_dir().join(format!(
-        "glass-recovery-same-address-{}",
+        "shielded-csv-recovery-same-address-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2491,7 +2491,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
     let reject = Arc::new(AtomicBool::new(false));
     let gate = reject.clone();
     nodes.network.courier = Some(
-        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
             router.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let gate = gate.clone();
@@ -2538,7 +2538,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::builder()
@@ -2606,13 +2606,13 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
 
 #[tokio::test]
 async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
-    let dir = std::env::temp_dir().join(format!("glass-recovery-priority-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-recovery-priority-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * WELCOME).await;
     let uploads = Arc::new(StdMutex::new(Vec::new()));
     let observed = uploads.clone();
     nodes.network.courier = Some(
-        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
             router.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let observed = observed.clone();
@@ -2693,12 +2693,12 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
 #[tokio::test]
 async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = std::env::temp_dir().join(format!("glass-normal-drain-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-normal-drain-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let slow_first = Arc::new(AtomicBool::new(true));
     nodes.network.courier = Some(
-        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
             router.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let slow_first = slow_first.clone();
@@ -2789,7 +2789,7 @@ async fn serving(
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::builder()
@@ -2807,7 +2807,7 @@ async fn serving(
 /// is not paid a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-killed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-killed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -2931,7 +2931,7 @@ async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() 
 /// a token the record does not hold would be paid again after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-unrecorded-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-unrecorded-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -2978,7 +2978,7 @@ async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
 /// its courier and they count towards what it can pay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coins_paid_to_the_faucets_own_request_are_received() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-request-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-request-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2995,7 +2995,7 @@ async fn coins_paid_to_the_faucets_own_request_are_received() {
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::new(),
@@ -3044,12 +3044,12 @@ async fn coins_paid_to_the_faucets_own_request_are_received() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
     use axum::response::IntoResponse;
-    let dir = std::env::temp_dir().join(format!("glass-faucet-partial-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-partial-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     // The faucet's courier, failing a fetch of the entry `blocked` names.
     let blocked: Arc<StdMutex<Option<String>>> = Arc::default();
-    let courier = glass_node::testing::spawn_courier_with(nodes.courier.clone(), {
+    let courier = shielded_csv_node::testing::spawn_courier_with(nodes.courier.clone(), {
         let blocked = blocked.clone();
         move |router| {
             router.layer(axum::middleware::from_fn(
@@ -3086,7 +3086,7 @@ async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::new(),
@@ -3156,7 +3156,7 @@ async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
 /// cycle whatever it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-pending-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-pending-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3174,7 +3174,7 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
             .await
             .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet.clone());
+    let router = shielded_csv_cli::faucet::router(faucet.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         http: reqwest::Client::new(),
@@ -3202,7 +3202,7 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
     faucet.settle().await;
     assert_eq!(balance().await, 1_000 - WELCOME);
     let saved =
-        glass_wallet::Wallet::from_keyfile_with_prover(&std::fs::read(&keyfile).unwrap(), PROVER)
+        shielded_csv_wallet::Wallet::from_keyfile_with_prover(&std::fs::read(&keyfile).unwrap(), PROVER)
             .unwrap();
     assert_eq!(saved.balance(), Value(1_000 - WELCOME));
     assert!(saved.ratchet_pending());

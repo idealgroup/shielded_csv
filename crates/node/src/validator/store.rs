@@ -41,9 +41,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use glass_core::hash::Digest;
-use glass_core::validator::{Duties, DutyStores, ValidatorKey};
-use glass_core::xmss::{self, LeafStore};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::validator::{Duties, DutyStores, ValidatorKey};
+use shielded_csv_core::xmss::{self, LeafStore};
 
 const MAGIC: &[u8; 8] = b"GLXLEAF2";
 const HEADER: usize = 8 + 32 + 8 + 8;
@@ -64,7 +64,7 @@ const SUBTREE_PASS: Duration = Duration::from_secs(10);
 pub fn duty_stores(dir: &Path, key: &xmss::PublicKey, duties: &Duties) -> io::Result<DutyStores> {
     let open = |name: &str, range: &Range<u64>| {
         FileLeafStore::open(&dir.join(name), key, range.clone())
-            .map(|store| Box::new(store) as glass_core::validator::DutyStore)
+            .map(|store| Box::new(store) as shielded_csv_core::validator::DutyStore)
     };
     let [roots, blocks, receipts] = LEAF_FILES;
     Ok(DutyStores {
@@ -157,7 +157,7 @@ pub fn write_key_file(path: &Path, key: &xmss::SecretKey) -> io::Result<()> {
 
 /// The key a secret key file at `path` holds ([`write_key_file`]).
 /// [`io::ErrorKind::InvalidData`] for any other bytes, a sparse test key
-/// among them in a build without `glass-core/testing`.
+/// among them in a build without `shielded-csv-core/testing`.
 pub fn read_key_file(path: &Path) -> io::Result<xmss::SecretKey> {
     let bytes = std::fs::read(path)?;
     bytes

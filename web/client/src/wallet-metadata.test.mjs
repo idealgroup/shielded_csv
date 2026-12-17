@@ -4,9 +4,9 @@ import { createFaucetHistory } from "./faucet-history.js";
 import { createWalletMetadata, formerNetworkScopes, RETIRED_METADATA_KEYS, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
 
 const scope = ["local", "publisher", "validator"];
-const REQUESTS = "glass_requests";
-const CARD = "glass_payees";
-const prefix = "glass_wallet_metadata:v1:";
+const REQUESTS = "shielded_csv_requests";
+const CARD = "shielded_csv_payees";
+const prefix = "shielded_csv_wallet_metadata:v1:";
 const registryKey = prefix + "registry:" + JSON.stringify(scope);
 const physicalKey = (owner, key) => prefix + JSON.stringify([scope, owner, key]);
 function fixture() {
@@ -181,7 +181,7 @@ test("legacy cleanup keeps attempting the remaining deletions", () => {
 test("what older builds kept for contacts is dropped in every wallet's namespace and never read", () => {
   const f = fixture(); const store = f.manager(); store.activate("a");
   for (const key of RETIRED_METADATA_KEYS) { f.seed("a", key, "old"); f.seed("b", key, "old"); }
-  assert.throws(() => store.getItem("glass_contact_card"), /Not a wallet metadata key/);
+  assert.throws(() => store.getItem("shielded_csv_contact_card"), /Not a wallet metadata key/);
   assert.deepEqual(store.cleanup().failures, []);
   for (const key of RETIRED_METADATA_KEYS) assert.equal(f.saved.has(physicalKey("a", key)), false);
   store.activate("b"); store.cleanup();

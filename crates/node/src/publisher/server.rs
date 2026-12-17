@@ -13,7 +13,7 @@
 //! - `GET  /health` — liveness probe.
 //! - `GET  /status` — pending count, the consensus and the DA marker.
 //! - `POST /tx`     — submit a bincode-encoded [`Transaction`]; answers its
-//!   receipt's bytes ([`glass_core::claim::sigil::Receipt::to_bytes`]): 64
+//!   receipt's bytes ([`shielded_csv_core::claim::sigil::Receipt::to_bytes`]): 64
 //!   under L1 sequencing, 1,637 under validator sequencing.
 
 use std::sync::Arc;
@@ -32,8 +32,8 @@ use tokio::sync::Mutex;
 use crate::da::NullifierDa;
 use crate::publisher::{Publisher, SubmitError};
 use crate::rpc::holding;
-use glass_core::ledger::{Pruned, SigilStore};
-use glass_core::transaction::Transaction;
+use shielded_csv_core::ledger::{Pruned, SigilStore};
+use shielded_csv_core::transaction::Transaction;
 
 /// Shared handle to the publisher backing the API. Generic over the ledger
 /// shape so a node can serve a publisher over a shared full ledger.
@@ -199,10 +199,10 @@ mod tests {
     use super::*;
     use crate::da::memory::MemoryDa;
     use crate::publisher::PublisherConfig;
-    use glass_core::ledger::{Ledger, LedgerConfig, share};
-    use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, Sequencing};
-    use glass_core::testing::{sigil, test_publisher, test_validator};
-    use glass_core::transaction::TxProof;
+    use shielded_csv_core::ledger::{Ledger, LedgerConfig, share};
+    use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE, Sequencing};
+    use shielded_csv_core::testing::{sigil, test_publisher, test_validator};
+    use shielded_csv_core::transaction::TxProof;
 
     async fn submit(
         publisher: &SharedPublisher<MemoryDa>,
@@ -245,7 +245,7 @@ mod tests {
         let refused = Transaction::new(sigil(2), TxProof);
         let receipt = submit(&shared, &admitted).await;
         assert_eq!(receipt.0, StatusCode::OK);
-        assert_eq!(receipt.1.len(), glass_core::xmss::Signature::LEN);
+        assert_eq!(receipt.1.len(), shielded_csv_core::xmss::Signature::LEN);
         assert_eq!(submit(&shared, &admitted).await, receipt);
         let (status, reason) = submit(&shared, &refused).await;
         assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);

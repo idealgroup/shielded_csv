@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 // Exercise the compiled binding's contact calls, with a browser-storage shim
 // and a courier that takes every post. No external service is used.
 test("WASM contacts: the public card, re-signed requests, contacts and bare addresses", async () => {
@@ -29,17 +29,17 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     Object.defineProperty(response, "url", { value: request.url });
     return response;
   };
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   const network = { publisher: "http://publisher.invalid", courier: "https://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
   // One wallet lives in the browser store: take the other's card, then replace it.
-  const other = (await GlassWallet.create(network)).wallet;
+  const other = (await ShieldedCsvWallet.create(network)).wallet;
   const othersCard = await other.public_card();
   other.free();
-  GlassWallet.clear_keyfile();
-  const { wallet } = await GlassWallet.create(network);
+  ShieldedCsvWallet.clear_keyfile();
+  const { wallet } = await ShieldedCsvWallet.create(network);
   try {
     // The public card is one address until it is rotated (each call signs it afresh).
-    const addressOf = (card) => GlassWallet.parse_request(network, card).address;
+    const addressOf = (card) => ShieldedCsvWallet.parse_request(network, card).address;
     const card = await wallet.public_card();
     assert.match(card, /^rscsv1/);
     assert.equal(addressOf(await wallet.public_card()), addressOf(card));
@@ -47,19 +47,19 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
 
     // A request is signed again with other terms or another courier, on its own address.
     const request = await wallet.new_request();
-    const { address } = GlassWallet.parse_request(network, request);
+    const { address } = ShieldedCsvWallet.parse_request(network, request);
     // A signed, amountless request on our courier is still no Lightning
     // standing request without the identity that binds payout instructions.
-    assert.equal(GlassWallet.usable_lightning_request(network, request), false);
-    assert.equal(GlassWallet.usable_lightning_request({}, request), false);
-    assert.equal(GlassWallet.parse_request(network, request).identity, null);
-    const priced = GlassWallet.parse_request(network, wallet.with_terms(request, 5n, "dinner"));
+    assert.equal(ShieldedCsvWallet.usable_lightning_request(network, request), false);
+    assert.equal(ShieldedCsvWallet.usable_lightning_request({}, request), false);
+    assert.equal(ShieldedCsvWallet.parse_request(network, request).identity, null);
+    const priced = ShieldedCsvWallet.parse_request(network, wallet.with_terms(request, 5n, "dinner"));
     assert.deepEqual([priced.address, priced.amount, priced.memo], [address, 5, "dinner"]);
-    const moved = GlassWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));
+    const moved = ShieldedCsvWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));
     assert.deepEqual([moved.address, moved.courier], [address, "https://other.invalid"]);
-    assert.equal(GlassWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
+    assert.equal(ShieldedCsvWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
     // A card moved to another courier stays a card: its mark is signed again with the rest.
-    const movedCard = GlassWallet.parse_request(network, wallet.with_courier(card, "https://other.invalid"));
+    const movedCard = ShieldedCsvWallet.parse_request(network, wallet.with_courier(card, "https://other.invalid"));
     assert.deepEqual([movedCard.card, movedCard.address, movedCard.courier], [true, addressOf(card), "https://other.invalid"]);
     assert.equal(priced.card, false);
 
@@ -70,7 +70,7 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     await wallet.set_share_card(false);
 
     // A bare address is not a payment.
-    assert.throws(() => GlassWallet.parse_request(network, address));
+    assert.throws(() => ShieldedCsvWallet.parse_request(network, address));
 
     // Adding a contact sends nothing (a post to a mailbox is a post to its address) and leaves the contact pending.
     const mailboxPosts = () => posts.filter((post) => /^POST \/[0-9a-f]{64}$/.test(post)).length;

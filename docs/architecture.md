@@ -6,22 +6,22 @@ Crate boundaries and node roles. Start here when locating a change.
 
 A Cargo workspace, `crates/*`:
 
-- `glass-core` — the protocol: hashing, IDs/keys/addresses, account state,
+- `shielded-csv-core` — the protocol: hashing, IDs/keys/addresses, account state,
   sigils, coins, relations, the consensus ledger (accumulators, persistence),
   the vRPC/archive proof services and their `*Response` types. No async, no
   network; builds for `wasm32-unknown-unknown`. Test fixtures in
-  `glass_core::testing` behind the `testing` feature.
-- `glass-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
+  `shielded_csv_core::testing` behind the `testing` feature.
+- `shielded-csv-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
   `WalletService`: the payment flows over a platform-supplied `Transport` and
   `Storage`, returning values rather than printing. The flows get every
   proof through `service/proofs.rs`, which asks the vRPC and the archive
   alike ([wallet lifecycle](wallet.md)). Builds for wasm32 too;
   this is what the CLI, web and iOS wallets drive.
-- `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
-- `glass-cli` — the `glass` binary (`glass wallet` and `glass faucet` live
-  here; `glass faucet` also serves the names service, `crates/cli/src/names.rs`)
+- `shielded-csv-node` — DA layer, publisher, the axum servers, config, `shielded_csv node`.
+- `shielded-csv-cli` — the `shielded_csv` binary (`shielded_csv wallet` and `shielded_csv faucet` live
+  here; `shielded_csv faucet` also serves the names service, `crates/cli/src/names.rs`)
   and the e2e tests.
-- `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
+- `shielded-csv-wallet-wasm` — wasm-bindgen bindings (`ShieldedCsvWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
 
@@ -42,10 +42,10 @@ cycle would compile core twice with incompatible types.
 
 ```mermaid
 flowchart LR
-    CLI[glass-cli] --> Wallet[glass-wallet: WalletService]
-    WASM[glass-wallet-wasm] --> Wallet
-    Wallet --> Core[glass-core: states, relations, ledger]
-    Wallet -- HTTP --> Node[glass-node: publisher, vRPC, archive]
+    CLI[shielded-csv-cli] --> Wallet[shielded-csv-wallet: WalletService]
+    WASM[shielded-csv-wallet-wasm] --> Wallet
+    Wallet --> Core[shielded-csv-core: states, relations, ledger]
+    Wallet -- HTTP --> Node[shielded-csv-node: publisher, vRPC, archive]
     Node --> Core
     Node -- bundles --> DA[Memory DA / Bitcoin annex or witness]
 ```
@@ -55,12 +55,12 @@ browser app lives in `web/`, the iOS application's source is outside this
 repository. Native builds leave the WASM
 binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 
-## Services (one binary, `glass node`; `crates/node/src/cli.rs`)
+## Services (one binary, `shielded_csv node`; `crates/node/src/cli.rs`)
 
-`glass node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
+`shielded_csv node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
 style. A panic on any thread of the node ends the process with status 101
-(`cli::exit_on_panic`, installed by the `glass node` binary): the scan, flush
+(`cli::exit_on_panic`, installed by the `shielded_csv node` binary): the scan, flush
 and sequencing loops and the request handlers are tasks, and a task that
 panicked would otherwise leave the servers listening over a dead loop and a
 poisoned ledger lock. A failed ledger or publisher-index write is such a
@@ -115,10 +115,10 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin txs — pure plumbing), the publisher identity
-  (`[publisher] secret`), and the validator's service key, a key file made by `glass node
+  (`[publisher] secret`), and the validator's service key, a key file made by `shielded_csv node
   keygen` (`[validator] service_key_file`; [consensus](consensus.md#the-validator-key)). The DA
-  key is the `--secret` flag, `secret`, or `GLASS_DA_SECRET` in the environment; the publisher's
-  may come from `GLASS_PUBLISHER_SECRET` instead of the file (the file wins), so a deployment
+  key is the `--secret` flag, `secret`, or `SHIELDED_CSV_DA_SECRET` in the environment; the publisher's
+  may come from `SHIELDED_CSV_PUBLISHER_SECRET` instead of the file (the file wins), so a deployment
   can keep them in a root-owned environment file.
   The DA key spends every confirmed output of its address and the unconfirmed ones of the
   transactions this process broadcast, never an unconfirmed payment from anyone else
@@ -136,9 +136,9 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
 - **Validator** (`crates/core/src/validator.rs`, HTTP in `crates/node/src/validator.rs`) — the one
   permissioned role. It signs a root a client names if the node's ledger has had it, so it needs a
   publisher, vRPC or archive enabled beside it. A wallet fetches proofs from any vRPC or archive and has
-  the root each verifies under signed here (`glass_wallet::validator::ValidatorClient`). Usually
+  the root each verifies under signed here (`shielded_csv_wallet::validator::ValidatorClient`). Usually
   without a round trip: the vRPC and archive serve each proof in an `AttestedResponse` with the signature
-  over its root when they have it (`glass_node::validator::Attestations`) — signed in-process when
+  over its root when they have it (`shielded_csv_node::validator::Attestations`) — signed in-process when
   the node runs the validator, else fetched from `[validator] url` and cached per root — and the
   wallet takes a relayed signature only if it is the pinned key's over exactly that root, asking the
   validator otherwise. A relaying node holds what the URL answers to the validator key it pins itself
@@ -147,13 +147,13 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   sequencing mode. Under L1 sequencing that pin is the only thing naming the validator to the node,
   since the network identity does not commit its key. A relayed signature is a convenience, not a
   trust path: a vRPC can withhold one, never forge one. Everything
-  that signs or verifies a root is in those three `validator` modules, and outside `glass-core` a
+  that signs or verifies a root is in those three `validator` modules, and outside `shielded-csv-core` a
   root is signed only through `ValidatorKey::attest`. The wallet's flows and the relations' receive
   check handle an `AttestedRoot`, not a signature, so replacing the signature with a chain-state
   proof removes the attested response and leaves the proofs themselves unchanged. Two things sit outside those modules: the
   pinned public key and the validator URL are configuration, carried by `Network`, the CLI flags and
   the WASM `NetworkConfig` to the one place that builds a `ValidatorClient`; and the exploratory
-  `state::ledger::Validator` signs its own roots inside `glass-core`. An `AttestedRoot` records that
+  `state::ledger::Validator` signs its own roots inside `shielded-csv-core`. An `AttestedRoot` records that
   a signature was checked against the key its maker used; it cannot itself know that key is the
   pinned one.
 
@@ -178,18 +178,18 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   admitted only with a withdrawal token, issued blind for a public post on X
   ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
 
-- **Lightning payout** (`crates/cli/src/lightning/`, `glass lightning`) — a separate process with a Glass
+- **Lightning payout** (`crates/cli/src/lightning/`, `shielded_csv lightning`) — a separate process with a Shielded CSV
   wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`, `[lightning.lnd]`).
-  A wallet pays its standing request as an ordinary Glass payment, the payout's instructions
+  A wallet pays its standing request as an ordinary Shielded CSV payment, the payout's instructions
   sealed with the coin as its note; once the service
   holds the coin preconfirmed it pays the BOLT11 invoice, or a fresh invoice from a Lightning
   address (`crates/node/src/lnurl.rs`, under SSRF limits), and returns the coin to the wallet's
   refund request if Lightning keeps failing. Each step is logged before it takes effect, and a
   payment is looked up by its hash after a lost answer or a restart, never sent twice
   ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
-  both sides is `glass_core::lightning`, which commits to nothing on the ledger.
+  both sides is `shielded_csv_core::lightning`, which commits to nothing on the ledger.
 
-Outside `glass node`, `glass faucet` (`crates/cli/src/faucet.rs`) runs a wallet
+Outside `shielded_csv node`, `shielded_csv faucet` (`crates/cli/src/faucet.rs`) runs a wallet
 of its own that pays social logins during a campaign, and with `[names]
 enable` the **names service** (`crates/cli/src/names.rs`) under `/names` on the
 same address: a registrar binding X accounts, signed in through the faucet's X
@@ -199,12 +199,12 @@ custody, one escrow account per tip, credited from the tip's coin proof,
 whose keyfiles it keeps under `[names] data_dir` until the handle's wallet
 has claimed and credited them or their senders take them back ([names and
 tips](wallet.md#names-and-tips)). The wallet side is
-`glass_wallet::names` and `crates/wallet/src/tips.rs`.
+`shielded_csv_wallet::names` and `crates/wallet/src/tips.rs`.
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 
-Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See
-the [example config](../config/glass_coins.example.toml) and
+Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
+the [example config](../config/shielded_csv.example.toml) and
 [Mutinynet config](../config/mutinynet.toml).
 On a Bitcoin DA, `da_publish` chooses where the publisher writes its bundles:
 the Taproot annex (`annex`, the default; Mutinynet relays it, Bitcoin Core does
@@ -242,7 +242,7 @@ through an SSH tunnel). At startup it then refuses a `bitcoind` whose
 
 The `bitcoind` may be pruned. The node needs no transaction index: it reads a block's
 transactions by the block's hash, and its own transactions through a watch-only wallet
-(`glass-coins-watch`) holding the funding address's descriptor; the explorer's
+(`shielded-csv-watch`) holding the funding address's descriptor; the explorer's
 `/bundle/{txid}` reads a confirmed transaction in the block the publication index holds
 it in. It must keep every block
 from the network's `scan_start_height` on, for as long as the network runs: a new data

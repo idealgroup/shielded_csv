@@ -1,0 +1,29 @@
+[Unit]
+Description=Shielded CSV mainnet campaign, welcomes and X names
+After=network-online.target shieldedcsv-node-mainnet.service
+Requires=shieldedcsv-node-mainnet.service
+PartOf=shieldedcsv-node-mainnet.service
+
+[Service]
+User=shielded-csv-mainnet-faucet
+EnvironmentFile=/etc/shieldedcsv/faucet-mainnet.env
+# As root (+), which alone reads the campaign marker: refuse a start that
+# would remake lost campaign records, a plain restart included.
+ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/shielded-csv-mainnet/check-faucet-records.py /etc/shieldedcsv/shielded_csv_mainnet.toml /var/lib/shielded-csv-mainnet-faucet/faucet/wallet /etc/shieldedcsv/faucet-mainnet-campaign /etc/shieldedcsv/network-mainnet
+ExecStart=/usr/local/bin/shielded-csv-mainnet faucet --config /etc/shieldedcsv/shielded_csv_mainnet.toml
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+RuntimeDirectory=shielded-csv-mainnet-faucet
+StateDirectory=shielded-csv-mainnet-faucet/faucet shielded-csv-mainnet-faucet/names
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

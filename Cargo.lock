@@ -1102,7 +1102,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-cli"
+name = "shielded-csv-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1111,10 +1111,10 @@ dependencies = [
  "bitcoin",
  "bitcoincore-rpc",
  "clap",
- "glass-core",
- "glass-morps",
- "glass-node",
- "glass-wallet",
+ "shielded-csv-core",
+ "shielded-csv-morps",
+ "shielded-csv-node",
+ "shielded-csv-wallet",
  "hex",
  "hmac",
  "oauth2",
@@ -1129,7 +1129,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-core"
+name = "shielded-csv-core"
 version = "0.1.0"
 dependencies = [
  "bincode",
@@ -1150,11 +1150,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-faucet-wasm"
+name = "shielded-csv-faucet-wasm"
 version = "0.1.0"
 dependencies = [
- "glass-core",
- "glass-wallet",
+ "shielded-csv-core",
+ "shielded-csv-wallet",
  "hex",
  "serde",
  "serde-wasm-bindgen",
@@ -1162,17 +1162,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-morps"
+name = "shielded-csv-morps"
 version = "0.1.0"
 dependencies = [
- "glass-core",
+ "shielded-csv-core",
  "morps",
  "morps-scsv",
  "serde",
 ]
 
 [[package]]
-name = "glass-node"
+name = "shielded-csv-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1183,8 +1183,8 @@ dependencies = [
  "bitcoincore-rpc",
  "clap",
  "esplora-client",
- "glass-core",
- "glass-morps",
+ "shielded-csv-core",
+ "shielded-csv-morps",
  "governor",
  "hex",
  "hmac",
@@ -1207,7 +1207,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-wallet"
+name = "shielded-csv-wallet"
 version = "0.1.0"
 dependencies = [
  "bech32",
@@ -1215,8 +1215,8 @@ dependencies = [
  "bip39",
  "chacha20poly1305",
  "futures-util",
- "glass-core",
- "glass-node",
+ "shielded-csv-core",
+ "shielded-csv-node",
  "hex",
  "idna_adapter",
  "js-sys",
@@ -1234,14 +1234,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-wallet-wasm"
+name = "shielded-csv-wallet-wasm"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "futures-util",
- "glass-core",
- "glass-morps",
- "glass-wallet",
+ "shielded-csv-core",
+ "shielded-csv-morps",
+ "shielded-csv-wallet",
  "hex",
  "js-sys",
  "secp256k1",

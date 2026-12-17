@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::message::{CourierMessage, seal_message_for};
 use crate::transport::{Response, SharedTransport, TransportError};
-use glass_core::claim::sigil::Signature;
-use glass_core::courier::{
+use shielded_csv_core::claim::sigil::Signature;
+use shielded_csv_core::courier::{
     PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
 };
-use glass_core::hash::Digest;
-use glass_core::relations::AccountProver;
-use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::relations::AccountProver;
+use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use serde::Deserialize;
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
@@ -450,10 +450,10 @@ mod tests {
     use crate::message::open_message;
     use crate::request::Chain;
     use crate::transport::ReqwestTransport;
-    use glass_core::claim::coin::CoinHandoff;
-    use glass_core::resource::id::IDSeed;
-    use glass_core::resource::value::Value;
-    use glass_node::courier::{CourierLimits, CourierStore};
+    use shielded_csv_core::claim::coin::CoinHandoff;
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::value::Value;
+    use shielded_csv_node::courier::{CourierLimits, CourierStore};
     use std::sync::atomic::AtomicU64;
 
     /// The mailbox of address `n`: its opening and the key that signs for it.
@@ -471,13 +471,13 @@ mod tests {
     /// A coin as the courier carries it, paying `mailbox`'s address: the
     /// courier reads none of it.
     fn handoff_to(mailbox: &Mailbox) -> CoinHandoff {
-        let payment = glass_core::testing::payment(&[(mailbox.opening.address(), Value(3))]);
+        let payment = shielded_csv_core::testing::payment(&[(mailbox.opening.address(), Value(3))]);
         CoinHandoff::Coin(Box::new(payment.coin(0)))
     }
 
     fn courier() -> (Arc<CourierStore>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "glass-wallet-courier-{}-{}",
+            "shielded-csv-wallet-courier-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -534,7 +534,7 @@ mod tests {
     #[tokio::test]
     async fn courier_round_trip() {
         let (store, dir) = courier();
-        let url = glass_node::testing::spawn_courier(store).await;
+        let url = shielded_csv_node::testing::spawn_courier(store).await;
         let client = client(&url);
         let (owner, other) = (mailbox(1), mailbox(2));
         let handoff = handoff_to(&owner);
@@ -609,7 +609,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let url = glass_node::testing::spawn_courier(store).await;
+        let url = shielded_csv_node::testing::spawn_courier(store).await;
         let lists = list_all(&client(&url), &mailboxes).await.unwrap();
         assert!(lists.iter().all(|list| list.len() == 64));
         std::fs::remove_dir_all(dir).unwrap();
@@ -619,7 +619,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_listing_is_split_and_kept_in_order() {
         let (store, dir) = courier();
-        let url = glass_node::testing::spawn_courier(store).await;
+        let url = shielded_csv_node::testing::spawn_courier(store).await;
         let client = client(&url);
         let mailboxes: Vec<_> = (0..=255).map(mailbox).collect();
         let count = LISTS_PER_REQUEST + 3;
@@ -723,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_batch_keeps_the_lists_before_it() {
         let (store, dir) = courier();
-        let url = glass_node::testing::spawn_courier(store).await;
+        let url = shielded_csv_node::testing::spawn_courier(store).await;
         let count = 3 * LISTS_PER_REQUEST + 5;
         let mailboxes: Vec<_> = (0..count as u8).map(mailbox).collect();
         // One entry in the first batch, one in the second, one in the
@@ -770,7 +770,7 @@ mod tests {
     #[tokio::test]
     async fn a_skewed_clock_is_corrected_from_the_couriers_date() {
         let (store, dir) = courier();
-        let url = glass_node::testing::spawn_courier(store).await;
+        let url = shielded_csv_node::testing::spawn_courier(store).await;
         let real = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

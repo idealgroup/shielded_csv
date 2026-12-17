@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
-use glass_core::lightning::{InvoiceRouteHop, LightningInvoiceInfo};
+use shielded_csv_core::lightning::{InvoiceRouteHop, LightningInvoiceInfo};
 
 /// Most route hints of an invoice a quote tries, in invoice order: each costs
 /// one more graph estimate of the node, and the quote is a public request.
@@ -144,7 +144,7 @@ async fn join_all<Fut: Future>(futures: Vec<Fut>) -> Vec<Fut::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::lightning::InvoiceRouteHint;
+    use shielded_csv_core::lightning::InvoiceRouteHint;
     use std::collections::HashMap;
     use std::sync::Mutex;
 

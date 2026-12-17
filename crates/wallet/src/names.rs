@@ -1,4 +1,4 @@
-//! HTTP client for a names service (`glass faucet` with `[names]`), and the
+//! HTTP client for a names service (`shielded_csv faucet` with `[names]`), and the
 //! request and answer shapes it and the service share.
 //!
 //! A names service binds an X account to a wallet's *name key* for that
@@ -24,7 +24,7 @@
 //! of another. So every call names the caller's network, and the service
 //! refuses one of another network (`409 network`, [`ClientError::OtherNetwork`])
 //! before it reads anything else of it: a signed call, whose signature
-//! holds for the network it names alone ([`glass_core::names::names_message`]),
+//! holds for the network it names alone ([`shielded_csv_core::names::names_message`]),
 //! and the unsigned ones that hand out a bundle or take an escrow
 //! (`lookup`, `key`, `escrow`). [`Status::network`] names the service's
 //! network, which the client checks before it uses any of the status.
@@ -39,10 +39,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
-use glass_core::claim::sigil::Signature;
-use glass_core::names::{sign_names, verify_names};
-use glass_core::parameters::NetworkId;
-use glass_core::resource::id::{PrivateKey, PublicKey};
+use shielded_csv_core::claim::sigil::Signature;
+use shielded_csv_core::names::{sign_names, verify_names};
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::resource::id::{PrivateKey, PublicKey};
 
 /// Most of a names service's answer the wallet reads. A listing is served
 /// in pages ([`TIPS_PAGE`], [`TIPS_PAGE_BYTES`]) well within it.
@@ -145,7 +145,7 @@ pub fn display_name(name: &str) -> String {
 /// fields separated by spaces. Handles and the arguments the service takes
 /// (hex, bech32m requests, bundles) hold no space.
 pub fn statement(purpose: &str, handle: &str, time: u64, arguments: &[&str]) -> String {
-    let mut text = format!("glass-names/1 {purpose} {handle} {time}");
+    let mut text = format!("shielded-csv-names/1 {purpose} {handle} {time}");
     for argument in arguments {
         text.push(' ');
         text.push_str(argument);
@@ -157,7 +157,7 @@ pub fn statement(purpose: &str, handle: &str, time: u64, arguments: &[&str]) -> 
 /// one of its name's: one line that no call's [`statement`] is, since a call
 /// has a handle and a time after its purpose.
 pub fn bundle_statement(request: &str) -> String {
-    format!("glass-names/1 bundle {request}")
+    format!("shielded-csv-names/1 bundle {request}")
 }
 
 /// The **bundle** of `request` (a payment request, encoded): the request,
@@ -222,7 +222,7 @@ pub struct Signed {
     #[serde(default)]
     pub network: String,
     /// BIP340, hex, over [`statement`] for `network`
-    /// ([`glass_core::names::names_message`]).
+    /// ([`shielded_csv_core::names::names_message`]).
     pub signature: String,
 }
 
@@ -902,7 +902,7 @@ impl NamesClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::id::IDSeed;
 
     #[test]
     fn handles_are_x_handles_lowercased() {

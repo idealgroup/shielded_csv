@@ -20,11 +20,11 @@ use super::*;
 use crate::names::{self, Lookup, NamesClient, Signed};
 use crate::wallet::{PENDING_PREVIOUS_CHARS, PendingUpload};
 use crate::{Escrow, EscrowState, PAYEE_REQUEST_BYTES, PAYEE_USER_ID_BYTES, TipPayee};
-use glass_core::claim::coin::CoinId;
-use glass_core::relations::AccountProver;
+use shielded_csv_core::claim::coin::CoinId;
+use shielded_csv_core::relations::AccountProver;
 
 use crate::transport::MaybeSendSync;
-use glass_core::resource::id::PublicKey;
+use shielded_csv_core::resource::id::PublicKey;
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -2373,7 +2373,7 @@ fn tip_list_digest(
     recipients: &[(String, ConfirmedRoute, Value)],
     legacy_amount: Option<Value>,
 ) -> [u8; 32] {
-    let mut bytes = b"glass tip list".to_vec();
+    let mut bytes = b"shielded_csv tip list".to_vec();
     bytes.extend_from_slice(&batch);
     if let Some(amount) = legacy_amount {
         bytes.extend_from_slice(&amount.0.to_le_bytes());
@@ -2393,7 +2393,7 @@ fn tip_list_digest(
             bytes.extend_from_slice(&amount.0.to_le_bytes());
         }
     }
-    glass_core::hash::hash(glass_core::hash::Untagged, &[&bytes])
+    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&bytes])
 }
 
 /// The coin a handoff carries.
@@ -2818,7 +2818,7 @@ mod tests {
             validator: None,
             publisher_key: None,
             validator_url: None,
-            consensus: glass_core::parameters::Consensus::new(4, 8),
+            consensus: shielded_csv_core::parameters::Consensus::new(4, 8),
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
@@ -3361,7 +3361,7 @@ mod tests {
         let gift =
             Gift::from_secret(erin.network(), &erin.wallet().escrow_secret("erin", 0)).unwrap();
         // The tip's coin as a sender hands it over, from a test payment.
-        let proof = glass_core::testing::payment(&[(gift.address, Value(30))]).coin(0);
+        let proof = shielded_csv_core::testing::payment(&[(gift.address, Value(30))]).coin(0);
         assert!(erin.wallet.add_escrow(Escrow {
             handle: "erin".into(),
             epoch: 0,

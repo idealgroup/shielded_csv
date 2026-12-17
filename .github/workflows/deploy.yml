@@ -9,7 +9,7 @@
 # moves fails at ssh (the mainnet host's key is not DEPLOY_HOST_KEY), and
 # the job stops before copying anything to a host that has the mainnet
 # network installed.
-# Build the glass binary and the web app and roll both out to the demo VPS as
+# Build the shielded_csv binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
@@ -21,16 +21,16 @@
 #
 # A deploy never changes a network that has started. The genesis deposit
 # (block 1, which pays the faucet) and the DA height of block 1 are not part
-# of the network identity wallets check (`glass faucet network`: the
+# of the network identity wallets check (`shielded_csv faucet network`: the
 # consensus version and settings, the marker, the pinned keys and the
 # config's nonce), so a ledger started over under the same identity would be
 # one the network's wallets accept and that holds none of their coins. The
 # node itself starts a ledger from nothing only under a start permit naming
-# the config's nonce (ledger_start_permit in deploy/glass_coins.toml), which
+# the config's nonce (ledger_start_permit in deploy/shielded_csv.toml), which
 # it consumes once the ledger's first checkpoint is durable; with no
 # checkpoint and no permit it exits 77 on any start, a boot or an automatic
 # restart included. The host keeps a record of the network it runs,
-# /var/lib/glasscoins-deploy/network (its identity, nonce and the genesis
+# /var/lib/shieldedcsv-deploy/network (its identity, nonce and the genesis
 # deposit's recipient and amount), and deploy/install-node.sh fills the
 # deposit in from it. While the staged network's identity is the record's,
 # the faucet's wallet must be the one it pays, and a node that cannot resume
@@ -39,10 +39,10 @@
 # candidate wallet must verify before the binary is installed. If the
 # candidate node then fails, the installer attempts to resume the previous
 # healthy node and any previously running faucet with their prior release.
-# A new nonce in deploy/glass_coins.toml or a CONSENSUS_VERSION bump needs
+# A new nonce in deploy/shielded_csv.toml or a CONSENSUS_VERSION bump needs
 # an intentional Deploy dispatch from main with reset_network=true. The
 # reset adds the old identity to
-# /var/lib/glasscoins-deploy/retired-networks, moves the node's data (all
+# /var/lib/shieldedcsv-deploy/retired-networks, moves the node's data (all
 # but the courier's directory: mailboxes and account backups are not ledger
 # data) and the faucet's directory to timestamped backups beside them,
 # makes a new faucet wallet, writes the start permit, records the network
@@ -51,16 +51,16 @@
 # wallets of an old one hold.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
-# root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
+# root's authorized_keys on the host), the SHIELDED_CSV_DA_SECRET secret (the funded
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
-# Optional: the GLASS_PUBLISHER_SECRET secret (the publisher identity's hex
-# key), written to /etc/glasscoins/node.env when set. Without it the node
+# Optional: the SHIELDED_CSV_PUBLISHER_SECRET secret (the publisher identity's hex
+# key), written to /etc/shieldedcsv/node.env when set. Without it the node
 # signs with the public demo key; with it, `[publisher] pubkey` in
-# deploy/glass_coins.toml must be changed to the matching public key, or the
+# deploy/shielded_csv.toml must be changed to the matching public key, or the
 # node refuses to start. The validator's key is no secret of this workflow:
-# its key file is made offline by `glass node keygen` and kept on the host
+# its key file is made offline by `shielded_csv node keygen` and kept on the host
 # (docs/consensus.md, The validator key), and `[validator] service_key` names
 # it. The app pins the publisher and the validator by those same settings
 # (network-identity.py copies them into network.json, with the consensus
@@ -79,7 +79,7 @@
 # FAUCET_GITHUB_CLIENT_ID and FAUCET_X_CLIENT_ID (OAuth apps whose callback
 # is https://FAUCET_HOST/faucet/callback/<provider>), with their client
 # secrets in the FAUCET_GITHUB_SECRET and FAUCET_X_SECRET secrets, written to
-# /etc/glasscoins/faucet.env. Providers need a host name: they do not take a
+# /etc/shieldedcsv/faucet.env. Providers need a host name: they do not take a
 # bare IP address in a redirect URI.
 #
 # FAUCET_HOST below selects the separate site once social login is enabled.
@@ -159,7 +159,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p glass-cli
+      - run: cargo build --release -p shielded-csv-cli
 
       - name: Build the browser wallet
         env:
@@ -191,12 +191,12 @@ jobs:
           # consensus windows, sequencing mode and pinned publisher
           # and validator keys come from the config deployed beside it, the
           # only place the node's keys are set.
-          python3 ../deploy/network-identity.py ../deploy/glass_coins.toml client/network.json
+          python3 ../deploy/network-identity.py ../deploy/shielded_csv.toml client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
-          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
+          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/shielded_csv.toml
           # The site's former address, if it had one, sends its visitors on:
           # a link or a bookmark to it would otherwise find an empty page.
           # A wallet saved in the browser under that address does not come
@@ -231,7 +231,7 @@ jobs:
             printf '\n%s\n' "$CAMPAIGN"
             [ -z "$GITHUB_CLIENT" ] || printf '\n[faucet.github]\nclient_id = "%s"\n' "$GITHUB_CLIENT"
             [ -z "$X_CLIENT" ] || printf '\n[faucet.x]\nclient_id = "%s"\n' "$X_CLIENT"
-          } >> deploy/glass_coins.toml
+          } >> deploy/shielded_csv.toml
 
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
@@ -263,7 +263,7 @@ jobs:
       - name: Refuse the Bitcoin mainnet host
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
-            'for f in /etc/glasscoins/glass_coins_mainnet.toml /etc/glasscoins/network-mainnet /etc/systemd/system/glasscoins-node-mainnet.service; do if [ -e "$f" ]; then echo "$f: this is the Bitcoin mainnet host" >&2; exit 1; fi; done'
+            'for f in /etc/shieldedcsv/shielded_csv_mainnet.toml /etc/shieldedcsv/network-mainnet /etc/systemd/system/shieldedcsv-node-mainnet.service; do if [ -e "$f" ]; then echo "$f: this is the Bitcoin mainnet host" >&2; exit 1; fi; done'
 
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), whose path the later steps read from
@@ -273,8 +273,8 @@ jobs:
       # copy, which is removed whether or not the copy succeeds.
       - name: Copy binary, config, units, app and DA key
         env:
-          GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
-          GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
+          SHIELDED_CSV_DA_SECRET: ${{ secrets.SHIELDED_CSV_DA_SECRET }}
+          SHIELDED_CSV_PUBLISHER_SECRET: ${{ secrets.SHIELDED_CSV_PUBLISHER_SECRET }}
           FAUCET_GITHUB_SECRET: ${{ secrets.FAUCET_GITHUB_SECRET }}
           FAUCET_X_SECRET: ${{ secrets.FAUCET_X_SECRET }}
           REPORT_GITHUB_APP_ID: ${{ secrets.REPORT_GITHUB_APP_ID }}
@@ -287,16 +287,16 @@ jobs:
           # Set this before the shell opens node.env for the redirection below.
           umask 077
           (
-            printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
-            [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
+            printf 'SHIELDED_CSV_DA_SECRET=%s\n' "$SHIELDED_CSV_DA_SECRET"
+            [ -z "$SHIELDED_CSV_PUBLISHER_SECRET" ] || printf 'SHIELDED_CSV_PUBLISHER_SECRET=%s\n' "$SHIELDED_CSV_PUBLISHER_SECRET"
           ) > node.env
           # The OAuth client secrets the faucet reads from its environment.
           # Empty when none is set: the host then keeps the file it has.
           : > faucet.env
           if [ "$FAUCET_SOCIAL_ENABLED" = true ]; then
             (
-              [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'GLASS_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
-              [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
+              [ -z "$FAUCET_GITHUB_SECRET" ] || printf 'SHIELDED_CSV_FAUCET_GITHUB_SECRET=%s\n' "$FAUCET_GITHUB_SECRET"
+              [ -z "$FAUCET_X_SECRET" ] || printf 'SHIELDED_CSV_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
             ) > faucet.env
           fi
           # The GitHub App the app server files Report an issue reports
@@ -312,15 +312,15 @@ jobs:
             ) > app.env
           fi
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env app.env \
-            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
-            app.tar.gz deploy/keep-sdk-builds.sh deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
+            target/release/shielded_csv deploy/shielded_csv.toml deploy/shieldedcsv-node.service deploy/shieldedcsv-faucet.service node.env faucet.env app.env \
+            deploy/shieldedcsv-prune deploy/shieldedcsv-prune.service deploy/shieldedcsv-prune.timer deploy/install-node.sh \
+            app.tar.gz deploy/keep-sdk-builds.sh deploy/shieldedcsv-app.service deploy/shieldedcsv-ip-intel.service deploy/shieldedcsv-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 
       # deploy/install-node.sh installs the binary, the config (with the
       # genesis deposit's recipient filled in), node.env and the units, and
       # restarts the node. It never resets a network that has started: the
-      # host's record of the network (/var/lib/glasscoins-deploy/network)
+      # host's record of the network (/var/lib/shieldedcsv-deploy/network)
       # names the faucet wallet the deposit pays, and any failure of that
       # network's node, its refusal of a lost ledger included, fails the job
       # with its data in place. Only for a new network does it write the
@@ -334,7 +334,7 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" "$REQUIRE_EXISTING_NETWORK" <<'REMOTE'
             set -e
             stage=$1
-            GLASS_REQUIRE_EXISTING_NETWORK=$2 bash "$stage/install-node.sh" "$stage"
+            SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=$2 bash "$stage/install-node.sh" "$stage"
           REMOTE
 
       # The faucet pays welcomes, and the sign-ins configured above, from its
@@ -345,21 +345,21 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             stage=${{ env.STAGE }}
-            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
+            install -d -o shieldedcsv -g shieldedcsv /var/lib/shieldedcsv/faucet
             # The client secrets, when the repository sets any; otherwise the
             # file the host has, if any, stays.
             if [ -s "$stage/faucet.env" ]; then
-              install -d -m 755 /etc/glasscoins
-              install -m 600 "$stage/faucet.env" /etc/glasscoins/faucet.env
+              install -d -m 755 /etc/shieldedcsv
+              install -m 600 "$stage/faucet.env" /etc/shieldedcsv/faucet.env
             fi
             systemctl daemon-reload
-            systemctl enable glasscoins-faucet
-            systemctl restart glasscoins-faucet
+            systemctl enable shieldedcsv-faucet
+            systemctl restart shieldedcsv-faucet
             for _ in $(seq 30); do
               curl -fs http://127.0.0.1:8140/status && exit 0
               sleep 1
             done
-            journalctl -u glasscoins-faucet -n 20 --no-pager
+            journalctl -u shieldedcsv-faucet -n 20 --no-pager
             exit 1
           '
 
@@ -368,51 +368,51 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             stage=${{ env.STAGE }}
-            install -d -o glasscoins -g glasscoins /opt/glasscoins/app
-            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
+            install -d -o shieldedcsv -g shieldedcsv /opt/shieldedcsv/app
+            install -d -o shieldedcsv -g shieldedcsv /var/lib/shieldedcsv/app
             # The GitHub App for reports, when the repository sets it;
             # otherwise the file the host has, if any, stays.
             if [ -s "$stage/app.env" ]; then
-              install -d -m 755 /etc/glasscoins
-              install -m 600 "$stage/app.env" /etc/glasscoins/app.env
+              install -d -m 755 /etc/shieldedcsv
+              install -m 600 "$stage/app.env" /etc/shieldedcsv/app.env
             fi
             # Earlier builds of the wallet module stay beside the new one
             # (dist/sdk/<hash>/): whoever read the manifest before this
             # deploy still finds the pair it named. Which builds were
-            # published is kept in /etc/glasscoins/sdk-builds, which only
+            # published is kept in /etc/shieldedcsv/sdk-builds, which only
             # root writes, and the new one is read from the release in this
             # stage, never from the app the service user owns. It is
             # recorded once the app is installed. No apostrophe here: the
             # script is one quoted argument, which it would end.
             sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
-            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds
-            rm -rf /opt/glasscoins/app/*
-            tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
-            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app "$stage/sdk-builds" /etc/glasscoins/sdk-builds "$sdk_build"
-            chown -R glasscoins:glasscoins /opt/glasscoins/app
-            sh "$stage/keep-sdk-builds.sh" record /etc/glasscoins/sdk-builds "$sdk_build"
-            install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
-            install -m 644 "$stage/glasscoins-ip-intel.service" /etc/systemd/system/glasscoins-ip-intel.service
-            install -m 644 "$stage/glasscoins-ip-intel.timer" /etc/systemd/system/glasscoins-ip-intel.timer
+            sh "$stage/keep-sdk-builds.sh" save /opt/shieldedcsv/app "$stage/sdk-builds" /etc/shieldedcsv/sdk-builds
+            rm -rf /opt/shieldedcsv/app/*
+            tar xzf "$stage/app.tar.gz" -C /opt/shieldedcsv/app
+            sh "$stage/keep-sdk-builds.sh" restore /opt/shieldedcsv/app "$stage/sdk-builds" /etc/shieldedcsv/sdk-builds "$sdk_build"
+            chown -R shieldedcsv:shieldedcsv /opt/shieldedcsv/app
+            sh "$stage/keep-sdk-builds.sh" record /etc/shieldedcsv/sdk-builds "$sdk_build"
+            install -m 644 "$stage/shieldedcsv-app.service" /etc/systemd/system/shieldedcsv-app.service
+            install -m 644 "$stage/shieldedcsv-ip-intel.service" /etc/systemd/system/shieldedcsv-ip-intel.service
+            install -m 644 "$stage/shieldedcsv-ip-intel.timer" /etc/systemd/system/shieldedcsv-ip-intel.timer
             systemctl daemon-reload
-            systemctl enable --now glasscoins-ip-intel.timer
-            systemctl enable --now glasscoins-app
-            systemctl restart glasscoins-app
+            systemctl enable --now shieldedcsv-ip-intel.timer
+            systemctl enable --now shieldedcsv-app
+            systemctl restart shieldedcsv-app
             ready=
             for _ in $(seq 30); do
-              if systemctl is-active --quiet glasscoins-app && curl -fsS -o /dev/null http://127.0.0.1:3000/network.json; then ready=1; break; fi
-              systemctl is-failed --quiet glasscoins-app && break
+              if systemctl is-active --quiet shieldedcsv-app && curl -fsS -o /dev/null http://127.0.0.1:3000/network.json; then ready=1; break; fi
+              systemctl is-failed --quiet shieldedcsv-app && break
               sleep 1
             done
             if [ -z "$ready" ]; then
-              journalctl -u glasscoins-app -n 20 --no-pager
+              journalctl -u shieldedcsv-app -n 20 --no-pager
               exit 1
             fi
             # Reports must be on when this deploy sent the GitHub App: a key
             # that does not parse turns them off.
             if [ -s "$stage/app.env" ] && ! curl -fsS http://127.0.0.1:3000/report | grep -q "\"enabled\":true"; then
               echo "The app does not take reports with the GitHub App this deploy sent"
-              journalctl -u glasscoins-app -n 20 --no-pager
+              journalctl -u shieldedcsv-app -n 20 --no-pager
               exit 1
             fi
           '
@@ -445,10 +445,10 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
             stage=$1
-            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
-            install -m 644 "$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer" /etc/systemd/system/
+            install -m 755 "$stage/shieldedcsv-prune" /usr/local/bin/shieldedcsv-prune
+            install -m 644 "$stage/shieldedcsv-prune.service" "$stage/shieldedcsv-prune.timer" /etc/systemd/system/
             systemctl daemon-reload
-            systemctl enable --now glasscoins-prune.timer
+            systemctl enable --now shieldedcsv-prune.timer
           REMOTE
 
       # Whatever happened above, the host keeps no staged copy of the files

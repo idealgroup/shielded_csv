@@ -480,9 +480,9 @@ test("Send: list errors identify original lines", async () => {
     await app.pasteFromClipboard();
     assert.deepEqual(app.entered(), ["alice-wrapped", "bob", "https://wallet.test/?pay-link#secret", "scsv:BOB", "not-a-request"]);
     assert.deepEqual([...app.host.querySelectorAll('[role="alert"] li')].map(row => row.textContent), [
-      "Entry 3: Use a Glass payment request",
+      "Entry 3: Use a Shielded CSV payment request",
       "Entry 4: Duplicate recipient",
-      "Entry 5: Use a Glass payment request",
+      "Entry 5: Use a Shielded CSV payment request",
     ]);
     assert.ok(app.button("Contact list"), "the list stays in the editor");
     assert.ok(!app.button("Slide to send 3 payments"));
@@ -538,7 +538,7 @@ test("Send: a list corrected to one other destination is read on its own", async
   });
   try {
     await app.pasteFromClipboard();
-    assert.match(app.host.textContent, /Entry 1: Use a Glass payment request/);
+    assert.match(app.host.textContent, /Entry 1: Use a Shielded CSV payment request/);
     await app.fill("bc1-target");
     await app.click("Done");
     assert.ok(!app.host.querySelector("textarea"));
@@ -561,7 +561,7 @@ test("Send: a typed list separates requests with commas, and Enter does not subm
     assert.ok(app.host.querySelector("textarea"), "Enter leaves the field open");
     await app.click("Done");
     assert.deepEqual([...app.host.querySelectorAll('[role="alert"] li')].map(row => row.textContent), [
-      "Entry 3: Use a Glass payment request",
+      "Entry 3: Use a Shielded CSV payment request",
       "Entry 4: Duplicate recipient",
     ]);
     await app.fill("alice, bob\ncara");
@@ -670,13 +670,13 @@ test("Send: a Bitcoin URI followed by another request is refused, not withdrawn 
   });
   try {
     await app.pasteFromClipboard();
-    assert.deepEqual([...app.host.querySelectorAll('[role="alert"] li')].map(row => row.textContent), ["Entry 1: Use a Glass payment request"]);
+    assert.deepEqual([...app.host.querySelectorAll('[role="alert"] li')].map(row => row.textContent), ["Entry 1: Use a Shielded CSV payment request"]);
     assert.ok(!app.button("Slide to withdraw"));
   } finally { await app.close(); }
 });
 
 for (const [kind, next] of [
-  ["a bare Glass address", "ab".repeat(32)],
+  ["a bare Shielded CSV address", "ab".repeat(32)],
   ["an unprefixed request", "tscsv1request"],
   ["a Lightning address", "bob@example.com"],
   ["a legacy Bitcoin address", "1LegacyBase58Address"],
@@ -691,7 +691,7 @@ for (const [kind, next] of [
     });
     try {
       await app.pasteFromClipboard();
-      assert.match(app.host.textContent, /Entry 1: Use a Glass payment request/);
+      assert.match(app.host.textContent, /Entry 1: Use a Shielded CSV payment request/);
       assert.deepEqual(app.entered(), ["bitcoin:bc1-target?label=Alice", next]);
       assert.ok(!app.button("Slide to withdraw"));
     } finally { await app.close(); }
@@ -706,7 +706,7 @@ test("Send: a mistyped request after a Bitcoin URI is shown for correction", asy
   try {
     await app.pasteFromClipboard();
     assert.deepEqual([...app.host.querySelectorAll('[role="alert"] li')].map(row => row.textContent), [
-      "Entry 1: Use a Glass payment request", "Entry 2: Use a Glass payment request",
+      "Entry 1: Use a Shielded CSV payment request", "Entry 2: Use a Shielded CSV payment request",
     ]);
     assert.deepEqual(app.entered(), ["bitcoin:bc1-target?label=Alice", "scsv:bad-request"]);
     assert.ok(!app.button("Slide to withdraw"));
@@ -722,7 +722,7 @@ test("Send: a gift fragment after a Bitcoin URI does not take over the paste", a
   try {
     await app.pasteFromClipboard();
     assert.deepEqual(app.entered(), ["bitcoin:bc1-target?label=Alice", "#gift=00112233445566778899aabbccddeeff"]);
-    assert.match(app.host.textContent, /Entry 1: Use a Glass payment request/);
+    assert.match(app.host.textContent, /Entry 1: Use a Shielded CSV payment request/);
     assert.ok(!app.button("Slide to withdraw"));
   } finally { await app.close(); }
 });
@@ -1580,7 +1580,7 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     assert.ok(alert.className.includes("text-center"));
     assert.deepEqual([...alert.querySelectorAll("li")].map(row => row.textContent), [
       "bc1-target: A withdrawal is made on its own",
-      "nope: Use a Glass payment request",
+      "nope: Use a Shielded CSV payment request",
       "@dave: A tip is made on its own",
     ]);
     await app.manyType("bob ");
@@ -1601,7 +1601,7 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     // An entry left in the box that does not read stays, with why.
     await app.manyType("nope");
     await app.manyContinue();
-    assert.match(app.host.textContent, /nope: Use a Glass payment request/);
+    assert.match(app.host.textContent, /nope: Use a Shielded CSV payment request/);
     assert.deepEqual(app.chips(), ["fixed…fixed"], "Continue goes no further");
     // The last entry typed in full, with no separator after it.
     await app.manyType("bob");
@@ -4009,7 +4009,7 @@ test("Send: the browser's back steps back as the frame's × does, a step at a ti
     await app.payMany("alice", "original");
     await app.travel();
     assert.deepEqual([app.history().depth, app.history().steps], [2, 2], "the review is two steps from Send to");
-    assert.equal(app.history().state.glassScreen.depth, 2, "marked in the entry's state");
+    assert.equal(app.history().state.shieldedCsvScreen.depth, 2, "marked in the entry's state");
     assert.equal(app.history().length, 3);
     await app.browserBack();
     assert.ok(app.continueButton(), "back on the page of several recipients");

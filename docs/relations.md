@@ -212,7 +212,7 @@ outside the relations.
 
 When adding a constraint, keep a valid transition and a rejected violating
 witness in the existing module tests. Use the
-[spec review skill](../.agents/skills/glass-spec-review/SKILL.md) for a scoped
+[spec review skill](../.agents/skills/shielded-csv-spec-review/SKILL.md) for a scoped
 constraint-to-code comparison.
 
 ## What the MORPS prover owes

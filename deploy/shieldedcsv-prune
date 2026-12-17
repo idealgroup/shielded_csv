@@ -1,0 +1,20 @@
+#!/bin/sh
+# Removes the node data backups older than 7 days. A deploy that starts a
+# new network (deploy/install-node.sh) moves the old network's node data
+# and faucet directory to node.bak-<UTC stamp> and faucet.bak-<UTC stamp>
+# here; the stamp in the name decides the age, since the moved directory
+# keeps its old modification time. Run daily by shieldedcsv-prune.timer.
+cutoff=$(date -u -d "7 days ago" +%Y%m%d)
+for d in /var/lib/shieldedcsv/*.bak-*; do
+  [ -d "$d" ] || continue
+  stamp=${d##*.bak-}
+  day=${stamp%%T*}
+  case $day in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+      if [ "$day" -lt "$cutoff" ]; then
+        echo "removing $d"
+        rm -rf "$d"
+      fi
+      ;;
+  esac
+done

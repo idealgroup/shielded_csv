@@ -127,7 +127,7 @@ document.addEventListener("copy", copyWhole);
 // finalisation, shared by the payments it carried.
 function ownNullifiers() {
   try {
-    const { transfers = [] } = JSON.parse(localStorage.getItem("glass_app_cache")) ?? {};
+    const { transfers = [] } = JSON.parse(localStorage.getItem("shielded_csv_app_cache")) ?? {};
     return [...new Set(transfers.filter((t) => t.direction === "OUTGOING" && t.nullifier).map((t) => t.nullifier))];
   } catch {
     return [];
@@ -288,7 +288,7 @@ function framingParts(bundle) {
       case "op":
         return { key, text: part.name, title: part.name, meaning: OPS[part.name] };
       case "envelope_tag":
-        return { key, text: "glass", title: "Protocol tag", meaning: "Marks the pushes after it as this protocol's data." };
+        return { key, text: "shielded_csv", title: "Protocol tag", meaning: "Marks the pushes after it as this protocol's data." };
       case "data": {
         const from = offset;
         offset += part.bytes;

@@ -33,11 +33,11 @@ test("initialize decides open or restore under the locks, so a wallet replaced m
   const identityA = await a.wallet.getIdentity();
   await a.wallet.cleanup();
   const other = new Store();
-  module.GlassWallet.use_storage(other);
-  const b = await module.GlassWallet.create(network, "x");
+  module.ShieldedCsvWallet.use_storage(other);
+  const b = await module.ShieldedCsvWallet.create(network, "x");
   const identityB = b.identity;
   b.wallet.free?.();
-  module.GlassWallet.use_storage(page);
+  module.ShieldedCsvWallet.use_storage(page);
   assert.notEqual(identityA, identityB);
 
   // Another tab holds the storage while initialize, given A's words, starts.
@@ -91,6 +91,6 @@ test("initialize with the stored wallet's words opens it, and refuses a keyfile 
   assert.equal(again.mnemonic, undefined);
   assert.equal(await again.wallet.getIdentity(), identity);
   await again.wallet.cleanup();
-  page.setItem("glass_wallet_keyfile_y", "ff00");
+  page.setItem("shielded_csv_wallet_keyfile_y", "ff00");
   await assert.rejects(ShieldedWallet.initialize({ mnemonicOrSeed: made.mnemonic, options }), /a keyfile this version cannot read/);
 });

@@ -1,5 +1,5 @@
 use super::*;
-use glass_core::testing::{bundle, sigil, test_publisher};
+use shielded_csv_core::testing::{bundle, sigil, test_publisher};
 
 fn settings(dir: PathBuf) -> Settings {
     Settings {
@@ -32,7 +32,7 @@ fn settings(dir: PathBuf) -> Settings {
 
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "glass-index-recovery-{name}-{}",
+        "shielded-csv-index-recovery-{name}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -88,9 +88,9 @@ async fn checkpoint_before_index_is_recovered_on_restart() {
         .committer
         .with_trail(|ledger| {
             ledger
-                .accepted_root(&glass_core::ledger::sigil_log::SigilRecord::of(
+                .accepted_root(&shielded_csv_core::ledger::sigil_log::SigilRecord::of(
                     &sigil(901),
-                    glass_core::ledger::LedgerRef::genesis(),
+                    shielded_csv_core::ledger::LedgerRef::genesis(),
                     test_publisher().public(),
                 ))
                 .unwrap()
@@ -156,8 +156,8 @@ async fn crash_after_index_append_retries_without_duplicate_listing() {
 /// recovery re-indexes every block from the journal.
 #[tokio::test]
 async fn recovery_reindexes_a_batch_larger_than_retention() {
-    use glass_core::ledger::batch::Batch;
-    use glass_core::testing::{sigil_anchored, test_validator};
+    use shielded_csv_core::ledger::batch::Batch;
+    use shielded_csv_core::testing::{sigil_anchored, test_validator};
     let mut settings = settings(test_dir("pruned-batch"));
     settings.consensus = Consensus::new(2, 2).with_sequencing(Sequencing::Validator);
     settings.publisher_key = None;
@@ -347,9 +347,9 @@ async fn a_leftover_journal_does_not_override_fresh_unset_tip_seeding() {
             restarted
                 .committer
                 .with_trail(|ledger| ledger.accepted_root(
-                    &glass_core::ledger::sigil_log::SigilRecord::of(
+                    &shielded_csv_core::ledger::sigil_log::SigilRecord::of(
                         &sigil(904),
-                        glass_core::ledger::LedgerRef::genesis(),
+                        shielded_csv_core::ledger::LedgerRef::genesis(),
                         test_publisher().public(),
                     )
                 ))

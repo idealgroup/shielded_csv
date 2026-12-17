@@ -84,7 +84,7 @@ test("a page can cancel its wait and failures release the submission lock", asyn
 
 test("shared wake-up locks and unrelated wallet locks do not mean a submission is active", async () => {
   const locks = { request() { throw new Error("probe never submits"); }, query: async () => ({ held: [
-    { name: "glass-wallet", mode: "exclusive" },
+    { name: "shielded-csv-wallet", mode: "exclusive" },
     { name: FAUCET_SUBMISSION_LOCK, mode: "shared" },
   ] }) };
   assert.equal(await faucetSubmissionBusy(locks), false);

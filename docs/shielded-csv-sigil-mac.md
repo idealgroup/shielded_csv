@@ -5,8 +5,8 @@ the seven transitions of `A` and Prepare, the worked history with a
 Disprove of each kind, and the coin file. Hash, pool and row counts in §6 are
 *measured* at the rows. The soundness argument of §8 is a sketch, not a
 statement in the sense of MORPS `AGENTS.md` §10, and §10 lists what is not built or
-not checked. The wallet, node and command line follow it in `glass-core`,
-`glass-wallet`, `glass-node` and `glass-cli`
+not checked. The wallet, node and command line follow it in `shielded-csv-core`,
+`shielded-csv-wallet`, `shielded-csv-node` and `shielded-csv-cli`
 ([`wallet.md`](wallet.md), [`consensus.md`](consensus.md)); §10 items 14
 to 17 say where they differ from the PR and what they leave out. It came
 from reviewing
@@ -533,7 +533,7 @@ receipts and the service key is in §10 items 14 and 18.
     derivation; the 128-bit seed bounds the post-quantum margin. The
     leanXMSS sizes (18-byte message hash, 21-byte randomizer, 18-byte
     parameter, 31-byte tweak hash) meet the authors' lower bounds at height
-    32, radix 256 and 20 chains, recomputed by `sizes_meet_the_security_bounds` (`glass_core::xmss`);
+    32, radix 256 and 20 chains, recomputed by `sizes_meet_the_security_bounds` (`shielded_csv_core::xmss`);
     their proof, and the bound for several service keys at once, were not
     reviewed.
 12. **Expiry of an unlanded sigil under spam** (found by the wallet's
@@ -586,7 +586,7 @@ receipts and the service key is in §10 items 14 and 18.
     `B`.** With a longer range a list can restart inside it; the wallet
     then matches the restarted part against an empty `q`, skips a block it
     has not disproved, and Exclude refuses. Not reachable at valid network
-    parameters: `glass-core` refuses a network whose anchor age exceeds
+    parameters: `shielded-csv-core` refuses a network whose anchor age exceeds
     its window (`Consensus::check_bounds`, and a compile-time assertion on
     the defaults, `crates/core/src/parameters.rs`). *Decided:* that bound
     is the rule, and the wallet is not made restart-aware. Tied to item 7.
@@ -624,11 +624,11 @@ receipts and the service key is in §10 items 14 and 18.
 18. **The validator's service key covers part of the tree**
     (*decided*). The PR says computing the public root "requires all
     $2^{32}$ leaves". Here a key is a seed and an active range of whole
-    bottom subtrees ($2^{16}$ leaves each), written by `glass node keygen
+    bottom subtrees ($2^{16}$ leaves each), written by `shielded_csv node keygen
     --leaves START END`; the top tree's other nodes are filled in, as
     leanSig's `key_gen` does at the revision the PR pins. The public key
     and the signature keep the PR's format and verify the same way
-    (`glass_core::xmss`; [`consensus.md`](consensus.md), "The validator
+    (`shielded_csv_core::xmss`; [`consensus.md`](consensus.md), "The validator
     key"). A leaf outside the range can never sign. The range is split
     among roots, blocks and receipts, so receipts running out does not
     stop the other two. Under validator sequencing the key cannot be

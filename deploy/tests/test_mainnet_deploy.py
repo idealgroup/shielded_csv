@@ -11,7 +11,7 @@ from pathlib import Path
 from deploy_test_support import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/deploy-mainnet.yml'
-TEMPLATE = ROOT / 'deploy/glass_coins_mainnet.toml'
+TEMPLATE = ROOT / 'deploy/shielded_csv_mainnet.toml'
 SERVICE_KEY = 'ab' * 49
 
 
@@ -59,7 +59,7 @@ class MainnetDeploy(unittest.TestCase):
         self.assertEqual(top_level(mainnet, 'sequencing'), 'validator')
         nonce = top_level(mainnet, 'nonce')
         self.assertRegex(nonce, r'^[0-9a-f]{64}$')
-        for other in ['deploy/glass_coins.toml', 'deploy/staging/glass_coins.toml']:
+        for other in ['deploy/shielded_csv.toml', 'deploy/staging/shielded_csv.toml']:
             text = (ROOT / other).read_text()
             self.assertNotEqual(top_level(text, 'nonce'), nonce, other)
             self.assertNotEqual(top_level(text, 'marker'), top_level(mainnet, 'marker'), other)
@@ -84,22 +84,22 @@ class MainnetDeploy(unittest.TestCase):
         # directory, which the node's unit may write.
         source = WORKFLOW.read_text()
         node_env = re.search(r"printf '([^']*)' [^\n]*node-mainnet\.env", source)[1]
-        self.assertEqual(re.findall(r'([A-Z_]+)=', node_env), ['GLASS_DA_SECRET'])
+        self.assertEqual(re.findall(r'([A-Z_]+)=', node_env), ['SHIELDED_CSV_DA_SECRET'])
         self.assertIn('check-validator-key.py', source)
         install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
         self.assertLess(install.index('check-validator-key.py'), install.index('systemctl stop'))
         mainnet = TEMPLATE.read_text()
         data_dir = re.search(r'(?m)^\[validator\]\n(?:.*\n)*?data_dir = "([^"]+)"', mainnet)[1]
-        self.assertFalse(data_dir.startswith('/var/lib/glasscoins/node-mainnet/'))
+        self.assertFalse(data_dir.startswith('/var/lib/shieldedcsv/node-mainnet/'))
         key_file = re.search(r'(?m)^service_key_file = "([^"]+)"', mainnet)[1]
-        unit = (ROOT / 'deploy/glasscoins-node-mainnet.service').read_text()
+        unit = (ROOT / 'deploy/shieldedcsv-node-mainnet.service').read_text()
         writable = re.search(r'(?m)^ReadWritePaths=(.*)$', unit)[1].split()
         self.assertIn(data_dir, writable)
         self.assertIn(str(Path(key_file).parent), writable)
         # The check runs before every start of the node, a restart included.
-        self.assertRegex(unit, r'(?m)^ExecStartPre=\+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/'
-                               r'check-validator-key\.py /etc/glasscoins/glass_coins_mainnet\.toml '
-                               r'glass-mainnet-node ')
+        self.assertRegex(unit, r'(?m)^ExecStartPre=\+/usr/bin/python3 -I /usr/local/lib/shielded-csv-mainnet/'
+                               r'check-validator-key\.py /etc/shieldedcsv/shielded_csv_mainnet\.toml '
+                               r'shielded-csv-mainnet-node ')
 
     def test_rendering_refuses_a_missing_height(self):
         for height in ['', 'tip', '-1']:
@@ -108,10 +108,10 @@ class MainnetDeploy(unittest.TestCase):
             self.assertIsNone(rendered)
 
     def test_the_unit_reads_the_cookie_group_and_the_rendered_config(self):
-        unit = (ROOT / 'deploy/glasscoins-node-mainnet.service').read_text()
+        unit = (ROOT / 'deploy/shieldedcsv-node-mainnet.service').read_text()
         self.assertIn('SupplementaryGroups=bitcoin', unit)
-        self.assertIn('--config /etc/glasscoins/glass_coins_mainnet.toml', unit)
-        self.assertIn('EnvironmentFile=/etc/glasscoins/node-mainnet.env', unit)
+        self.assertIn('--config /etc/shieldedcsv/shielded_csv_mainnet.toml', unit)
+        self.assertIn('EnvironmentFile=/etc/shieldedcsv/node-mainnet.env', unit)
         conf = (ROOT / 'deploy/mainnet-bitcoin.conf').read_text()
         for line in ['rpcbind=127.0.0.1', 'rpccookieperms=group', 'server=1']:
             self.assertIn(f'\n{line}\n', conf)

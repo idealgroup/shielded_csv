@@ -290,7 +290,7 @@ export function createWalletDriver({
     return payment.ids.map(String);
   }
 
-  // A tip to an X handle (`GlassWallet.tip`), in the wallet `view` names:
+  // A tip to an X handle (`ShieldedCsvWallet.tip`), in the wallet `view` names:
   // its kept bundle, or escrow, by the `route` the user confirmed
   // (`"escrow"`, or `"registered"` with the `address` shown); the wallet
   // refuses it (`route_changed`) if the handle resolves elsewhere now.
@@ -311,7 +311,7 @@ export function createWalletDriver({
       wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined), beforePay);
   }
 
-  // A pasted list's tips (`GlassWallet.tip_many`) on one sigil, each
+  // A pasted list's tips (`ShieldedCsvWallet.tip_many`) on one sigil, each
   // recipient tipped its own `amount`, in the wallet `view` names, classified as any payment (`attempt`);
   // `beforePay(wallet)` checks the saved list in the same turn.
   async function tipMany(view, batch, beforePay) {

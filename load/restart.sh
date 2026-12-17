@@ -5,12 +5,12 @@
 #
 #   load/restart.sh          needs k6 on PATH: nix develop
 #
-# Environment as load/profile.sh: GLASS, RUN_DIR (default load/runs/restart-<time>,
+# Environment as load/profile.sh: SHIELDED_CSV, RUN_DIR (default load/runs/restart-<time>,
 # or -NN after it for a run started in the same second), DATA, SEQUENCING, PORT_OFFSET.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/ready.sh"
-GLASS=${GLASS:-${CARGO_TARGET_DIR:-$(dirname "$here")/target}/release/glass}
+SHIELDED_CSV=${SHIELDED_CSV:-${CARGO_TARGET_DIR:-$(dirname "$here")/target}/release/shielded_csv}
 made_run_dir=
 [ -n "${RUN_DIR:-}" ] || { RUN_DIR=$(run_dir restart); made_run_dir=1; }
 # Before any data is made, the offset's reservation (ready.sh), held to the
@@ -26,12 +26,12 @@ host_line
 render_config node.toml
 export_urls
 # The courier's signed reads in signed.json are good for minutes: sign them now.
-(cd "$(dirname "$here")" && cargo run -q --release --locked -p glass-cli --example load_data -- \
+(cd "$(dirname "$here")" && cargo run -q --release --locked -p shielded-csv-cli --example load_data -- \
   --reuse --config "$RUN_DIR/node.toml" "$DATA")
 k6=(k6 run -q --no-usage-report -e MODE=steady)
 
 start() {
-  (ulimit -n 1024; exec "$GLASS" node --config node.toml) >>node.log 2>&1 &
+  (ulimit -n 1024; exec "$SHIELDED_CSV" node --config node.toml) >>node.log 2>&1 &
   pid=$!
   begin=$(now_s)
   wait_for_services "$pid"

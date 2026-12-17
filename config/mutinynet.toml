@@ -1,5 +1,5 @@
 # Mutinynet demo — run: node --config config/mutinynet.toml
-# (or copy to ./glass_coins.toml and drop the flag), then drive it with the
+# (or copy to ./shielded_csv.toml and drop the flag), then drive it with the
 # wallet using the same config.
 
 da = "mutinynet"
@@ -47,7 +47,7 @@ addr = "127.0.0.1:8120"
 # The validator's one key, an XMSS service key (hex, 49 bytes): it signs
 # roots, and under validator sequencing blocks and receipts, and wallets pin
 # it. PLACEHOLDER: no key exists for this network yet. Generate one offline
-# with `glass node keygen --data-dir <data_dir>` (docs/consensus.md, The
+# with `shielded_csv node keygen --data-dir <data_dir>` (docs/consensus.md, The
 # validator key) and put the 98 hex digits it prints here;
 # until then the node refuses to run the validator, and an app built from
 # this file stops at the build.

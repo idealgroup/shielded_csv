@@ -6,37 +6,37 @@
 @source "../index.html";
 @source "../explorer.html";
 
-/* Glass Sans: Quicksand (SIL OFL 1.1, client/fonts/OFL.txt) cut into the
+/* Shielded Sans: Quicksand (SIL OFL 1.1, client/fonts/OFL.txt) cut into the
    weights the app uses, with a ₿ drawn from its own B; renamed, as the OFL
    reserves the name Quicksand for unmodified copies. */
 @font-face {
-    font-family: "Glass Sans";
+    font-family: "Shielded Sans";
     font-weight: 400;
     font-display: swap;
-    src: url("/fonts/glass-sans-400.woff2") format("woff2");
+    src: url("/fonts/shielded-sans-400.woff2") format("woff2");
 }
 @font-face {
-    font-family: "Glass Sans";
+    font-family: "Shielded Sans";
     font-weight: 500;
     font-display: swap;
-    src: url("/fonts/glass-sans-500.woff2") format("woff2");
+    src: url("/fonts/shielded-sans-500.woff2") format("woff2");
 }
 @font-face {
-    font-family: "Glass Sans";
+    font-family: "Shielded Sans";
     font-weight: 600;
     font-display: swap;
-    src: url("/fonts/glass-sans-600.woff2") format("woff2");
+    src: url("/fonts/shielded-sans-600.woff2") format("woff2");
 }
 @font-face {
-    font-family: "Glass Sans";
+    font-family: "Shielded Sans";
     font-weight: 700;
     font-display: swap;
-    src: url("/fonts/glass-sans-700.woff2") format("woff2");
+    src: url("/fonts/shielded-sans-700.woff2") format("woff2");
 }
 
 /* Tailwind's font-sans is the app's face too. */
 @theme {
-    --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-sans: "Shielded Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 html.dark {

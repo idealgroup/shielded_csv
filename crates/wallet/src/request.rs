@@ -54,12 +54,12 @@ use std::fmt;
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 
-use glass_core::claim::sigil::Signature;
-use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
-use glass_core::hash::Digest;
-use glass_core::parameters::NetworkId;
-use glass_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey};
-use glass_core::resource::value::Value;
+use shielded_csv_core::claim::sigil::Signature;
+use shielded_csv_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey};
+use shielded_csv_core::resource::value::Value;
 
 /// The chain family named by the request's human-readable part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +291,7 @@ pub(crate) fn is_courier_url(url: &str) -> bool {
         && url.fragment().is_none()
 }
 
-/// Refuse an amount above [`MAX_MONEY`](glass_core::parameters::MAX_MONEY),
+/// Refuse an amount above [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY),
 /// which no coin can pay. Bounded so, every amount a wallet holds fits the JS
 /// number a front end reads it as (exact to 2^53 - 1): one that did not would
 /// fail the whole list it is in. Checked by [`PaymentRequest::signed`], and
@@ -364,7 +364,7 @@ impl PaymentRequest {
 
     /// This request signed by `key`, which must be the key of its address,
     /// for an amount of at most
-    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY).
+    /// [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY).
     pub fn signed(&self, key: &PrivateKey) -> Result<Self, RequestError> {
         if key.derive_pubkey() != self.opening.key {
             return Err(RequestError::Malformed("not the key of the address"));
@@ -448,7 +448,7 @@ impl PaymentRequest {
 
     /// Read a bech32m request, of any network, checking its signature and
     /// that its amount is at most
-    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY).
+    /// [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY).
     pub fn decode(s: &str) -> Result<Self, RequestError> {
         let request = Self::decode_saved(s)?;
         check_amount(request.amount)?;
@@ -458,7 +458,7 @@ impl PaymentRequest {
     /// [`Self::decode`] for any amount: how a keyfile or backup reads the
     /// requests it holds ([`crate::contacts::Card`]). One saved before
     /// amounts were bounded may hold a request above
-    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY), and must still
+    /// [`MAX_MONEY`](shielded_csv_core::parameters::MAX_MONEY), and must still
     /// open; `Wallet::build` drops such requests
     /// ([`crate::contacts::Contacts::drop_unpayable_requests`]).
     pub(crate) fn decode_saved(s: &str) -> Result<Self, RequestError> {
@@ -645,7 +645,7 @@ impl PaymentRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::id::IDSeed;
 
     const DEPLOYMENT: NetworkId = NetworkId([0x45; 32]);
 
@@ -1186,7 +1186,7 @@ mod tests {
     /// (`decode_saved`), for `Wallet::build` to drop.
     #[test]
     fn the_amount_is_at_most_the_maximum_money() {
-        use glass_core::parameters::MAX_MONEY;
+        use shielded_csv_core::parameters::MAX_MONEY;
         let address = opening_bytes(7);
         let nonce = [0x33; 16];
         let asking = |amount: u64| {

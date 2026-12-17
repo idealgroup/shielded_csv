@@ -350,7 +350,7 @@ function fakeGitHub({ issues = [], tokens = [], failIssue = null, failList = nul
       if (failApp === "offline") throw new TypeError("fetch failed");
       if (failApp === "noslug") return new Response("{}", { status: 200 });
       if (failApp) return new Response("{}", { status: failApp });
-      return new Response(JSON.stringify({ slug: "glass-reports" }), { status: 200 });
+      return new Response(JSON.stringify({ slug: "shielded-csv-reports" }), { status: 200 });
     }
     if (url === "https://api.github.com/app/installations/42/access_tokens") {
       const [head, claims, signature] = auth.split(".");
@@ -446,7 +446,7 @@ test("report: findIssue lists the app bot's issues since the time given and matc
   const sent = report();
   const ref = refOf(sent.id);
   const issue = issueOf(sent);
-  const bot = { login: "glass-reports[bot]" };
+  const bot = { login: "shielded-csv-reports[bot]" };
   const github = fakeGitHub();
   const { findIssue } = app(github);
   const since = Date.parse("2026-12-05T09:50:00Z");
@@ -468,7 +468,7 @@ test("report: findIssue lists the app bot's issues since the time given and matc
   assert.equal(await findIssue(ref, since), null, "another reference, a pull request, another author, a quoted row or Context table, a row outside Context: none is it");
   assert.equal(await findIssue(sent.id, since), null, "an id is not a reference");
   assert.equal(github.apps(), 1);
-  assert.deepEqual(github.lists[0], { creator: "glass-reports[bot]", state: "all", since: "2026-12-05T09:50:00.000Z", sort: "created", direction: "desc", per_page: "100", page: "1" });
+  assert.deepEqual(github.lists[0], { creator: "shielded-csv-reports[bot]", state: "all", since: "2026-12-05T09:50:00.000Z", sort: "created", direction: "desc", per_page: "100", page: "1" });
   assert.ok(!("labels" in github.lists[0]), "labels play no part");
   github.listed.push({ number: 8, title: "[report] edited by a maintainer", body: issue.body.replace(/\n/g, "\r\n"), user: bot, labels: [] });
   assert.equal(await findIssue(ref, since), 8, "the Reference row is enough: title, labels and CRLF aside");
@@ -806,7 +806,7 @@ test("report: the report modules import nothing of the wallet or its storage", a
     define: { CAPTCHA_WORKER_URL: '"/worker.js"' }, logOverride: { "module-level-directive": "silent" },
   });
   const inputs = Object.keys(result.metafile.inputs).filter((input) => !input.includes("node_modules"));
-  const forbidden = /client-wallet|wallet-driver|glass_wallet|pkg\/|wallet-metadata|wallet-view|contact-book|storage|given-gifts|request-history|faucet-history|tips\.js|withdraw|lightning/;
+  const forbidden = /client-wallet|wallet-driver|shielded_csv_wallet|pkg\/|wallet-metadata|wallet-view|contact-book|storage|given-gifts|request-history|faucet-history|tips\.js|withdraw|lightning/;
   assert.deepEqual(inputs.filter((input) => forbidden.test(input)), []);
   assert.ok(inputs.some((input) => input.endsWith("report-format.js")));
   for (const file of ["client/src/report-format.js", "client/src/report.jsx"]) {

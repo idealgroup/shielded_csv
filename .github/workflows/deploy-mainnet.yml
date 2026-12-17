@@ -1,7 +1,7 @@
 # Only the protected bitcoin-mainnet Environment can start the public network.
 # This job never invokes the Mutinynet demo, staging, or a payout signer.
 # The validator's key is no secret of this workflow: its key file and leaf
-# stores are made on the host by `glass node keygen` and never leave it
+# stores are made on the host by `shielded_csv node keygen` and never leave it
 # (deploy/mainnet/README.md); the job takes the public service key from the
 # MAINNET_VALIDATOR_SERVICE_KEY variable, and the installer checks the key
 # file against it before it stops a service.
@@ -52,7 +52,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - run: cargo build --locked --release -p glass-cli
+      - run: cargo build --locked --release -p shielded-csv-cli
       - name: Build the browser wallet
         env:
           NIX_CONFIG: experimental-features = nix-command flakes
@@ -67,7 +67,7 @@ jobs:
         working-directory: web
         run: |
           set -euo pipefail
-          ../target/release/glass faucet --config "$INPUTS/glass_coins_mainnet.toml" network > "$INPUTS/network-id"
+          ../target/release/shielded_csv faucet --config "$INPUTS/shielded_csv_mainnet.toml" network > "$INPUTS/network-id"
           node ../deploy/mainnet/verify-wallet.mjs "$INPUTS/network-id"
           npm ci
           WALLET_TEST_GUIDE=0 npm run build
@@ -102,17 +102,17 @@ jobs:
 
       - name: Stage the release on the mainnet host
         env:
-          GLASS_DA_SECRET: ${{ secrets.GLASS_MAINNET_DA_SECRET }}
+          SHIELDED_CSV_DA_SECRET: ${{ secrets.SHIELDED_CSV_MAINNET_DA_SECRET }}
         run: |
           set -euo pipefail
           umask 077
-          [[ "$GLASS_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
-          printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET" > "$INPUTS/node-mainnet.env"
-          stage=$(ssh -F "$INPUTS/ssh/config" deploy 'mktemp -d /tmp/glass-mainnet.XXXXXXXXXX')
-          [[ "$stage" =~ ^/tmp/glass-mainnet\.[a-zA-Z0-9]{10}$ ]] || exit 1
+          [[ "$SHIELDED_CSV_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
+          printf 'SHIELDED_CSV_DA_SECRET=%s\n' "$SHIELDED_CSV_DA_SECRET" > "$INPUTS/node-mainnet.env"
+          stage=$(ssh -F "$INPUTS/ssh/config" deploy 'mktemp -d /tmp/shielded-csv-mainnet.XXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/shielded-csv-mainnet\.[a-zA-Z0-9]{10}$ ]] || exit 1
           echo "MAINNET_STAGE=$stage" >> "$GITHUB_ENV"
-          scp -F "$INPUTS/ssh/config" target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
-            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
+          scp -F "$INPUTS/ssh/config" target/release/shielded_csv "$INPUTS"/{app.tar.gz,shielded_csv_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
+            deploy/{install-mainnet-node.sh,shieldedcsv-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
             deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py,check-discovery.py} "deploy:$stage/"
 
       - name: Install one release and verify the public origins
