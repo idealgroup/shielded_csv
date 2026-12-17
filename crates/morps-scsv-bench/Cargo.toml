@@ -1,0 +1,18 @@
+[package]
+name = "morps-scsv-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+description = "Bench Shielded CSV on MORPS: each relation and a wallet's turn, under morps-bench's harness"
+
+# Shielded CSV's workloads for `morps-bench` (README.md, "Bench"): a crate
+# of its own, so that it leaves with the application (MORPS docs/public-api.md §1.2).
+
+[dependencies]
+morps-bench.workspace = true
+morps.workspace = true
+# The family, and the worked history and its witnesses (`testing`).
+morps-scsv = { workspace = true, features = ["testing"] }
+# The same relations under one `S₂`-shaped key, and its history.
+morps-scsv-s2 = { workspace = true, features = ["testing"] }

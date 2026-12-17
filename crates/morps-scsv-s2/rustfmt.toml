@@ -1,0 +1,3 @@
+# The workspace style: wide lines, small items kept on one line.
+max_width = 160
+use_small_heuristics = "Max"

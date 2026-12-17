@@ -598,6 +598,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -822,6 +841,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "dissimilar"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeda16ab4059c5fd2a83f2b9c9e9c981327b18aa8e3b313f7e6563799d4f093e"
+
+[[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
 name = "elliptic-curve"
 version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -876,6 +918,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "expect-test"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63af43ff4431e848fb47472a920f14fa71c24de13255a5692e93d4e90302acb0"
+dependencies = [
+ "dissimilar",
+ "once_cell",
 ]
 
 [[package]]
@@ -1692,6 +1744,192 @@ dependencies = [
 ]
 
 [[package]]
+name = "morps"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-artifact",
+ "morps-cart",
+ "morps-core",
+ "morps-decider",
+ "morps-hash",
+ "morps-snark",
+]
+
+[[package]]
+name = "morps-artifact"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+ "morps-hash",
+]
+
+[[package]]
+name = "morps-bench"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "libc",
+ "morps",
+ "morps-core",
+ "morps-field",
+ "rayon",
+]
+
+[[package]]
+name = "morps-cart"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-field",
+ "morps-hash",
+ "morps-ntt",
+ "rayon",
+]
+
+[[package]]
+name = "morps-core"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "dlmalloc",
+ "libc",
+ "morps-cart",
+ "morps-field",
+ "morps-hash",
+ "rayon",
+]
+
+[[package]]
+name = "morps-decider"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-artifact",
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+]
+
+[[package]]
+name = "morps-field"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
+name = "morps-hash"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "keccak",
+ "morps-field",
+ "rayon",
+]
+
+[[package]]
+name = "morps-iop"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-artifact",
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+ "morps-hash",
+ "morps-ntt",
+ "morps-sumcheck",
+ "rayon",
+]
+
+[[package]]
+name = "morps-ntt"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-field",
+ "rayon",
+]
+
+[[package]]
+name = "morps-pcs"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-artifact",
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+ "morps-hash",
+ "morps-ntt",
+ "morps-sumcheck",
+ "rayon",
+]
+
+[[package]]
+name = "morps-scsv"
+version = "0.1.0"
+dependencies = [
+ "expect-test",
+ "morps",
+ "morps-scsv",
+ "sha3",
+]
+
+[[package]]
+name = "morps-scsv-bench"
+version = "0.1.0"
+dependencies = [
+ "morps",
+ "morps-bench",
+ "morps-scsv",
+ "morps-scsv-s2",
+]
+
+[[package]]
+name = "morps-scsv-s2"
+version = "0.1.0"
+dependencies = [
+ "expect-test",
+ "morps",
+ "morps-scsv",
+ "morps-scsv-s2",
+]
+
+[[package]]
+name = "morps-snark"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-artifact",
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+ "morps-hash",
+ "morps-iop",
+ "morps-pcs",
+ "morps-sumcheck",
+ "rayon",
+]
+
+[[package]]
+name = "morps-sumcheck"
+version = "0.1.0"
+source = "git+https://github.com/idealgroup/MORPS?rev=d0f48a960adf61e711a66d33efcdcd5e13c3c57b#d0f48a960adf61e711a66d33efcdcd5e13c3c57b"
+dependencies = [
+ "morps-cart",
+ "morps-core",
+ "morps-field",
+ "morps-hash",
+ "rayon",
+]
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2053,6 +2291,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2388,6 +2646,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak",
 ]
 
 [[package]]
