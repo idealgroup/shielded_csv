@@ -179,7 +179,7 @@ pub const POLL: Duration = Duration::from_secs(2);
 /// (`pay::tag`). LND keeps it with the payment and lists it, which is how a
 /// payout the log no longer records is noticed ([`Payouts::paused`]). It goes to
 /// LND's peer on the first hop, which on a direct channel is the payee.
-pub const PAYOUT_RECORD: u64 = 0x676c_6173;
+pub const PAYOUT_RECORD: u64 = 0x7368_6965;
 /// Coins due back LND is asked about in one refund pass ([`Payouts::refund`]).
 const REFUND_LOOKUPS: usize = 16;
 /// Pages of LND's payment listing read per pass ([`Payouts::reconcile`]).

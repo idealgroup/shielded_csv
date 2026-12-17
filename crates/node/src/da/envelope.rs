@@ -7,7 +7,7 @@
 //! ```text
 //! <key> OP_CHECKSIG
 //! OP_FALSE OP_IF
-//!   "shielded_csv"           protocol tag
+//!   "shielded_csv"    protocol tag
 //!   <data[0..520]>    the payload, in pushes of at most 520 bytes
 //!   <data[520..1040]>
 //!   ...

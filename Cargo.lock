@@ -1102,158 +1102,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shielded-csv-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bitcoin",
- "bitcoincore-rpc",
- "clap",
- "shielded-csv-core",
- "shielded-csv-morps",
- "shielded-csv-node",
- "shielded-csv-wallet",
- "hex",
- "hmac",
- "oauth2",
- "privacypass",
- "rand 0.10.3",
- "reqwest",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
-]
-
-[[package]]
-name = "shielded-csv-core"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "bitcoin",
- "bitcoin-hpke",
- "getrandom 0.2.17",
- "getrandom 0.4.2",
- "hex",
- "k256",
- "keccak",
- "lightning-invoice",
- "rand 0.10.3",
- "secp256k1",
- "serde",
- "serde_json",
- "sha3",
- "url",
-]
-
-[[package]]
-name = "shielded-csv-faucet-wasm"
-version = "0.1.0"
-dependencies = [
- "shielded-csv-core",
- "shielded-csv-wallet",
- "hex",
- "serde",
- "serde-wasm-bindgen",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "shielded-csv-morps"
-version = "0.1.0"
-dependencies = [
- "shielded-csv-core",
- "morps",
- "morps-scsv",
- "serde",
-]
-
-[[package]]
-name = "shielded-csv-node"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bincode",
- "bitcoin",
- "bitcoincore-rpc",
- "clap",
- "esplora-client",
- "shielded-csv-core",
- "shielded-csv-morps",
- "governor",
- "hex",
- "hmac",
- "hyper",
- "hyper-util",
- "lightning-invoice",
- "p384",
- "percent-encoding",
- "privacypass",
- "rand 0.10.3",
- "reqwest",
- "rusqlite",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "toml",
- "tower-http 0.7.1",
-]
-
-[[package]]
-name = "shielded-csv-wallet"
-version = "0.1.0"
-dependencies = [
- "bech32",
- "bincode",
- "bip39",
- "chacha20poly1305",
- "futures-util",
- "shielded-csv-core",
- "shielded-csv-node",
- "hex",
- "idna_adapter",
- "js-sys",
- "p384",
- "privacypass",
- "rand 0.10.3",
- "reqwest",
- "secp256k1",
- "serde",
- "serde_json",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "shielded-csv-wallet-wasm"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "futures-util",
- "shielded-csv-core",
- "shielded-csv-morps",
- "shielded-csv-wallet",
- "hex",
- "js-sys",
- "secp256k1",
- "serde",
- "serde-wasm-bindgen",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "governor"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2671,6 +2519,158 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak",
+]
+
+[[package]]
+name = "shielded-csv-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bitcoin",
+ "bitcoincore-rpc",
+ "clap",
+ "hex",
+ "hmac",
+ "oauth2",
+ "privacypass",
+ "rand 0.10.3",
+ "reqwest",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shielded-csv-core",
+ "shielded-csv-morps",
+ "shielded-csv-node",
+ "shielded-csv-wallet",
+ "tokio",
+]
+
+[[package]]
+name = "shielded-csv-core"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "bitcoin",
+ "bitcoin-hpke",
+ "getrandom 0.2.17",
+ "getrandom 0.4.2",
+ "hex",
+ "k256",
+ "keccak",
+ "lightning-invoice",
+ "rand 0.10.3",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha3",
+ "url",
+]
+
+[[package]]
+name = "shielded-csv-faucet-wasm"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde-wasm-bindgen",
+ "shielded-csv-core",
+ "shielded-csv-wallet",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "shielded-csv-morps"
+version = "0.1.0"
+dependencies = [
+ "morps",
+ "morps-scsv",
+ "serde",
+ "shielded-csv-core",
+]
+
+[[package]]
+name = "shielded-csv-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bincode",
+ "bitcoin",
+ "bitcoincore-rpc",
+ "clap",
+ "esplora-client",
+ "governor",
+ "hex",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "lightning-invoice",
+ "p384",
+ "percent-encoding",
+ "privacypass",
+ "rand 0.10.3",
+ "reqwest",
+ "rusqlite",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shielded-csv-core",
+ "shielded-csv-morps",
+ "tokio",
+ "toml",
+ "tower-http 0.7.1",
+]
+
+[[package]]
+name = "shielded-csv-wallet"
+version = "0.1.0"
+dependencies = [
+ "bech32",
+ "bincode",
+ "bip39",
+ "chacha20poly1305",
+ "futures-util",
+ "hex",
+ "idna_adapter",
+ "js-sys",
+ "p384",
+ "privacypass",
+ "rand 0.10.3",
+ "reqwest",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "shielded-csv-core",
+ "shielded-csv-node",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "shielded-csv-wallet-wasm"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "futures-util",
+ "hex",
+ "js-sys",
+ "secp256k1",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "shielded-csv-core",
+ "shielded-csv-morps",
+ "shielded-csv-wallet",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

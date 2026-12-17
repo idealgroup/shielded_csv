@@ -839,12 +839,12 @@ mod tests {
     #[test]
     fn post_text_is_the_first_paragraph_without_markup() {
         let html = "<blockquote class=\"twitter-tweet\"><p lang=\"en\" dir=\"ltr\">Withdrew \
-                    from <a href=\"https://twitter.com/shielded_csv?ref_src=x\">@shielded_csv</a> &amp; \
-                    it worked<br>shielded-0123456789ab <a href=\"https://t.co/abc\">shielded_csv.example/…</a>\
+                    from <a href=\"https://twitter.com/ShieldedCSV?ref_src=x\">@ShieldedCSV</a> &amp; \
+                    it worked<br>shielded-0123456789ab <a href=\"https://t.co/abc\">shieldedcsv.example/…</a>\
                     </p>&mdash; a (@a) <a href=\"https://x.com/a/status/1\">May 1, 2026</a>\
                     </blockquote>";
         let text = post_text(html);
-        assert!(text.contains("@shielded_csv"), "{text}");
+        assert!(text.contains("@ShieldedCSV"), "{text}");
         assert!(text.contains("& it worked shielded-0123456789ab"), "{text}");
         assert!(!text.contains("May 1"), "{text}");
         assert!(!text.contains("href"), "{text}");

@@ -337,6 +337,14 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 56 holds what the wallet keeps under the `shielded_csv tip list`,
+// `shielded-csv-names/1` and `shielded_csv withdrawal token` labels: a tip
+// list's digest ([`crate::history::TipBatch`]), the name key's signature on
+// a registered handle's bundle ([`TipPayee`]) and the token an
+// unacknowledged claim goes to a gated bridge with ([`Withdrawal::token`]).
+// Its layout is format 55's, whose keyfiles hold these under other labels:
+// read as this format, a paid tip list would be refused as another list's
+// and a kept bundle as signed by another key.
 // Format 55 holds sigils and list entries with a 16-byte tag.
 // Format 54 holds sigils anchored by their anchor's leaf count, 8 bytes,
 // in place of its 32-byte root (consensus version 28).
@@ -431,7 +439,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 55;
+const KEYFILE_FORMAT: u32 = 56;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -6226,6 +6234,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_format_55_keyfile_is_refused_by_every_open() {
+        // The same demo wallet as the build before format 56 wrote it:
+        // format 56's layout, with other labels behind what it derives.
+        let bytes = include_bytes!("../tests/fixtures/pending-format55-no-sent.bin");
+        assert!(Wallet::keyfile_is_older(bytes));
+        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+        assert_eq!(
+            Wallet::from_faucet_keyfile(bytes),
+            Err(WalletError::BadKeyfile)
+        );
+    }
+
     /// A paid introduced request recorded in the contacts is saved with the
     /// keyfile, and a reload holds it as it was.
     #[test]
@@ -7061,7 +7082,7 @@ mod tests {
             ),
             (
                 4226,
-                "39aebcb46f7f2b216dbe08a384c3a358a4db1b8bc518986288bff02a0f1cb0e1".to_string()
+                "b3385580fff4185ca6a50a7dd9d65f3e45ed14668d52ed01c6f82a164464da42".to_string()
             )
         );
     }

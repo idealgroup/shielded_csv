@@ -156,7 +156,12 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// validator's a service signature (idealgroup/shielded_csv#318, "Receipt").
 /// Version 11 holds sigils anchored by their anchor's leaf count.
 /// Version 12 holds sigils with a 16-byte tag.
-const STORE_FORMAT: u32 = 12;
+/// Version 13 holds the post gate's record of issuance under the
+/// `shielded_csv withdrawal gate account` label, with its token key derived
+/// under `shielded_csv withdrawal token key` ([`crate::gate`]): read as this
+/// version, an earlier store's record names no account this gate hashes, so
+/// each could be issued a second batch.
+const STORE_FORMAT: u32 = 13;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.

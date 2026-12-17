@@ -124,7 +124,10 @@ const DAY: u64 = 86_400;
 /// never claimed, is still listed before its record and keyfile go.
 pub const CLOSED_KEPT_SECS: u64 = 7 * DAY;
 /// The format of `names.json`; a registry in any other is refused.
-const BOOK_FORMAT: u32 = 1;
+/// Format 2 holds bundles signed over the `shielded-csv-names/1` statement
+/// ([`names::bundle_statement`]): handed out from an earlier registry, a
+/// bundle would be refused by its sender as not signed by the name's key.
+const BOOK_FORMAT: u32 = 2;
 /// How many name keys' upload hints ([`Book::hints`]) are kept for one X
 /// account: those of the keys whose last upload was made under it. A key's
 /// hint goes once this many other keys have uploaded under that account
@@ -132,7 +135,7 @@ const BOOK_FORMAT: u32 = 1;
 pub const KEYS_KEPT: usize = 8;
 /// The first bytes of `used.bin` ([`Used`]); a file that does not start
 /// with them is refused.
-const USED_MAGIC: &[u8; 8] = b"glsused1";
+const USED_MAGIC: &[u8; 9] = b"scsvused1";
 /// How often the service finishes its claimed escrow accounts' sweeps and
 /// drops what it no longer needs.
 pub const POLL: Duration = Duration::from_secs(15);
@@ -4225,7 +4228,8 @@ mod tests {
     async fn a_registry_of_another_format_is_refused() {
         for book in [
             &br#"{"names":{},"escrows":{}}"#[..],
-            &br#"{"format":2,"names":{},"escrows":{},"hints":{},"uploads":0}"#[..],
+            &br#"{"format":1,"names":{},"escrows":{},"hints":{},"uploads":0}"#[..],
+            &br#"{"format":3,"names":{},"escrows":{},"hints":{},"uploads":0}"#[..],
         ] {
             let dir = temp("old-book");
             std::fs::create_dir_all(registry(&dir)).unwrap();
@@ -4244,7 +4248,7 @@ mod tests {
             )
             .await;
             let error = opened.err().unwrap().to_string();
-            assert!(error.contains("this one reads format 1"), "{error}");
+            assert!(error.contains("this one reads format 2"), "{error}");
             let _ = std::fs::remove_dir_all(dir);
         }
     }

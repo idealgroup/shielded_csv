@@ -965,14 +965,15 @@ mod tests {
     #[test]
     fn a_nullifier_names_one_account_under_one_secret() {
         let secret = Secret::test(1);
-        let n = nullifier(&secret, "github", "42");
-        assert_eq!(n, nullifier(&secret, "github", "42"));
-        assert_ne!(n, nullifier(&secret, "x", "42"));
-        assert_ne!(n, nullifier(&secret, "github", "43"));
-        assert_ne!(n, nullifier(&Secret::test(2), "github", "42"));
+        // An id long enough that 64 hex digits do not spell it by chance.
+        let n = nullifier(&secret, "github", "42424242");
+        assert_eq!(n, nullifier(&secret, "github", "42424242"));
+        assert_ne!(n, nullifier(&secret, "x", "42424242"));
+        assert_ne!(n, nullifier(&secret, "github", "42424243"));
+        assert_ne!(n, nullifier(&Secret::test(2), "github", "42424242"));
         // The provider and the id cannot run into each other.
         assert_ne!(nullifier(&secret, "x", "1"), nullifier(&secret, "x1", ""));
-        assert!(!n.contains("42"));
+        assert!(!n.contains("42424242"));
     }
 
     #[test]

@@ -509,8 +509,8 @@ pub struct FaucetSection {
     pub x: ProviderSection,
 }
 
-/// `[lightning]`: `shielded_csv lightning`, which pays Lightning for Shielded CSV coins paid to a
-/// wallet of its own, and pays the coins back when Lightning fails. Its
+/// `[lightning]`: `shielded_csv lightning`, which pays Lightning for Shielded CSV coins
+/// paid to a wallet of its own, and pays the coins back when Lightning fails. Its
 /// wallet talks to the services `[wallet]` and the service sections name,
 /// as `shielded_csv wallet` does.
 #[derive(Debug, Default, Deserialize)]

@@ -801,7 +801,7 @@ mod tests {
             "epoch": "1",
             "key": "02aa",
             "tokens": 3,
-            "require": ["#shielded_csv"],
+            "require": ["#ShieldedCSV"],
         });
         let expected: Gate = serde_json::from_value(gate.clone()).unwrap();
         let full = serde_json::json!({
