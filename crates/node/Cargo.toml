@@ -43,3 +43,9 @@ rusqlite = { version = "0.37.0", features = ["bundled"] }
 [dev-dependencies]
 glass-core = { workspace = true, features = ["testing"] }
 lightning-invoice.workspace = true
+
+# Generates a MORPS key and proves a genesis-funded withdrawal. Run by name.
+[[test]]
+name = "morps_bridge"
+path = "tests/morps_bridge.rs"
+test = false
