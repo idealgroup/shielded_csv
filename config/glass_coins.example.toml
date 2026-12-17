@@ -92,12 +92,13 @@ marker = "5c07"
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
 # The bitcoind the node reaches a regtest chain (da = "regtest") or mainnet
-# (da = "bitcoin") through. On regtest, start it with -acceptnonstdtxn=1 to
-# publish in the annex, which Bitcoin Core does not otherwise relay, or set
-# da_publish = "witness". The node keeps watch-only wallets on it
-# (glass-coins-watch, glass-coins-bridge) for its own addresses. A mainnet node
-# may be pruned, but must keep every block from scan_start_height on for the
-# network's whole life (docs/architecture.md).
+# (da = "bitcoin") through: Bitcoin Core 31.3, the release the node is pinned
+# to; it refuses any other when it starts. On regtest, start it with
+# -acceptnonstdtxn=1 to publish in the annex, which Bitcoin Core does not
+# otherwise relay, or set da_publish = "witness". The node keeps watch-only
+# wallets on it (glass-coins-watch, glass-coins-bridge) for its own
+# addresses. A mainnet node may be pruned, but must keep every block from
+# scan_start_height on for the network's whole life (docs/architecture.md).
 [bitcoind]
 # JSON-RPC URL (default: regtest's port, or 8332 on da = "bitcoin", where it
 # must be on the loopback interface)

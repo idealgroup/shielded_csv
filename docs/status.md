@@ -111,7 +111,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   round trip (`regtest_rpc_round_trip`) and a publication from an address
   holding thousands of small outputs
   (`regtest_publishes_from_a_dusted_address`), both ignored by default, need
-  a local bitcoind. A local test pass does not prove a live-chain publication.
+  a local bitcoind. The node runs only on Bitcoin Core 31.3, the release these
+  tests are run against, and refuses any other: Bitcoin Core 32 is not
+  supported yet. A local test pass does not prove a live-chain publication.
   Every transaction for one requested landing spends one anchor output, so at
   most one confirms; replacements are re-signed at the publication's fee
   rate. A pending reveal can have its fee raised on a bitcoind backend

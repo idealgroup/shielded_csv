@@ -106,6 +106,11 @@ case ${0##*/} in
       PAYOUTS_CLOSED='{"bridge":"test","gate":{"key":"02"},"opens_at":"2026-12-25T08:00:00Z"}'
     fi
     case ${!#} in
+      http://127.0.0.1:8332/)
+        # Bitcoin Core's getnetworkinfo, the cookie given on stdin alone.
+        [[ $* == *' -K - '* && $* == *'"method":"getnetworkinfo"'* && $* != *__cookie__* ]] || exit 2
+        [[ $(cat) == 'user = "__cookie__:test"' ]] || exit 22
+        echo "{\"result\":{\"version\":${CORE_VERSION:-310300}},\"error\":null,\"id\":\"install\"}" ;;
       http://127.0.0.3:*/health) ;;
       http://127.0.0.3:9561/lightning/status)
         [[ $* == *%{http_code}* ]] || exit 2
@@ -143,9 +148,11 @@ class MainnetInstall(unittest.TestCase):
         commands = self.host / 'commands'
         caddy = self.host / 'etc/caddy'
         dist = self.host / 'dist'
+        self.cookie = self.host / 'var/lib/bitcoind/.cookie'
         for path in (self.stage, commands, self.etc, self.binary.parent, caddy / 'conf.d',
-                     self.host / 'etc/systemd/system', dist / 'sdk/abc'):
+                     self.host / 'etc/systemd/system', dist / 'sdk/abc', self.cookie.parent):
             path.mkdir(parents=True)
+        self.cookie.write_text('__cookie__:test\n')
         (caddy / 'Caddyfile').write_text(f'import {caddy}/conf.d/*.caddy\n')
         (self.etc / 'faucet-mainnet.env').write_text('GLASS_FAUCET_GITHUB_SECRET=test\nGLASS_FAUCET_X_SECRET=test\n')
         self.policy = self.etc / 'payouts-mainnet.json'
@@ -220,6 +227,41 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(self.ledger.read_text(), 'running ledger')
         self.assertEqual(backup.read_text(), 'saved')
         self.assertFalse(self.permit.exists())
+
+    def test_another_bitcoin_core_release_is_refused_before_anything_changes(self):
+        # The node refuses any release but the pinned one when it starts: a
+        # first start there would issue its permit to a node that cannot run.
+        for version, release in [('320100', '32.1.0'), ('310200', '31.2.0'), ('280000', '28.0.0')]:
+            with self.subTest(version=version):
+                stderr = self.deploy(first=True, refuse=True, CORE_VERSION=version)
+                self.assertIn(f'Bitcoin Core {release} is not supported: this release is pinned to 31.3 '
+                              '(install that release from bitcoincore.org).', stderr)
+                self.unchanged()
+                self.assertFalse(self.record.exists())
+                self.assertFalse(self.wallet.exists())
+        # A daemon that does not answer with a version is no release at all.
+        self.cookie.write_text('__cookie__:stale\n')
+        self.assertIn('did not report its version', self.deploy(first=True, refuse=True))
+        self.unchanged()
+        self.cookie.write_text('__cookie__:test\n')
+        self.deploy(first=True)
+        # Nor is an installed network upgraded on another release.
+        stderr = self.deploy(refuse=True, CORE_VERSION='320100')
+        self.assertIn('Bitcoin Core 32.1.0 is not supported', stderr)
+        self.unchanged()
+        self.deploy()
+
+    def test_the_installer_pins_the_release_the_node_does_and_asks_its_daemon(self):
+        node = (ROOT / 'crates/node/src/da/network.rs').read_text()
+        pinned = re.search(r'pub const PINNED_CORE_VERSION: u64 = (\d+);', node).group(1)
+        source = (DEPLOY / 'install-mainnet-node.sh').read_text()
+        self.assertEqual(re.findall(r'(?m)^core_version=(\d+)$', source), [pinned])
+        # The daemon and cookie the node's config names.
+        config = (DEPLOY / CONFIG).read_text()
+        url = re.search(r'(?ms)^\[bitcoind\]\n.*?^url = "([^"]+)"', config).group(1)
+        cookie = re.search(r'(?ms)^\[bitcoind\]\n.*?^cookie = "([^"]+)"', config).group(1)
+        self.assertIn(f'"$(cat {cookie})"', source)
+        self.assertIn(f' {url}/ |\n', source)
 
     def test_unexpected_listener_and_mismatched_payout_policy_block_first_start(self):
         self.assertIn('listener', self.deploy(first=True, refuse=True, LISTENER='9550'))

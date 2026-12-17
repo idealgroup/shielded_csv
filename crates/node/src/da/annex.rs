@@ -37,7 +37,7 @@
 
 use super::envelope;
 use super::fees::{self, FeePolicy, FeeRate, MempoolFees, Package};
-use super::network::{BitcoinNetwork, Spend};
+use super::network::{BitcoinNetwork, PINNED_CORE_VERSION, Spend};
 use super::{FeeScope, NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
     Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
@@ -2302,6 +2302,10 @@ pub enum DaError {
     Rpc(bitcoincore_rpc::Error),
     /// Setting up the watch-only wallet on an RPC backend failed.
     WalletSetup(String),
+    /// An RPC backend's bitcoind reported this version, as `getnetworkinfo`
+    /// numbers it, and not the release the node is pinned to
+    /// ([`PINNED_CORE_VERSION`]).
+    UnsupportedCore(u64),
     /// A broadcast publication was not ingested within the timeout.
     IngestTimeout(Txid),
     /// The backend answered a request for a transaction with another one.
@@ -2392,6 +2396,16 @@ impl core::fmt::Display for DaError {
             Self::Esplora(e) => write!(f, "esplora: {e}"),
             Self::Rpc(e) => write!(f, "bitcoind rpc: {e}"),
             Self::WalletSetup(e) => write!(f, "watch-only wallet setup: {e}"),
+            Self::UnsupportedCore(found) => write!(
+                f,
+                "Bitcoin Core {}.{}.{} is not supported: this node is pinned to {}.{} (install \
+                 that release from bitcoincore.org)",
+                found / 10_000,
+                found / 100 % 100,
+                found % 100,
+                PINNED_CORE_VERSION / 10_000,
+                PINNED_CORE_VERSION / 100 % 100,
+            ),
             Self::IngestTimeout(txid) => {
                 write!(f, "publication {txid} was not ingested within the timeout")
             }
@@ -6561,7 +6575,14 @@ mod tests {
     /// cargo test regtest_rpc_round_trip -- --ignored --nocapture
     /// ```
     ///
-    /// (On NixOS: `nix-shell -p bitcoind` first.)
+    /// The `bitcoind` must be Bitcoin Core 31.3, a final release from
+    /// bitcoincore.org: the backend is pinned to it and refuses any other
+    /// ([`PINNED_CORE_VERSION`]), and these tests are run against it. A
+    /// distribution's package may be a later release (nixpkgs' `bitcoind`
+    /// is): Bitcoin Core 32 no longer returns `bip125-replaceable` from
+    /// `gettransaction` and `getmempoolentry`, which the RPC client
+    /// requires. (On NixOS the release's binaries run once `patchelf` has
+    /// set their interpreter.)
     #[tokio::test]
     #[ignore]
     async fn regtest_rpc_round_trip() {

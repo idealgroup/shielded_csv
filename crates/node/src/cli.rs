@@ -3483,6 +3483,12 @@ async fn run_bitcoin(
         .as_ref()
         .and_then(|bridge| bridge.payout_key)
         .map(|key| Payer::new(key, &backend));
+    // A bitcoind of another release than the node is pinned to is refused
+    // here, before anything else is asked of it or opened. One that does
+    // not answer is not: the first call that needs it fails, as it did.
+    if let Err(error @ crate::da::annex::DaError::UnsupportedCore(_)) = backend.connect().await {
+        anyhow::bail!("bitcoind at {}: {error}", settings.bitcoind.url);
+    }
     let pruned = match backend {
         crate::da::network::BitcoinNetwork::Mainnet(_) => {
             check_mainnet_bitcoind(&backend, &settings).await?

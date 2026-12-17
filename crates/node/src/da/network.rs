@@ -38,11 +38,20 @@
 //! within the retained blocks, while `Full` does not, and is refused on
 //! mainnet.
 //!
+//! # Bitcoin Core release (RPC backends)
+//!
+//! An RPC backend talks only to the Bitcoin Core release it is pinned to
+//! ([`PINNED_CORE_VERSION`], 31.3): it asks the node for its version when it
+//! first connects, before any other call, and refuses another
+//! ([`DaError::UnsupportedCore`]). A daemon replaced under a running backend
+//! is not asked again until the next start.
+//!
 //! [`AnnexDa`]: super::annex::AnnexDa
 //! [`transaction`]: BitcoinNetwork::transaction
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::bitcoin::{
     Address, Amount, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction,
@@ -52,6 +61,7 @@ pub use bitcoincore_rpc::Auth as RpcAuth;
 use bitcoincore_rpc::{
     Client, RpcApi,
     json::{ImportDescriptors, Timestamp},
+    jsonrpc,
 };
 use esplora_client::{AsyncClient, Builder as EsploraBuilder, api, r#async::DefaultSleeper};
 use tokio::sync::OnceCell;
@@ -65,6 +75,33 @@ pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
 /// Seconds an esplora request may take before it fails; without one a stalled
 /// endpoint holds the publish lock for as long as it likes.
 const ESPLORA_TIMEOUT_SECS: u64 = 30;
+
+/// How long a bitcoind request may take before it fails, in place of the RPC
+/// transport's 15 seconds. Bitcoin Core answers the wallet's listing of
+/// outputs, and a broadcast, only after its wallets have taken in what the
+/// mempool and the chain brought them, and a wallet syncs its database to
+/// disk about four times for each output a transaction pays it, when the
+/// transaction enters the mempool and again when a block confirms it: with
+/// Bitcoin Core 31.3 on an NVMe disk, 12 ms an output either time. Anyone
+/// can pay the funding address, so one standard transaction of 2 000 dust
+/// outputs holds those calls for 23 seconds each time, and several in a
+/// block for as long together. Two minutes waits that out instead of
+/// failing the round; a longer wait still fails, and the publisher tries
+/// again the next round. Past the timeout the transport sends a request
+/// once more on a new connection and waits as long again before it fails.
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The one Bitcoin Core release an RPC backend's node may run, as
+/// `getnetworkinfo` numbers it (31.3.0 is 310300). The RPC client's types
+/// require every field that release answers with, and the node's bitcoind
+/// tests run against it alone: Bitcoin Core 32 no longer returns
+/// `bip125-replaceable` from `gettransaction` and `getmempoolentry`, without
+/// which no pending or confirmed publication can be read. A node of another
+/// release is refused when the backend connects to it
+/// ([`DaError::UnsupportedCore`]). Moved together with `core_version` in
+/// `deploy/install-mainnet-node.sh`, once the bitcoind tests pass against
+/// the new release.
+pub const PINNED_CORE_VERSION: u64 = 310300;
 
 /// Default name of the watch-only wallet maintained on RPC backends.
 pub const DEFAULT_WATCH_WALLET: &str = "glass-coins-watch";
@@ -354,6 +391,19 @@ impl BitcoinNetwork {
             }))
         })
         .await
+    }
+
+    /// Connect an RPC backend to its node now, rather than on its first
+    /// call, so that a Bitcoin Core of another release than the pinned one
+    /// is refused at a start ([`DaError::UnsupportedCore`]) and not at the
+    /// first lookup. Nothing on esplora.
+    pub async fn connect(&self) -> Result<(), DaError> {
+        match self {
+            Self::MutinynetEsplora(_) => Ok(()),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) | Self::Mainnet(rpc) => {
+                rpc.node().await.map(|_| ())
+            }
+        }
     }
 
     /// Set up an RPC backend's watch-only wallet for `address` now, rather
@@ -1404,12 +1454,20 @@ impl RpcBackend {
         }
     }
 
-    /// The node-level client, built on first use.
+    /// The node-level client, built on first use, once its Bitcoin Core has
+    /// answered with the pinned release ([`PINNED_CORE_VERSION`]): every
+    /// call of the backend goes through it, or through the wallet client,
+    /// which is set up only after it.
     async fn node(&self) -> Result<Arc<Client>, DaError> {
         let config = self.config.clone();
         self.node
             .get_or_try_init(|| async move {
-                blocking(move || Ok(Arc::new(Client::new(&config.url, config.auth.clone())?))).await
+                blocking(move || {
+                    let node = rpc_client(&config.url, &config.auth)?;
+                    check_core_version(core_version(&node)?)?;
+                    Ok(Arc::new(node))
+                })
+                .await
             })
             .await
             .cloned()
@@ -1418,6 +1476,9 @@ impl RpcBackend {
     /// The wallet-scoped client; runs the watch-only wallet setup on first
     /// use (load/create wallet, import the publisher descriptor).
     async fn wallet(&self, descriptor: &str, address: &Address) -> Result<Arc<Client>, DaError> {
+        // Connected first: a Bitcoin Core of another release is refused
+        // before a wallet is loaded or created on it.
+        self.node().await?;
         let config = self.config.clone();
         let descriptor = descriptor.to_string();
         let address = address.clone();
@@ -1431,6 +1492,41 @@ impl RpcBackend {
     }
 }
 
+/// A client for bitcoind's JSON-RPC at `url`: the one `Client::new` builds,
+/// but for its timeout ([`RPC_TIMEOUT`]).
+fn rpc_client(url: &str, auth: &RpcAuth) -> Result<Client, DaError> {
+    let (user, pass) = auth.clone().get_user_pass()?;
+    let mut transport = jsonrpc::simple_http::Builder::new()
+        .timeout(RPC_TIMEOUT)
+        .url(url)
+        .map_err(|e| bitcoincore_rpc::Error::JsonRpc(e.into()))?;
+    if let Some(user) = user {
+        transport = transport.auth(user, pass);
+    }
+    Ok(Client::from_jsonrpc(jsonrpc::Client::with_transport(
+        transport.build(),
+    )))
+}
+
+/// The version of the Bitcoin Core behind `node` (`getnetworkinfo`, read as
+/// JSON: no field another release adds or drops fails the question).
+fn core_version(node: &Client) -> Result<u64, DaError> {
+    let info: serde_json::Value = node.call("getnetworkinfo", &[])?;
+    info["version"]
+        .as_u64()
+        .ok_or_else(|| DaError::WalletSetup("getnetworkinfo named no version".to_string()))
+}
+
+/// Refuse a Bitcoin Core reporting `version` unless it is the pinned
+/// release ([`PINNED_CORE_VERSION`]).
+fn check_core_version(version: u64) -> Result<(), DaError> {
+    if version == PINNED_CORE_VERSION {
+        Ok(())
+    } else {
+        Err(DaError::UnsupportedCore(version))
+    }
+}
+
 /// Load (or create) the watch-only wallet and make sure the publisher's
 /// descriptor is imported. Runs on the blocking pool; with a rescan
 /// configured the import blocks until bitcoind finishes rescanning.
@@ -1439,7 +1535,7 @@ fn setup_watch_wallet(
     descriptor: &str,
     address: &Address,
 ) -> Result<Client, DaError> {
-    let node = Client::new(&config.url, config.auth.clone())?;
+    let node = rpc_client(&config.url, &config.auth)?;
     match node.load_wallet(&config.wallet) {
         Ok(_) => {}
         Err(e) if rpc_error_code(&e) == Some(RPC_WALLET_ALREADY_LOADED) => {}
@@ -1454,7 +1550,7 @@ fn setup_watch_wallet(
         config.url.trim_end_matches('/'),
         config.wallet
     );
-    let wallet = Client::new(&wallet_url, config.auth.clone())?;
+    let wallet = rpc_client(&wallet_url, &config.auth)?;
 
     let info = wallet.get_address_info(address)?;
     // Descriptor wallets report imported watch-only descriptors as "mine";
@@ -2075,6 +2171,32 @@ mod tests {
             assert_eq!(backend.expected_chain(), Some("main"));
             assert!(matches!(backend, BitcoinNetwork::Mainnet(_)));
         }
+    }
+
+    /// Only the pinned Bitcoin Core release passes; any other, earlier or
+    /// later, is refused, naming the version found, the release the node is
+    /// pinned to and what to do.
+    #[test]
+    fn only_the_pinned_bitcoin_core_release_is_accepted() {
+        assert_eq!(PINNED_CORE_VERSION, 310300);
+        assert!(check_core_version(PINNED_CORE_VERSION).is_ok());
+        for other in [0, 280000, 310000, 310200, 310301, 310400, 320100] {
+            let refused = check_core_version(other);
+            assert!(
+                matches!(refused, Err(DaError::UnsupportedCore(found)) if found == other),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            check_core_version(320100).unwrap_err().to_string(),
+            "Bitcoin Core 32.1.0 is not supported: this node is pinned to 31.3 (install that \
+             release from bitcoincore.org)"
+        );
+        assert_eq!(
+            check_core_version(280000).unwrap_err().to_string(),
+            "Bitcoin Core 28.0.0 is not supported: this node is pinned to 31.3 (install that \
+             release from bitcoincore.org)"
+        );
     }
 
     /// A transaction other than the one asked for is refused; the one asked

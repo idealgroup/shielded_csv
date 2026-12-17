@@ -239,6 +239,17 @@ validator or publisher a non-signing node pins by `[validator] pubkey` or
 through an SSH tunnel). At startup it then refuses a `bitcoind` whose
 `getblockchaininfo` names another chain than `main`.
 
+On every `bitcoind` backend, `regtest` and `bitcoin` alike, the node is pinned to Bitcoin
+Core 31.3, a final release from bitcoincore.org and the one its bitcoind tests run
+against (`PINNED_CORE_VERSION`, `crates/node/src/da/network.rs`). Bitcoin Core 32 is not
+supported yet: it no longer returns `bip125-replaceable` from `gettransaction` and
+`getmempoolentry`, which the node's RPC client requires. The node asks the daemon for
+its version (`getnetworkinfo`) when it starts, before it opens its ledger, and exits on
+another release; the bridge's payout wallet, a connection of its own, asks again when
+it first connects. The mainnet installer refuses a host on another release before it
+installs. A daemon replaced under a running node is not asked again until the node
+restarts.
+
 The `bitcoind` may be pruned. The node needs no transaction index: it reads a block's
 transactions by the block's hash, and its own transactions through a watch-only wallet
 (`glass-coins-watch`) holding the funding address's descriptor; the explorer's

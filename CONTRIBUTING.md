@@ -282,12 +282,26 @@ perform real external operations; running tests does not authorize either.
 DA funding key; no test runs it, and only a task that authorizes mainnet publication
 may.
 `da = "regtest"` runs against a local `bitcoind -regtest` instead (`[bitcoind]`
-in the config). One ignored test starts its own `bitcoind` (it must be on the
-`PATH`) and takes a withdrawal through to a mined payout transaction:
+in the config). The node is pinned to Bitcoin Core 31.3, a final release from
+bitcoincore.org and the one its bitcoind tests run against, and refuses a
+`bitcoind` of any other release when it connects (`PINNED_CORE_VERSION` in
+`crates/node/src/da/network.rs`). Bitcoin Core 32 is not supported yet: it no
+longer returns `bip125-replaceable` from `gettransaction` and
+`getmempoolentry`, which the node's RPC client requires. One ignored test
+starts its own `bitcoind` (it must be on the `PATH`) and takes a withdrawal
+through to a mined payout transaction; five more publish through a regtest
+node started as the first one's doc comment says
+(`regtest_rpc_round_trip` in `crates/node/src/da/annex.rs`):
 
 ```sh
 cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
+cargo test -p glass-node regtest_ -- --ignored --test-threads 1
 ```
+
+Moving the pin changes that constant and `core_version` in
+[`deploy/install-mainnet-node.sh`](deploy/install-mainnet-node.sh), which
+refuses a host on another release before it installs, together, after both
+commands pass against the new release.
 
 ### Keeping testers' wallets
 

@@ -3,8 +3,9 @@
 //! it and running the bridge with a funded payout key, and the `glass
 //! wallet` binary withdrawing to an address of a bitcoind wallet.
 //!
-//! `#[ignore]`: it needs `bitcoind` on the `PATH` (Bitcoin Core 25 or
-//! later) and takes about a minute, most of it the node's five-second scan
+//! `#[ignore]`: it needs `bitcoind` on the `PATH` (Bitcoin Core 31.3, the
+//! final release from bitcoincore.org the node is pinned to: it refuses any
+//! other) and takes about a minute, most of it the node's five-second scan
 //! and settlement intervals. It starts its own bitcoind in a scratch
 //! directory on free ports and stops it afterwards:
 //!

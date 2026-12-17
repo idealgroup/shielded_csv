@@ -21,6 +21,10 @@ records=$faucet_dir/faucet/wallet
 campaign_marker=$etc/faucet-mainnet-campaign
 lib=/usr/local/lib/glass-mainnet
 binary=/usr/local/bin/glass-mainnet
+# The one Bitcoin Core release the node talks to, as getnetworkinfo numbers
+# it: PINNED_CORE_VERSION in crates/node/src/da/network.rs. Move both
+# together.
+core_version=310300
 fail() { echo "$*" >&2; exit 1; }
 # The faucet's campaign records must be ones it could have left, and once
 # the root marker records that the window opened, all of them. The faucet's
@@ -32,6 +36,19 @@ check_records() {
 # Check the candidate, policy and existing custody before changing service.
 getent group bitcoin >/dev/null || fail "Set up Bitcoin Core first."
 systemctl is-active --quiet bitcoind
+# The node refuses any other Bitcoin Core release when it starts, which at
+# a first start would be after its permit is issued. Ask the running daemon
+# as the node does ([bitcoind] in the config); the cookie stays off curl's
+# command line.
+core=$(printf 'user = "%s"\n' "$(cat /var/lib/bitcoind/.cookie)" |
+  curl --noproxy '*' -fsS --max-time 6 -K - \
+    --data-binary '{"jsonrpc":"1.0","id":"install","method":"getnetworkinfo","params":[]}' http://127.0.0.1:8332/ |
+  python3 -I -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["version"]))') ||
+  fail "Bitcoin Core did not report its version."
+[[ $core == "$core_version" ]] ||
+  fail "Bitcoin Core $((core / 10000)).$((core / 100 % 100)).$((core % 100)) is not supported:" \
+    "this release is pinned to $((core_version / 10000)).$((core_version / 100 % 100))" \
+    "(install that release from bitcoincore.org)."
 systemctl is-active --quiet caddy
 grep -Eq '^import /etc/caddy/conf.d/\*\.caddy$' /etc/caddy/Caddyfile || fail "Caddy must import the site's directory."
 for user in glass-mainnet-node "$faucet" "$app" glass-mainnet-status; do

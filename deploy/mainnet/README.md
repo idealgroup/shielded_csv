@@ -125,8 +125,22 @@ public test credentials.
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
 | Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_VALIDATOR_SECRET`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and separate validator and DA keys. Only the node gets the latter two, via a root-only systemd environment file. |
 
-Use a dedicated Linux host. Install and sync Bitcoin Core 28+ as
-`bitcoind.service` using [mainnet-bitcoin.conf](../mainnet-bitcoin.conf).
+Use a dedicated Linux host. Install and sync Bitcoin Core 31.3, a final
+release from bitcoincore.org, as `bitcoind.service` using
+[mainnet-bitcoin.conf](../mainnet-bitcoin.conf). The node is pinned to that
+release, the one its bitcoind tests run against. Bitcoin Core 32 is not
+supported yet: it no longer returns `bip125-replaceable` from
+`gettransaction` and `getmempoolentry`, which the node's RPC client
+requires. The pin is enforced twice. The installer asks the running daemon
+for its version before it changes anything and refuses another release.
+The node asks when it starts and exits, touching nothing, on another. A
+daemon replaced under a running node is not asked again until that node
+restarts, which then fails: hold the Bitcoin Core package, and upgrade it
+only together with a node release that moves the pin. Moving it changes
+`PINNED_CORE_VERSION` in `crates/node/src/da/network.rs` and `core_version`
+in [the installer](../install-mainnet-node.sh) together, after the ignored
+bitcoind tests ([Contributing](../../CONTRIBUTING.md)) pass against the new
+release.
 Check the chain, end of initial sync, pruned height and cookie access for
 group `bitcoin`. Retain every block from the scan start for the network's
 lifetime. Install systemd, Python 3.9+, Bash, iproute2, curl, Node.js 22 at
@@ -311,6 +325,9 @@ The faucet's campaign schedule (`campaign_start`, `campaign_start_hour_utc`,
 `campaign_days`, `campaign_repeat`) is fixed once installed: the faucet deletes records that
 are not for the window the schedule gives, so an upgrade that changes it is
 refused.
+A node that exits naming an unsupported Bitcoin Core release has opened
+nothing, and systemd starts it again every 10 seconds: it carries on once
+the daemon is the pinned release again.
 A partial install or exit 65, 66, 77 or 78 needs operator inspection.
 Preserve pending signed state. Never reissue a permit, start with an empty
 directory, or roll back a signed log. If an upgrade fails after activation,

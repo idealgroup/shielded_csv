@@ -1322,6 +1322,22 @@ spent are remembered until a publication is built, so a listing that keeps
 offering them is worked through over successive attempts. The marker
 search runs off the async runtime's threads.
 
+Small outputs sent to the address do cost a `bitcoind` backend time. Bitcoin
+Core's wallet syncs its database to disk for every output a transaction pays
+the address, when the transaction enters the node's mempool and again when a
+block confirms it: about 12 ms an output either time with Bitcoin Core 31.3
+on an NVMe disk, so some 23 seconds for one standard transaction of 2 000
+outputs, and several such transactions add up. Until the wallet is through,
+Bitcoin Core answers neither a listing of the address's outputs nor a
+broadcast, of any transaction. The node waits two minutes for an answer,
+sends the request once more and waits as long again (`RPC_TIMEOUT`,
+`crates/node/src/da/network.rs`); a longer wait fails the flush with the
+RPC error, and the next flush tries again with what was signed before. So
+whoever pays for such outputs delays publications for as long as Bitcoin
+Core's wallet is busy with them. The scan asks the wallet nothing and goes
+on, held up only while a broadcast of the node's own waits: the two share
+one connection to Bitcoin Core.
+
 A publication's handle is its transaction, and the publisher has it once
 the backend accepts the broadcast, whether or not the backend then shows
 the transaction or lets it be read back within the wait that follows: the
