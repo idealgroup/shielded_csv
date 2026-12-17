@@ -44,8 +44,10 @@ issuance. Operators must accept and bound that risk independently.
    expire some visitors still reach the Mutinynet wallet; the new host's
    first requests wait for certificates. Then dispatch again with
    `first_start=false` (routine upgrades always do): its public checks must
-   pass. A routine dispatch accepts closed payout rails with a warning, so
-   confirm in its log that both rails are open. No job resets data.
+   pass. Before Dec 25 at 08:00 UTC, confirm the log reports both
+   providers ready and withdrawals scheduled. A provider outage during
+   a routine upgrade produces a warning and needs investigation. Once
+   the window opens, verify both withdrawal routes. No job resets data.
 6. The Mutinynet demo networks shut down after launch. Their coins are
    unbacked test coins and do not carry over: no Mutinynet balance appears
    in the mainnet wallet. Announce the shutdown before step 5's DNS change.
@@ -216,9 +218,12 @@ and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
 Set the same values in `/etc/glasscoins/payouts-mainnet.json`. First start
 rejects missing or mismatched times. Verify that each provider independently
 rejects new withdrawals before that instant, including direct requests.
-The public status service withholds new terms until then and keeps valid
-claim recovery available. Test both sides of the boundary with a simulated
-clock before launch.
+Before opening, healthy providers give a public bridge response with
+only `bridge`, `gate` and `opens_at`, and Lightning returns HTTP 503.
+This allows claim recovery while withholding new withdrawal terms.
+Only a healthy pair advertises the scheduled opening. If either provider
+fails its checks, the schedule disappears and first-start readiness fails.
+Test both sides of the boundary with a simulated clock before launch.
 
 Use the following shape for the host policy. Replace every placeholder,
 including the two positive integer **total** budgets in sats. Do not infer

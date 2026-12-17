@@ -171,19 +171,12 @@ node_ready() {
 }
 app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
 faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
-# First start requires both rails open. An upgrade accepts closed rails:
-# both open, or Lightning 503 and a bridge answer of `{}` or recovery only.
+# Healthy providers advertise the schedule before opening and full terms after.
 payouts_ready() {
   local bridge code
   bridge=$(http 9561/bridge/status) || return 1
   code=$(curl --noproxy '*' -sS --max-time 6 -o /dev/null -w '%{http_code}' "http://127.0.0.3:9561/lightning/status") || return 1
-  python3 -c '
-import json, sys
-status, code, first = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3] == "true"
-opened = code == "200" and isinstance(status, dict) and bool(status.get("lightning"))
-closed = code == "503" and isinstance(status, dict) and set(status) in (set(), {"bridge", "gate"})
-sys.exit(not (opened or (closed and not first)))
-' "$bridge" "$code" "$first"
+  python3 -I "$stage/check-discovery.py" "$bridge" "$code" "$first" "$(date -u +%FT%T+00:00)"
 }
 systemctl start "$node"
 ready "$node" node_ready

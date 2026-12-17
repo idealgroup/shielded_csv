@@ -110,7 +110,7 @@ jobs:
           echo "MAINNET_STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$INPUTS/ssh/config" target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
             deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py} \
-            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py} "deploy:$stage/"
+            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py,check-discovery.py} "deploy:$stage/"
 
       - name: Install one release and verify the public origins
         env:
@@ -132,20 +132,19 @@ jobs:
           status = json.load(sys.stdin)
           sys.exit((status["network"], status["courier"], status["login"]) != (sys.argv[1], sys.argv[2], "login/x"))
           ' "$(cat "$INPUTS/network-id")" "$wallet/courier"
-          # First start requires both payout rails open. A routine upgrade
-          # accepts closed rails: Lightning 503 and a bridge answer of {} or
-          # its recovery fields only, so a provider outage blocks no fix.
-          bridge=$(check "$wallet/bridge/status")
-          code=$(curl --silent --show-error --retry 3 --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/lightning/status")
-          python3 -c '
-          import json, sys
-          status, code, lightning, first = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "true"
-          opened = code == "200" and isinstance(status, dict) and status.get("lightning") == lightning
-          closed = code == "503" and isinstance(status, dict) and set(status) in (set(), {"bridge", "gate"})
-          if closed and not first:
-              print("::warning::Payout discovery is closed to new withdrawals" + (", claim recovery remains" if status else ""))
-          sys.exit(not (opened or (closed and not first)))
-          ' "$bridge" "$code" "$wallet/lightning" "$FIRST_START"
+          discovery() {
+            local bridge code
+            bridge=$(check "$wallet/bridge/status") || return 1
+            code=$(curl --silent --show-error --retry 3 --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/lightning/status") || return 1
+            python3 -I deploy/mainnet/check-discovery.py "$bridge" "$code" "$FIRST_START" "$(date -u +%FT%T+00:00)" "$wallet/lightning"
+          }
+          # Probes that straddle the withdrawal opening describe different
+          # sides of it, so refetch both together before failing.
+          for attempt in 1 2 3; do
+            discovery && break
+            (( attempt < 3 )) || exit 1
+            sleep 5
+          done
 
       - name: Remove the remote staging directory
         if: always() && env.MAINNET_STAGE != ''

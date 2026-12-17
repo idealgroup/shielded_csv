@@ -102,7 +102,9 @@ case ${0##*/} in
       fi
     fi ;;
   curl)
-    # PAYOUTS_CLOSED: discovery has closed both rails, keeping recovery.
+    if [[ -z ${PAYOUTS_CLOSED:-} && ${TODAY:-2026-12-17}T${HOUR:-00} < 2026-12-25T08 ]]; then
+      PAYOUTS_CLOSED='{"bridge":"test","gate":{"key":"02"},"opens_at":"2026-12-25T08:00:00Z"}'
+    fi
     case ${!#} in
       http://127.0.0.3:*/health) ;;
       http://127.0.0.3:9561/lightning/status)
@@ -112,7 +114,7 @@ case ${0##*/} in
       http://127.0.0.3:9540/status) echo '{"providers":["github","x"]}' ;;
       http://127.0.0.3:9561/bridge/status)
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo "${PAYOUTS_CLOSED}"
-        else echo '{"lightning":"https://wallet.example/lightning"}'; fi ;;
+        else echo '{"lightning":"https://wallet.example/lightning","opens_at":"2026-12-25T08:00:00Z"}'; fi ;;
       *) exit 2 ;;
     esac ;;
   *) exit 2 ;;
@@ -165,7 +167,7 @@ class MainnetInstall(unittest.TestCase):
         self.script.write_text(source)
         for path in (DEPLOY / 'keep-sdk-builds.sh', DEPLOY / 'node_config.py',
                      DEPLOY / 'glasscoins-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
-                     DEPLOY / 'mainnet/check-faucet-records.py',
+                     DEPLOY / 'mainnet/check-faucet-records.py', DEPLOY / 'mainnet/check-discovery.py',
                      DEPLOY / 'mainnet/payouts.mjs', *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
             shutil.copy(path, self.stage)

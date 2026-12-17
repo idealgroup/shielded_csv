@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createECDH } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -78,11 +80,43 @@ test("the wallet gets recovery only until midnight Pacific, then both withdrawal
   let time = opening - 1;
   const get = await serve(t, state, policy, () => time);
   const { bridge, gate } = state.bridge;
-  assert.deepEqual(await (await get("/bridge/status")).json(), { bridge, gate });
+  assert.deepEqual(await (await get("/bridge/status")).json(), { bridge, gate, opens_at: policy.opens_at });
   assert.equal((await get("/lightning/status")).status, 503);
+  for (const provider of [state.bridge, state.lightning]) {
+    provider.paused = "offline";
+    assert.deepEqual(await (await get("/bridge/status")).json(), { bridge, gate });
+    assert.equal((await get("/lightning/status")).status, 503);
+    delete provider.paused;
+  }
   time = opening;
   assert.deepEqual(await (await get("/bridge/status")).json(), state.bridge);
   assert.deepEqual(await (await get("/lightning/status")).json(), state.lightning);
+});
+
+test("first-start probes distinguish scheduled closure from outage and premature opening", async t => {
+  const state = fixture();
+  const opening = Date.parse(policy.opens_at);
+  let time = opening - 1;
+  const get = await serve(t, state, policy, () => time);
+  const probe = async (at, expected, first = true) => {
+    const body = await (await get("/bridge/status")).text();
+    const code = (await get("/lightning/status")).status;
+    const script = fileURLToPath(new URL("./check-discovery.py", import.meta.url));
+    const stamp = new Date(at).toISOString().replace("Z", "+00:00");
+    for (const args of [[], [state.bridge.lightning]]) {
+      const result = spawnSync("python3", ["-I", script, body, String(code), String(first), stamp, ...args]);
+      assert.equal(result.status, expected, result.stderr.toString());
+    }
+  };
+  await probe(time, 0);
+  await probe(opening, 1);
+  state.lightning.paused = "offline";
+  await probe(time, 1);
+  await probe(time, 0, false);
+  delete state.lightning.paused;
+  time = opening;
+  await probe(opening - 1, 1);
+  await probe(opening, 0);
 });
 
 test("only the wallet's two discovery routes are served, with no cached terms", async t => {

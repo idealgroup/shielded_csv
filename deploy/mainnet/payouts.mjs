@@ -195,7 +195,11 @@ export function payoutServer(wallet, network, policy, fetch = globalThis.fetch, 
     // Preflight can verify both providers before launch. The public wallet
     // gets only recovery data until the exact opening, even on the UTC date.
     const checked = await checking;
-    const visible = now() >= opensAt ? checked : { recovery: checked.recovery };
+    // Mark a scheduled closure only if both live provider checks passed.
+    // An outage must stay distinguishable from a healthy first start.
+    const visible = now() < opensAt && checked.bridge && checked.lightning
+      ? { recovery: { ...checked.recovery, opens_at: policy.opens_at } }
+      : checked;
     const [code, body] = answer(visible)[bitcoin ? "bitcoin" : "lightning"];
     res.setHeader("Content-Type", "application/json");
     res.writeHead(code).end(JSON.stringify(body));
