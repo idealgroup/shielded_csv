@@ -472,17 +472,24 @@ cannot prove reserves, gate enforcement, signing or settlement.
 ## External monitoring
 
 The [Caddy site](site.caddy) exposes the public health checks and explorer
-API over HTTPS while the node listens on loopback. Once the wallet origin is
+API over HTTPS while the node listens on loopback. bitcoind's RPC stays on
+the loopback too: the external monitor reads Bitcoin through
+`glass-mainnet-metrics.service` ([bitcoin-metrics.py](bitcoin-metrics.py)),
+which asks bitcoind a fixed set of read-only questions with its cookie on
+`127.0.0.3:9580`. Caddy forwards `/monitor/bitcoin` to it from the
+addresses in `MAINNET_MONITOR_SOURCE_IPS` only, answering 404 to every
+other. The deploy checks that its runner gets that 404. See
+[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics).
+Once the wallet origin is
 reachable, follow the [monitor installation and alert checks][monitor-guide]
 on the staging host. The monitor is installed separately from the staging
-network. Its commands copy files from `deploy/mainnet-monitor/`, which this
-checkout does not contain, so run them from a checkout of the linked monitor
-revision or any checkout that includes that directory.
+network, from `deploy/mainnet-monitor/` in this checkout. It needs a node whose
+explorer `/status` carries `publication`; the guide shows how to check.
 
 When the monitor is present, the [wallet build tests](../tests/test_mainnet_wallet.py)
 check its example settings against the rendered wallet and Caddy routes.
 
-[monitor-guide]: https://github.com/idealgroup/shielded_csv/blob/5cf28c2843e14d2120d1604bd6eff9c0bb96978e/deploy/mainnet-monitor/README.md
+[monitor-guide]: ../mainnet-monitor/README.md#public-wallet-routes
 
 ## Recovery and verification
 

@@ -1,0 +1,53 @@
+[Unit]
+Description=Shielded CSV: check the mainnet node from outside and post alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# No key and no account of its own: a fresh user each run, which can write
+# only its state directory (/var/lib/glass-mainnet-monitor, $STATE_DIRECTORY).
+DynamicUser=yes
+StateDirectory=glass-mainnet-monitor
+StateDirectoryMode=0700
+UMask=0077
+# Both files are root-only, written by the deploy (README.md) or, for a
+# webhook, by hand; systemd reads them before dropping privileges.
+# webhook.env holds the alert sink's secrets (the Telegram bot's token and
+# group, or the webhook's URL), which the monitor never prints.
+EnvironmentFile=/etc/glass-mainnet-monitor/monitor.env
+EnvironmentFile=/etc/glass-mainnet-monitor/webhook.env
+ExecStart=/usr/bin/python3 /opt/glass-mainnet-monitor/mainnet-monitor.py
+# A run ends within MONITOR_RUN_SECONDS (default 180), which must stay 5 s below
+# this (UNIT_TIMEOUT_SECONDS in the script), and saves its state and sends its
+# alerts inside that budget. This stops a run that hangs anyway before the
+# timer's next run is due.
+TimeoutStartSec=4min
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+# HTTP(S) out, and AF_UNIX for the name lookups that go through
+# systemd-resolved or another local NSS service.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

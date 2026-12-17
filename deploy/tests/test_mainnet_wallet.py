@@ -111,6 +111,8 @@ class PublicWallet(unittest.TestCase):
         wallet_site = self.site.split(host + " {", 1)[1].split("\n}", 1)[0]
         for key in services:
             self.assertIn(f'handle_path {urlsplit(self.wallet[key]).path}/* {{', wallet_site)
+        self.assertEqual(settings["MONITOR_METRICS_URL"], f"https://{ENV['MAINNET_WALLET_HOST']}"
+                                                          "/monitor/bitcoin")
 
     def test_bitcoin_metrics_are_served_to_the_monitor_only(self):
         # From the monitor's addresses only, the rest of /monitor/ not
