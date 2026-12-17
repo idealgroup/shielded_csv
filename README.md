@@ -26,7 +26,8 @@ version [rust-toolchain.toml](rust-toolchain.toml) pins, which CI also uses.
 ```sh
 cargo build --release
 
-# shielded_csv reads shielded_csv.toml from the working directory, so put one there
+# shielded_csv reads shielded_csv.toml from the working directory,
+# so put one there
 cp config/shielded_csv.example.toml shielded_csv.toml
 
 # which roles a node runs — payment intake, proof serving, archive — is
@@ -39,14 +40,14 @@ cp config/shielded_csv.example.toml shielded_csv.toml
 ALICE="./target/release/shielded_csv wallet --keyfile .data/alice.bin"
 BOB="./target/release/shielded_csv wallet --keyfile .data/bob.bin"
 
-$ALICE init && $BOB init          # accounts are created offline
+$ALICE init && $BOB init          # creating an account publishes nothing
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a payment request on a fresh diversified address
 $ALICE pay --to <request> 3             # one sigil for every --to; waits for the block,
                                         # ratchets and delivers to Bob's courier
 $BOB receive                            # pull proofs from the courier
 # Step by step: create-coin (repeatable), publish, ratchet, deliver <id>.
-# Sealed handoff: $ALICE pay --to <request> 3 coin.handoff; $BOB receive coin.handoff
+# Handoff by file: $ALICE pay --to <request> 3 coin.handoff; $BOB receive coin.handoff
 $ALICE balance && $BOB balance
 ```
 
@@ -77,8 +78,8 @@ cargo test            # unit plus end-to-end wallet ↔ node flows
 What exists today is the node side: the consensus accumulator, the proofs
 served over it, the publishing path onto Bitcoin, and a wallet that drives all
 three. The client-side proof system is stubbed, so complete account validity is
-not cryptographically established. The demo also has no bridge (`mint` credits a
-balance out of thin air) and no fee handling.
+not cryptographically established. The demo also has no deposits (`mint`
+credits a balance out of thin air) and no fee handling.
 
 ## Links
 
