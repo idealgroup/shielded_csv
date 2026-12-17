@@ -8,3 +8,5 @@ cert.pem
 client/pkg/
 dist/
 metrics.json
+# The MORPS key directory a MORPS network's build writes (build.mjs).
+client/morps-keys.bin

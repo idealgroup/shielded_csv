@@ -217,7 +217,7 @@ test("the wallet driver marks spends urgent and reads not", async () => {
     identity: () => "wallet-a",
     instance: () => "copy-1",
     pay: async () => ({ ids: [7] }),
-    history: () => [], holds_receipt: () => false, incoming: () => [], requests: () => [], contacts: () => [],
+    history: () => [], holds_receipt: () => false, incoming: () => [], failed_incoming: () => [], requests: () => [], contacts: () => [],
     introductions: () => [], paid_introduced_requests: () => [], sent_requests: () => [], received_requests: () => [],
   };
   const driver = createWalletDriver({
@@ -253,7 +253,7 @@ function driverOver(lock) {
     identity: () => "wallet-a",
     instance: () => "copy-1",
     pay: async (...args) => step("pay", { ids: [7] })(...args),
-    history: () => [], holds_receipt: () => false, incoming: () => [], requests: () => [], contacts: () => [],
+    history: () => [], holds_receipt: () => false, incoming: () => [], failed_incoming: () => [], requests: () => [], contacts: () => [],
     introductions: () => [], paid_introduced_requests: () => [], sent_requests: () => [], received_requests: () => [],
   };
   const driver = createWalletDriver({

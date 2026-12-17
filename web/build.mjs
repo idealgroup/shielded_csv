@@ -176,6 +176,26 @@ if (process.env.WALLET_TEST_GUIDE === "1") {
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
+
+// A network whose proofs are MORPS's (network.json names its `morps_key`)
+// serves its key directory at /morps-keys.bin (docs/morps.md, The prover).
+// MORPS's keygen draws nothing, so the file is built here rather than kept in
+// the repository: client/morps-keys.bin is reused while its family key is
+// the network's, written by `glass morps keygen` otherwise, and the build
+// stops on a key that is not the network's.
+const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+if (morpsKey) {
+  const keys = "client/morps-keys.bin";
+  const glass = (...args) =>
+    execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "glass-cli", "--bin", "glass", "--", "morps", ...args],
+      { cwd: "..", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
+  const held = fs.existsSync(keys) ? glass("key", path.join("web", keys)) : null;
+  const built = held === morpsKey ? held : glass("keygen", path.join("web", keys));
+  if (built !== morpsKey) {
+    throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
+  }
+  fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
+}
 // The wallet for other sites' pages and for servers (the wallet SDK), which
 // the server lets any origin read: the wasm-bindgen pair as built, in a
 // directory of sdk/ named by its content, kept by its readers for good, and
@@ -202,7 +222,7 @@ fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
 for (const file of fs.readdirSync(DIST, { recursive: true })) {
   const full = path.join(DIST, file);
-  if (!/\.(html|js|css|json|wasm)$/.test(file)) continue;
+  if (!/\.(html|js|css|json|wasm|bin)$/.test(file)) continue;
   const content = fs.readFileSync(full);
   fs.writeFileSync(full + ".br", zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
   fs.writeFileSync(full + ".gz", zlib.gzipSync(content, { level: 9 }));

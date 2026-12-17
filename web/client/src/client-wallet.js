@@ -916,6 +916,17 @@ function activateMetadata(instance) {
   metadata.activate(instance.identity(), [network.chain, GlassWallet.network_id(network)]);
 }
 
+// A network whose proofs are MORPS's (network.json names its `morps_key`)
+// needs its key directory before any wallet is made or opened: the site
+// serves it beside the app.
+async function loadMorpsKeys() {
+  if (!network.morps_key) return;
+  const response = await fetch(new URL("/morps-keys.bin", location.origin));
+  if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
+  const keys = new Uint8Array(await response.arrayBuffer());
+  GlassWallet.set_morps_keys(keys);
+}
+
 // A browser whose policy refuses to compile the wasm still has
 // `WebAssembly`, so index.html offers Create. WebKit tells that refusal by
 // naming the policy: a CompileError (or, in some builds, an EvalError)
@@ -948,10 +959,12 @@ function wasmLoadError(err) {
 
 async function ensureReady() {
   if (!ready) {
-    ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
-      ready = null;
-      throw wasmLoadError(err);
-    });
+    ready = init({ module_or_path: new URL(wasmUrl, location.origin) })
+      .then(loadMorpsKeys)
+      .catch((err) => {
+        ready = null;
+        throw wasmLoadError(err);
+      });
   }
   await ready;
 }

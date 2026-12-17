@@ -179,6 +179,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return [1];
     },
     incoming: () => fixture.incoming.get(identity) ?? [],
+    failed_incoming: () => [],
     receive: async (text) => {
       assert.ok(lock.holding, "handoffs are received under the wallet lock");
       receivedHandoffs.push(text);

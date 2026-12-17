@@ -114,3 +114,13 @@ test("an introduced request's paid and settled are the wallet's, not read from t
   }, 20);
   assert.deepEqual(introductions[0].requests.map((r) => [r.mailbox, r.paid, r.settled]), [["settled", true, true], ["unsettled", true, false], ["open", false, false]]);
 });
+
+test("failed incoming payments are listed newest first, apart from the transfers", () => {
+  const failed = [{ coin: "old", address: "address-old", amount: 2 }, { coin: "new", address: "address-new", amount: 7 }];
+  const result = activityHistory({ history: [], receipt: false, incoming: [], failed, requests: [] });
+  assert.deepEqual(result.failedIncoming, [
+    { id: "failed-new", coin: "new", amount: 7, counterparty: "address-new" },
+    { id: "failed-old", coin: "old", amount: 2, counterparty: "address-old" },
+  ]);
+  assert.deepEqual(result.transfers, []);
+});

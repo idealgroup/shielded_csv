@@ -64,7 +64,7 @@ function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1"
     async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver_pending() { calls.pendingDeliveries++; },
-    incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions() { return this.arrived; }, paid_introduced_requests: () => [], arrived: [],
+    incoming: () => [], failed_incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions() { return this.arrived; }, paid_introduced_requests: () => [], arrived: [],
     set_courier: () => assert.fail("the cycle must not change the wallet's own courier"),
     set_collect_couriers(couriers) { calls.collected.push(couriers); },
     contacts_courier: () => "https://contacts.example",

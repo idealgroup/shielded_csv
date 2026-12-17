@@ -6,7 +6,8 @@ import { tipRevocable } from "./tips.js";
 // payment (`queued`), a gift this wallet made (`gift`), a request of this
 // wallet's own (`asked`, a faucet ask among them), a request between it and
 // a contact (`contactRequest`), one an introduction carried, open
-// (`introduced`) or paid by this wallet (`introducedPaid`).
+// (`introduced`) or paid by this wallet (`introducedPaid`), or an incoming
+// payment that failed (`failedIncoming`).
 
 // Which of Activity's segments lists a row. A paid request goes with the
 // payments: "sent" for one this wallet paid (a contact's, or one an
@@ -17,8 +18,10 @@ import { tipRevocable } from "./tips.js";
 // sent it, is "requests", which no segment lists but All (one still open
 // is Pending's too, `pendingGroup`). Every other row by its payment's
 // direction, "received" for one that came in, "sent" for every other
-// (payments, queued payments, withdrawals, gifts, tips).
+// (payments, queued payments, withdrawals, gifts, tips); a failed incoming
+// payment is "received".
 export function activityKind(row) {
+  if (row.failedIncoming) return "received";
   if (row.contactRequest?.state === "paid") return row.contactRequest.kind === "received" ? "sent" : "received";
   if (row.introducedPaid) return "sent";
   if (row.asked || row.contactRequest || row.introduced) return "requests";
@@ -90,6 +93,8 @@ export function pendingGroup(row, { requestStatus = {}, faucet = {} } = {}) {
   if (row.queued) return "you";
   if (row.introduced) return "you";
   if (row.introducedPaid) return null;
+  // A failed incoming payment waits on its sender to send it again.
+  if (row.failedIncoming) return "others";
   if (row.contactRequest) {
     if (row.contactRequest.state !== "open") return null;
     return row.contactRequest.kind === "received" ? "you" : "others";

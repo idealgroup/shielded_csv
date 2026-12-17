@@ -2,7 +2,7 @@ import { transferProgress } from "./transfer-progress.js";
 import { isoTime } from "./time-ago.js";
 
 // Map a wallet snapshot to Activity without changing verification candidates.
-export function activityHistory({ history, receipt, incoming, requests, contacts = [], introductions = [], paidIntroduced = [], sentRequests = [], receivedRequests = [] }, limit = 20) {
+export function activityHistory({ history, receipt, incoming, failed = [], requests, contacts = [], introductions = [], paidIntroduced = [], sentRequests = [], receivedRequests = [] }, limit = 20) {
   // Handed over by their payers once preconfirmed, verified; not in the
   // balance until their sigils land and the wallet completes their proofs.
   // A payment may have several prepared candidates. Show its latest retained
@@ -22,6 +22,15 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
     type: "TRANSFER",
     created: i.timestamp ? isoTime(i.timestamp) : null,
     memo: "Not yet in balance",
+  }));
+  // Handed over, then failed: their sigils are not the first valid entry
+  // under their nullifiers. The sender can send each again; one credited
+  // later is no longer listed. Newest first, as Activity is.
+  const failedIncoming = [...failed].reverse().map((f) => ({
+    id: `failed-${f.coin}`,
+    coin: f.coin,
+    amount: Number(f.amount),
+    counterparty: f.address,
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
@@ -107,5 +116,5 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
   // the wallet decides them (`introductions`), not read from the history;
   // one paid is kept by the wallet once its introduction is dismissed as
   // settled (`paidIntroduced`, `paid_introduced_requests`).
-  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, paidIntroduced, sentRequests, receivedRequests };
+  return { transfers: [...announced, ...transfers].slice(0, limit), failedIncoming, mailboxPayments, requested, contacts, introductions, paidIntroduced, sentRequests, receivedRequests };
 }

@@ -19,6 +19,7 @@ test("each row is in one segment: requests, received or sent", () => {
   }
   assert.equal(activityKind(received()), "received");
   assert.equal(activityKind(sent()), "sent");
+  assert.equal(activityKind({ failedIncoming: true }), "received");
   assert.equal(activityKind({ direction: "OUTGOING", status: "GIFT", gift: {} }), "sent");
   assert.equal(activityKind({ direction: "OUTGOING", status: "QUEUED", queued: {} }), "sent");
 });
@@ -211,6 +212,7 @@ const cases = [
   ["a direct tip", { direction: "OUTGOING", status: "COMPLETED", tip: { handle: "bob" } }, null],
   ["a payment preconfirmed, not in the balance", { direction: "INCOMING", status: "PRECONFIRMED" }, "others"],
   ["a payment received", { direction: "INCOMING", status: "COMPLETED" }, null],
+  ["an incoming payment that failed", { failedIncoming: true }, "others"],
   ["a payment still being sent", { direction: "OUTGOING", status: "PENDING" }, "others"],
   ["a payment sent", { direction: "OUTGOING", status: "COMPLETED" }, null],
   ["a withdrawal still being sent", withdrawal("unclaimed", { status: "PENDING" }), "others"],

@@ -7896,6 +7896,26 @@ function paidIntroducedRow(item, payment) {
   };
 }
 
+// A failed incoming payment (`failed_incoming`), as `glass wallet receive`
+// reports it.
+function failedIncomingRow(row) {
+  return {
+    title: "Incoming payment failed",
+    meta: "The sender can send it again",
+    right: (
+      <>
+        {amountOf(formatBtc(row.amount))}
+        {subOf("Failed", "text-red-600 dark:text-red-400")}
+      </>
+    ),
+    notes: (
+      <span className="text-[12px] leading-snug">
+        Its sigil is not the first valid entry under its nullifier, so it was not credited. The sender can send it again.
+      </span>
+    ),
+  };
+}
+
 // Add the sender of an introduced request as a contact under a name: Add
 // contact only, or Add and pay, which adds them and opens Send with the
 // request. `field`: its name field, which the tap that opens the form
@@ -8090,7 +8110,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // (the transfers kept in their order). One payment, one row: a request of
 // this wallet's own that was paid is the payment's row, and the transfer
 // that funds a gift is the gift's.
-function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], contacts = [], paidRequests }) {
+function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], failedIncoming = [], contacts = [], paidRequests }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -8182,7 +8202,8 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
   }
-  return [...waiting, ...rows];
+  // Failed incoming payments carry no time: first, with the queued ones.
+  return [...waiting, ...failedIncoming.map((f) => ({ ...f, failedIncoming: true })), ...rows];
 }
 
 // Activity's rows (`historyRows`), as `filter`, `types` and `query` leave
@@ -8248,6 +8269,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
       const { introduction, request } = tx.introduced;
       return { texts: ["Payment request", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
     }
+    if (tx.failedIncoming) return { texts: ["Incoming payment failed"], amount: tx.amount, addresses: [tx.counterparty] };
     if (tx.introducedPaid) {
       const item = tx.introducedPaid;
       return { texts: ["Payment request", "Paid", item.memo], amount: item.amount, addresses: [item.card, item.mailbox] };
@@ -8326,6 +8348,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                     onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} />;
                   return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment, onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
                 }
+                if (tx.failedIncoming) return <HistoryRow key={tx.id} {...common} {...failedIncomingRow(tx)} />;
                 if (tx.introducedPaid) return <HistoryRow key={tx.id} {...common} {...paidIntroducedRow(tx.introducedPaid, paymentOf(tx.introducedPaid.payments))} />;
                 if (tx.introduced) {
                   const { introduction, request } = tx.introduced;
@@ -9203,7 +9226,7 @@ export function App() {
       const owner = metadata.identity;
       const generation = walletGeneration.current;
       const { available, view: balanceView } = await wallet.getBalance();
-      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, paidIntroduced = [], sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication, view } = await wallet.getHistory(20);
+      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, paidIntroduced = [], failedIncoming, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication, view } = await wallet.getHistory(20);
       const known = await contactAddresses(listed, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       // A read that straddled another wallet's arrival is not shown: the
@@ -9211,7 +9234,7 @@ export function App() {
       if (!sameView(balanceView, view)) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, paidIntroduced, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
+      const next = { contacts: listed, introductions, paidIntroduced, failedIncoming, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
       // A request, a contact's or one an introduction carried, or an
       // introduction with none, not seen before: a notice, which leaves the
       // tab as it is. A request's opens Activity's history, where it is. A
@@ -11477,12 +11500,12 @@ export function App() {
       )}
     </div>
   );
-  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length);
+  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length || book.failedIncoming?.length);
   // Activity's rows, for its list, Home's preview and the chips offered.
   const activityRows = historyRows({
     transfers: shownTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
     walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null,
-    requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, contacts: book.contacts, paidRequests: contactRequests.paid,
+    requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, failedIncoming: book.failedIncoming, contacts: book.contacts, paidRequests: contactRequests.paid,
   });
   // What Pending's rule reads besides the rows (`pendingGroup`): the
   // wallet's word on its requests, and what this browser can do with a

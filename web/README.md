@@ -1204,6 +1204,10 @@ recently retained candidate. Replacement candidates remain separate in the
 wallet for verification, and duplicates do not consume the Activity row limit.
 The production snapshot mapping is in `client/src/activity.js`; its regressions
 import that module directly, without extracting or evaluating browser source.
+An incoming payment that failed because its sigil is not the first valid entry
+under its nullifier (`failed_incoming`, the wallet's last 50) is a row of its
+own, Incoming payment failed, saying the sender can send it again: under All,
+Received and Pending's Waiting on others, until the coin is credited.
 
 Activity uses each transfer's independent confirmation progress. A coin handed
 to its courier while pending remains Preconfirmed until publication verifies,
