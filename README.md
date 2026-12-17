@@ -30,6 +30,13 @@ cargo build --release
 # so put one there
 cp config/shielded_csv.example.toml shielded_csv.toml
 
+# the validator signs with an XMSS service key: make one (about a minute),
+# put the service_key line it prints in [validator], and uncomment
+# service_key_file, service_leaves and data_dir there, which name these paths
+mkdir -p .data
+SHIELDED_CSV_SERVICE_SEED=$(openssl rand -hex 32) ./target/release/shielded_csv node keygen \
+  --out .data/validator.key --leaves 0 65536 --data-dir .data/validator
+
 # which roles a node runs — payment intake, proof serving, archive — is
 # toggled per section in that file
 ./target/release/shielded_csv node
