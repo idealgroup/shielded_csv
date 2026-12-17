@@ -48,7 +48,7 @@ use glass_wallet::faucet_tokens::{
 };
 use glass_wallet::storage::{FileStorage, Storage};
 
-/// The day `now` (Unix seconds) falls on: days since the epoch, in UTC.
+/// Day number from Unix seconds adjusted for the campaign start hour.
 pub fn day_of(now: u64) -> u32 {
     (now / DAY) as u32
 }
@@ -159,7 +159,7 @@ impl PrivateKeyStore for OneKey {
 pub const FIRST: u32 = 0;
 
 /// The days the faucet pays claims on: `days` of them from `start` (days
-/// since the Unix epoch, UTC).
+/// since the Unix epoch, labelled by the UTC date each day starts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Campaign {
     pub start: u32,

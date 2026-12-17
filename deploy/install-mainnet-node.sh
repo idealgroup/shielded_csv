@@ -26,7 +26,7 @@ fail() { echo "$*" >&2; exit 1; }
 # the root marker records that the window opened, all of them. The faucet's
 # unit runs the same check, installed in $lib, before every start.
 check_records() {
-  python3 -I "$1/check-faucet-records.py" "$etc/$config" "$records" "$campaign_marker" "$etc/network-mainnet" "$(date -u +%F)"
+  python3 -I "$1/check-faucet-records.py" "$etc/$config" "$records" "$campaign_marker" "$etc/network-mainnet" "$(date -u +%FT%T+00:00)"
 }
 
 # Check the candidate, policy and existing custody before changing service.

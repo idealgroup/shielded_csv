@@ -26,7 +26,9 @@ COMMAND = r'''#!/usr/bin/env bash
 set -eu
 case ${0##*/} in
   getent|id|sync|sleep|caddy) ;;
-  date) echo "${TODAY:-2026-12-17}" ;;
+  date)
+    [[ $* == "-u +%FT%T+00:00" ]] || exit 2
+    echo "${TODAY:-2026-12-17}T${HOUR:-00}:00:00+00:00" ;;
   install)
     args=()
     while (( $# )); do
@@ -72,7 +74,7 @@ case ${0##*/} in
       # before the campaign ends on December 25.
       records=$HOST/var/lib/glass-mainnet-faucet/faucet/wallet
       [[ -e $records/welcomed.json ]] || echo 0 > "$records/welcomed.json"
-      if [[ ${TODAY:-2026-12-17} < 2026-12-25 ]]; then
+      if [[ ${TODAY:-2026-12-17}T${HOUR:-00} < 2026-12-25T08 ]]; then
         for name in tokens.key issued.json spent.json; do
           [[ -e $records/$name ]] || echo '{}' > "$records/$name"
         done
@@ -288,7 +290,7 @@ class MainnetInstall(unittest.TestCase):
         installed = self.config.read_text()
         # The faucet would delete its records as another window's.
         for field, replacement in [('campaign_start', '"2026-12-19"'), ('campaign_days', '7'),
-                                   ('campaign_repeat', 'true')]:
+                                   ('campaign_start_hour_utc', '0'), ('campaign_repeat', 'true')]:
             with self.subTest(field=field):
                 changed = re.sub(rf'(?m)^{field} = .*$', f'{field} = {replacement}', installed, count=1)
                 self.assertNotEqual(installed, changed)
@@ -341,7 +343,7 @@ class MainnetInstall(unittest.TestCase):
         # The root marker outlives a restore that lost all three.
         for name in ('tokens.key', 'issued.json', 'spent.json'):
             (self.records / name).unlink()
-        self.assertIn('opened campaign', self.deploy(refuse=True, TODAY='2026-12-24'))
+        self.assertIn('opened campaign', self.deploy(refuse=True, TODAY='2026-12-25', HOUR='07'))
         self.unchanged()
         self.marker.unlink()
         (self.records / 'tokens.key').write_text('restored alone')
@@ -354,7 +356,7 @@ class MainnetInstall(unittest.TestCase):
         self.unchanged()
         welcomed.with_name('saved').rename(welcomed)
         # The faucet deletes the secret and records when the campaign ends.
-        self.deploy(TODAY='2026-12-26')
+        self.deploy(TODAY='2026-12-25', HOUR='08')
         (self.records / 'tokens.key').write_text('left by an interrupted deletion')
         self.deploy(TODAY='2027-01-10')
 
@@ -374,13 +376,14 @@ class MainnetInstall(unittest.TestCase):
         command = [re.sub(r'^/(etc|var/lib|usr/local)/', rf'{self.host}/\1/', arg) for arg in command]
         start = lambda today: subprocess.run([sys.executable, *command[1:], today],
                                              capture_output=True, text=True)
-        self.assertEqual(start('2026-12-20').returncode, 0)
+        self.assertEqual(start('2026-12-20T00:00:00+00:00').returncode, 0)
         for name in ('tokens.key', 'issued.json', 'spent.json'):
             (self.records / name).unlink()
-        refused = start('2026-12-20')
+        refused = start('2026-12-20T00:00:00+00:00')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('opened campaign', refused.stderr)
-        self.assertEqual(start('2026-12-25').returncode, 0)
+        self.assertIn('opened campaign', start('2026-12-25T07:59:59+00:00').stderr)
+        self.assertEqual(start('2026-12-25T08:00:00+00:00').returncode, 0)
 
 
     def test_routine_upgrades_proceed_while_payouts_are_closed(self):
@@ -421,7 +424,7 @@ class FaucetRecordCheck(unittest.TestCase):
 
     def run_check(self, today='2026-12-20'):
         return subprocess.run([sys.executable, '-I', self.check, self.config, self.records, self.marker,
-                               self.network, today], capture_output=True, text=True)
+                               self.network, today + 'T00:00:00+00:00'], capture_output=True, text=True)
 
     def files(self, *names):
         for name in ('welcomed.json', 'tokens.key', 'issued.json', 'spent.json'):
@@ -494,7 +497,7 @@ class FaucetRecordCheck(unittest.TestCase):
         self.files('welcomed.json', 'tokens.key', 'issued.json', 'spent.json')
         with mock.patch.object(module.os, 'fsync', fsync):
             module.check(self.config, self.records, self.marker, self.network,
-                         datetime.date(2026, 12, 20))
+                         datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc))
         self.assertEqual(self.marker.read_text(), NETWORK + '\n')
         parent = self.marker.parent.stat()
         self.assertEqual([stat.S_ISDIR(item.st_mode) for item in synced], [False, True])

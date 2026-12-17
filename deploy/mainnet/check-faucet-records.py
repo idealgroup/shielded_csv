@@ -1,6 +1,6 @@
 """Refuse a mainnet faucet start, or an upgrade, that would remake lost records.
 
-    check-faucet-records.py CONFIG RECORDS MARKER NETWORK_RECORD [TODAY]
+    check-faucet-records.py CONFIG RECORDS MARKER NETWORK_RECORD [UTC_TIMESTAMP]
 
 Run as root: by the installer before it changes anything, and by
 glass-mainnet-faucet.service before every start (`ExecStartPre=+`), a plain
@@ -35,12 +35,14 @@ import node_config  # noqa: E402
 ORDER = ("issued.json", "spent.json", "tokens.key")
 
 
-def campaign_over(config, today):
+def campaign_over(config, now):
     text = node_config.read_file(config)
     start = datetime.date.fromisoformat(node_config.setting(text, "faucet", "campaign_start"))
+    hour = node_config.integer(text, "faucet", "campaign_start_hour_utc") or 0
+    opening = datetime.datetime.combine(start, datetime.time(hour, tzinfo=datetime.timezone.utc))
     days = node_config.integer(text, "faucet", "campaign_days")
     repeat = node_config.boolean(text, "faucet", "campaign_repeat")
-    return repeat is False and days is not None and today >= start + datetime.timedelta(days=days)
+    return repeat is False and days is not None and now >= opening + datetime.timedelta(days=days)
 
 
 def present(path):
@@ -50,11 +52,11 @@ def present(path):
         return False
 
 
-def check(config, records, marker, network_record, today):
+def check(config, records, marker, network_record, now):
     marked = marker.exists()
     if marked and not present(records / "welcomed.json"):
         raise SystemExit("Missing the faucet's welcome record. Restore the faucet wallet directory whole.")
-    if campaign_over(config, today):
+    if campaign_over(config, now):
         return
     found = [present(records / name) for name in ORDER]
     count = sum(found)
@@ -86,10 +88,12 @@ def main(argv):
         raise SystemExit(__doc__.splitlines()[2].strip())
     config, records, marker, network_record = map(Path, argv[1:5])
     if len(argv) == 6:
-        today = datetime.date.fromisoformat(argv[5])
+        now = datetime.datetime.fromisoformat(argv[5])
+        if now.tzinfo is None:
+            raise SystemExit("Expected a timestamp with a UTC offset")
     else:
-        today = datetime.datetime.now(datetime.timezone.utc).date()
-    check(config, records, marker, network_record, today)
+        now = datetime.datetime.now(datetime.timezone.utc)
+    check(config, records, marker, network_record, now)
 
 
 if __name__ == "__main__":

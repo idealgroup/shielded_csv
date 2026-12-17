@@ -139,7 +139,7 @@ explorer = "https://mempool.space"
 names = "https://FAUCET_HOST/faucet/names"
 withdraw = "https://DEPLOY_HOST/bridge"
 
-# One UTC week, Dec 18 through Dec 24 inclusive. Bound the demo allocation
+# Seven days starting Dec 18 at midnight Pacific (08:00 UTC). Bound the demo allocation
 # by 1000 * (800 + 6 * 230) + 210000 = 2390000. Staging's daily admission
 # limits further restrict actual enrolment and late sign-ins get fewer days.
 [faucet]
@@ -154,6 +154,7 @@ welcome_amount = 2
 amount = 230
 first_amount = 800
 campaign_start = "2026-12-18"
+campaign_start_hour_utc = 8
 campaign_days = 7
 campaign_repeat = false
 created_before = "2026-02-01"

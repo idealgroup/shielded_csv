@@ -26,7 +26,8 @@ function checkConfig(wallet, network, policy) {
     && /^bc1[qp][ac-hj-np-z02-9]{38}([ac-hj-np-z02-9]{20})?$/.test(policy.address)
     && [policy.bitcoin_budget_sats, policy.lightning_budget_sats].every(
       amount => Number.isSafeInteger(amount) && amount > 0)
-    && policy.opens === "2026-12-25" && policy.epoch === "mainnet-1"
+    && policy.opens === "2026-12-25" && policy.opens_at === "2026-12-25T08:00:00Z"
+    && policy.epoch === "mainnet-1"
     && typeof wallet.usable_lightning_request === "function");
   if (policy.closes != null) {
     requireMatch(/^\d{4}-\d{2}-\d{2}$/.test(policy.closes) && policy.closes >= policy.opens
@@ -53,7 +54,8 @@ function checkRecovery(network, policy, status) {
 // The full policy every new withdrawal is offered under.
 function checkBridge(wallet, network, policy, origin, status) {
   const { scripts, fees } = status;
-  requireMatch(status.opens === policy.opens && (status.closes ?? null) === (policy.closes ?? null)
+  requireMatch(status.opens === policy.opens && status.opens_at === policy.opens_at
+    && (status.closes ?? null) === (policy.closes ?? null)
     && wallet.usable_bridge_status(JSON.stringify(status))
     && status.receipt_key === network.validator && status.lightning === origin + "/lightning"
     && status.budget_sats === policy.bitcoin_budget_sats && status.paused == null
@@ -65,7 +67,8 @@ function checkBridge(wallet, network, policy, origin, status) {
 }
 
 function checkLightning(wallet, network, policy, status) {
-  requireMatch(status.opens === policy.opens && (status.closes ?? null) === (policy.closes ?? null)
+  requireMatch(status.opens === policy.opens && status.opens_at === policy.opens_at
+    && (status.closes ?? null) === (policy.closes ?? null)
     && status.network === "bitcoin" && status.paused == null
     && status.budget_sats === policy.lightning_budget_sats && status.daily_sats === 500000
     && status.min_sats === 100 && status.max_sats === 20000
@@ -175,8 +178,9 @@ export async function preflight(wallet, network, policy, mode, fetch = globalThi
   ];
 }
 
-export function payoutServer(wallet, network, policy, fetch = globalThis.fetch) {
+export function payoutServer(wallet, network, policy, fetch = globalThis.fetch, now = Date.now) {
   const check = checkProviders(wallet, network, policy, fetch);
+  const opensAt = Date.parse(policy.opens_at);
   let checking;
   return createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -188,7 +192,11 @@ export function payoutServer(wallet, network, policy, fetch = globalThis.fetch) 
 
     // Share concurrent reads only. A later request must see a newly paused service.
     checking ??= check().finally(() => { checking = undefined; });
-    const [code, body] = answer(await checking)[bitcoin ? "bitcoin" : "lightning"];
+    // Preflight can verify both providers before launch. The public wallet
+    // gets only recovery data until the exact opening, even on the UTC date.
+    const checked = await checking;
+    const visible = now() >= opensAt ? checked : { recovery: checked.recovery };
+    const [code, body] = answer(visible)[bitcoin ? "bitcoin" : "lightning"];
     res.setHeader("Content-Type", "application/json");
     res.writeHead(code).end(JSON.stringify(body));
   });

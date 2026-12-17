@@ -6,7 +6,7 @@ import sys
 
 import node_config
 
-CAMPAIGN = ("campaign_start", "campaign_days", "campaign_repeat")
+CAMPAIGN = ("campaign_start", "campaign_start_hour_utc", "campaign_days", "campaign_repeat")
 
 
 def check(stage, etc, first):

@@ -421,6 +421,9 @@ data_dir = ".data/faucet"
 # sign-ins need no campaign). When the campaign is over the
 # faucet deletes its token secret and its records of who enrolled.
 #campaign_start = "2026-12-01"
+# Fixed UTC hour for the first and each subsequent day (0 to 23).
+# Keep this unchanged once the faucet starts.
+#campaign_start_hour_utc = 0
 #campaign_days = 14
 # Run the campaign again and again, with no end: window k is the campaign_days
 # from campaign_start + k x campaign_days. At each window's end the faucet

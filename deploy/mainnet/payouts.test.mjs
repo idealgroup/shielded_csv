@@ -16,7 +16,7 @@ const policy = {
   gate_key: createECDH("secp384r1").generateKeys("hex", "compressed"),
   lightning_recipient: "44".repeat(32), lightning_mailbox: "55".repeat(32), lightning_identity: "66".repeat(32),
   bitcoin_budget_sats: 70000, lightning_budget_sats: 80000,
-  opens: "2026-12-25", epoch: "mainnet-1",
+  opens: "2026-12-25", opens_at: "2026-12-25T08:00:00Z", epoch: "mainnet-1",
 };
 
 // The SDK checks signatures and request scope. These tests exercise what is
@@ -35,7 +35,7 @@ function fixture() {
   const bridge = {
     network_id: policy.network_id, bridge: policy.bridge, receipt_key: network.validator,
     address: policy.address, payouts: "broadcast", lightning: "https://wallet.example/lightning",
-    budget_sats: policy.bitcoin_budget_sats, opens: policy.opens, depth: 1, min_value: 800, max_value: 20000,
+    budget_sats: policy.bitcoin_budget_sats, opens: policy.opens, opens_at: policy.opens_at, depth: 1, min_value: 800, max_value: 20000,
     fees: { p2wpkh: 142, p2wsh: 154, p2tr: 154 }, scripts: ["p2tr", "p2wsh", "p2wpkh"],
     gate: {
       issuer: network.withdraw, epoch: policy.epoch, oembed: "https://publish.x.com/oembed",
@@ -45,7 +45,7 @@ function fixture() {
   const lightning = {
     budget_sats: policy.lightning_budget_sats, daily_sats: 500000,
     network: "bitcoin", min_sats: 100, max_sats: 20000, fee_limit_sats: 10, retry_secs: 600,
-    courier: network.courier, opens: policy.opens, request: "signed-standing-request",
+    courier: network.courier, opens: policy.opens, opens_at: policy.opens_at, request: "signed-standing-request",
   };
   const answers = {
     "9560/health": () => new Response("OK"),
@@ -56,7 +56,7 @@ function fixture() {
   return { bridge, lightning, standing, wallet, answers, calls: [] };
 }
 
-async function serve(t, state, pins = policy) {
+async function serve(t, state, pins = policy, now = () => Date.parse(policy.opens_at)) {
   const server = payoutServer(state.wallet, network, pins, async (url, options) => {
     assert.equal(options.redirect, "error");
     assert.ok(options.signal instanceof AbortSignal);
@@ -64,13 +64,26 @@ async function serve(t, state, pins = policy) {
     const which = new URL(url).port + new URL(url).pathname;
     state.calls.push(which);
     return state.answers[which]();
-  });
+  }, now);
   state.server = server;
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
   return (path, options) => fetch(`http://127.0.0.1:${server.address().port}${path}`, options);
 }
+
+test("the wallet gets recovery only until midnight Pacific, then both withdrawal routes", async t => {
+  const state = fixture();
+  const opening = Date.parse("2026-12-25T00:00:00-08:00");
+  let time = opening - 1;
+  const get = await serve(t, state, policy, () => time);
+  const { bridge, gate } = state.bridge;
+  assert.deepEqual(await (await get("/bridge/status")).json(), { bridge, gate });
+  assert.equal((await get("/lightning/status")).status, 503);
+  time = opening;
+  assert.deepEqual(await (await get("/bridge/status")).json(), state.bridge);
+  assert.deepEqual(await (await get("/lightning/status")).json(), state.lightning);
+});
 
 test("only the wallet's two discovery routes are served, with no cached terms", async t => {
   const state = fixture();
@@ -91,6 +104,7 @@ test("only the wallet's two discovery routes are served, with no cached terms", 
 test("the installed network and independently approved policy must agree", () => {
   const { wallet } = fixture();
   for (const pins of [
+    { opens_at: undefined }, { opens_at: "2026-12-25T00:00:00Z" },
     { opens: "2026-12-24" }, { epoch: "staging-4" }, { network_id: "55".repeat(32) },
     { closes: "2026-12-24" }, { closes: "2026-02-30" }, { address: "tb1q" + "a".repeat(38) },
     { bitcoin_budget_sats: 0 }, { lightning_budget_sats: undefined },
@@ -127,6 +141,7 @@ test("a paused, recording or changed bridge keeps claim recovery under its pinne
   for (const changed of [
     { paused: "holding payouts" }, { min_value: 1000 }, { budget_sats: 90000 }, { payouts: "recorded" },
     { address: undefined }, { receipt_key: policy.bridge }, { depth: 0 }, { max_value: 21000 },
+    { opens_at: "2026-12-25T00:00:00Z" }, { opens_at: undefined },
     { scripts: ["p2tr"] }, { fees: {} }, { opens: undefined }, { closes: "2027-01-01" },
     { lightning: "https://other.example/lightning" },
   ]) {
@@ -149,6 +164,7 @@ test("a held or mismatched Lightning service preserves token recovery only", asy
   const get = await serve(t, state);
   const original = { ...state.lightning, paused: undefined, closes: undefined };
   for (const changed of [
+    { opens_at: "2026-12-25T00:00:00Z" }, { opens_at: undefined },
     { budget_sats: 90000 }, { daily_sats: undefined }, { paused: "holding payouts" }, { network: "signet" }, { request: "unsigned" },
     { courier: "https://other.example/courier" }, { min_sats: 0 }, { max_sats: 100000 },
     { retry_secs: 1 }, { fee_limit_sats: 99 }, { closes: "2027-01-01" },
@@ -225,6 +241,11 @@ test("first start requires both providers, a routine upgrade only reports closed
   await assert.rejects(check(undefined), /Usage/);
   await assert.rejects(preflight(state.wallet, { ...network, chain: "test" }, policy, "upgrade", fetch));
 
+  for (const provider of [state.bridge, state.lightning]) {
+    delete provider.opens_at;
+    await assert.rejects(check("first"), /outside the launch policy/);
+    provider.opens_at = policy.opens_at;
+  }
   state.bridge.paused = "holding payouts";
   await assert.rejects(check("first"), /Bitcoin bridge/);
   assert.deepEqual(await check("upgrade"), [

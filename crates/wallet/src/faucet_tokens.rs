@@ -42,7 +42,7 @@ use glass_core::hash::{Digest, Untagged, hash};
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 pub type Suite = NistP384;
 
-/// Seconds in a day: a token's day is the Unix time over this, in UTC.
+/// Seconds in a campaign day. The faucet supplies the current day number.
 pub const DAY: u64 = 24 * 60 * 60;
 /// The most requests made at once: one for every key the faucet publishes,
 /// by a wallet that does not know when it signed in. A campaign has fewer.
@@ -57,7 +57,7 @@ pub const TOKEN_LEN: usize = 2 + 32 + 32 + 32 + 48;
 /// The key the faucet signs one day's tokens with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayKey {
-    /// Days since the Unix epoch, in UTC.
+    /// Days since the Unix epoch for the date this campaign day begins.
     pub day: u32,
     /// The key's public half: a compressed P-384 point, in hex.
     pub key: String,

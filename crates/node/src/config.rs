@@ -460,6 +460,8 @@ pub struct FaucetSection {
     /// are taken on the `campaign_days` from it. Required with a login
     /// provider, unless `[names]` is enabled, whose sign-ins need none.
     pub campaign_start: Option<String>,
+    /// UTC hour when each campaign day begins (0..=23, default midnight).
+    pub campaign_start_hour_utc: Option<u8>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
     /// Run the campaign again and again: window `k` is the `campaign_days`

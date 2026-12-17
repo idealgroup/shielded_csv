@@ -78,9 +78,15 @@ and the main-chain request family (`scsv1…`) before packaging.
 
 ## Campaign and wallet
 
-The single seven-day window starts **December 18, 2026 at 00:00 UTC**
-and ends **December 25 at 00:00 UTC**, when withdrawals may open. The
-campaign does not repeat. The cutoff for account creation is February 1,
+The campaign launches **December 18, 2026 at 00:00 PT (08:00 UTC)**.
+Claims, enrolment capacity and the daily welcome allowance reset at
+midnight Pacific each day. The seventh day ends **December 25 at 00:00 PT
+(08:00 UTC)**, when Bitcoin and Lightning withdrawals may open.
+Pacific time is PST (UTC−8) throughout this one-time window.
+The faucet uses `campaign_start_hour_utc = 8`. Check the host and provider
+clocks against UTC before launch. First start is a separate manual action.
+
+The campaign does not repeat. The cutoff for account creation is February 1,
 2026. The first token pays 800 demo units and subsequent days pay 230.
 The inherited enrolment limits allow 300 places on day one and 100 more
 each day, so at most 900 of the 1,000 places open in seven days.
@@ -205,6 +211,15 @@ caller bypasses the wallet or reuses a previous status.
   Lightning uses an ordinary Glass payment and no post token. Operator
   policy must account for preconfirmation risk.
 
+Both providers must report `opens = "2026-12-25"` for date-based clients
+and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
+Set the same values in `/etc/glasscoins/payouts-mainnet.json`. First start
+rejects missing or mismatched times. Verify that each provider independently
+rejects new withdrawals before that instant, including direct requests.
+The public status service withholds new terms until then and keeps valid
+claim recovery available. Test both sides of the boundary with a simulated
+clock before launch.
+
 Use the following shape for the host policy. Replace every placeholder,
 including the two positive integer **total** budgets in sats. Do not infer
 them from the faucet. The optional `closes` is an inclusive UTC day and
@@ -224,6 +239,7 @@ when funds run low.
   "bitcoin_budget_sats": 0,
   "lightning_budget_sats": 0,
   "opens": "2026-12-25",
+  "opens_at": "2026-12-25T08:00:00Z",
   "epoch": "mainnet-1"
 }
 ```
@@ -286,8 +302,8 @@ three are there before starting the faucet. The node
 consumes its one-use permit when its first checkpoint is durable. An
 upgrade verifies the original wallet,
 identity, directories, deposit, scan origin and keys before replacement.
-The faucet's campaign schedule (`campaign_start`, `campaign_days`,
-`campaign_repeat`) is fixed once installed: the faucet deletes records that
+The faucet's campaign schedule (`campaign_start`, `campaign_start_hour_utc`,
+`campaign_days`, `campaign_repeat`) is fixed once installed: the faucet deletes records that
 are not for the window the schedule gives, so an upgrade that changes it is
 refused.
 A partial install or exit 65, 66, 77 or 78 needs operator inspection.

@@ -4677,8 +4677,12 @@ leaves it intact stops the faucet, corruption of that one integer cannot be
 told from an older version, and either way nothing is deleted.
 
 It then pays social logins — GitHub or X, whichever have their OAuth client
-id and secret configured — at most once a day (UTC), during one **campaign**:
-`campaign_days` days (fourteen by default) from `campaign_start`. The limit
+id and secret configured — at most once per day during one **campaign**
+of `campaign_days` days (fourteen by default) from `campaign_start`.
+Each day starts at `campaign_start_hour_utc` (0 to 23, default 0 UTC).
+Clients use the faucet's `today` for the token day. Sign-in grace, claims,
+enrolment and welcome allowances all follow that boundary. The account
+creation cutoff remains a UTC date. The limit
 is on the login (the provider and the account's id there), not on the wallet
 paid, and it is kept without the faucet learning which login a claim is.
 Outside the campaign no sign-in is taken and no claim paid, and a faucet
@@ -4909,8 +4913,8 @@ rest on are unaudited pre-releases or carry no audit this project knows of.
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
 requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`).
-`first` is the day the requests were made on, which must be today (UTC). In
-the ten minutes after midnight it may also be the day before, for requests
+`first` is the day the requests were made on, which must be the faucet's `today`. In
+the ten minutes after the campaign day changes it may also be the day before, for requests
 made just before it: that is as long as a login lasts. Any later, a sign-in
 naming yesterday would be signed today's token along with the first, a day's
 amount more than a sign-in today is owed, so it starts no login

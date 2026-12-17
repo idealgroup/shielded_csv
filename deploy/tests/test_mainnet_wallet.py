@@ -109,6 +109,7 @@ class PublicWallet(unittest.TestCase):
             return node_config.integer(config, "faucet", key)
         start = date.fromisoformat(node_config.setting(config, "faucet", "campaign_start"))
         self.assertEqual(start, date(2026, 12, 18))
+        self.assertEqual(amount("campaign_start_hour_utc"), 8)
         self.assertEqual(start + timedelta(days=amount("campaign_days")), date(2026, 12, 25))
         self.assertIs(node_config.boolean(config, "faucet", "campaign_repeat"), False)
         for key in ["amount", "first_amount", "enrolment_cap", "enrolments_first_day",
