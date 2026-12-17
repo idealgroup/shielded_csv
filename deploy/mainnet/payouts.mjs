@@ -8,6 +8,8 @@ import { pathToFileURL } from "node:url";
 const host = "127.0.0.3";
 const limit = 64 * 1024; // The wallet's bound for each status.
 const digest = /^[a-f0-9]{64}$/;
+// The validator's service key: 49 bytes of hex.
+const serviceKey = /^[a-f0-9]{98}$/;
 
 function requireMatch(ok) {
   if (!ok) throw new Error("Payout configuration does not match the launch network");
@@ -17,7 +19,7 @@ function checkConfig(wallet, network, policy) {
   const origin = new URL(network.courier).origin;
   requireMatch(origin.startsWith("https://") && network.courier === origin + "/courier"
     && network.withdraw === origin + "/bridge" && network.chain === "main"
-    && network.sequencing === "validator" && digest.test(network.validator)
+    && network.sequencing === "validator" && serviceKey.test(network.validator)
     && digest.test(policy.network_id) && wallet.network_id(network) === policy.network_id
     && digest.test(policy.bridge) && policy.bridge !== network.validator
     && /^0[23][a-f0-9]{96}$/.test(policy.gate_key)

@@ -684,6 +684,14 @@ class MainNode(unittest.TestCase):
             lambda c: c.replace(f'data_dir = "{self.var}/node/archive"', f'data_dir = "{self.var}/node"'),
             lambda c: c.replace(f'data_dir = "{self.var}/node/vrpc"', f'data_dir = "{self.var}/vrpc"'),
             lambda c: c.replace(f'data_dir = "{self.var}/node/publisher"', f'data_dir = "{self.var}/node/courier"'),
+            # The validator's leaf stores or key file where a new network
+            # would move or rewrite them, or not an absolute path.
+            lambda c: c.replace(f'data_dir = "{self.var}/node-validator"', f'data_dir = "{self.var}/node/validator"'),
+            lambda c: c.replace(f'data_dir = "{self.var}/node-validator"', f'data_dir = "{self.var}/faucet/validator"'),
+            lambda c: c.replace(f'data_dir = "{self.var}/node-validator"', f'data_dir = "{self.permit_dir}/validator"'),
+            lambda c: c.replace(f'data_dir = "{self.var}/node-validator"', 'data_dir = "validator"'),
+            lambda c: c.replace(f'service_key_file = "{self.var}/node-validator-key/node-service.key"',
+                                f'service_key_file = "{self.var}/node/service.key"'),
         ]
         for started in [False, True]:
             for index, change in enumerate(changes):

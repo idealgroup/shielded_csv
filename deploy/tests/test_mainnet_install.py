@@ -171,12 +171,19 @@ class MainnetInstall(unittest.TestCase):
                      DEPLOY / 'mainnet/payouts.mjs', *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
             shutil.copy(path, self.stage)
+        # The validator key check (deploy/check-validator-key.py, tested in
+        # test_validator_key.py) reads the host's users and files: here it
+        # records what it was asked and refuses when told to.
+        (self.stage / 'check-validator-key.py').write_text(
+            'import os, sys\n'
+            'open(os.environ["HOST"] + "/key-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+            'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
         network = dist / 'network.json'
         shutil.copy(ROOT / 'web/client/network.json', network)
         subprocess.run([sys.executable, DEPLOY / 'mainnet/render.py', self.stage, network, 'a1b2c3d'],
                        env=dict(os.environ, MAINNET_WALLET_HOST='wallet.example',
                                 MAINNET_FAUCET_HOST='faucet.example', MAINNET_SCAN_START_HEIGHT='880000',
-                                MAINNET_VALIDATOR_PUBKEY='b0' * 32, MAINNET_GITHUB_CLIENT_ID='github',
+                                MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID='github',
                                 MAINNET_X_CLIENT_ID='x'), check=True)
         (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
@@ -239,6 +246,18 @@ class MainnetInstall(unittest.TestCase):
         self.assertIn('another unit', self.deploy(refuse=True, LISTENER='9550'))
         self.unchanged()
 
+    def test_a_validator_key_not_in_place_blocks_either_dispatch(self):
+        self.assertIn("validator's key", self.deploy(first=True, refuse=True, FAIL_KEY='1'))
+        self.unchanged()
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.wallet.exists())
+        self.deploy(first=True)
+        self.assertEqual((self.host / 'key-checks').read_text().splitlines()[-1],
+                         f'{self.config} glass-mainnet-node {self.node} {self.faucet} '
+                         f'{self.host}/opt/glass-mainnet')
+        self.assertIn("validator's key", self.deploy(refuse=True, FAIL_KEY='1'))
+        self.unchanged()
+
     def test_interrupted_first_start_never_reissues_the_permit(self):
         self.deploy(first=True, refuse=True, INTERRUPT='1')
         self.assertTrue(self.permit.is_file())
@@ -269,7 +288,7 @@ class MainnetInstall(unittest.TestCase):
         self.deploy(first=True)
         original = self.config.read_text()
         for field, replacement in [('scan_start_height', '880001'), ('marker', '"aaaa"'),
-                                   ('amount', '1'), ('pubkey', '"' + 'd3' * 32 + '"'),
+                                   ('amount', '1'), ('service_key', '"' + 'd3' * 49 + '"'),
                                    ('url', '"https://elsewhere.example"'), ('data_dir', '"/elsewhere"')]:
             with self.subTest(field=field):
                 changed = re.sub(rf'(?m)^{field} = .*$', f'{field} = {replacement}', original, count=1)

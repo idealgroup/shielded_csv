@@ -37,6 +37,8 @@ _ASSIGNMENT = re.compile(rf"({_BARE}){_WS}={_WS}(.*)")
 _STRING = re.compile(r'"([^"\\]*)"')
 _INTEGER = re.compile(r"0|[1-9][0-9]*")
 _KEY = re.compile(r"[0-9a-fA-F]{64}")
+# A validator service key (XMSS): 49 bytes of hex.
+_SERVICE_KEY = re.compile(r"[0-9a-fA-F]{98}")
 # The node's DA marker rule (`check_da_marker` in
 # crates/core/src/parameters.rs): whole bytes of hex, at most a txid's 32.
 _MARKER = re.compile(r"(?:[0-9a-fA-F]{2}){0,32}")
@@ -202,6 +204,20 @@ def _is_x_only_key(text):
     return x < _FIELD and pow((pow(x, 3, _FIELD) + 7) % _FIELD, (_FIELD - 1) // 2, _FIELD) == 1
 
 
+def _service_key(config):
+    """The validator's service key `[validator] service_key` pins,
+    lower-cased. Unset, or anything but 49 bytes of hex (a placeholder among
+    them), stops the build: the app could pin no key its node signs with."""
+    service_key = setting(config, "validator", "service_key")
+    if service_key is None:
+        raise SystemExit("[validator] service_key is not set in the node config; the app cannot "
+                         "pin a validator key the build does not know")
+    if _SERVICE_KEY.fullmatch(service_key):
+        return service_key.lower()
+    raise SystemExit("[validator] service_key in the node config is not a service key: fill it "
+                     "with the 49 bytes (98 hex digits) `glass node keygen` printed")
+
+
 def _public_key(config, section):
     """The key `[section] pubkey` pins, lower-cased. Unset, or anything but
     a key the node would take (`_is_x_only_key`), stops the build: the node
@@ -245,13 +261,15 @@ def app_settings(config):
     - `sequencing`: "validator" under validator sequencing; under L1
       sequencing (also the node's default) the key is absent, as in the
       checked-in local network.json.
-    - `validator`: the `[validator]` pubkey (`_public_key`), required and a
-      key the node parses: the wallet pins it to verify signed roots in
-      either mode. The identity includes it only under validator sequencing.
+    - `validator`: the `[validator] service_key` (`_service_key`), required
+      and 98 hex digits: the validator's one key, which the wallet pins to
+      verify signed roots in either mode, and under validator sequencing
+      receipts and blocks. The identity includes it only under validator
+      sequencing. A placeholder stops the build.
     - `publisher_key`: under L1 sequencing the `[publisher]` pubkey, required
       in the same way. Under validator sequencing the validator is the
-      publisher, so the key is absent; a `[publisher] pubkey` other than the
-      validator's stops the build, as the node refuses to start with one.
+      publisher, so the key is absent; a `[publisher] pubkey` stops the
+      build, since it names no key there.
 
     With the consensus version these are the network identity the wallet
     derives, creates accounts under and checks every signed root under: an
@@ -280,13 +298,12 @@ def app_settings(config):
     if sequencing not in (None, "l1", "validator"):
         raise SystemExit('sequencing in the node config must be "l1" or "validator"')
     values["sequencing"] = "validator" if sequencing == "validator" else None
-    values["validator"] = _public_key(config, "validator")
+    values["validator"] = _service_key(config)
     if sequencing == "validator":
-        named = setting(config, "publisher", "pubkey")
-        if named is not None and named.lower() != values["validator"]:
-            raise SystemExit("[publisher] pubkey in the node config is not the [validator] pubkey: "
-                             "under validator sequencing the validator is the publisher, so leave "
-                             "it unset or set it to the validator's key")
+        if setting(config, "publisher", "pubkey") is not None:
+            raise SystemExit("[publisher] pubkey is set in the node config, but under validator "
+                             "sequencing the validator's service key is the publisher: leave it "
+                             "unset")
         values["publisher_key"] = None
     else:
         values["publisher_key"] = _public_key(config, "publisher")

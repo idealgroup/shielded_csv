@@ -23,7 +23,7 @@ def required(name, pattern):
 def render(out, network, build):
     host = required("WALLET_HOST", HOST)
     faucet = required("FAUCET_HOST", HOST)
-    validator = required("VALIDATOR_PUBKEY", r"[a-fA-F0-9]{64}").lower()
+    validator = required("VALIDATOR_SERVICE_KEY", r"[a-fA-F0-9]{98}").lower()
     height = required("SCAN_START_HEIGHT", r"[1-9][0-9]{0,9}")
     clients = {name: required(name, r"[A-Za-z0-9._~-]{1,256}") for name in
                ("GITHUB_CLIENT_ID", "X_CLIENT_ID")}
@@ -32,7 +32,7 @@ def render(out, network, build):
     if (host == faucet or {host, faucet} & {"dev-wallet.shieldedcsv.com", "dev-faucet.shieldedcsv.com"}
             or any(len(name) > 253 for name in (host, faucet))):
         raise SystemExit("use two separate mainnet domains")
-    if (validator == node_config.setting(staging, "validator", "pubkey")
+    if (validator == node_config.setting(staging, "validator", "service_key")
             or any(clients[provider.upper() + "_CLIENT_ID"] ==
                    node_config.setting(staging, "faucet." + provider, "client_id")
                    for provider in ("github", "x"))):
@@ -41,7 +41,8 @@ def render(out, network, build):
     config = out / "glass_coins_mainnet.toml"
     subprocess.run(["bash", DEPLOY / "render-l2-node-config.sh", DEPLOY / config.name, config],
                    check=True, env=dict(os.environ, DEPLOY_HOST=host,
-                                        L2_SCAN_START_HEIGHT=height, L2_VALIDATOR_PUBKEY=validator))
+                                        L2_SCAN_START_HEIGHT=height,
+                                        L2_VALIDATOR_SERVICE_KEY=validator))
     text = node_config.read_file(config).replace("https://FAUCET_HOST", "https://" + faucet)
     text = re.sub(r'"(GITHUB_CLIENT_ID|X_CLIENT_ID)"', lambda m: '"' + clients[m[1]] + '"', text)
     config.write_text(text, encoding="utf-8")

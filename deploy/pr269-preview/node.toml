@@ -49,8 +49,9 @@ service_key = "@VALIDATOR@"
 # generated over, and the duties' leaf stores, which must outlive every
 # deploy and never be copied with the key file to another host. data_dir
 # also holds the bottom-subtree caches keygen --data-dir leaves (subtree-*,
-# public, rebuilt in about a minute when missing).
-service_key_file = "/etc/glass-pr269/validator-service.key"
+# public, rebuilt in about a minute when missing). The key file's directory
+# is the node's own: the node writes the key's used marker there.
+service_key_file = "/var/lib/glass-pr269-node/validator-key/validator-service.key"
 service_leaves = [0, 65536]
 data_dir = "/var/lib/glass-pr269-node/validator"
 block_time_ms = 1000

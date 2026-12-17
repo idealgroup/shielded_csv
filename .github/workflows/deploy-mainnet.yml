@@ -1,5 +1,10 @@
 # Only the protected bitcoin-mainnet Environment can start the public network.
 # This job never invokes the Mutinynet demo, staging, or a payout signer.
+# The validator's key is no secret of this workflow: its key file and leaf
+# stores are made on the host by `glass node keygen` and never leave it
+# (deploy/mainnet/README.md); the job takes the public service key from the
+# MAINNET_VALIDATOR_SERVICE_KEY variable, and the installer checks the key
+# file against it before it stops a service.
 name: Deploy the Bitcoin mainnet network
 
 on:
@@ -34,7 +39,7 @@ jobs:
 
       - name: Render the public wallet, node and site
         env:
-          MAINNET_VALIDATOR_PUBKEY: ${{ vars.MAINNET_VALIDATOR_PUBKEY }}
+          MAINNET_VALIDATOR_SERVICE_KEY: ${{ vars.MAINNET_VALIDATOR_SERVICE_KEY }}
           MAINNET_SCAN_START_HEIGHT: ${{ vars.MAINNET_SCAN_START_HEIGHT }}
           MAINNET_GITHUB_CLIENT_ID: ${{ vars.MAINNET_GITHUB_CLIENT_ID }}
           MAINNET_X_CLIENT_ID: ${{ vars.MAINNET_X_CLIENT_ID }}
@@ -98,18 +103,16 @@ jobs:
       - name: Stage the release on the mainnet host
         env:
           GLASS_DA_SECRET: ${{ secrets.GLASS_MAINNET_DA_SECRET }}
-          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_MAINNET_VALIDATOR_SECRET }}
         run: |
           set -euo pipefail
           umask 077
-          [[ "$GLASS_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ && "$GLASS_VALIDATOR_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
-          [[ "${GLASS_DA_SECRET,,}" != "${GLASS_VALIDATOR_SECRET,,}" ]] || exit 1
-          printf 'GLASS_DA_SECRET=%s\nGLASS_VALIDATOR_SECRET=%s\n' "$GLASS_DA_SECRET" "$GLASS_VALIDATOR_SECRET" > "$INPUTS/node-mainnet.env"
+          [[ "$GLASS_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
+          printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET" > "$INPUTS/node-mainnet.env"
           stage=$(ssh -F "$INPUTS/ssh/config" deploy 'mktemp -d /tmp/glass-mainnet.XXXXXXXXXX')
           [[ "$stage" =~ ^/tmp/glass-mainnet\.[a-zA-Z0-9]{10}$ ]] || exit 1
           echo "MAINNET_STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$INPUTS/ssh/config" target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
-            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py} \
+            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
             deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py,check-discovery.py} "deploy:$stage/"
 
       - name: Install one release and verify the public origins

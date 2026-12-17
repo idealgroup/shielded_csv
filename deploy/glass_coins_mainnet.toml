@@ -120,11 +120,12 @@ service_key = "L2_VALIDATOR_SERVICE_KEY"
 # them against service_key before it stops a service
 # (deploy/check-validator-key.py).
 service_key_file = "/var/lib/glasscoins/mainnet-validator-key/validator.key"
-# PLACEHOLDER DECISION: the key's leaves are the network's lifetime, and
-# [0, 65536] gives blocks 16,384 leaves, about 9.1 hours of continuous
-# 2-second blocks. Size it before keygen (deploy/mainnet/README.md, Leaf
-# budget).
-service_leaves = [0, 65536]
+# The key's leaves are the network's lifetime. Eighty bottom subtrees give
+# blocks 1,310,720 leaves, about 30 days of continuous 2-second blocks: the
+# seven-day campaign and the withdrawals after it. It may be changed until
+# the key is generated, with keygen's --leaves; afterwards a new range is a
+# new key and a new network (deploy/mainnet/README.md, Leaf budget).
+service_leaves = [0, 5242880]
 data_dir = "/var/lib/glasscoins/validator-mainnet"
 # The minimum time between ledger blocks, T_L2. A payment's preconfirmation
 # waits on average half of it. Each non-empty block costs some 100 witness

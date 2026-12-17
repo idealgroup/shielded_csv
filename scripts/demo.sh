@@ -214,29 +214,14 @@ warm_ledger() {
 # MORPS's window: the network's B, MORPS's one network parameter.
 MORPS_WINDOW=10000
 
-# The x-only public key of the secp256k1 secret $1 (hex). Under validator
-# sequencing a node signs with a validator secret of its own, never the
-# built-in demo key, and the wallets and the genesis deposit's recipient are
-# bound to its public key before the node starts.
-xonly_pubkey() {
-  python3 - "$1" <<'PY'
-import sys
-P = 2**256 - 2**32 - 977
-G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
-def add(a, b):
-    if a is None: return b
-    if b is None: return a
-    if a[0] == b[0] and (a[1] + b[1]) % P == 0: return None
-    l = ((b[1] - a[1]) * pow(b[0] - a[0], -1, P) if a != b else 3 * a[0] * a[0] * pow(2 * a[1], -1, P)) % P
-    x = (l * l - a[0] - b[0]) % P
-    return (x, (l * (a[0] - x) - a[1]) % P)
-k, point, result = int(sys.argv[1], 16), G, None
-while k:
-    if k & 1: result = add(result, point)
-    point, k = add(point, point), k >> 1
-print(format(result[0], '064x'))
-PY
+# The validator's service key into $1: its key file and leaf stores, and the
+# `service_key = "..."` line keygen prints in $1/validator.pub. A network has
+# no demo service key, so each run makes its own, over one bottom subtree.
+service_key() {
+  echo "generating the validator's service key (about a minute)" >&2
+  GLASS_SERVICE_SEED=$(openssl rand -hex 32) ./target/release/glass node keygen \
+    --out "$1/validator.key" --leaves 0 65536 --data-dir "$1/validator" \
+    > "$1/validator.pub" 2>/dev/null
 }
 
 # The MORPS key directory into $1, and its family key into $1/morps.key.
@@ -278,8 +263,10 @@ addr = "127.0.0.1:8090"
 [validator]
 enable = true
 addr = "127.0.0.1:8120"
-pubkey = "$(xonly_pubkey "$(cat "$1/validator.secret")")"
-secret = "$(cat "$1/validator.secret")"
+$(cat "$1/validator.pub")
+service_key_file = "$1/validator.key"
+service_leaves = [0, 65536]
+data_dir = "$1/validator"
 EOF
   else
     cat > "$1/glass_coins.toml" <<EOF
@@ -303,7 +290,10 @@ retention = 400
 [validator]
 enable = true
 addr = "127.0.0.1:8120"
-pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+$(cat "$1/validator.pub")
+service_key_file = "$1/validator.key"
+service_leaves = [0, 65536]
+data_dir = "$1/validator"
 EOF
   fi
   cat >> "$1/glass_coins.toml" <<EOF
@@ -325,9 +315,9 @@ orchestrate() {
   trap 'tmux kill-session -t "$SESSION" 2>/dev/null || true; rm -rf "$DIR"' EXIT
 
   cargo build --release --quiet --bins
+  service_key "$dir"
   if [ "$PROVER" = morps ]; then
     morps_keys "$dir"
-    openssl rand -hex 32 > "$dir/validator.secret"
     write_config "$dir"
     # Alice first, offline, then the deposit that pays her address.
     local address

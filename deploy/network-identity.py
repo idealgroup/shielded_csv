@@ -9,7 +9,7 @@ glass_coins.toml) decides, as node_config.app_settings reads it: the
 `uniqueness_window` and `max_anchor_age` (the node's defaults, 10000 and
 100, when unset),
 `sequencing` ("validator", or absent under L1 sequencing), `validator` from
-`[validator] pubkey` and, under L1 sequencing, `publisher_key` from
+`[validator] service_key` and, under L1 sequencing, `publisher_key` from
 `[publisher] pubkey` (under validator sequencing the validator is the
 publisher, and `publisher_key` is removed). With
 the consensus version they are the network identity the wallet derives,
@@ -22,10 +22,10 @@ ledger never had.
 The whole config must be in the subset node_config.py reads, and each of
 these settings in its plainest form; anything else stops the build instead
 of being guessed at or defaulted. So does a config without a
-`[validator] pubkey`, or under L1 sequencing without a `[publisher] pubkey`,
-or one that is not a key: the node then pins the key of its secret, which
-the build does not have. So does one under validator sequencing whose
-`[publisher] pubkey` is not the validator's, which the node refuses. A marker or a pinned key
+`[validator] service_key`, or under L1 sequencing without a `[publisher]
+pubkey`, or one that is not a key (a placeholder among them). So does one
+under validator sequencing with a `[publisher] pubkey`, which names no key
+there. A marker or a pinned key
 the node refuses at startup stops the build as well, before anything is
 installed. A config with
 placeholders for its keys is rendered first

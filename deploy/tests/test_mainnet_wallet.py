@@ -28,7 +28,7 @@ ENV = {
     "MAINNET_GITHUB_CLIENT_ID": "public-github",
     "MAINNET_X_CLIENT_ID": "public-x",
     "MAINNET_SCAN_START_HEIGHT": "880000",
-    "MAINNET_VALIDATOR_PUBKEY": "b0" * 32,
+    "MAINNET_VALIDATOR_SERVICE_KEY": "b0" * 49,
 }
 
 
@@ -59,7 +59,7 @@ class PublicWallet(unittest.TestCase):
         self.assertEqual(wallet["chain"], "main")
         self.assertEqual(wallet["network"], "main")
         self.assertEqual(wallet["build"], "ae03bf1")
-        self.assertEqual(wallet["validator"], ENV["MAINNET_VALIDATOR_PUBKEY"])
+        self.assertEqual(wallet["validator"], ENV["MAINNET_VALIDATOR_SERVICE_KEY"])
         self.assertEqual(wallet["sequencing"], "validator")
         self.assertNotIn("publisher_key", wallet)
         self.assertTrue(wallet["nonce"] == node_config.setting(config, "", "nonce"))
@@ -129,8 +129,8 @@ class PublicWallet(unittest.TestCase):
             ("WALLET_HOST", "dev-wallet.shieldedcsv.com"), ("WALLET_HOST", "bad host"),
             ("FAUCET_HOST", "wallet.example"), ("FAUCET_HOST", "127.0.0.1"),
             ("FAUCET_HOST", "claims.example/path"), ("X_CLIENT_ID", 'x"\nsecret = "value'),
-            ("GITHUB_CLIENT_ID", ""), ("VALIDATOR_PUBKEY", "00" * 32),
-            ("VALIDATOR_PUBKEY", node_config.setting(STAGING, "validator", "pubkey")),
+            ("GITHUB_CLIENT_ID", ""), ("VALIDATOR_SERVICE_KEY", "b0" * 32),
+            ("VALIDATOR_SERVICE_KEY", node_config.setting(STAGING, "validator", "service_key")),
             ("GITHUB_CLIENT_ID", node_config.setting(STAGING, "faucet.github", "client_id")),
             ("SCAN_START_HEIGHT", "0"), ("SCAN_START_HEIGHT", "4294967296"),
         ]:
