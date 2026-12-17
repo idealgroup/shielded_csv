@@ -331,9 +331,10 @@ orchestrate() {
   tmux new-session -d -s "$SESSION" -x "$(tput cols)" -y "$(tput lines)" \
     "'$0' --pane sender '$dir'; touch '$dir/sender.done'; sleep 86400"
   local node_pane recv_pane
-  # Fixed rather than proportional: the node log is a known length — start-up
-  # plus two lines per block — and the wallets should keep the rest.
-  node_pane=$(tmux split-window -t "$SESSION" -v -l 16 -P -F '#{pane_id}' \
+  # Fixed rather than proportional: the node log is a known length — eleven
+  # lines of start-up plus two per block, with room for the one warning that
+  # wraps at the recording's width — and the wallets should keep the rest.
+  node_pane=$(tmux split-window -t "$SESSION" -v -l 22 -P -F '#{pane_id}' \
     "'$0' --pane node '$dir'")
   recv_pane=$(tmux split-window -t "$SESSION".0 -h -l 50% -P -F '#{pane_id}' \
     "'$0' --pane receiver '$dir'; touch '$dir/receiver.done'; sleep 86400")
