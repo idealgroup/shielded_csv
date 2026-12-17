@@ -7,10 +7,10 @@
 //! [`State`] for [`Sigil`] claims with real [`SignedRoot`] validity proofs and
 //! real inclusion (history tree) / non-inclusion (gap tree) proofs against its roots.
 
-use crate::claim::sigil::PublisherKey;
+use crate::claim::sigil::{AnchorRoots, PublisherKey};
 use crate::{
     claim::sigil::{Nullifier, Sigil, Signature, encode_bundle},
-    ledger::{Archival, HistoricalNonInclusion, Ledger, StateRoot},
+    ledger::{Archival, HistoricalNonInclusion, Ledger},
     resource::id::PublicKey,
     state::State,
     validator::{SignedRoot, ValidatorKey},
@@ -82,9 +82,13 @@ impl State for Validator {
         assert_eq!(ledger_validity_proof.validator, self.key.public());
         assert_eq!(ledger_validity_proof.root, self.ledger.root());
         assert!(ledger_validity_proof.verify(&self.ledger.network()));
-        assert!(sigil.verify(signature));
+        let signed = Sigil {
+            sig: *signature,
+            ..*sigil
+        };
+        assert!((self.ledger.root_at(sigil.anchor)).is_some_and(|anchor| signed.verify(&anchor)));
         let height = self.ledger.last_height().map_or(0, |h| h + 1);
-        let bundle = self.publisher.sign(vec![*sigil]);
+        let bundle = self.publisher.sign(vec![*sigil], &self.ledger);
         let outcome = self.ledger.ingest_block(height, [encode_bundle(&bundle)]);
         // The ledger silently drops rejected sigils (double spend within the
         // window, etc.); refuse to attest a transition that did not happen —
@@ -98,17 +102,19 @@ impl State for Validator {
     }
 
     /// Prove the sigil itself is included in ledger history — the block-tree
-    /// leaf binds the nullifier, the account-state commitment, anchor, public nonce,
-    /// and the publisher, and the block's history leaf binds its ordinal, so
+    /// leaf binds the nullifier, the account-state commitment, anchor, tag,
+    /// list head and the publisher, and the block's history leaf binds its ordinal, so
     /// this attests the whole transition, who submitted it, and in which block
-    /// (see [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)). Served under the root
+    /// (see [`SigilRecord::inclusion_leaf`](crate::ledger::sigil_log::SigilRecord::inclusion_leaf)). Served under the root
     /// the ledger had right after the sigil's block, as the vRPC and archive
     /// serve it.
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> InclusionResponse {
         vrpc::canonical_inclusion_from(
             &self.ledger,
             sigil.nullifier(),
-            InclusionStart::After(StateRoot(sigil.anchor)),
+            InclusionStart::After(
+                (self.ledger.root_at(sigil.anchor)).expect("its anchor is a root of the ledger"),
+            ),
         )
         .filter(|publication| publication.matches_sigil(sigil))
         .expect("the exact sigil is in the ledger")
@@ -216,9 +222,12 @@ mod tests {
         tampered.inclusion.record.anchor.n += 1;
         assert!(!tampered.verify(&nullifier));
 
-        // The public nonce is part of the authenticated leaf.
+        // The tag and the list head are part of the authenticated leaf.
         let mut tampered = proof.clone();
-        tampered.inclusion.record.nonce = other.published().nonce;
+        tampered.inclusion.record.t = [7; 16];
+        assert!(!tampered.verify(&nullifier));
+        let mut tampered = proof.clone();
+        tampered.inclusion.record.head = [7; 32];
         assert!(!tampered.verify(&nullifier));
 
         // ...and for the nullifier itself.

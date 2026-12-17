@@ -151,6 +151,65 @@ async fn crash_after_index_append_retries_without_duplicate_listing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A crash after the ledger checkpointed a DA block whose batch carries
+/// more blocks than the pruned node retains, before the index recorded it:
+/// recovery re-indexes every block from the journal.
+#[tokio::test]
+async fn recovery_reindexes_a_batch_larger_than_retention() {
+    use glass_core::ledger::batch::Batch;
+    use glass_core::testing::{sigil_anchored, test_validator};
+    let mut settings = settings(test_dir("pruned-batch"));
+    settings.consensus = Consensus::new(2, 2).with_sequencing(Sequencing::Validator);
+    settings.publisher_key = glass_core::resource::id::PublicKey(test_validator().public());
+    settings.validator_pubkey = Some(test_validator().public());
+    settings.vrpc.as_mut().unwrap().retention = 2;
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: settings.consensus,
+        validator: settings.validator_pubkey,
+        ..LedgerConfig::new(2)
+    });
+    let blocks: Vec<_> = (1..=5)
+        .map(|i| {
+            let sigil = sigil_anchored(i, source.tip());
+            (source.sequence_block(&[sigil], &test_validator())).unwrap()
+        })
+        .collect();
+    let da = MemoryDa::default();
+    da.mine(vec![]);
+    let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    catch_up(&services, &da).await.unwrap();
+    let payload = Batch::encode_blocks(&blocks, &source);
+    da.mine(vec![payload.clone()]);
+    let pending = PendingScan {
+        height: 1,
+        block_hash: da.block_hash(1).await.unwrap().unwrap(),
+        publications: vec![("batch".into(), payload)],
+        median_time: None,
+    };
+    services.journal.begin(&pending).unwrap();
+    commit_all(
+        &services,
+        pending.height,
+        pending.block_hash,
+        &pending.publications,
+    )
+    .await;
+    assert!(services.index.publications_at(&blocks[0].root).is_none());
+    drop(services);
+
+    let resumed = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&resumed, &da).await.unwrap();
+    for block in &blocks {
+        assert_eq!(
+            resumed.index.publications_at(&block.root).unwrap().height,
+            1
+        );
+    }
+    assert!(resumed.journal.pending().unwrap().is_none());
+    std::fs::remove_dir_all(settings.vrpc.unwrap().data_dir.unwrap()).unwrap();
+}
+
 /// A replay changes the index without adding a ledger leaf. Its trail may
 /// therefore lag on disk; keeping that index tail would miss a fork beyond
 /// the saved cursor and retain an orphaned location indefinitely.

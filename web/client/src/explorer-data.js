@@ -219,7 +219,7 @@ export function sigilTokens(sigil, mine, anchored) {
     { key: `c-${sigil.nullifier}`, hex: sigil.commitment,
       title: "Claimed state commitment",
       meaning: "Unverified commitment bytes from the payload; not evidence of this wallet's state." },
-    ...(anchored ? [{ key: `a-${sigil.nullifier}`, hex: sigil.anchor, title: "Encoded anchor", meaning: "The ledger root named by these bytes." }] : []),
+    ...(anchored ? [{ key: `a-${sigil.nullifier}`, hex: sigil.anchor, title: "Encoded anchor", meaning: "The leaf count of the ledger the sigil was made against, 8 bytes little-endian." }] : []),
     { key: `s-${sigil.nullifier}`, hex: sigil.nonce ?? sigil.signature,
       title: sigil.nonce ? "Claimed signature nonce (R)" : "Claimed sigil signature",
       meaning: "Unverified signature bytes; a matching key does not establish that this wallet signed them." },
@@ -238,7 +238,7 @@ export function sigilParts(nullifier, payload) {
   const sigil = payloadSigils(payload).find((s) => s.nullifier === nullifier);
   if (!sigil) return [key];
   return [
-    { key: "anchor", hex: sigil.anchor, title: "Encoded anchor", meaning: "The ledger root named by these bytes." },
+    { key: "anchor", hex: sigil.anchor, title: "Encoded anchor", meaning: "The leaf count of the ledger the sigil was made against, 8 bytes little-endian." },
     key,
     { key: "commitment", hex: sigil.commitment,
       title: "Claimed state commitment",
@@ -290,7 +290,7 @@ function bundleBody(publisher, signature, response, groups, mine) {
 function groupParts(groups, mine, prefix) {
   const parts = [];
   groups.forEach((group, g) => {
-    parts.push({ key: `${prefix}anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
+    parts.push({ key: `${prefix}anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The leaf count of the ledger these sigils were made against, 8 bytes little-endian." });
     parts.push({ key: `${prefix}count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
     group.sigils.forEach((sigil) => parts.push(...sigilTokens(sigil, mine, false)));
   });

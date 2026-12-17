@@ -1,0 +1,5 @@
+# The browser wallet's MORPS prover runs its vector kernels (the field
+# product and byte tables) on wasm SIMD; without it MORPS falls back to
+# portable kernels (MORPS docs/wallet-integration.md §6).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

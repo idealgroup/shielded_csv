@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::coin::CoinHandoff;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
-use glass_core::ledger::{LedgerConfig, StateRoot};
+use glass_core::ledger::{LedgerConfig, LedgerRef, StateRoot};
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
@@ -68,6 +68,25 @@ struct Nodes {
 /// The txid the test index gives the publication at `height`.
 fn fake_txid(height: u32) -> String {
     format!("{height:064x}")
+}
+
+/// The vRPC's ledger as it stands: where a filler sigil is anchored.
+async fn vrpc_tip(nodes: &Nodes) -> LedgerRef {
+    nodes.vrpc.lock().await.ledger().lock().unwrap().tip()
+}
+
+/// The archive's root at leaf count `n`: the root a sigil anchored at `n`
+/// names.
+async fn root_at(nodes: &Nodes, n: u64) -> StateRoot {
+    StateRoot::of(
+        &nodes
+            .archive
+            .lock()
+            .await
+            .ledger()
+            .ledger_ref_at(n)
+            .expect("a count of the archive"),
+    )
 }
 
 impl Nodes {
@@ -1076,10 +1095,14 @@ async fn a_pending_sigil_is_saved_before_every_submission_attempt() {
     assert_eq!(recovered.history()[0].status, Status::Confirmed);
 }
 
-/// A `409 in-ledger` completes `publish` only when the publication proof
-/// shows the pending sigil itself: a copy whose sigil landed while the
-/// answer was lost is published, but a copy whose own sigil lost the key to
-/// another copy's is told so, and nothing is marked published.
+/// A `409 in-ledger` completes `publish` only when the landing shows the
+/// pending sigil first among the account's: a copy whose sigil landed while
+/// the answer was lost is published. Another copy's sigil under the same
+/// nullifier is admitted too, and lands behind; that copy learns it lost
+/// only from the landing under a root the pinned validator attests, by an
+/// entry ahead of its own whose tag verifies under its MAC key. It is told
+/// so, by `ratchet` and by `publish` sending it again, and nothing is
+/// confirmed or disproved.
 #[tokio::test]
 async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     let mut nodes = Nodes::start().await;
@@ -1118,36 +1141,45 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     assert!(finalised.resubmitted && finalised.already_published);
     assert_eq!(landed.history()[0].status, Status::Published);
 
-    // The proof's root must be one the pinned validator attests: a vRPC's
-    // word alone that another sigil landed does not condemn this one.
+    // The other copy's sigil is a second entry under the nullifier: the
+    // publisher admits it, and it lands behind Alice's.
+    let mut spent = reopen(nodes.network.clone(), other.to_keyfile()).await;
+    spent.publish().await.unwrap();
+    let signed = *spent.wallet().pending_sigil().unwrap();
+    nodes.flush_and_scan().await;
+
+    // The landing's root must be one the pinned validator attests: a vRPC's
+    // word alone that another sigil landed first does not condemn this one.
     let mut doubted = reopen(
         Network {
             validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
             ..nodes.network.clone()
         },
-        other.to_keyfile(),
+        spent.wallet().to_keyfile(),
     )
     .await;
-    let refused = doubted.publish().await;
+    let refused = doubted.ratchet().await;
     assert!(matches!(refused, Err(Error::UntrustedRoot)), "{refused:?}");
-    let mut spent = reopen(nodes.network.clone(), other.to_keyfile()).await;
-    assert!(matches!(
-        spent.publish().await,
-        Err(Error::SpentByAnotherCopy)
-    ));
-    assert!(spent.ratchet_pending());
-    assert_eq!(spent.history()[0].status, Status::Pending);
+    assert_eq!(doubted.wallet().pending_sigil(), Some(&signed));
 
     // The same publication cannot confirm this copy's different payment
-    // through ratchet either. Its status, revision and signed state stay put.
+    // through ratchet. Its status, revision and signed state stay put.
     let before = spent.wallet().clone();
     assert!(matches!(
         spent.ratchet().await,
         Err(Error::Wallet(WalletError::NotOurPublication))
     ));
     assert_eq!(spent.wallet(), &before);
+    assert!(spent.ratchet_pending());
+    assert_eq!(spent.history()[0].status, Status::Published);
+    // Sent again, its sigil is in the ledger, behind the other copy's.
+    assert!(matches!(
+        spent.publish().await,
+        Err(Error::SpentByAnotherCopy)
+    ));
+    assert_eq!(spent.wallet().pending_sigil(), Some(&signed));
     let restored = glass_wallet::Wallet::from_keyfile(&spent.wallet().to_keyfile()).unwrap();
-    assert_eq!(restored.history()[0].status, Status::Pending);
+    assert_eq!(restored.history()[0].status, Status::Published);
     assert_eq!(restored.pending_sigil(), before.pending_sigil());
 }
 
@@ -1419,12 +1451,7 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
 
     // The ledger moves `A` blocks past the sigil's anchor.
     for i in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -1464,7 +1491,7 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
 async fn stale_sigil_past_a_lagging_vrpc(
     shared: u32,
     ahead: u32,
-) -> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, StateRoot) {
+) -> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, LedgerRef) {
     stale_sigil(shared, ahead, false).await
 }
 
@@ -1475,7 +1502,7 @@ async fn stale_sigil(
     shared: u32,
     ahead: u32,
     aged: bool,
-) -> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, StateRoot) {
+) -> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, LedgerRef) {
     let mut nodes = Nodes::start().await;
     *nodes.vrpc.lock().await = Vrpc::new(VrpcConfig {
         uniqueness_window: B,
@@ -1485,12 +1512,7 @@ async fn stale_sigil(
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10)).await.unwrap();
     if aged {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -1513,12 +1535,7 @@ async fn stale_sigil(
     let stale = *alice.wallet().pending_sigil().unwrap();
 
     for i in 0..shared {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -1530,12 +1547,7 @@ async fn stale_sigil(
             .unwrap();
         nodes.flush_and_scan().await;
     }
-    let mut tip = nodes
-        .vrpc
-        .lock()
-        .await
-        .non_inclusion(Nullifier::RESERVED)
-        .root;
+    let mut tip = vrpc_tip(&nodes).await;
     for i in 0..ahead {
         let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
             21_000 + u128::from(i),
@@ -1550,7 +1562,7 @@ async fn stale_sigil(
             .unwrap();
         let mut archive = nodes.archive.lock().await;
         archive.commit_block(height, [0; 32], [payload]).unwrap();
-        tip = archive.ledger().root();
+        tip = archive.ledger().tip();
     }
     (nodes, alice.wallet().to_keyfile(), stale, tip)
 }
@@ -1572,7 +1584,7 @@ async fn a_stale_sigil_is_replaced_past_a_vrpc_behind_the_publisher() {
         assert_eq!(finalised.checks.unwrap().via, Source::Archive);
         let resigned = *alice.wallet().pending_sigil().unwrap();
         assert_eq!(resigned.nullifier(), stale.nullifier());
-        assert_eq!(StateRoot(resigned.anchor), tip);
+        assert_eq!(resigned.anchor, tip.n);
         assert!(alice.wallet().pending_receipt().is_some());
     }
 }
@@ -1586,10 +1598,7 @@ async fn ratchet_detects_expiry_when_only_the_archive_is_current() {
         wallet.ratchet().await.unwrap(),
         RatchetOutcome::Replaced { .. }
     ));
-    assert_eq!(
-        StateRoot(wallet.wallet().pending_sigil().unwrap().anchor),
-        tip
-    );
+    assert_eq!(wallet.wallet().pending_sigil().unwrap().anchor, tip.n);
 }
 
 /// The replacement for a stale sigil is anchored where the publisher will
@@ -1609,7 +1618,7 @@ async fn a_stale_sigil_is_replaced_at_a_root_the_publisher_has() {
         archive
             .commit_block(nodes.scanned, [0; 32], [payload])
             .unwrap();
-        archive.ledger().root()
+        archive.ledger().tip()
     };
     assert_ne!(ahead, shared);
     let mut alice = open_saved_wallet(nodes.network.clone(), &keyfile).await;
@@ -1617,7 +1626,7 @@ async fn a_stale_sigil_is_replaced_at_a_root_the_publisher_has() {
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
     assert_eq!(resigned.nullifier(), stale.nullifier());
-    assert_eq!(StateRoot(resigned.anchor), shared);
+    assert_eq!(resigned.anchor, shared.n);
     assert!(alice.wallet().pending_receipt().is_some());
 }
 
@@ -1625,7 +1634,7 @@ async fn a_stale_sigil_is_replaced_at_a_root_the_publisher_has() {
 /// that refuses it: neither tip is a root the publisher has. The nodes, the
 /// wallet's keyfile, the sigil and the publisher's root.
 async fn stale_sigil_with_the_proof_services_ahead()
--> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, StateRoot) {
+-> (Nodes, Vec<u8>, glass_core::claim::sigil::Sigil, LedgerRef) {
     let a = glass_core::parameters::MAX_ANCHOR_AGE;
     let (nodes, keyfile, stale, admitting) = stale_sigil_past_a_lagging_vrpc(a + 1, 0).await;
     let payload =
@@ -1664,7 +1673,10 @@ async fn a_stale_sigil_is_replaced_with_the_proof_services_ahead_of_the_publishe
             mode: if fault == "vrpc" {
                 format!("garble-ranges:{}", nodes.network.vrpc.as_deref().unwrap())
             } else {
-                format!("no-paths:/root/{}", hex::encode(admitting.digest()))
+                format!(
+                    "no-paths:/root/{}",
+                    hex::encode(StateRoot::of(&admitting).digest())
+                )
             },
             active: std::sync::atomic::AtomicBool::new(fault != "none"),
             seen: Default::default(),
@@ -1676,7 +1688,7 @@ async fn a_stale_sigil_is_replaced_with_the_proof_services_ahead_of_the_publishe
         assert!(finalised.resigned);
         let resigned = *alice.wallet().pending_sigil().unwrap();
         assert_eq!(resigned.nullifier(), stale.nullifier());
-        assert_eq!(StateRoot(resigned.anchor), admitting);
+        assert_eq!(resigned.anchor, admitting.n);
         assert!(alice.wallet().pending_receipt().is_some());
     }
 }
@@ -1751,7 +1763,7 @@ async fn a_replacement_written_by_a_failed_save_is_kept() {
     .unwrap();
     assert!(alice.publish().await.is_err());
     let replacement = *alice.wallet().pending_sigil().unwrap();
-    assert_eq!(StateRoot(replacement.anchor), admitting);
+    assert_eq!(replacement.anchor, admitting.n);
 
     fault
         .active
@@ -1783,7 +1795,7 @@ async fn a_stale_sigil_is_replaced_without_saving_the_state_unsigned() {
     for save in saves {
         let reopened = open_saved_wallet(nodes.network.clone(), &save).await;
         let sigil = *reopened.wallet().pending_sigil().expect("a signed state");
-        assert!(sigil == stale || StateRoot(sigil.anchor) == admitting);
+        assert!(sigil == stale || sigil.anchor == admitting.n);
     }
 }
 
@@ -1816,7 +1828,7 @@ async fn a_replacement_reports_each_proof_from_its_own_service() {
     assert_eq!(
         checks.ledger_state,
         LedgerStateAdvance::Advanced {
-            to: tip,
+            to: StateRoot::of(&tip),
             via: Source::Vrpc
         }
     );
@@ -1843,7 +1855,7 @@ async fn a_stale_sigil_is_not_replaced_at_a_root_one_block_too_old() {
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
     assert_eq!(resigned.nullifier(), stale.nullifier());
-    assert_eq!(StateRoot(resigned.anchor), admitting);
+    assert_eq!(resigned.anchor, admitting.n);
     assert!(alice.wallet().pending_receipt().is_some());
 }
 
@@ -1855,12 +1867,7 @@ async fn a_stale_sigil_is_not_replaced_at_a_root_one_block_too_old() {
 async fn a_stale_sigil_is_replaced_past_an_archive_range_that_does_not_verify() {
     let a = glass_core::parameters::MAX_ANCHOR_AGE;
     let (nodes, keyfile, stale, _) = stale_sigil_past_a_lagging_vrpc(a + 1, 1).await;
-    let lagging = nodes
-        .vrpc
-        .lock()
-        .await
-        .non_inclusion(Nullifier::RESERVED)
-        .root;
+    let lagging = vrpc_tip(&nodes).await;
     let storage = MemoryStorage::new();
     storage.save(&keyfile).await.unwrap();
     let fault = Arc::new(PendingProofFault {
@@ -1880,7 +1887,7 @@ async fn a_stale_sigil_is_replaced_past_an_archive_range_that_does_not_verify() 
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
     assert_eq!(resigned.nullifier(), stale.nullifier());
-    assert_eq!(StateRoot(resigned.anchor), lagging);
+    assert_eq!(resigned.anchor, lagging.n);
     assert!(alice.wallet().pending_receipt().is_some());
 }
 
@@ -1905,11 +1912,11 @@ async fn ranges_between_roots_are_served_past_a_malformed_vrpc_range() {
     let mut alice = WalletService::open(nodes.network.clone(), garbled(&nodes), Box::new(storage))
         .await
         .unwrap();
-    assert_eq!(alice.wallet().anchor(), StateRoot(stale.anchor));
+    assert_eq!(alice.wallet().anchor(), root_at(&nodes, stale.anchor).await);
     let finalised = alice.publish().await.unwrap();
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
-    assert_eq!(StateRoot(resigned.anchor), tip);
+    assert_eq!(resigned.anchor, tip.n);
 
     let mut nodes = Nodes::start().await;
     let (mut alice, _) = nodes.wallet().await;
@@ -1931,10 +1938,7 @@ async fn ranges_between_roots_are_served_past_a_malformed_vrpc_range() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_ne!(
-        StateRoot(pending.sigil.anchor),
-        StateRoot::of(&nodes.network.genesis())
-    );
+    assert_ne!(pending.sigil.anchor, nodes.network.genesis().n);
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let mut bob = WalletService::open(nodes.network.clone(), garbled(&nodes), Box::new(storage))
@@ -2038,10 +2042,7 @@ async fn a_pending_coin_is_taken_with_the_validator_route_out() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_ne!(
-        StateRoot(pending.sigil.anchor),
-        StateRoot::of(&nodes.network.genesis())
-    );
+    assert_ne!(pending.sigil.anchor, nodes.network.genesis().n);
     for landed in [false, true] {
         if landed {
             nodes.flush_and_scan().await;
@@ -2088,10 +2089,7 @@ async fn a_pending_coin_at_genesis_is_kept_with_the_validator_route_out() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_eq!(
-        StateRoot(pending.sigil.anchor),
-        StateRoot::of(&nodes.network.genesis())
-    );
+    assert_eq!(pending.sigil.anchor, nodes.network.genesis().n);
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let fault = Arc::new(PendingProofFault {
@@ -2156,10 +2154,7 @@ async fn pending_coins_from_one_finalisation_are_kept_past_a_validator_without_t
     };
     assert_eq!(first.coin.prepared, second.coin.prepared);
     assert_ne!(first.coin.coin.seed, second.coin.coin.seed);
-    assert_ne!(
-        StateRoot(first.sigil.anchor),
-        StateRoot::of(&nodes.network.genesis())
-    );
+    assert_ne!(first.sigil.anchor, nodes.network.genesis().n);
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let fault = Arc::new(PendingProofFault {
@@ -2218,7 +2213,7 @@ async fn a_stale_sigil_is_replaced_past_a_malformed_archive_range() {
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
     assert_eq!(resigned.nullifier(), stale.nullifier());
-    assert_eq!(StateRoot(resigned.anchor), tip);
+    assert_eq!(resigned.anchor, tip.n);
 }
 
 /// Replacing a stale sigil asks for each proof once, and changes the wallet
@@ -2246,7 +2241,7 @@ async fn replacing_a_stale_sigil_changes_the_wallet_after_every_request() {
         Ok(finalised) => {
             assert!(finalised.unwrap().resigned);
             let resigned = *alice.wallet().pending_sigil().unwrap();
-            assert_eq!(StateRoot(resigned.anchor), tip);
+            assert_eq!(resigned.anchor, tip.n);
         }
         Err(_) => assert_eq!(alice.wallet().pending_sigil(), Some(&stale)),
     }
@@ -3066,7 +3061,12 @@ async fn a_bare_proof_before_its_noted_pending_handoff_is_credited_from_the_kept
     let mut bob = bob;
     let request = bob.new_noted_request(None, None).await.unwrap();
     // No publication is found from here on: its history is out of reach.
-    let hidden = || faulty("unknown-paths:/inclusion/|/publication".into(), true);
+    let hidden = || {
+        faulty(
+            "unknown-paths:/landing/|/inclusion/|/publication".into(),
+            true,
+        )
+    };
     let (opened, storage) = reopened_over(&bob, &network, hidden()).await;
     bob = opened;
     let note = b"the note comes second".to_vec();
@@ -3162,7 +3162,10 @@ async fn a_kept_coin_handed_over_after_a_later_payment_credits_its_noted_pending
     let (opened, _) = reopened_over(
         &bob,
         &network,
-        faulty("unknown-paths:/inclusion/|/publication".into(), true),
+        faulty(
+            "unknown-paths:/landing/|/inclusion/|/publication".into(),
+            true,
+        ),
     )
     .await;
     bob = opened;
@@ -3223,7 +3226,7 @@ async fn a_kept_proof_survives_invalid_evidence_from_a_proof_service() {
     let mut nodes = Nodes::start().await;
     let (mut alice, mut bob, network, courier, dir) = noted_pair(&nodes).await;
     let request = bob.new_noted_request(None, None).await.unwrap();
-    let hidden = "unknown-paths:/inclusion/|/publication";
+    let hidden = "unknown-paths:/landing/|/inclusion/|/publication";
     let (opened, _) = reopened_over(&bob, &network, faulty(hidden.into(), true)).await;
     bob = opened;
     let note = b"evidence".to_vec();
@@ -3349,12 +3352,7 @@ async fn a_candidate_is_held_while_a_kept_proof_of_its_coin_may_still_credit_it(
 
     // The original goes stale; the sender signs again, and it lands.
     for height in 0..glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -3544,10 +3542,7 @@ async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordi
     };
     assert_eq!(first.coin.prepared, second.coin.prepared);
     assert_ne!(first.coin.coin.seed, second.coin.coin.seed);
-    assert_ne!(
-        StateRoot(first.sigil.anchor),
-        StateRoot::of(&nodes.network.genesis())
-    );
+    assert_ne!(first.sigil.anchor, nodes.network.genesis().n);
 
     let mut changed = second.clone();
     changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([1; 32]);
@@ -3612,12 +3607,7 @@ async fn a_landed_pending_coin_is_credited_from_a_pruned_vrpc_alone() {
     // The vRPC retains `B` blocks, which rebuild the current window alone
     // once the ledger has more than that many.
     for i in 0..B {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -3674,12 +3664,7 @@ async fn a_dormant_account_catches_up_in_several_exclude_steps() {
     alice.mint(Value(10)).await.unwrap();
     let anchor = alice.wallet().anchor();
     for i in 0..6 * window + 1 {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -3718,12 +3703,7 @@ async fn a_dormant_account_catches_up_in_several_exclude_steps() {
 /// the vRPC's root then.
 async fn land_filler(nodes: &mut Nodes, first: u128, blocks: u32) {
     for i in 0..blocks {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(nodes).await;
         nodes
             .publisher
             .lock()
@@ -5113,12 +5093,13 @@ async fn a_junk_handoff_with_a_genuine_receipt_does_not_block_the_genuine_one() 
         panic!("pending until the sigil lands");
     };
     // The same sigil and receipt, and a coin that opens, under a proof
-    // statement whose endpoint is not the sigil's: it fails verification.
+    // statement whose excluded point is not the one proved: it fails
+    // verification. (The sigil anchor is not in the statement's digest.)
     let mut junk = genuine.clone();
-    if let glass_core::relations::prepare::PrepareStatement::Sigil { anchor, .. } =
+    if let glass_core::relations::prepare::PrepareStatement::Sigil { excluded, .. } =
         &mut junk.coin.prepared.statement
     {
-        anchor.root = [9; 32];
+        excluded.anchor.root = [9; 32];
     }
     assert!(!MOCK.verify_prepared(&junk.coin.prepared));
     assert!(
@@ -5666,7 +5647,7 @@ async fn a_bare_coin_handed_over_after_a_later_payment_keeps_its_candidates_note
     let CoinHandoff::Coin(later) = alice.handoff_for(0).await.unwrap() else {
         panic!("proven once ratcheted on");
     };
-    assert!(later.publication.is_none(), "under its finalisation");
+    assert!(later.landing.is_none(), "under its finalisation");
     post_to(
         &courier,
         &plain,
@@ -7429,10 +7410,11 @@ mod tagged {
     use glass_core::relations::{
         AccountProver, Chain, Mock, RelationError,
         coin::SentCoin,
+        landing::Landing,
         prepare::{PrepareWitness, Prepared},
-        publication::Publication,
         state_transition::{
-            Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+            Account, AccountValidityProof, deposit::DepositCoin, disprove::Disproof,
+            exclude::Exclusion,
         },
     };
 
@@ -7450,12 +7432,11 @@ mod tagged {
 
         fn genesis(
             &self,
-            salt: Digest,
             state: AccountRecord,
             blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
-            let account = self.0.genesis(salt, state, blind, seed)?;
+            let account = self.0.genesis(state, blind, seed)?;
             Ok(Account::from_transition(
                 account.state.clone(),
                 account.blind(),
@@ -7493,13 +7474,23 @@ mod tagged {
             unimplemented!("{UNUSED}")
         }
 
+        fn disprove(
+            &self,
+            _: Account<Self>,
+            _: AccountRecord,
+            _: &Disproof,
+            _: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            unimplemented!("{UNUSED}")
+        }
+
         fn ratchet(
             &self,
             _: &Prepared<Self>,
             _: AccountRecord,
             _: u128,
             _: AccountRecord,
-            _: &Publication,
+            _: &Landing,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -14732,10 +14723,12 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
         .genesis_privkey(&[0u8; 32])
         .sign_account_state(
             &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
-            StateRoot::genesis().digest(),
+            &LedgerRef::genesis(),
+            [0; 16],
         );
     let payload = glass_core::claim::sigil::encode_bundle(
-        &PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap()).sign(vec![sigil]),
+        &PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap())
+            .sign(vec![sigil], &glass_core::testing::genesis_roots),
     );
     assert_eq!(stranger.ingest_block(1, [payload]).accepted, 1);
     let url = spawn_router(glass_node::vrpc::router(
@@ -14772,7 +14765,7 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
         let mut archive = nodes.archive.lock().await;
         let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
             90_001,
-            archive.ledger().root(),
+            archive.ledger().tip(),
         )]);
         archive.commit_block(1, [0; 32], [payload]).unwrap();
         archive.ledger().root()
@@ -15125,8 +15118,8 @@ async fn a_publisher_on_another_consensus_is_refused() {
         alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
         assert!(matches!(
             alice.publish().await,
-            Err(Error::OtherConsensus(ConsensusMismatch { ours, theirs: served }))
-                if ours == CONSENSUS && served == theirs
+            Err(Error::OtherConsensus(mismatch))
+                if *mismatch == ConsensusMismatch { ours: CONSENSUS, theirs }
         ));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!alice.ratchet_pending());
@@ -15173,7 +15166,7 @@ async fn a_validator_on_another_consensus_is_refused() {
         )
         .await,
         Err(Error::OtherConsensus(mismatch))
-            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+            if *mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
     ));
     let storage = MemoryStorage::new();
     storage.save(&alice.wallet().to_keyfile()).await.unwrap();
@@ -15193,7 +15186,7 @@ async fn a_validator_on_another_consensus_is_refused() {
     assert!(matches!(
         alice.publish().await,
         Err(Error::OtherConsensus(mismatch))
-            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+            if *mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
     ));
     assert!(!alice.ratchet_pending());
     assert_eq!(nodes.publisher.lock().await.pending(), 0);
@@ -15920,8 +15913,9 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
 }
 
 /// The first of two simultaneous gift copies may publish while the other
-/// already holds a signed sweep. Only attested inclusion of the winner makes
-/// the loser terminal; an unconfirmed publisher conflict is still retryable.
+/// already holds a signed sweep. Both sigils are admitted under the key; only
+/// the winner's landing ahead of the loser's own, under a root the pinned
+/// validator attests, makes the loser terminal.
 #[tokio::test]
 async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     let mut nodes = Nodes::start().await;
@@ -15969,8 +15963,13 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     };
     // Pulling the gift's coin deletes it from the courier, so the second copy
     // of the account is handed the coin as the giver would hand it by hand.
+    // The loser signs too, but its sigil does not reach the publisher.
     let mut winner = open(&network, None).await;
-    let mut loser = open(&network, None).await;
+    let deaf = Network {
+        publisher: deaf_publisher().await,
+        ..network.clone()
+    };
+    let mut loser = open(&deaf, None).await;
     let by_hand = giver.handoff_for(paid.ids[0]).await.unwrap().to_string();
     loser
         .receive(Origin::Handoff(by_hand.parse().unwrap()))
@@ -15985,7 +15984,7 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     );
     assert!(matches!(
         loser.sweep(&to, Duration::ZERO, |_| async {}).await,
-        Err(Error::PublisherConflict)
+        Err(Error::Publisher(_))
     ));
     assert!(loser.ratchet_pending());
     let signed = *loser.wallet().pending_sigil().unwrap();
@@ -16019,12 +16018,16 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     ));
     assert_eq!(doubted.wallet().pending_sigil(), Some(&signed));
 
-    // Both the live loser and a reloaded copy receive the gift-specific
-    // terminal verdict once the pinned validator verifies the winning sigil.
+    // Sent again, the loser's sigil is a second one under the key, and is
+    // admitted. The loser and a reloaded copy receive the gift-specific
+    // terminal verdict once the pinned validator verifies the winning sigil
+    // landed ahead of it.
+    let mut loser = open(&network, Some(&saved)).await;
     assert!(matches!(
         loser.sweep(&to, Duration::ZERO, |_| async {}).await,
         Err(Error::AlreadySwept)
     ));
+    nodes.flush_and_scan().await;
     let mut reloaded = open(&network, Some(&saved)).await;
     assert!(matches!(
         reloaded.sweep(&to, Duration::ZERO, |_| async {}).await,
@@ -16204,12 +16207,7 @@ async fn a_resumed_gift_sweep_never_signs_again_without_preparation() {
     prepared.sign(&to).await.unwrap();
     assert!(open().await.ratchet_pending());
     for filler in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -16269,6 +16267,15 @@ async fn a_resumed_gift_sweep_never_signs_again_without_preparation() {
 #[tokio::test]
 async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     let mut nodes = Nodes::start().await;
+    // Locating a landing at block `n` from the tip `t` takes the window at
+    // `n`, so blocks `(n - B, t]`: the sweep lands at anchor age 1 and is
+    // located up to age `A + 1`.
+    let max_age = glass_core::parameters::MAX_ANCHOR_AGE;
+    *nodes.vrpc.lock().await = Vrpc::new(VrpcConfig {
+        uniqueness_window: B,
+        max_anchor_age: max_age,
+        retention: max_age + B,
+    });
     let (courier, _, dir) = nodes.courier_url().await;
     let network = Network {
         courier: Some(courier.clone()),
@@ -16315,7 +16322,13 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     // the account are handed the coin as the giver would hand it by hand.
     let by_hand = giver.handoff_for(paid.ids[0]).await.unwrap().to_string();
     let mut winner = open(&network, None).await;
-    let mut loser = open(&network, None).await;
+    // The loser's sigil does not reach the publisher before the winner's
+    // lands.
+    let deaf = Network {
+        publisher: deaf_publisher().await,
+        ..network.clone()
+    };
+    let mut loser = open(&deaf, None).await;
     let mut unsigned = open(&network, None).await;
     for copy in [&mut winner, &mut loser, &mut unsigned] {
         copy.receive(Origin::Handoff(by_hand.parse().unwrap()))
@@ -16337,7 +16350,7 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     );
     assert!(matches!(
         loser.sweep(&to, Duration::ZERO, |_| async {}).await,
-        Err(Error::PublisherConflict)
+        Err(Error::Publisher(_))
     ));
     // Both browsers close before the winning sweep lands. Keep their exact
     // signed state to exercise reload rather than an already-ratcheted wallet.
@@ -16348,7 +16361,6 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     drop(loser);
     nodes.flush_and_scan().await;
 
-    let max_age = glass_core::parameters::MAX_ANCHOR_AGE;
     let mut age = 1u32; // The sweep's own publication is one block after its anchor.
     let mut filler = 0u32;
     let wrong_validator = Network {
@@ -16357,12 +16369,7 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     };
     for target_age in [max_age - 1, max_age, max_age + 1] {
         while age < target_age {
-            let root = nodes
-                .vrpc
-                .lock()
-                .await
-                .non_inclusion(Nullifier::RESERVED)
-                .root;
+            let root = vrpc_tip(&nodes).await;
             nodes
                 .publisher
                 .lock()
@@ -18832,7 +18839,8 @@ struct PendingProofFault {
     inner: ReqwestTransport,
     mode: String,
     active: std::sync::atomic::AtomicBool,
-    /// The URLs fetched so far, for the modes that fault a repeat.
+    /// The URLs fetched so far, for the modes that fault a repeat, and the
+    /// URLs `no-inclusion:` put out.
     seen: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -18892,11 +18900,15 @@ impl glass_wallet::transport::Transport for PendingProofFault {
                 response.body.clear();
                 return Ok(response);
             }
-            // One service is out for one kind of request.
+            // One service is out for its landing lookups: the landing,
+            // inclusion, list and window routes.
             if let Some(base) = self.mode.strip_prefix("no-inclusion:")
                 && url.starts_with(base)
-                && url.contains("/inclusion/")
+                && ["/landing/", "/inclusion/", "/list/", "/window/"]
+                    .iter()
+                    .any(|route| url.contains(route))
             {
+                self.seen.lock().unwrap().insert(url.to_string());
                 response.status = 503;
                 response.body.clear();
                 return Ok(response);
@@ -19012,7 +19024,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
                 response.body.clear();
                 return Ok(response);
             }
-            if (self.mode == "hidden" && url.contains("/inclusion/"))
+            if (self.mode == "hidden" && url.contains("/landing/"))
                 || (self.mode == "missing" && url.contains("/non-inclusion-range/"))
             {
                 response.status = 404;
@@ -19029,13 +19041,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
                 let mut proof: AttestedResponse<CandidateExpiryResponse> =
                     wire::decode_exact(&response.body).unwrap();
                 if self.mode == "ordinal" {
-                    // Before a block lands after the candidate's root the
-                    // response has no tile whose ordinal to forge, and
-                    // then it answers for another nullifier.
-                    match proof.response.tiles.last_mut() {
-                        Some(tile) => tile.block.ordinal = u64::MAX,
-                        None => proof.response.nullifier = Nullifier::RESERVED,
-                    }
+                    proof.response.window.block.ordinal = u64::MAX;
                 } else if self.mode == "root" {
                     proof.response.root = StateRoot([42; 32]);
                     proof.attestation = None;
@@ -19086,111 +19092,129 @@ impl glass_wallet::transport::Transport for PendingProofFault {
     }
 }
 
+/// At its deadline a pending coin expires only on authenticated evidence
+/// that its sigil did not land, and a landed sigil is not expired when its
+/// landing is hidden.
 #[tokio::test]
 async fn pending_expiry_requires_authenticated_historical_absence() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let mut nodes = Nodes::start().await;
-    let (mut alice, _) = nodes.wallet().await;
-    let (mut bob, _) = nodes.wallet().await;
-    alice.mint(Value(10)).await.unwrap();
-    let to = signed_request(&bob, None, None);
-    alice.create_outgoing_coin(&to, Value(5)).await.unwrap();
-    alice.publish().await.unwrap();
-    let pending: Handoff = alice
-        .handoff_for(alice.history().last().unwrap().id)
-        .await
-        .unwrap()
-        .to_string()
-        .parse()
-        .unwrap();
-    bob.receive(Origin::Handoff(pending)).await.unwrap();
-    let saved = bob.wallet().to_keyfile();
-    // A forged ordinal and an unsigned root must both preserve the coin.
-    for mode in ["ordinal", "root", "missing", "hidden"] {
-        if mode == "hidden" {
-            nodes.flush_and_scan().await;
-            // Even an authenticated old tip cannot turn missing inclusion
-            // responses into proof that a once-landed sigil never landed.
-            for height in 1..=glass_core::parameters::MAX_ANCHOR_AGE {
-                let root = nodes
-                    .vrpc
-                    .lock()
-                    .await
-                    .non_inclusion(Nullifier::RESERVED)
-                    .root;
-                let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
-                    80_000 + u128::from(height),
-                    root,
-                )]);
-                nodes
-                    .vrpc
-                    .lock()
-                    .await
-                    .commit_block(height + 10, [0; 32], [payload.clone()])
-                    .unwrap();
-                nodes
-                    .archive
-                    .lock()
-                    .await
-                    .commit_block(height + 10, [0; 32], [payload])
-                    .unwrap();
-            }
-        }
-        let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
-        storage.save(&saved).await.unwrap();
-        let fault = Arc::new(PendingProofFault {
-            inner: ReqwestTransport::new(),
-            mode: mode.into(),
-            active: AtomicBool::new(false),
-            seen: Default::default(),
+    for landed in [false, true] {
+        let mut nodes = Nodes::start().await;
+        // Locating the landing at the deadline takes the window at the
+        // landing block, `A - 1` blocks back: the vRPC retains `A + B`.
+        let max_age = glass_core::parameters::MAX_ANCHOR_AGE;
+        *nodes.vrpc.lock().await = Vrpc::new(VrpcConfig {
+            uniqueness_window: B,
+            max_anchor_age: max_age,
+            retention: max_age + B,
         });
-        let mut receiver = WalletService::open(
-            nodes.network.clone(),
-            fault.clone(),
-            Box::new(storage.clone()),
-        )
-        .await
-        .unwrap();
-        fault.active.store(true, Ordering::SeqCst);
-        let result = receiver.complete_incoming().await;
-        if mode == "ordinal" {
-            assert!(matches!(result, Err(Error::InvalidProof(_))), "{result:?}");
+        let (mut alice, _) = nodes.wallet().await;
+        let (mut bob, _) = nodes.wallet().await;
+        alice.mint(Value(10)).await.unwrap();
+        let to = signed_request(&bob, None, None);
+        alice.create_outgoing_coin(&to, Value(5)).await.unwrap();
+        alice.publish().await.unwrap();
+        let pending: Handoff = alice
+            .handoff_for(alice.history().last().unwrap().id)
+            .await
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap();
+        bob.receive(Origin::Handoff(pending)).await.unwrap();
+        let saved = bob.wallet().to_keyfile();
+        // The tip reaches the sigil's deadline, `A` blocks after its
+        // anchor, landed or not: before it there is no expiry evidence.
+        let mut fillers = max_age;
+        if landed {
+            nodes.flush_and_scan().await;
+            fillers -= 1;
         }
-        if mode == "root" {
-            assert!(
-                matches!(result, Ok(ref receipts) if receipts.deferred == 1 && receipts.rejected == 0),
-                "{result:?}"
-            );
+        for height in 1..=fillers {
+            let root = vrpc_tip(&nodes).await;
+            let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
+                80_000 + u128::from(height),
+                root,
+            )]);
+            nodes
+                .vrpc
+                .lock()
+                .await
+                .commit_block(height + 10, [0; 32], [payload.clone()])
+                .unwrap();
+            nodes
+                .archive
+                .lock()
+                .await
+                .commit_block(height + 10, [0; 32], [payload])
+                .unwrap();
         }
-        assert_eq!(receiver.incoming().count(), 1, "{mode}");
-        assert_eq!(receiver.balance(), Value(0));
-        fault.active.store(false, Ordering::SeqCst);
-        // Reopening must retain the handoff even after the rejected proof.
-        let reopened = WalletService::open(
-            nodes.network.clone(),
-            ReqwestTransport::shared(),
-            Box::new(storage),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reopened.incoming().count(), 1);
-    }
-    let mut receiver = WalletService::open(
-        nodes.network.clone(),
-        ReqwestTransport::shared(),
-        Box::new({
+        // A forged ordinal, an unsigned root and missing evidence must each
+        // preserve the coin; so must a hidden landing, whose honest evidence
+        // lists the sigil.
+        let modes: &[&str] = if landed {
+            &["hidden"]
+        } else {
+            &["ordinal", "root", "missing"]
+        };
+        for &mode in modes {
             let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
             storage.save(&saved).await.unwrap();
-            storage
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        receiver.complete_incoming().await.unwrap().received.len(),
-        1
-    );
-    assert_eq!(receiver.balance(), Value(5));
+            let fault = Arc::new(PendingProofFault {
+                inner: ReqwestTransport::new(),
+                mode: mode.into(),
+                active: AtomicBool::new(false),
+                seen: Default::default(),
+            });
+            let mut receiver = WalletService::open(
+                nodes.network.clone(),
+                fault.clone(),
+                Box::new(storage.clone()),
+            )
+            .await
+            .unwrap();
+            fault.active.store(true, Ordering::SeqCst);
+            let result = receiver.complete_incoming().await;
+            if mode == "ordinal" {
+                assert!(matches!(result, Err(Error::InvalidProof(_))), "{result:?}");
+            }
+            if mode == "root" {
+                assert!(
+                    matches!(result, Ok(ref receipts) if receipts.deferred == 1 && receipts.rejected == 0),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(receiver.incoming().count(), 1, "{mode}: {result:?}");
+            assert_eq!(receiver.balance(), Value(0));
+            fault.active.store(false, Ordering::SeqCst);
+            // Reopening must retain the handoff even after the rejected proof.
+            let reopened = WalletService::open(
+                nodes.network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(storage),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened.incoming().count(), 1);
+        }
+        let mut receiver = WalletService::open(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new({
+                let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+                storage.save(&saved).await.unwrap();
+                storage
+            }),
+        )
+        .await
+        .unwrap();
+        let receipts = receiver.complete_incoming().await.unwrap();
+        // Honest evidence expires the unlanded coin; the landed one is
+        // credited.
+        assert_eq!(receipts.received.len(), usize::from(landed), "{receipts:?}");
+        assert_eq!(receiver.incoming().count(), 0);
+        assert_eq!(receiver.balance(), Value(if landed { 5 } else { 0 }));
+    }
 }
 
 #[tokio::test]
@@ -19222,10 +19246,16 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
     let seed = IDSeed(mnemonic.to_seed("")[..32].try_into().unwrap());
     let key = seed.genesis_privkey(&StateRoot::genesis().digest());
     let recurrence_height = original.inclusion.block.height + B;
-    let mut root = original.root;
+    let mut root = nodes
+        .archive
+        .lock()
+        .await
+        .ledger()
+        .ledger_ref_of(&original.root)
+        .unwrap();
     for height in original.inclusion.block.height + 1..=recurrence_height {
         let sigil = if height == recurrence_height {
-            let sigil = key.sign_account_state(&AccountStateCommitment([7; 32]), root.digest());
+            let sigil = key.sign_account_state(&AccountStateCommitment([7; 32]), &root, [0; 16]);
             assert_eq!(sigil.nullifier(), nullifier);
             sigil
         } else {
@@ -19243,7 +19273,7 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
         );
         let mut archive = nodes.archive.lock().await;
         assert_eq!(archive.ingest_block(height, [&payload]).accepted, 1);
-        root = archive.ledger().root();
+        root = archive.ledger().tip();
     }
     {
         let vrpc = nodes.vrpc.lock().await;
@@ -19323,7 +19353,7 @@ async fn pending_node_consistency_failures_survive_retry_and_reload() {
         .unwrap();
     bob.receive(Origin::Handoff(pending)).await.unwrap();
     let saved = bob.wallet().to_keyfile();
-    let end = StateRoot(alice.wallet().pending_sigil().unwrap().anchor);
+    let end = root_at(&nodes, alice.wallet().pending_sigil().unwrap().anchor).await;
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
     let publication = alice.wallet().anchor();
@@ -19334,12 +19364,11 @@ async fn pending_node_consistency_failures_survive_retry_and_reload() {
     alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     alice.publish().await.unwrap();
     nodes.flush_and_scan().await;
-    // The candidate's own check asks for no more than its anchor-age limit:
-    // an occurrence later than that is not its publication, and a proof
-    // that far is as long as the gap.
-    let bounded = format!("?max_leaves={}", glass_core::parameters::MAX_ANCHOR_AGE);
+    // The landing's prefix runs from the excluded anchor its prepare proof
+    // states, here the sigil's anchor; `next` bounds the gap once it is
+    // fetched.
     for (from, to, bound) in [
-        (end, publication, bounded.as_str()),
+        (end, publication, ""),
         (StateRoot::genesis(), publication, ""),
     ] {
         let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
@@ -19399,7 +19428,8 @@ async fn pending_node_consistency_failures_survive_retry_and_reload() {
 }
 
 /// The vRPC's refusal of a bounded consistency proof does not settle a
-/// candidate's publication: the archive's proof is asked for and used.
+/// candidate's publication: the archive's proof is asked for and used. Nor
+/// does the vRPC being out: the archive locates the landing.
 #[tokio::test]
 async fn a_vrpc_refusal_leaves_the_archive_to_qualify_a_publication() {
     use std::sync::atomic::AtomicBool;
@@ -19419,62 +19449,64 @@ async fn a_vrpc_refusal_leaves_the_archive_to_qualify_a_publication() {
         .unwrap();
     bob.receive(Origin::Handoff(pending)).await.unwrap();
     nodes.flush_and_scan().await;
-    // Nor does the vRPC being out for inclusion or consistency proofs, or
-    // answering with a consistency proof that does not connect the roots.
+    // Nor does the vRPC being out for landing lookups or consistency
+    // proofs, or answering with a consistency proof that does not connect
+    // the roots.
     let vrpc = nodes.network.vrpc.as_deref().unwrap();
+    let receiver = async |mode: String| {
+        let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+        storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+        let fault = Arc::new(PendingProofFault {
+            inner: ReqwestTransport::new(),
+            mode,
+            active: AtomicBool::new(true),
+            seen: Default::default(),
+        });
+        let opened = WalletService::open(nodes.network.clone(), fault.clone(), Box::new(storage))
+            .await
+            .unwrap();
+        (opened, fault)
+    };
     for mode in [
         "refuse",
         "no-consistency",
         "wrong-consistency",
         "no-inclusion",
-        "down",
     ] {
-        let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
-        storage.save(&bob.wallet().to_keyfile()).await.unwrap();
-        let fault = Arc::new(PendingProofFault {
-            inner: ReqwestTransport::new(),
-            mode: format!("{mode}:{vrpc}"),
-            active: AtomicBool::new(true),
-            seen: Default::default(),
-        });
-        let mut receiver = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
-            .await
-            .unwrap();
+        let (mut receiver, fault) = receiver(format!("{mode}:{vrpc}")).await;
         assert_eq!(
             receiver.complete_incoming().await.unwrap().received.len(),
             1,
             "{mode}"
         );
         assert_eq!(receiver.balance(), Value(5), "{mode}");
+        if mode == "no-inclusion" {
+            assert!(
+                !fault.seen.lock().unwrap().is_empty(),
+                "a landing lookup was put out"
+            );
+        }
     }
-    // With the vRPC out the archive's publication comes with the root's
-    // attestation, which is verified once and carried into crediting: the
-    // validator's own endpoint being out as well changes nothing.
-    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
-    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
-    let fault = Arc::new(PendingProofFault {
-        inner: ReqwestTransport::new(),
-        mode: format!(
-            "down:{vrpc}|{}",
-            nodes.network.validator_url.as_deref().unwrap()
-        ),
-        active: AtomicBool::new(true),
-        seen: Default::default(),
-    });
-    let mut receiver = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
-        .await
-        .unwrap();
-    assert_eq!(
-        receiver.complete_incoming().await.unwrap().received.len(),
-        1
-    );
-    assert_eq!(receiver.balance(), Value(5));
+    // With the vRPC out, and with the validator's own endpoint out as well,
+    // the archive locates the landing, and the coin is credited at once.
+    // With the validator out, the root is attested by the signature the
+    // archive relays with the landing.
+    let validator = nodes.network.validator_url.as_deref().unwrap();
+    for down in [vrpc.to_string(), format!("{vrpc}|{validator}")] {
+        let (mut receiver, _) = receiver(format!("down:{down}")).await;
+        let receipts = receiver.complete_incoming().await.unwrap();
+        assert_eq!(receipts.received.len(), 1, "{down}");
+        assert_eq!(receipts.deferred, 0, "{down}");
+        assert_eq!(receiver.wallet().incoming().len(), 0, "{down}");
+        assert_eq!(receiver.balance(), Value(5), "{down}");
+    }
 }
 
 /// Paying needs no particular proof service. With the vRPC out for every
-/// request, the archive supplies the account's range proof, the tip, the
-/// publication and its consistency proofs, and each is verified as the
-/// vRPC's would be.
+/// request, the archive supplies the account's range proof, the tip and the
+/// consistency proofs and the landing's list and window leaf, and each is
+/// verified as the vRPC's would be: the ratchet finds the sigil not landed,
+/// keeping it, and then landed.
 #[tokio::test]
 async fn a_sender_pays_and_ratchets_through_a_vrpc_outage() {
     use std::sync::atomic::AtomicBool;
@@ -19497,11 +19529,14 @@ async fn a_sender_pays_and_ratchets_through_a_vrpc_outage() {
     alice.create_outgoing_coin(&to, Value(4)).await.unwrap();
     let published = alice.publish().await.unwrap();
     assert_eq!(published.checks.unwrap().via, Source::Archive);
+    let sigil = *alice.wallet().pending_sigil().unwrap();
     assert!(matches!(
         alice.ratchet().await.unwrap(),
         RatchetOutcome::NotLanded { blocks_until_stale }
             if blocks_until_stale == u64::from(glass_core::parameters::MAX_ANCHOR_AGE)
     ));
+    assert_eq!(alice.wallet().pending_sigil(), Some(&sigil));
+    assert_eq!(alice.history()[0].status, Status::Published);
     nodes.flush_and_scan().await;
     assert!(matches!(
         alice.ratchet().await.unwrap(),
@@ -19541,12 +19576,7 @@ async fn a_wallet_ahead_of_its_vrpc_syncs_receives_and_publishes() {
     let anchor = StateRoot::of(&proof.time().unwrap());
     // One more block reaches the archive, and the validator with it, but
     // not the vRPC.
-    let lagging = nodes
-        .vrpc
-        .lock()
-        .await
-        .non_inclusion(Nullifier::RESERVED)
-        .root;
+    let lagging = vrpc_tip(&nodes).await;
     let payload =
         glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(80_000, lagging)]);
     nodes
@@ -19581,7 +19611,7 @@ async fn a_wallet_ahead_of_its_vrpc_syncs_receives_and_publishes() {
         .unwrap();
     ahead.update_ledger_state().await.unwrap();
     let held = ahead.wallet().ledger_state();
-    assert!(held != lagging && held != anchor);
+    assert!(held != StateRoot::of(&lagging) && held != anchor);
 
     // The root Bob holds already extends the coin's anchor, which a
     // consistency proof shows: the coin is credited with no service naming
@@ -19658,8 +19688,10 @@ async fn a_completed_handoff_is_credited_under_a_vrpc_ahead_of_the_validator() {
     let anchor = StateRoot::of(&proof.time().unwrap());
     // One more block reaches the vRPC before the validator, which attests
     // from the archive's ledger.
-    let payload =
-        glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(81_000, anchor)]);
+    let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
+        81_000,
+        proof.time().unwrap(),
+    )]);
     nodes
         .vrpc
         .lock()
@@ -19773,12 +19805,7 @@ async fn the_stale_anchor_countdown_asks_only_for_a_bounded_proof() {
     alice.create_outgoing_coin(&to, Value(5)).await.unwrap();
     alice.publish().await.unwrap();
     // Alice's sigil stays unflushed while one unrelated block lands.
-    let root = nodes
-        .vrpc
-        .lock()
-        .await
-        .non_inclusion(Nullifier::RESERVED)
-        .root;
+    let root = vrpc_tip(&nodes).await;
     let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(60_000, root)]);
     nodes
         .vrpc
@@ -19838,12 +19865,7 @@ async fn a_pending_coin_expires_only_after_a_verified_absence_range() {
     // age its anchor out. The expiry boundary matches sender recovery.
     let a = glass_core::parameters::MAX_ANCHOR_AGE;
     for height in 1..=a {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         let payload = glass_core::testing::bundle(&[glass_core::testing::sigil_anchored(
             70_000 + u128::from(height),
             root,
@@ -19865,12 +19887,12 @@ async fn a_pending_coin_expires_only_after_a_verified_absence_range() {
         }
     }
     // One service being out does not keep the other's proof from expiring
-    // the coin: neither the archive's inclusion lookup nor the vRPC's
+    // the coin: neither the archive's landing lookup nor the vRPC's
     // deadline proof.
     for mode in [
         format!("no-inclusion:{}", nodes.network.archive.as_deref().unwrap()),
         format!("no-inclusion:{}", nodes.network.vrpc.as_deref().unwrap()),
-        // Every inclusion lookup is out; the deadline proof is not.
+        // Every landing lookup is out; the deadline proof is not.
         "no-inclusion:".to_string(),
         format!("no-deadline:{}", nodes.network.vrpc.as_deref().unwrap()),
     ] {
@@ -19882,11 +19904,16 @@ async fn a_pending_coin_expires_only_after_a_verified_absence_range() {
             active: std::sync::atomic::AtomicBool::new(true),
             seen: Default::default(),
         });
-        let mut receiver = WalletService::open(nodes.network.clone(), fault, Box::new(storage))
-            .await
-            .unwrap();
+        let mut receiver =
+            WalletService::open(nodes.network.clone(), fault.clone(), Box::new(storage))
+                .await
+                .unwrap();
         let result = receiver.complete_incoming().await.unwrap();
         assert_eq!((result.rejected, result.pending), (1, 0), "{mode}");
+        assert!(
+            mode.starts_with("no-deadline:") || !fault.seen.lock().unwrap().is_empty(),
+            "{mode}: a landing lookup was put out"
+        );
     }
     let result = bob.complete_incoming().await.unwrap();
     assert_eq!(result.rejected, 1);
@@ -19957,12 +19984,7 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
     // At the deadline the pruned bridge still holds the whole interval.
     // One block later, the first admissible block is outside retention.
     for height in 0..glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -20259,12 +20281,7 @@ async fn replacement_handoffs_complete_in_session_and_after_reopen() {
     let before_replacement = bob.wallet().to_keyfile();
 
     for height in 0..glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -20325,6 +20342,45 @@ async fn replacement_handoffs_complete_in_session_and_after_reopen() {
         "the payer need never ratchet to finish receipt"
     );
     assert_eq!(alice.history()[0].status, Status::Delivered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An uncontested payment: the sender pays through the courier and is
+/// dropped. The receiver completes from the landing the nodes serve, and
+/// nothing is posted to the sender's mailbox
+/// (docs/shielded-csv-sigil-mac.md §5).
+#[tokio::test]
+async fn an_uncontested_payment_completes_at_the_receiver_without_the_sender() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    let mut bob = open_saved_wallet(network, &bob.wallet().to_keyfile()).await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = signed_request(&bob, Some(url), None);
+    let paid = alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(paid.deliveries[..], [(0, Ok(_))]));
+    let sender = alice.opening().mailbox();
+    drop(alice);
+
+    nodes.flush_and_scan().await;
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!((receipts.pending, receipts.rejected), (0, 0));
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().incoming().is_empty());
+    assert!(courier.list(&sender, 0).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -20413,11 +20469,11 @@ async fn unknown_pending_endpoints_are_not_persisted_or_marked_seen() {
     };
     // The current recursive stub permits this crafted statement. Even a
     // correctly signed receipt must not allow its unknown root into storage.
-    if let glass_core::relations::prepare::PrepareStatement::Sigil { anchor, .. } =
+    if let glass_core::relations::prepare::PrepareStatement::Sigil { sigil_anchor, .. } =
         &mut unknown.coin.prepared.statement
     {
-        anchor.root = [42; 32];
-        unknown.sigil.anchor = StateRoot::of(anchor).digest();
+        sigil_anchor.root = [42; 32];
+        unknown.sigil.anchor = sigil_anchor.n;
     }
     unknown.coin.prepared.proof =
         glass_core::relations::prepare::PrepareProof(unknown.coin.prepared.statement.digest());
@@ -20495,7 +20551,9 @@ async fn a_full_incoming_queue_defers_overflow_without_losing_it() {
     );
     let first = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(first.pending, glass_wallet::INCOMING_KEPT);
-    assert_eq!(first.deferred, 1);
+    // The overflowed coin, and the sigil the kept ones wait on before its
+    // deadline.
+    assert_eq!(first.deferred, 2);
     nodes.flush_and_scan().await;
     assert_eq!(
         bob.receive(Origin::Courier).await.unwrap().received.len(),
@@ -20600,7 +20658,7 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
         inner: ReqwestTransport::new(),
         mode: format!(
             "/consistency-roots/{}/{}",
-            hex::encode(StateRoot(pending.sigil.anchor).digest()),
+            hex::encode(root_at(&nodes, pending.sigil.anchor).await.digest()),
             hex::encode(published_at.digest())
         ),
         active: AtomicBool::new(true),
@@ -25295,12 +25353,7 @@ async fn a_receipted_sigil_the_publisher_lost_is_replaced_by_the_ratchet() {
     let mut mined = 0u32;
     let mut mine = async |nodes: &mut Nodes, blocks: u32| {
         for _ in 0..blocks {
-            let root = nodes
-                .vrpc
-                .lock()
-                .await
-                .non_inclusion(Nullifier::RESERVED)
-                .root;
+            let root = vrpc_tip(nodes).await;
             nodes
                 .publisher
                 .lock()
@@ -25336,10 +25389,14 @@ async fn a_receipted_sigil_the_publisher_lost_is_replaced_by_the_ratchet() {
     mine(&mut nodes, 2).await;
     let mut alice = open_saved_wallet(nodes.network.clone(), &alice.wallet().to_keyfile()).await;
     assert!(alice.holds_receipt());
-    assert!(matches!(
-        alice.ratchet().await,
-        Ok(RatchetOutcome::Replaced { nullifier }) if nullifier == lost.nullifier()
-    ));
+    let outcome = alice.ratchet().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(RatchetOutcome::Replaced { nullifier }) if nullifier == lost.nullifier()
+        ),
+        "{outcome:?}"
+    );
     let replacement = *alice.wallet().pending_sigil().unwrap();
     assert_eq!(replacement.nullifier(), lost.nullifier());
     assert_ne!(replacement.anchor, lost.anchor);
@@ -25384,12 +25441,7 @@ async fn a_lost_sigil_is_kept_when_the_publisher_goes_away_in_the_same_session()
     assert!(alice.holds_receipt());
     let lost = *alice.wallet().pending_sigil().unwrap();
     for mined in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(Nullifier::RESERVED)
-            .root;
+        let root = vrpc_tip(&nodes).await;
         nodes
             .publisher
             .lock()
@@ -25402,12 +25454,16 @@ async fn a_lost_sigil_is_kept_when_the_publisher_goes_away_in_the_same_session()
         nodes.flush_and_scan().await;
     }
     down.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(matches!(
-        alice.ratchet().await,
-        Ok(RatchetOutcome::NotLanded {
-            blocks_until_stale: 0
-        })
-    ));
+    let outcome = alice.ratchet().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(RatchetOutcome::NotLanded {
+                blocks_until_stale: 0
+            })
+        ),
+        "{outcome:?}"
+    );
     assert_eq!(alice.wallet().pending_sigil(), Some(&lost));
     assert!(alice.holds_receipt());
 }

@@ -4,7 +4,8 @@
 //!
 //! A service may set aside a keyfile it cannot open and make another
 //! ([`open`]). The genesis deposit commits to the faucet's address, so
-//! [`open_faucet`] instead preserves that wallet and can resume format 47.
+//! [`open_faucet`] instead keeps that wallet in place and reads the current
+//! format only.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,13 +14,14 @@ use std::io::Write;
 
 use anyhow::Context;
 use glass_core::resource::id::Address;
+use glass_morps::network::NetworkProver;
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, Wallet, WalletError, WalletService, service::Error};
 
 /// A service's wallet, opened or made by [`open`].
 pub struct OwnWallet {
-    pub wallet: WalletService,
+    pub wallet: WalletService<NetworkProver>,
     /// `<data_dir>/wallet/`, where the keyfile is and the service keeps its
     /// records of what the wallet paid.
     pub dir: PathBuf,
@@ -53,8 +55,13 @@ pub struct OwnWallet {
 /// Only the leading format tells an older keyfile from a corrupt one:
 /// corruption that leaves it intact stops the service, corruption of that
 /// one integer cannot be told apart, and either way nothing is deleted.
-pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::Result<OwnWallet> {
-    open_with(network, data_dir, service, Unreadable::SetAside).await
+pub async fn open(
+    network: Network,
+    prover: NetworkProver,
+    data_dir: &Path,
+    service: &str,
+) -> anyhow::Result<OwnWallet> {
+    open_with(network, prover, data_dir, service, Unreadable::SetAside).await
 }
 
 /// Open the wallet which the genesis deposit pays, retaining its keyfile
@@ -62,6 +69,7 @@ pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::R
 /// it can create a wallet before a new network has a configured deposit.
 pub async fn open_faucet(
     network: Network,
+    prover: NetworkProver,
     data_dir: &Path,
     recipient: Option<Address>,
 ) -> anyhow::Result<OwnWallet> {
@@ -70,10 +78,11 @@ pub async fn open_faucet(
     let dir_lock = lock_data_dir(data_dir, "faucet")?;
     let wallet = match std::fs::symlink_metadata(&keyfile) {
         Ok(_) => {
-            let opened = WalletService::open_faucet(
+            let opened = WalletService::open_with_prover(
                 network,
                 ReqwestTransport::shared(),
                 Box::new(FileStorage::open(&keyfile)?),
+                prover,
             )
             .await;
             let why = match &opened {
@@ -103,10 +112,11 @@ pub async fn open_faucet(
             wallet
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && recipient.is_none() => {
-            WalletService::create(
+            WalletService::create_with_prover(
                 network,
                 ReqwestTransport::shared(),
                 Box::new(FileStorage::open(&keyfile)?),
+                prover,
             )
             .await?
             .0
@@ -138,10 +148,18 @@ pub async fn open_faucet(
 /// aside again, or not at all) is no setting aside, and is removed.
 pub async fn open_recording_set_aside(
     network: Network,
+    prover: NetworkProver,
     data_dir: &Path,
     service: &str,
 ) -> anyhow::Result<OwnWallet> {
-    open_with(network, data_dir, service, Unreadable::SetAsideRecorded).await
+    open_with(
+        network,
+        prover,
+        data_dir,
+        service,
+        Unreadable::SetAsideRecorded,
+    )
+    .await
 }
 
 /// What [`open_with`] does with a keyfile it cannot open as this network's
@@ -170,6 +188,7 @@ pub fn set_aside_settled(record: &Path) -> anyhow::Result<()> {
 
 async fn open_with(
     network: Network,
+    prover: NetworkProver,
     data_dir: &Path,
     service: &str,
     unreadable: Unreadable,
@@ -188,10 +207,11 @@ async fn open_with(
         set_aside = Some(set_aside_wallet("was saved by an older version")?);
         None
     } else {
-        match WalletService::open(
+        match WalletService::open_with_prover(
             network.clone(),
             ReqwestTransport::shared(),
             Box::new(FileStorage::open(&keyfile)?),
+            prover.clone(),
         )
         .await
         {
@@ -215,10 +235,11 @@ async fn open_with(
     let wallet = match opened {
         Some(wallet) => wallet,
         None => {
-            WalletService::create(
+            WalletService::create_with_prover(
                 network,
                 ReqwestTransport::shared(),
                 Box::new(FileStorage::open(&keyfile)?),
+                prover,
             )
             .await?
             .0

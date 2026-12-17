@@ -22,7 +22,9 @@
 //!
 
 pub mod account_state;
-pub use account_state::{AccountRecord, AccountState, BalanceError, Finalisation};
+pub use account_state::{
+    AccountRecord, AccountState, BalanceError, ExcludedPoint, Finalisation, Mode,
+};
 
 use crate::{
     claim::{coin::Coin, sigil::AccountStateCommitment},

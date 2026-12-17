@@ -60,9 +60,12 @@ pub trait PublicationLedger {
         None
     }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
-    /// The ledger behind `root`, if this one had it ([`Ledger::ledger_ref_of`]).
-    fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef>;
-    fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
+    /// The ledger at leaf count `n`, if this one reached it
+    /// ([`Ledger::ledger_ref_at`]).
+    fn ledger_ref_at(&self, n: u64) -> Option<LedgerRef>;
+    /// The root after the L1 block whose records are exactly `records`
+    /// ([`Ledger::carried_records_root`]).
+    fn carried_records_root(&self, records: &[SigilRecord]) -> Option<StateRoot>;
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot>;
     /// Whether ingest takes blocks from `batch` ([`Ledger::batch_verifies`]).
     fn batch_verifies(&self, batch: &Batch) -> bool;
@@ -86,12 +89,12 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
         Ledger::accepted_root(self, record)
     }
 
-    fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef> {
-        Ledger::ledger_ref_of(self, root)
+    fn ledger_ref_at(&self, n: u64) -> Option<LedgerRef> {
+        Ledger::ledger_ref_at(self, n)
     }
 
-    fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
-        Ledger::complete_block_records(self, root, records)
+    fn carried_records_root(&self, records: &[SigilRecord]) -> Option<StateRoot> {
+        Ledger::carried_records_root(self, records)
     }
 
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot> {
@@ -145,8 +148,10 @@ impl PublishedBlock {
     /// Index carriers in this DA block against the node's accepted history.
     /// L1 bundles can relocate individual accepted sigils; complete ordered
     /// coverage is required before the entry certifies the whole block.
-    /// Validator-mode batches must match complete canonical L2 blocks first.
-    /// Exact replays remain valid carriers without reapplying their blocks.
+    /// Validator-mode batches carry a block only as the ledger applied it,
+    /// checked by its body digest ([`Ledger::carried_block_root`]), so
+    /// every validator-mode entry is complete: an exact replay is a valid
+    /// carrier without reapplying its block, whatever the node retains.
     pub fn scanned<'a>(
         height: u32,
         block_hash: [u8; 32],
@@ -155,6 +160,7 @@ impl PublishedBlock {
     ) -> Vec<Self> {
         let mut blocks: Vec<Self> = Vec::new();
         let mut records_by_root: HashMap<[u8; 32], Vec<SigilRecord>> = HashMap::new();
+        let mut found: Vec<(String, SigilRecord, Option<StateRoot>)> = Vec::new();
         for (txid, payload) in publications {
             let records: Vec<(SigilRecord, Option<StateRoot>)> = match ledger.sequencing() {
                 Sequencing::L1 => {
@@ -164,7 +170,8 @@ impl PublishedBlock {
                     // verifying.
                     let Some(bundle) = decode_bundle(payload).filter(|bundle| {
                         ledger.publisher().is_none_or(|key| key == bundle.publisher)
-                            && bundle.verify()
+                            && bundle
+                                .verify(&|n| ledger.ledger_ref_at(n).map(|at| StateRoot::of(&at)))
                     }) else {
                         continue;
                     };
@@ -172,7 +179,7 @@ impl PublishedBlock {
                         .sigils
                         .iter()
                         .filter_map(|sigil| {
-                            let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                            let anchor = ledger.ledger_ref_at(sigil.anchor)?;
                             Some((
                                 SigilRecord::published(sigil, anchor, bundle.publisher),
                                 None,
@@ -207,7 +214,7 @@ impl PublishedBlock {
                     held.into_iter()
                         .flat_map(|(block, root)| {
                             block.sigils.iter().filter_map(move |sigil| {
-                                let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                                let anchor = ledger.ledger_ref_at(sigil.anchor)?;
                                 Some((SigilRecord::published(sigil, anchor, publisher), Some(root)))
                             })
                         })
@@ -215,45 +222,58 @@ impl PublishedBlock {
                 }
             };
             for (record, root) in records {
-                let Some(root) = root.or_else(|| ledger.accepted_root(&record)) else {
-                    continue;
-                };
-                let accepted = records_by_root.entry(root.digest()).or_default();
-                if !accepted.contains(&record) {
-                    accepted.push(record);
+                let root = root.or_else(|| ledger.accepted_root(&record));
+                found.push((txid.clone(), record, root));
+            }
+        }
+        // The L1 records no retained block accepted are placed whole, as a
+        // copy of one block, by its body digest.
+        let mut rest: Vec<SigilRecord> = Vec::new();
+        for (_, record, root) in &found {
+            if root.is_none() && !rest.contains(record) {
+                rest.push(*record);
+            }
+        }
+        let carried = ledger.carried_records_root(&rest);
+        for (txid, record, root) in found {
+            let Some(root) = root.or(carried) else {
+                continue;
+            };
+            let accepted = records_by_root.entry(root.digest()).or_default();
+            if !accepted.contains(&record) {
+                accepted.push(record);
+            }
+            let ordinal = ledger.ordinal(&root);
+            let root = hex::encode(root.digest());
+            let at = match blocks.iter().position(|block| block.root == root) {
+                Some(at) => at,
+                None => {
+                    blocks.push(Self {
+                        ordinal,
+                        height,
+                        block_hash: hex::encode(block_hash),
+                        root,
+                        txs: Vec::new(),
+                        complete: false,
+                        median_time: None,
+                    });
+                    blocks.len() - 1
                 }
-                let ordinal = ledger.ordinal(&root);
-                let root = hex::encode(root.digest());
-                let at = match blocks.iter().position(|block| block.root == root) {
-                    Some(at) => at,
-                    None => {
-                        blocks.push(Self {
-                            ordinal,
-                            height,
-                            block_hash: hex::encode(block_hash),
-                            root,
-                            txs: Vec::new(),
-                            complete: false,
-                            median_time: None,
-                        });
-                        blocks.len() - 1
-                    }
-                };
-                let txs = &mut blocks[at].txs;
-                let tx = match txs.iter().position(|tx| tx.txid == txid) {
-                    Some(tx) => tx,
-                    None => {
-                        txs.push(PublishedTx {
-                            txid: txid.clone(),
-                            nullifiers: Vec::new(),
-                        });
-                        txs.len() - 1
-                    }
-                };
-                let nullifier = hex::encode(record.nullifier.0);
-                if !txs[tx].nullifiers.contains(&nullifier) {
-                    txs[tx].nullifiers.push(nullifier);
+            };
+            let txs = &mut blocks[at].txs;
+            let tx = match txs.iter().position(|tx| tx.txid == txid) {
+                Some(tx) => tx,
+                None => {
+                    txs.push(PublishedTx {
+                        txid: txid.clone(),
+                        nullifiers: Vec::new(),
+                    });
+                    txs.len() - 1
                 }
+            };
+            let nullifier = hex::encode(record.nullifier.0);
+            if !txs[tx].nullifiers.contains(&nullifier) {
+                txs[tx].nullifiers.push(nullifier);
             }
         }
         for block in &mut blocks {
@@ -273,7 +293,12 @@ impl PublishedBlock {
                     .try_into()
                     .expect("root is 32 bytes"),
             );
-            block.complete = ledger.complete_block_records(&root, &records_by_root[&root.digest()]);
+            block.complete = match ledger.sequencing() {
+                Sequencing::L1 => {
+                    ledger.carried_records_root(&records_by_root[&root.digest()]) == Some(root)
+                }
+                Sequencing::Validator => true,
+            };
         }
         blocks
     }
@@ -1313,21 +1338,26 @@ mod tests {
         }
 
         /// Its sigils are anchored at genesis.
-        fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef> {
-            (*root == StateRoot::genesis()).then(LedgerRef::genesis)
+        fn ledger_ref_at(&self, n: u64) -> Option<LedgerRef> {
+            (n == LedgerRef::genesis().n).then(LedgerRef::genesis)
         }
 
-        fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
-            self.0
+        fn carried_records_root(&self, records: &[SigilRecord]) -> Option<StateRoot> {
+            let (_, root) = self
+                .0
                 .iter()
-                .filter(|(_, accepted_root)| accepted_root == root)
-                .map(|(record, _)| *record)
-                .collect::<Vec<_>>()
-                == records
+                .find(|(record, _)| Some(record) == records.first())?;
+            (self
+                .0
+                .iter()
+                .filter(|(_, at)| at == root)
+                .map(|(record, _)| *record))
+            .eq(records.iter().copied())
+            .then_some(*root)
         }
 
         fn batch_verifies(&self, batch: &Batch) -> bool {
-            batch.verify_accounts()
+            batch.verify_accounts(&|n| self.ledger_ref_at(n).map(|at| StateRoot::of(&at)))
         }
 
         fn carried_block_root(&self, _: &CarriedBlock) -> Option<StateRoot> {
@@ -1997,12 +2027,14 @@ mod tests {
         ledger.ingest_block(1, [&original]);
         let root = ledger.root();
         let mut changed = valid;
-        changed.anchor = [0x55; 32];
-        assert!(!changed.verify(&changed.sig));
-        // A record names its anchor's ledger, which this one never had.
-        assert_eq!(ledger.ledger_ref_of(&StateRoot(changed.anchor)), None);
+        // Named at a later count, the sigil is read over the root there,
+        // which it was not signed over.
+        changed.anchor = ledger.history_leaf_count();
+        assert!(!changed.verify(&StateRoot::of(
+            &ledger.ledger_ref_at(changed.anchor).unwrap()
+        )));
         let malformed = bundle(&[changed]);
-        assert!(!decode_bundle(&malformed).unwrap().verify());
+        assert!(!decode_bundle(&malformed).unwrap().verify(&ledger));
         assert!(
             PublishedBlock::scanned(
                 2,
@@ -2136,14 +2168,16 @@ mod tests {
                 &glass_core::testing::test_validator(),
             )
             .unwrap();
-        let partial =
-            Batch::encode_blocks(&[glass_core::testing::rebodied(&block, vec![block.sigils[0]])]);
+        let partial = Batch::encode_blocks(
+            &[glass_core::testing::rebodied(&block, vec![block.sigils[0]])],
+            &ledger,
+        );
         assert!(
             PublishedBlock::scanned(
                 10,
                 [10; 32],
                 [("partial".into(), partial.as_slice())],
-                &ledger
+                &ledger,
             )
             .is_empty()
         );
@@ -2154,12 +2188,12 @@ mod tests {
                 10,
                 [10; 32],
                 [("bundle".into(), wrong_format.as_slice())],
-                &ledger
+                &ledger,
             )
             .is_empty()
         );
 
-        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block), &ledger);
         // The canonical block under a bad aggregate: ingest takes nothing
         // from that batch, so it is no carrier of the block.
         let mut bad = Batch::decode(&payload).unwrap();
@@ -2233,7 +2267,7 @@ mod tests {
         let block = ledger
             .sequence_block(&[sigil(1)], &glass_core::testing::test_validator())
             .unwrap();
-        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block), &ledger);
         let index = PublicationIndex::open(&dir).unwrap();
         for indexed in PublishedBlock::scanned(
             10,
@@ -2377,10 +2411,10 @@ mod tests {
         let mut source = Ledger::<Pruned>::new(config);
         let mut blocks = Vec::new();
         for i in 1..=8 {
-            let sigil = sigil_anchored(i, source.root());
+            let sigil = sigil_anchored(i, source.tip());
             blocks.push(source.sequence_block(&[sigil], &test_validator()).unwrap());
         }
-        let payload = Batch::encode_blocks(&blocks);
+        let payload = Batch::encode_blocks(&blocks, &source);
         let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
@@ -2410,5 +2444,212 @@ mod tests {
         std::fs::remove_file(dir.join("history-openings")).unwrap();
         assert!(Ledger::<Pruned>::open(config, dir.clone()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Validator-sequenced blocks 1..=`n`, one sigil each, under the ledger
+    /// config the tests below share: a window and retention of 2.
+    fn sequenced(
+        n: u128,
+    ) -> (
+        LedgerConfig,
+        Vec<glass_core::ledger::batch::L2Block>,
+        Ledger<glass_core::ledger::Pruned>,
+    ) {
+        use glass_core::ledger::Pruned;
+        use glass_core::testing::{sigil_anchored, test_validator};
+        let config = LedgerConfig {
+            consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(2)
+        };
+        let mut source = Ledger::<Pruned>::new(config);
+        let blocks = (1..=n)
+            .map(|i| {
+                let sigil = sigil_anchored(i, source.tip());
+                (source.sequence_block(&[sigil], &test_validator())).unwrap()
+            })
+            .collect();
+        (config, blocks, source)
+    }
+
+    /// Index what `payloads` at `height` carry into `index`, against `ledger`.
+    fn scan_into(
+        index: &PublicationIndex,
+        height: u32,
+        payloads: &[Vec<u8>],
+        ledger: &impl PublicationLedger,
+    ) {
+        for entry in PublishedBlock::scanned(
+            height,
+            [height as u8; 32],
+            (payloads.iter().enumerate()).map(|(at, payload)| (format!("tx{at}"), &payload[..])),
+            ledger,
+        ) {
+            assert!(entry.complete);
+            index.record(entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_catch_up_larger_than_retention_is_indexed_whole() {
+        use glass_core::ledger::Pruned;
+        let (config, blocks, source) = sequenced(6);
+        let payloads = [
+            Batch::encode_blocks(&blocks[..3], &source),
+            Batch::encode_blocks(&blocks[3..], &source),
+        ];
+        let mut ledger = Ledger::<Pruned>::new(config);
+        ledger.ingest_block(9, &payloads);
+        let index = PublicationIndex::default();
+        scan_into(&index, 9, &payloads, &ledger);
+        for (i, block) in blocks.iter().enumerate() {
+            let at = index.publications_at(&block.root).unwrap();
+            assert_eq!(at.txids, vec![format!("tx{}", i / 3)]);
+        }
+    }
+
+    /// A copy of a batch in a later DA block relocates every block it
+    /// carries, on a pruned node as on an archive: each is confirmed by its
+    /// body digest, past retention too, and the earliest location stays
+    /// the block's.
+    #[test]
+    fn a_pruned_node_confirms_a_repost_of_a_block_past_retention() {
+        use glass_core::ledger::Pruned;
+        let (config, blocks, source) = sequenced(4);
+        let payload = [Batch::encode_blocks(&blocks, &source)];
+        fn scan_both<I: SigilStore>(
+            mut ledger: Ledger<I>,
+            payload: &[Vec<u8>],
+        ) -> PublicationIndex {
+            let index = PublicationIndex::default();
+            for height in [9, 10] {
+                ledger.ingest_block(height, payload);
+                scan_into(&index, height, payload, &ledger);
+            }
+            index
+        }
+        let pruned = scan_both(Ledger::<Pruned>::new(config), &payload);
+        let archival = scan_both(Ledger::<Archival>::new(config), &payload);
+        for block in &blocks {
+            let nullifier = block.sigils[0].nullifier().0;
+            for index in [&pruned, &archival] {
+                assert_eq!(index.publication(&nullifier).unwrap().height, 10);
+                assert_eq!(index.publications_at(&block.root).unwrap().height, 9);
+            }
+        }
+    }
+
+    /// A reorganisation orphans a batch past a pruned node's retention, and
+    /// the batch is posted again on the new branch: every block it carries
+    /// gets the new location.
+    #[test]
+    fn a_repost_after_a_reorganisation_relocates_blocks_past_retention() {
+        use glass_core::ledger::Pruned;
+        let (config, blocks, source) = sequenced(4);
+        let payload = [Batch::encode_blocks(&blocks, &source)];
+        let mut ledger = Ledger::<Pruned>::new(config);
+        let index = PublicationIndex::default();
+        ledger.ingest_block(9, &payload);
+        scan_into(&index, 9, &payload, &ledger);
+        index.rewind_to(Some(8)).unwrap();
+        for block in &blocks {
+            assert!(index.publications_at(&block.root).is_none());
+        }
+        ledger.ingest_block(10, &payload);
+        scan_into(&index, 10, &payload, &ledger);
+        for block in &blocks {
+            assert_eq!(index.publications_at(&block.root).unwrap().height, 10);
+            let nullifier = block.sigils[0].nullifier().0;
+            assert_eq!(index.publication(&nullifier).unwrap().height, 10);
+        }
+    }
+
+    /// The validator's own pruned node applies its blocks when it sequences
+    /// them; when their batch lands, after more than its retention of
+    /// blocks, it indexes every one.
+    #[test]
+    fn a_pruned_validator_indexes_a_late_batch_of_more_than_retention() {
+        use glass_core::ledger::Pruned;
+        use glass_core::testing::{sigil_anchored, test_validator};
+        let (config, _, _) = sequenced(0);
+        let mut validator = Ledger::<Pruned>::new(config);
+        let blocks: Vec<_> = (1..=5)
+            .map(|i| {
+                let sigil = sigil_anchored(i, validator.tip());
+                (validator.sequence_block(&[sigil], &test_validator())).unwrap()
+            })
+            .collect();
+        let payload = [Batch::encode_blocks(&blocks, &validator)];
+        assert_eq!(validator.ingest_block(9, &payload).accepted, 0);
+        let index = PublicationIndex::default();
+        scan_into(&index, 9, &payload, &validator);
+        for block in &blocks {
+            assert_eq!(index.publications_at(&block.root).unwrap().height, 9);
+        }
+    }
+
+    /// An L1 block past a node's retention is confirmed complete by an exact
+    /// posted copy, its sigils in their order, however they are bundled,
+    /// and not by a copy with a sigil removed, added, reordered, changed or
+    /// attributed to another publisher: on a pruned node as on an archive.
+    #[test]
+    fn an_l1_block_past_retention_is_complete_only_in_an_exact_copy() {
+        use glass_core::claim::sigil::{AccountStateCommitment, encode_bundle};
+        use glass_core::ledger::Pruned;
+        use glass_core::resource::id::IDSeed;
+        use glass_core::testing::{publisher_key, sigil_anchored};
+        fn check<I: SigilStore>(mut ledger: Ledger<I>) {
+            let mut first = [sigil(1), sigil(2)];
+            // In the bundle's publication order.
+            if decode_bundle(&bundle(&first)).unwrap().sigils[0] != first[0].published() {
+                first.swap(0, 1);
+            }
+            ledger.ingest_block(1, [bundle(&first)]);
+            let root = hex::encode(ledger.root().digest());
+            for i in 3..6 {
+                let next = sigil_anchored(i, ledger.tip());
+                ledger.ingest_block(i as u32, [bundle(&[next])]);
+            }
+            assert!(ledger.first_retained_ordinal() > 1);
+            let complete = |payloads: &[Vec<u8>]| {
+                PublishedBlock::scanned(
+                    9,
+                    [9; 32],
+                    (payloads.iter().enumerate()).map(|(at, p)| (format!("tx{at}"), &p[..])),
+                    &ledger,
+                )
+                .iter()
+                .any(|entry| entry.complete && entry.root == root)
+            };
+            let mut seed = [0; 32];
+            seed[0] = 2;
+            let tagged = IDSeed(seed).genesis_privkey(&[0; 32]).sign_account_state(
+                &AccountStateCommitment::dummy(2),
+                &LedgerRef::genesis(),
+                [7; 16],
+            );
+            assert!(complete(&[bundle(&first)]));
+            assert!(complete(&[bundle(&first[..1]), bundle(&first[1..])]));
+            assert!(!complete(&[bundle(&first[..1])]));
+            assert!(!complete(&[bundle(&[first[0], first[1], sigil(7)])]));
+            assert!(!complete(&[bundle(&first[1..]), bundle(&first[..1])]));
+            let changed = first.map(|s| {
+                if s.nullifier() == tagged.nullifier() {
+                    tagged
+                } else {
+                    s
+                }
+            });
+            assert!(decode_bundle(&bundle(&changed)).unwrap().verify(&ledger));
+            assert!(!complete(&[bundle(&changed)]));
+            let other = encode_bundle(&publisher_key(1).sign(first.to_vec(), &ledger));
+            assert!(!complete(&[other]));
+        }
+        let config = LedgerConfig {
+            consensus: Consensus::new(2, 2),
+            ..LedgerConfig::new(2)
+        };
+        check(Ledger::<Pruned>::new(config));
+        check(Ledger::<Archival>::new(config));
     }
 }

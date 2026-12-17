@@ -11,11 +11,12 @@ use crate::{
     relations::{
         AccountProver, Chain, RelationError,
         coin::SentCoin,
+        landing::Landing,
         prepare::{self, PrepareProof, PrepareWitness, Prepared},
-        publication::Publication,
         state_transition::{
             self, Account, AccountValidityProof, RelationProof, deposit, deposit::DepositCoin,
-            exclude, exclude::Exclusion, genesis, incoming_coin, outgoing_coin, ratchet,
+            disprove, disprove::Disproof, exclude, exclude::Exclusion, genesis, incoming_coin,
+            outgoing_coin, ratchet,
         },
     },
 };
@@ -43,12 +44,11 @@ impl AccountProver for Mock {
 
     fn genesis(
         &self,
-        salt: Digest,
         state: AccountRecord,
         blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        genesis::check(&state, &salt, self)?;
+        genesis::check(&state, self)?;
         Ok(self.output(state, blind, RelationProof::Genesis))
     }
 
@@ -84,16 +84,27 @@ impl AccountProver for Mock {
         Ok(self.output(claimed, state.blind, RelationProof::Exclude))
     }
 
+    fn disprove(
+        &self,
+        state: Account,
+        claimed: AccountRecord,
+        step: &Disproof,
+        _seed: [u8; 32],
+    ) -> Result<Account, RelationError> {
+        disprove::check(&state, &claimed, step, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::Disprove))
+    }
+
     fn ratchet(
         &self,
         prepared: &Prepared,
         finalised: AccountRecord,
         blind: u128,
         ratcheted: AccountRecord,
-        publication: &Publication,
+        landing: &Landing,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        ratchet::check(prepared, &finalised, blind, &ratcheted, publication, self)?;
+        ratchet::check(prepared, &finalised, blind, &ratcheted, landing, self)?;
         Ok(self.output(ratcheted, blind, RelationProof::Ratchet))
     }
 

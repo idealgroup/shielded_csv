@@ -44,6 +44,9 @@ pub const FINALISATIONS_DEPTH: usize = 12;
 pub const SEND_SLOTS: usize = 16;
 /// The window tiles one Exclude step checks (`docs/morps.md` §5).
 pub const EXCLUSION_TILES: usize = 3;
+/// The entry slots one Disprove step folds
+/// (`docs/shielded-csv-sigil-mac.md` §6.3).
+pub const DISPROVE_ENTRIES: usize = 56;
 
 /// The version of the consensus rules this build runs.
 // Version 9 keeps deferred replay inside the configured scan origin.
@@ -90,7 +93,19 @@ pub const EXCLUSION_TILES: usize = 3;
 // that leads block 1, credited by ReceiveDeposit. A ledger with one has
 // another block 1; one without keeps its roots. The network identity hashes
 // the network's nonce.
-pub const CONSENSUS_VERSION: u32 = 24;
+// Version 25 names the network's proof system ([`ProofSystem`]) in the
+// consensus and the network identity.
+// Version 26 authenticates sigils by MAC (`docs/shielded-csv-sigil-mac.md`):
+// a sigil carries its tag `t`, signed and on the wire; admission accepts every
+// distinct pair `(d, t)` under a nullifier and suppresses an exact repeat in
+// the window; each window gap leaf carries the head of its key's list; the
+// account commitment splits into the core a sigil commits to and the excluded
+// point; and the identity names the first key slot's MAC key commitment.
+// Version 28 makes a published sigil's sigil-tree leaf `H_PUBL(auth ‖
+// publisher ‖ head)` (kind 0x46), binding the head of its nullifier's list
+// after its block and no part of its signature, and the deposit sigil's
+// `H_SIGIL(d ‖ 0 ‖ 0)`.
+pub const CONSENSUS_VERSION: u32 = 28;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
@@ -154,6 +169,18 @@ pub struct Consensus {
     /// under the same rules, marker and keys still have distinct identities
     /// ([`NetworkId::derive`]), and so distinct genesis ledgers.
     pub nonce: Digest,
+    /// The proof system every account proof of the network is made and
+    /// decided by.
+    pub proof_system: ProofSystem,
+}
+
+/// The proof system of a network's account proofs: Mock's stand-in proofs,
+/// or MORPS's, under the family key of its key directory (`docs/morps.md`
+/// §8). A party holding one decides no proof of the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProofSystem {
+    Mock,
+    Morps(Digest),
 }
 
 impl Consensus {
@@ -169,6 +196,7 @@ impl Consensus {
             uniqueness_window,
             sequencing: Sequencing::L1,
             nonce: [0; 32],
+            proof_system: ProofSystem::Mock,
         }
     }
 
@@ -180,6 +208,14 @@ impl Consensus {
     /// This consensus under the network nonce `nonce`.
     pub const fn with_nonce(self, nonce: Digest) -> Self {
         Self { nonce, ..self }
+    }
+
+    /// This consensus under `proof_system`.
+    pub const fn with_proof_system(self, proof_system: ProofSystem) -> Self {
+        Self {
+            proof_system,
+            ..self
+        }
     }
 
     /// Require `1 <= A <= B`.
@@ -195,14 +231,14 @@ impl Consensus {
     }
 
     /// Require `other`, a peer's consensus, to be this one.
-    pub fn same_as(&self, other: &Consensus) -> Result<(), ConsensusMismatch> {
+    pub fn same_as(&self, other: &Consensus) -> Result<(), Box<ConsensusMismatch>> {
         if self == other {
             Ok(())
         } else {
-            Err(ConsensusMismatch {
+            Err(Box::new(ConsensusMismatch {
                 ours: *self,
                 theirs: *other,
-            })
+            }))
         }
     }
 }
@@ -211,9 +247,22 @@ impl std::fmt::Display for Consensus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "(version {}, A={}, B={}, {} sequencing)",
-            self.version, self.max_anchor_age, self.uniqueness_window, self.sequencing
+            "(version {}, A={}, B={}, {} sequencing, {} proofs)",
+            self.version,
+            self.max_anchor_age,
+            self.uniqueness_window,
+            self.sequencing,
+            self.proof_system
         )
+    }
+}
+
+impl std::fmt::Display for ProofSystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mock => f.write_str("Mock"),
+            Self::Morps(key) => write!(f, "MORPS {}", hex::encode(key)),
+        }
     }
 }
 
@@ -222,7 +271,7 @@ impl std::fmt::Display for Consensus {
 /// ```text
 /// network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
 ///                  ‖ len(marker)_le32 ‖ marker
-///                  ‖ publisher ‖ sequencer ‖ nonce)
+///                  ‖ publisher ‖ sequencer ‖ nonce ‖ proof_system)
 /// ```
 ///
 /// with `sequencing` one byte, `0` for L1 and `1` for validator, the DA
@@ -234,7 +283,9 @@ impl std::fmt::Display for Consensus {
 /// validator's key. `sequencer` is encoded the same way: under validator
 /// sequencing the pinned validator, which orders the blocks, and under L1
 /// sequencing always `0x00`. `nonce` is the consensus's 32-byte network
-/// nonce ([`Consensus::nonce`]). **Protocol format.**
+/// nonce ([`Consensus::nonce`]). `proof_system` is `0x00` for Mock, or
+/// `0x01` and MORPS's 32-byte family key ([`ProofSystem`]). **Protocol
+/// format.**
 ///
 /// A ledger's genesis deposit
 /// ([`LedgerConfig::genesis_deposit`](crate::ledger::LedgerConfig::genesis_deposit))
@@ -325,7 +376,7 @@ impl NetworkId {
             Sequencing::L1 => (publisher.copied(), None),
             Sequencing::Validator => (validator.map(|key| PublicKey(*key)), validator),
         };
-        let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66 + 32);
+        let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66 + 32 + 33);
         preimage.extend_from_slice(&consensus.version.to_le_bytes());
         preimage.extend_from_slice(&consensus.max_anchor_age.to_le_bytes());
         preimage.extend_from_slice(&consensus.uniqueness_window.to_le_bytes());
@@ -351,6 +402,13 @@ impl NetworkId {
             None => preimage.push(0),
         }
         preimage.extend_from_slice(&consensus.nonce);
+        match consensus.proof_system {
+            ProofSystem::Mock => preimage.push(0),
+            ProofSystem::Morps(key) => {
+                preimage.push(1);
+                preimage.extend_from_slice(&key);
+            }
+        }
         Self(hash(tag::NETWORK, &[&preimage]))
     }
 
@@ -398,7 +456,7 @@ impl std::error::Error for ConsensusMismatch {}
 ///
 /// Lifetime uniqueness never depends on `A`, but two other rules need
 /// `A <= B`. A bundle from block `n`, anchored at `a`, scanned again at `n'`
-/// after a DA reorganisation is refused as spent while `n' - n < B` and as
+/// after a DA reorganisation is refused as a repeat while `n' - n < B` and as
 /// stale once `n' - a > A`, which covers every `n'` only if `A <= B`. And a
 /// sigil anchored at the root `t` its exclusion evidence ends at is ingested
 /// while `n - t <= A` but ratchetable with that exclusion evidence only
@@ -467,12 +525,12 @@ mod tests {
             ..ours
         };
         let mismatch = ours.same_as(&theirs).unwrap_err();
-        assert_eq!(mismatch, ConsensusMismatch { ours, theirs });
+        assert_eq!(*mismatch, ConsensusMismatch { ours, theirs });
         assert_eq!(
             mismatch.to_string(),
             format!(
-                "consensus (version {CONSENSUS_VERSION}, A=100, B=200, l1 sequencing) but the \
-                 peer runs (version {}, A=100, B=200, l1 sequencing)",
+                "consensus (version {CONSENSUS_VERSION}, A=100, B=200, l1 sequencing, Mock proofs) but the \
+                 peer runs (version {}, A=100, B=200, l1 sequencing, Mock proofs)",
                 CONSENSUS_VERSION + 1
             )
         );
@@ -486,7 +544,8 @@ mod tests {
 
     /// The network identity is protocol format, so it is pinned, and it
     /// moves with every parameter it names: the version, `A`, `B`, the
-    /// sequencing mode, the DA marker, the pinned publisher and the nonce.
+    /// sequencing mode, the DA marker, the pinned publisher, the nonce and
+    /// the proof system.
     #[test]
     fn the_network_identity_binds_every_parameter_and_is_pinned() {
         let consensus = Consensus {
@@ -495,12 +554,13 @@ mod tests {
             uniqueness_window: 200,
             sequencing: Sequencing::L1,
             nonce: [3; 32],
+            proof_system: ProofSystem::Mock,
         };
         let publisher = crate::testing::publisher_key(7).public();
         let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
         assert_eq!(
             id.to_string(),
-            "f4f67f3978d257729e6003822d7e2064dd0f9fc3cb053319b458f1d5e8ff6c35"
+            "287e6cbab75c0395ef1ddcbc6f5c74773d176994e69a8693eb4f137d5b3b9512"
         );
         let mut preimage = vec![tag::NETWORK.0];
         preimage.extend_from_slice(&13u32.to_le_bytes());
@@ -513,7 +573,8 @@ mod tests {
         preimage.extend_from_slice(&publisher.to_bytes());
         // No sequencer under L1 sequencing, whatever validator is named.
         preimage.push(0);
-        let with_nonce = |preimage: &[u8]| [preimage, &[3; 32]].concat();
+        // The nonce, then Mock's one zero byte.
+        let with_nonce = |preimage: &[u8]| [preimage, &[3; 32], &[0]].concat();
         assert_eq!(id.0, hash(crate::hash::Untagged, &[&with_nonce(&preimage)]));
         let validator = crate::testing::validator_key(5).public();
         let other_validator = crate::testing::validator_key(6).public();
@@ -598,6 +659,18 @@ mod tests {
             ),
             NetworkId::derive(
                 &consensus.with_nonce([4; 32]),
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(
+                &consensus.with_proof_system(ProofSystem::Morps([5; 32])),
+                "5c05",
+                Some(&publisher),
+                None,
+            ),
+            NetworkId::derive(
+                &consensus.with_proof_system(ProofSystem::Morps([6; 32])),
                 "5c05",
                 Some(&publisher),
                 None,

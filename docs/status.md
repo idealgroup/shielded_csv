@@ -299,8 +299,8 @@ derived from the seed (BIP32 children of a master bound to `(seed, genesis
 root)`, by rotation index), the history's genesis leaf, and archive
 publication serving. These are not open divergences.
 
-Archive storage still involves a deliberate tradeoff: it keeps 168-byte sigil
-records (nullifier, commitment, anchor root and count, public nonce, publisher)
+Archive storage still involves a deliberate tradeoff: it keeps 184-byte sigil
+records (nullifier, commitment, anchor root and count, publisher, tag, list head)
 plus block metadata so it can reconstruct publication proofs from a nullifier alone. A
 64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
 missing preimage. Revisit only if disk pressure or settled proof query patterns

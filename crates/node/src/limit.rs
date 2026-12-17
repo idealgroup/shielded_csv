@@ -39,7 +39,7 @@ use crate::rpc::Caller;
 enum Budget {
     /// Unsigned reads: status, lookups, inclusion and non-inclusion.
     Reads,
-    /// Range and consistency proofs, whose cost grows with history.
+    /// Range, window and consistency proofs, whose cost grows with history.
     Proofs,
     /// Signed courier reads and deletes, each a signature check.
     SignedReads,
@@ -194,7 +194,7 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let proof = segments
         .iter()
-        .any(|s| *s == "non-inclusion-range" || *s == "consistency-roots");
+        .any(|s| matches!(*s, "non-inclusion-range" | "consistency-roots" | "window"));
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match (method, segments.as_slice()) {
         (&Method::POST, ["tx"]) => vec![(Budget::Submits, None, 1)],
@@ -351,6 +351,14 @@ mod tests {
         assert_eq!(
             costs(&Method::GET, &range, &headers),
             vec![(Budget::Proofs, None, 1)]
+        );
+        assert_eq!(
+            costs(&Method::GET, &format!("/window/{id}/3/{id}"), &headers),
+            vec![(Budget::Proofs, None, 1)]
+        );
+        assert_eq!(
+            costs(&Method::GET, &format!("/list/{id}/3"), &headers),
+            vec![(Budget::Reads, None, 1)]
         );
         headers.insert(header::CONTENT_LENGTH, (8 + 128 * 256).into());
         assert_eq!(

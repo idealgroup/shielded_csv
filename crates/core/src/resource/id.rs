@@ -1,6 +1,9 @@
 use crate::{
     account::AccountRecord,
-    claim::sigil::{Nullifier, Sigil},
+    claim::sigil::{
+        Nullifier, Sigil,
+        list::{key_commit, key_slot},
+    },
     hash::{Digest, hash, kind},
     ledger::{LedgerRef, StateRoot},
     resource::Resource,
@@ -14,9 +17,9 @@ use serde::{Deserialize, Serialize};
 /// The wallet-side root of an account: a seed bound to a ledger accumulator.
 ///
 /// Everything account-side derives from this pair — the genesis key
-/// ([`Self::genesis_privkey`]), the salt, and from those the account's
-/// [`Self::identity`], which an [`Address`] commits to. All are fixed when the
-/// account is created and never move.
+/// ([`Self::genesis_privkey`]), the first MAC key ([`Self::mac_key`]), and
+/// from those the account's [`Self::identity`], which an [`Address`] commits
+/// to. All are fixed when the account is created and never move.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
@@ -68,11 +71,28 @@ impl ID {
     pub fn nullifier_digest(&self, index: u32) -> Digest {
         Nullifier::from(self.ephemeral_privkey(index).derive_pubkey()).0
     }
+
+    /// This ID's MAC key at rotation `index` (see [`IDSeed::mac_key`]).
+    pub fn mac_key(&self, index: u32) -> Digest {
+        self.randomness.mac_key(&self.ledger_accumulator(), index)
+    }
+
+    /// The commitment `C = H_KEYCOMMIT(K)` to the MAC key at rotation
+    /// `index`: what a record names the MAC key by.
+    pub fn mac_commitment(&self, index: u32) -> Digest {
+        key_commit(&self.mac_key(index))
+    }
+
+    /// The key slot `H_KEYSLOT(nf ‖ C)` at rotation `index`
+    /// (`docs/shielded-csv-sigil-mac.md` §3.1).
+    pub fn key_slot(&self, index: u32) -> Digest {
+        key_slot(&self.nullifier_digest(index), &self.mac_commitment(index))
+    }
 }
 
 /// Domain-separation tags for the account-side preimages below. Several of
-/// them hash the seed — the salt, the address blinds and the key-schedule
-/// master — so without distinct tags two different quantities could collide.
+/// them hash the seed — the MAC keys, the address blinds and the
+/// key-schedule master — so without distinct tags two different quantities could collide.
 ///
 /// **These tags are protocol format.** Each is the [`Label`](crate::hash::Label) of an unproven
 /// string: its first byte, which [`hash`] writes. The unproven family tells
@@ -83,8 +103,9 @@ pub(crate) mod tag {
 
     // 0x01 is retired: the account id is a proven record
     // ([`kind::ID`](crate::hash::kind::ID)). Never reuse it.
-    /// [`IDSeed::salt`] — the secret that hides the identity.
-    pub const SALT: Label = Label(0x02);
+    // 0x02 is retired: the identity's salt, whose place the first MAC key's
+    // commitment took (`docs/shielded-csv-sigil-mac.md` §3.1). Never reuse
+    // it.
     /// [`IDSeed::address_blind`] — a per-index address blinding factor.
     pub const ADDRESS_BLIND: Label = Label(0x03);
     /// [`MailboxId::of`] — the courier mailbox of an address.
@@ -153,6 +174,8 @@ pub(crate) mod tag {
     /// [`IDSeed::payout_hint_mask`] — what masks the address index a
     /// wallet's claim at a names service carries.
     pub const PAYOUT_HINT: Label = Label(0x1a);
+    /// [`IDSeed::mac_key`] — the MAC key that tags a key slot's sigil.
+    pub const MAC_KEY: Label = Label(0x1b);
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -209,25 +232,25 @@ pub(crate) mod tag {
 }
 
 /// The account's **identity** — its account id: the ledger the account is
-/// bound to, its first nullifier's digest, and a salt, the proven record
+/// bound to, its first nullifier's digest, and its first MAC key's
+/// commitment, the proven record
 ///
 /// ```text
-/// identity = H_ID(ledger.root ‖ nf_0 ‖ salt ‖ ledger.n)   // bytes 0–31, 32–63, 64–95, 96–103
+/// identity = H_ID(ledger.root ‖ nf_0 ‖ C_0 ‖ ledger.n)   // bytes 0–31, 32–63, 64–95, 96–103
 /// ```
 ///
-/// (`docs/morps.md` §4). Every address of the account
+/// (`docs/shielded-csv-sigil-mac.md` §3.1). Every address of the account
 /// opens to it; the blind that makes an address unlinkable enters at
 /// [`Address::open`]. Two genesis states of one identity bind the same first
-/// digest and exclusion start. The first publication with that digest after
-/// that start excludes later ones. The salt keeps the identity unguessable
-/// from the published key and the public roots.
+/// key slot and exclusion start. `C_0` commits to a secret key, so it keeps
+/// the identity unguessable from the published key and the public roots.
 ///
 /// **Layout is protocol format** — the genesis relation recomputes it, and
 /// the receive relation opens addresses against it.
-pub fn identity(ledger: &LedgerRef, nf_0: &Digest, salt: &Digest) -> Digest {
+pub fn identity(ledger: &LedgerRef, nf_0: &Digest, c_0: &Digest) -> Digest {
     hash(
         kind::ID,
-        &[&ledger.root, nf_0, salt, &ledger.n.to_le_bytes()],
+        &[&ledger.root, nf_0, c_0, &ledger.n.to_le_bytes()],
     )
 }
 
@@ -274,29 +297,34 @@ impl IDSeed {
     }
 
     /// The account's **identity** at `ledger`: the [`identity`] binding that
-    /// ledger, the digest of this seed's genesis key there and its
-    /// [`Self::salt`].
+    /// ledger, the digest of this seed's genesis key there and the
+    /// commitment to its first MAC key.
     pub fn identity(&self, ledger: &LedgerRef) -> Digest {
-        let genesis = self.genesis_privkey(&StateRoot::of(ledger).digest());
+        let accumulator = StateRoot::of(ledger).digest();
+        let genesis = self.genesis_privkey(&accumulator);
         identity(
             ledger,
             &Nullifier::from(genesis.derive_pubkey()).0,
-            &self.salt(),
+            &key_commit(&self.mac_key(&accumulator, 0)),
         )
     }
 
-    /// The salt hiding the identity:
+    /// The MAC key of the key slot at rotation `index`, which tags that
+    /// slot's sigil (`docs/shielded-csv-sigil-mac.md` §3.2):
     ///
     /// ```text
-    /// salt = H(0x02 ‖ seed)
+    /// K_i = H(0x1b ‖ seed ‖ ledger_accumulator ‖ i_le)
     /// ```
     ///
-    /// Derived rather than drawn, so seed-only recovery restores the
-    /// identity. The accumulator and the genesis key already make each
-    /// account's identity distinct, so one salt serves every account of a
-    /// seed.
-    pub fn salt(&self) -> Digest {
-        hash(tag::SALT, &[&self.0])
+    /// Derived beside the Schnorr key of the same index
+    /// ([`Self::ephemeral_privkey`]) and bound to the accumulator like it, so
+    /// seed-only recovery restores every slot. **Layout is protocol
+    /// format.**
+    pub fn mac_key(&self, ledger_accumulator: &Digest, index: u32) -> Digest {
+        hash(
+            tag::MAC_KEY,
+            &[&self.0, ledger_accumulator, &index.to_le_bytes()],
+        )
     }
 
     /// The blinding factor for the account's address at `index`:
@@ -679,22 +707,18 @@ mod tests {
         state
             .send(&state.coins_for(&[(Address([3; 32]), Value(0))]))
             .unwrap();
-        state.ratchet([4; 32], state.ledger_state).unwrap();
+        state
+            .ratchet(([4; 32], [5; 32]), [6; 32], state.ledger_state)
+            .unwrap();
+        (state.q, state.x, state.mode) = ([8; 32], [9; 32], crate::account::Mode::Partial);
         let blind = 7u128;
         let (pending, finalisations) = (state.pending_root(), state.finalisations.reference());
         let keys = hash(
             kind::KEYS,
-            &[&state.identity, &state.nf_cur, &state.nf_next],
-        );
-        let ledger = hash(
-            kind::ACCOUNT_LEDGER,
             &[
-                &state.ledger_state.root,
-                &state.anchor.root,
-                &finalisations.0,
-                &state.ledger_state.n.to_le_bytes(),
-                &state.anchor.n.to_le_bytes(),
-                &finalisations.1.to_le_bytes(),
+                &state.identity,
+                &hash(kind::KEY_SLOT, &[&state.nf_cur, &state.c_cur]),
+                &state.next_slot,
             ],
         );
         let coins = hash(
@@ -707,11 +731,37 @@ mod tests {
                 &pending.n.to_le_bytes(),
             ],
         );
+        let core = hash(
+            kind::CORE,
+            &[
+                &keys,
+                &coins,
+                &finalisations.0,
+                &finalisations.1.to_le_bytes(),
+                &blind.to_le_bytes(),
+            ],
+        );
+        let excl = hash(
+            kind::EXCL,
+            &[
+                &state.q,
+                &state.anchor.root,
+                &state.anchor.n.to_le_bytes(),
+                &state.x,
+            ],
+        );
+        assert_eq!(state.core(blind), core);
         assert_eq!(
             state.commit(blind).0,
             hash(
                 kind::ACCOUNT,
-                &[&keys, &ledger, &coins, &blind.to_le_bytes()]
+                &[
+                    &core,
+                    &excl,
+                    &state.ledger_state.root,
+                    &state.ledger_state.n.to_le_bytes(),
+                    &[1],
+                ]
             )
         );
         assert_eq!(
@@ -767,11 +817,12 @@ mod tests {
                 &[
                     &publisher.to_bytes(),
                     &response,
-                    &sigil.anchor,
+                    &sigil.anchor.to_le_bytes(),
                     &[1],
                     &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
+                    &sigil.t,
                 ]
             )
         );
@@ -782,31 +833,41 @@ mod tests {
             tagged(
                 tag::BLOCK_BODY,
                 &[
-                    &sigil.anchor,
+                    &sigil.anchor.to_le_bytes(),
                     &[1],
                     &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
+                    &sigil.t,
                 ]
             )
         );
         // Two sigils under two anchors: a group each, in publication order.
-        let other = crate::testing::sigil_anchored(2, StateRoot([0xff; 32])).published();
+        let other = crate::testing::sigil_anchored(
+            2,
+            crate::ledger::LedgerRef {
+                root: [0xff; 32],
+                n: 0xff,
+            },
+        )
+        .published();
         assert_eq!(
             block_body_digest(&[sigil, other]),
             tagged(
                 tag::BLOCK_BODY,
                 &[
-                    &sigil.anchor,
+                    &sigil.anchor.to_le_bytes(),
                     &[1],
                     &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
-                    &[0xff; 32],
+                    &sigil.t,
+                    &0xffu64.to_le_bytes(),
                     &[1],
                     &other.pubkey.to_bytes(),
                     &other.msg.0,
                     &other.nonce,
+                    &other.t,
                 ]
             )
         );
@@ -828,7 +889,7 @@ mod tests {
     #[test]
     fn the_tags_are_distinct_and_a_note_blind_is_no_address_blind() {
         let tags = [
-            tag::SALT,
+            tag::MAC_KEY,
             tag::ADDRESS_BLIND,
             tag::MAILBOX,
             tag::KEY_SCHEDULE,
@@ -912,8 +973,8 @@ mod tests {
         let hex = |bytes: &[u8]| hex::encode(bytes);
 
         assert_eq!(
-            hex(&seed.salt()),
-            "1e3cead3ebf6305907e51a0bd53df011ce9af757839e544ea1048bfb8706c077"
+            hex(&seed.mac_key(&accumulator, 0)),
+            "5e8998fa56f121ac066ac36c934fc520448c08d237fbd2343f9237061cf66647"
         );
         assert_eq!(
             hex(&seed
@@ -935,7 +996,7 @@ mod tests {
         });
         assert_eq!(
             hex(&identity),
-            "4742ea0823d69cce02bca5d8ec31afe6382c682c04497cc0f822520fa4614ca8"
+            "992379060577cb55d5e2f028a27f50229041f1208031b06174121a85b73bf53a"
         );
         assert_eq!(
             hex(&seed.address_blind(0)),
@@ -947,7 +1008,7 @@ mod tests {
         );
         assert_eq!(
             hex(&Address::binding(&identity, &seed.address_blind(0))),
-            "0b8b98ded440d283f50e69793fe8fe451c7351153dc7d9d866c10391bbb980e0"
+            "92853665858cd90ed47e8b650bc3da4c0594f7aeb4d0711dacfa7ca09612e19f"
         );
         assert_eq!(
             hex(&MailboxId::of(
@@ -955,7 +1016,7 @@ mod tests {
                 &Address::binding(&identity, &seed.address_blind(0))
             )
             .0),
-            "95d3b1379cea3087dcf459f6a6bd559766efd8a713f4f910bd82c7e5ebc75018"
+            "3f2fa167fbd2dad58f091baf6e6a1c52d5a74e535b7409355f45526cdd283bed"
         );
         assert_eq!(
             hex(&seed.backup_key().derive_pubkey().to_bytes()),
@@ -967,7 +1028,7 @@ mod tests {
         );
         assert_eq!(
             hex(&Address::of_note(&identity, b"note").0),
-            "7ee74f424fb0be26743cb0029d68822f2253ea27a2913c1a6fbe33b8f4f1ee34"
+            "bfe52e79ad3dae4bc2ed4b02875c04c4f453779ebfee0be3c7308d206de1d66a"
         );
         assert_eq!(
             hex(&seed.faucet_token_key()),

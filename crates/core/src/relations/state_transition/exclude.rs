@@ -1,7 +1,8 @@
-//! Exclude (`docs/morps.md` §5): move the account's
-//! anchor forward over blocks proven free of its current nullifier, three
-//! window tiles a step. A dormant account runs several steps; catching up
-//! is a step with `ℓ` the newer ledger.
+//! Exclude (`docs/shielded-csv-sigil-mac.md` §6.2): move the account's
+//! anchor forward over blocks whose window shows its current nullifier
+//! absent or its list disproved through, three window tiles a step. A
+//! dormant account runs several steps; catching up is a step with `ℓ` the
+//! newer ledger.
 //!
 //! [`AccountProver::exclude`](crate::relations::AccountProver::exclude)
 //! checks that `claimed` is `state` with its anchor moved to `step.to` (`ℓ`).
@@ -10,23 +11,27 @@
 //! 1. the account proof verifies and opens to `state`;
 //! 2. `ℓ` and `σ.ledgerState` are on one chain, in the order `step.chain`
 //!    gives, by one prefix proof ([`Chain`](crate::relations::Chain));
-//! 3. each tile's block leaf opens at its ordinal `h_j` under `ℓ`, and
-//!    `nf_cur` is absent from its window root;
+//! 3. each tile's block leaf opens at its ordinal `h_j` under `ℓ`, and its
+//!    window shows `nf_cur` ([`Exclusion::head`]) with a running head `q`
+//!    that starts at the account's: **absent**, `q := 0`; **present**, the
+//!    leaf's list head is `q`;
 //! 4. the tiles cover every block after the anchor through `ℓ`: with
 //!    `h_0 = a`, `0 ≤ h_j − h_{j−1} ≤ B` for each tile — so the first tile
 //!    sits at most `B` after the anchor, `h_1 ≤ h(anchor) + B` — and the
 //!    last is `ℓ`'s newest block;
 //!
-//! then `claimed` must equal `state` with `anchor := ℓ` and
-//! `ledgerState :=` the newer of the two ([`AccountRecord::exclude`]).
+//! then `claimed` must equal `state` with `anchor := ℓ`, `q :=` the running
+//! head and `ledgerState :=` the newer of the two
+//! ([`AccountRecord::exclude`]). The core, `x` and the mode are carried.
+//! Exclude opens no MAC key.
 //!
-//! A tile at `h` shows the key unpublished in `(h − B, h]`, so no chain of
-//! steps moves an anchor past a publication of its key. The anchor's own
-//! block needs no cover, which is why the first tile may sit a whole window
-//! after it (§4.2, "The first tile may sit a whole window after the
-//! anchor"). No `prefix(anchor, ℓ)` runs: every valid state holds the anchor
-//! a prefix of its ledger state, and step 2 and 4 carry that to `ℓ`. A
-//! repeated tile pads a step that needs fewer than three.
+//! A tile at `h` shows the key's list in `(h − B, h]`, so no chain of steps
+//! moves an anchor past an entry under its key that Disprove did not fold
+//! into `q`. The anchor's own block needs no cover, which is why the first
+//! tile may sit a whole window after it. No `prefix(anchor, ℓ)` runs: every
+//! valid state holds the anchor a prefix of its ledger state, and step 2
+//! and 4 carry that to `ℓ`. A repeated tile pads a step that needs fewer
+//! than three.
 //!
 //! `B` is the prover's consensus window, the public input. No validator
 //! signature is read: whether `ℓ` is real is settled when a sigil anchored
@@ -36,9 +41,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountRecord,
+    hash::{Digest, ZERO_DIGEST},
     ledger::{
         HistoricalNonInclusion, LedgerRef, StateRoot,
-        accumulator::{NonInclusionAccumulator, Window},
+        accumulator::{Sighting, Window},
     },
     parameters::EXCLUSION_TILES,
     relations::{Chain, Mock, RelationError, ensure, state_transition::Account},
@@ -67,6 +73,28 @@ impl Exclusion {
             chain,
             tiles: std::array::from_fn(|_| padded.next().expect("three tiles")),
         })
+    }
+
+    /// The running head after the tiles' windows, from the head `q`, for
+    /// the nullifier `nf` (step 3 of the module docs, the windows alone);
+    /// the first tile whose window does not show `nf` absent or listed
+    /// through the head refused.
+    pub fn head(&self, nf: &Digest, mut q: Digest) -> Result<Digest, RelationError> {
+        for tile in &self.tiles {
+            match Window::sighting(&tile.block.smt_root, nf, &tile.smt_proof) {
+                None => {
+                    return Err(RelationError::Violated(
+                        "exclusion tile's window does not open at the nullifier",
+                    ));
+                }
+                Some(Sighting::Absent) => q = ZERO_DIGEST,
+                Some(Sighting::Present { head }) => ensure(
+                    head == q,
+                    "exclusion tile's list holds an entry not disproved",
+                )?,
+            }
+        }
+        Ok(q)
     }
 }
 
@@ -98,10 +126,6 @@ pub(crate) fn check(
             tile.block.verify(&root),
             "exclusion tile does not open under the exclusion ledger",
         )?;
-        ensure(
-            Window::verify_non_inclusion(&tile.block.smt_root, &held.nf_cur, &tile.smt_proof),
-            "exclusion tile does not show the nullifier absent",
-        )?;
         let gap = tile
             .block
             .ordinal
@@ -115,12 +139,13 @@ pub(crate) fn check(
         )?;
         previous = tile.block.ordinal;
     }
+    let q = step.head(&held.nf_cur, held.q)?;
     ensure(
         step.to.n.checked_sub(1) == Some(previous),
         "the last exclusion tile is not the exclusion ledger's newest block",
     )?;
     let mut expected = held.clone();
-    expected.exclude(step.to, newer);
+    expected.exclude(step.to, newer, q);
     ensure(
         *claimed == expected,
         "claimed state does not match the exclusion",
@@ -130,6 +155,7 @@ pub(crate) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::Mode;
     use crate::claim::sigil::Nullifier;
     use crate::ledger::accumulator::AppendOnlyAccumulator;
     use crate::relations::AccountProver;
@@ -151,7 +177,7 @@ mod tests {
             retention: 64,
         });
         for height in 1..=blocks {
-            let tip = vrpc.non_inclusion(Nullifier::RESERVED).root;
+            let tip = vrpc.ledger().lock().unwrap().tip();
             let filler = sigil_anchored(u128::from(height) + 100, tip);
             assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
         }
@@ -222,10 +248,13 @@ mod tests {
         }
     }
 
+    /// `state` excluded by `step`: its head the step's, or kept where the
+    /// step's windows do not show the key.
     fn claimed(state: &AccountRecord, step: &Exclusion) -> AccountRecord {
         let mut claimed = state.clone();
         let newer = step.chain.newer(&state.ledger_state, &step.to).unwrap();
-        claimed.exclude(step.to, newer);
+        let q = step.head(&state.nf_cur, state.q).unwrap_or(state.q);
+        claimed.exclude(step.to, newer, q);
         claimed
     }
 
@@ -314,6 +343,34 @@ mod tests {
         );
     }
 
+    /// A window that shows the key absent empties the head; the segment and
+    /// the mode are carried. A claim keeping the old head is refused.
+    #[test]
+    fn an_absent_key_empties_the_head_and_carries_the_segment() {
+        let vrpc = vrpc(12);
+        let mut account = account_at(LedgerRef::genesis(), key());
+        account.state.disprove([1; 32], [2; 32], Mode::Partial);
+        crate::testing::refresh_account_stub(&mut account);
+        let middle = at(&vrpc, 9);
+        let chain = chain_between(&vrpc, &LedgerRef::genesis(), &middle);
+        let first = step(&vrpc, key(), [3, 7, 8], middle, chain);
+        let claim = claimed(&account.state, &first);
+        assert_eq!(
+            (claim.q, claim.x, claim.mode),
+            (ZERO_DIGEST, [2; 32], Mode::Partial)
+        );
+        MOCK.exclude(account.clone(), claim.clone(), &first, SEED)
+            .unwrap();
+        let mut kept = claim;
+        kept.q = [1; 32];
+        assert_eq!(
+            MOCK.exclude(account, kept, &first, SEED)
+                .map(|_| ())
+                .unwrap_err(),
+            RelationError::Violated("claimed state does not match the exclusion")
+        );
+    }
+
     /// The first tile may sit a whole window after the anchor: the anchor's
     /// own block needs no cover.
     #[test]
@@ -352,7 +409,7 @@ mod tests {
         let claim = claimed(&account.state, &good);
 
         let mut stale = account.clone();
-        stale.state.nf_next = [1; 32];
+        stale.state.next_slot = [1; 32];
         assert_eq!(
             refused(&stale, &good, &claim),
             violated("account validity proof does not verify")
@@ -381,7 +438,7 @@ mod tests {
                 &step(&vrpc, spent, [3, 7, 8], middle, chain.clone()),
                 &claimed(&published.state, &good)
             ),
-            violated("exclusion tile does not show the nullifier absent")
+            violated("exclusion tile's list holds an entry not disproved")
         );
         assert_eq!(
             refused(

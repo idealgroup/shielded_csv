@@ -15,10 +15,11 @@ use glass_core::{
     relations::{
         AccountProver, Chain, Mock, RelationError,
         coin::SentCoin,
+        landing::Landing,
         prepare::{PrepareWitness, Prepared},
-        publication::Publication,
         state_transition::{
-            Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+            Account, AccountValidityProof, deposit::DepositCoin, disprove::Disproof,
+            exclude::Exclusion,
         },
     },
     resource::id::{ID, IDSeed},
@@ -66,12 +67,11 @@ impl AccountProver for Wrapped {
 
     fn genesis(
         &self,
-        salt: Digest,
         state: AccountRecord,
         blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.0.genesis(salt, state, blind, seed).map(from_mock)
+        self.0.genesis(state, blind, seed).map(from_mock)
     }
 
     fn mint(
@@ -107,13 +107,25 @@ impl AccountProver for Wrapped {
             .map(from_mock)
     }
 
+    fn disprove(
+        &self,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        step: &Disproof,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError> {
+        self.0
+            .disprove(to_mock(&state), claimed, step, seed)
+            .map(from_mock)
+    }
+
     fn ratchet(
         &self,
         prepared: &Prepared<Self>,
         finalised: AccountRecord,
         blind: u128,
         ratcheted: AccountRecord,
-        publication: &Publication,
+        landing: &Landing,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.0
@@ -122,7 +134,7 @@ impl AccountProver for Wrapped {
                 finalised,
                 blind,
                 ratcheted,
-                publication,
+                landing,
                 seed,
             )
             .map(from_mock)
@@ -142,7 +154,7 @@ impl AccountProver for Wrapped {
             prepared: prepared_to(&coin.prepared),
             coin: coin.coin,
             opening: coin.opening.clone(),
-            publication: coin.publication.clone(),
+            landing: coin.landing.clone(),
         };
         self.0
             .receive(to_mock(&state), claimed, &coin, blind, absence, chain, seed)
@@ -213,12 +225,14 @@ fn a_newtype_prover_proves_and_decides_a_genesis_account() {
     };
     let state = AccountRecord::genesis(&id);
 
-    let account = prover.genesis(seed.salt(), state, 12, [0; 32]).unwrap();
+    let account = prover.genesis(state, 12, [0; 32]).unwrap();
     assert!(account.verify(&prover));
     assert_eq!(account.blind(), 12);
-    let prepared = prover
-        .prepare(&account, &PrepareWitness::Sigil, [0; 32])
-        .unwrap();
+    let witness = PrepareWitness::Sigil {
+        sigil_anchor: ledger,
+        k: id.mac_key(0),
+    };
+    let prepared = prover.prepare(&account, &witness, [0; 32]).unwrap();
     assert!(prover.verify_prepared(&prepared));
 
     let other_window = Wrapped(Mock {

@@ -13,7 +13,8 @@
 //! bound to a ledger — fixed once at [`Wallet::generate`] and never moved:
 //!
 //! - the **identity** ([`IDSeed::identity`]), the account id
-//!   `H_ID(ledger ‖ nf(genesis key) ‖ salt)`, which the committed
+//!   `H_ID(ledger ‖ nf(genesis key) ‖ C_0)`, `C_0` the commitment to the
+//!   genesis MAC key, which the committed
 //!   [`AccountRecord::identity`] pins and every address opens to;
 //! - the account's **diversified addresses**, `H(Q_i ‖ H(identity ‖ blind_i))`
 //!   with a per-index key `Q_i` and blind derived from the seed — see
@@ -59,6 +60,17 @@
 //! protocol's `A` roots, so no block will ever accept it, and its nullifier
 //! unpublished since — after which [`Wallet::abandon_dead_finalisation`]
 //! drops it.
+//!
+//! # MAC keys and a contested sigil
+//!
+//! Each key index has a MAC key beside its Schnorr key ([`ID::mac_key`]),
+//! derived from the seed: the sigil carries its tag, and the account's key
+//! slots commit to it (`docs/shielded-csv-sigil-mac.md` §3). The sigil
+//! commits to the account's core, which Exclude and Disprove leave as it is,
+//! so while it is pending the wallet may still run those two: when entries
+//! under its nullifier landed before it, [`Wallet::contest_step`] gives the
+//! Disprove and Exclude steps that bring the excluded point up to it, and
+//! [`Wallet::contest`] runs them and prepares the same sigil again (§7).
 //!
 //! # Anchor
 //!
@@ -124,19 +136,26 @@ use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, Receive
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
-use glass_core::account::{AccountRecord, AccountState, BalanceError, Finalisation};
+use glass_core::account::{
+    AccountRecord, AccountState, BalanceError, ExcludedPoint, Finalisation, Mode,
+};
 use glass_core::claim::coin::{Coin, Received};
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
-use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
+use glass_core::claim::sigil::list::{Entry, ListBlock, segment, tag};
+use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature, sigil_digest};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
-use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
-use glass_core::parameters::{NetworkId, SEND_SLOTS, UNIQUENESS_WINDOW};
-use glass_core::relations::prepare::{PrepareStatement, PrepareWitness, Prepared};
-use glass_core::relations::publication::Publication;
+use glass_core::parameters::{
+    Consensus, DISPROVE_ENTRIES, NetworkId, SEND_SLOTS, UNIQUENESS_WINDOW,
+};
+use glass_core::relations::landing::Landing;
+use glass_core::relations::prepare::{Form, PrepareStatement, PrepareWitness, Prepared};
 use glass_core::relations::state_transition::{
-    Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+    Account, AccountValidityProof,
+    deposit::DepositCoin,
+    disprove::{Disproof, Fold, Own},
+    exclude::Exclusion,
 };
 use glass_core::relations::{self, AccountProver, Mock, RelationError};
 use glass_core::resource::id::{
@@ -145,7 +164,7 @@ use glass_core::resource::id::{
 use glass_core::resource::value::Value;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_core::validator::AttestedRoot;
-use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
+use glass_core::vrpc::{CandidateExpiryResponse, ListResponse, RangeNonInclusionResponse};
 
 pub use crate::history::{Confirmation, Direction, Status, Transfer};
 pub use crate::publisher::PublisherClient;
@@ -194,15 +213,23 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// submission is retried with exactly the sigil already signed, never a
     /// second one under the same key, so the ratchet can match the
     /// publication against it, and so its coins can be handed over pending.
-    pending: Option<Pending<P>>,
+    /// Boxed: a wallet is copied into many of the service's futures, which a
+    /// test holds on its thread's stack.
+    pending: Option<Box<Pending<P>>>,
     /// The payment a `pay` is making, from the save that holds its coins
     /// until that `pay` has returned: what a wallet opened with it still
     /// here goes by ([`PaymentAttempt`]).
     attempt: Option<PaymentAttempt<P>>,
     /// Coins handed to this wallet pending their sigil's publication
-    /// ([`Self::receive_pending`]), oldest first, until each is credited or
-    /// its sigil can no longer land.
+    /// ([`Self::receive_pending`]), oldest first, until each is credited,
+    /// its sigil can no longer land, or its payment fails
+    /// ([`Self::fail_incoming_coin`]).
     incoming: Vec<IncomingCoin<P>>,
+    /// The coins of payments that failed: their sigil landed, but not as the
+    /// first valid entry under its nullifier after the point their prepare
+    /// proof excluded to ([`Self::fail_incoming_coin`]). Oldest first, one a
+    /// coin, at most [`INCOMING_KEPT`].
+    failed_incoming: Vec<CoinCode>,
     /// The validity proof of `state`: what the relation that last advanced
     /// the account returned, and what the next transition verifies.
     proof: AccountValidityProof<P>,
@@ -308,6 +335,20 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 55 holds sigils and list entries with a 16-byte tag.
+// Format 54 holds sigils anchored by their anchor's leaf count, 8 bytes,
+// in place of its 32-byte root (consensus version 28).
+// Format 53 keeps the coins of failed incoming payments
+// (`Wallet::failed_incoming`), without their proofs or sigils.
+// Format 51 holds the MAC-authenticated account (`docs/shielded-csv-sigil-mac.md`
+// §3): the record's core, excluded point `(q, anchor, x)`, mode and key
+// slots `(nf_cur, c_cur, next_slot)`; a pending sigil with its tag `t` and a
+// prepare proof stating its entry, sigil anchor, excluded point and form;
+// and coins carrying a landing in place of a publication. The MAC keys are
+// derived from the seed and not stored. A new network: formats before 51
+// are refused, with no migration.
+// Format 50 holds proofs that carry their proof system: a binary saves its
+// wallet under its network's prover (`glass_morps::network::NetworkProver`).
 // Format 49 keeps the requests introductions carried that the wallet paid,
 // once each introduction is dismissed as settled: the introducer's card
 // mailbox, the signed request, and when it was first posted and paid
@@ -385,7 +426,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 49;
+const KEYFILE_FORMAT: u32 = 55;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -436,6 +477,41 @@ pub struct Pending<P: AccountProver = Mock> {
     /// promise that the sigil will be ingested. Handed to each payee with
     /// its pending coin.
     pub receipt: Option<Signature>,
+}
+
+/// The next step the pending sigil's watcher takes
+/// ([`Wallet::contest_step`], `docs/shielded-csv-sigil-mac.md` §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContestStep {
+    /// Nothing: the sigil has not landed, or landed first on the excluded
+    /// point its prepare proof states.
+    Idle,
+    /// Exclude through the block at ordinal `through`: the anchor moves to
+    /// the ledger that block is the newest of.
+    Exclude { through: u64 },
+    /// This Disprove step.
+    Disprove(Disproof),
+    /// Prepare the pending sigil again, at its own sigil anchor.
+    Prepare,
+}
+
+/// A [`ContestStep`] with what running it takes ([`Wallet::contest`]).
+pub enum Contest<'a> {
+    Exclude {
+        to: LedgerRef,
+        tiles: &'a [HistoricalNonInclusion],
+        chain: relations::Chain,
+    },
+    Disprove(&'a Disproof),
+    Prepare,
+}
+
+/// The sigil entry a prepare proof states, if it states one.
+fn pending_entry_of<P: AccountProver>(prepared: &Prepared<P>) -> Option<Entry> {
+    match prepared.statement {
+        PrepareStatement::Sigil { entry, .. } => Some(entry),
+        PrepareStatement::Finalised(_) => None,
+    }
 }
 
 /// The payment a `pay` or a `withdraw` is making, saved with its coins and
@@ -1030,11 +1106,13 @@ struct SavedAccount<P: AccountProver, C = Contacts> {
     /// sent with the tombstones settled ones leave.
     contacts: C,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
-    pending: Option<Pending<P>>,
+    pending: Option<Box<Pending<P>>>,
     /// The payment a `pay` is making (see [`Wallet`]).
     attempt: Option<PaymentAttempt<P>>,
     /// Coins pending their sigil's publication.
     incoming: Vec<IncomingCoin<P>>,
+    /// The coins of failed incoming payments.
+    failed_incoming: Vec<CoinCode>,
     /// The state's validity proof.
     proof: AccountValidityProof<P>,
     history: Vec<Transfer>,
@@ -1277,7 +1355,7 @@ impl<P: AccountProver> Wallet<P> {
             ledger,
         });
         let account = prover
-            .genesis(IDSeed(seed).salt(), state, rng.random(), rng.random())
+            .genesis(state, rng.random(), rng.random())
             .map_err(WalletError::Relation)?;
         // The prover's output is opened by the blind it returns.
         let state_blind = account.blind();
@@ -1304,6 +1382,7 @@ impl<P: AccountProver> Wallet<P> {
                     pending: None,
                     attempt: None,
                     incoming: Vec::new(),
+                    failed_incoming: Vec::new(),
                     proof,
                     history: Vec::new(),
                     received_coins: Vec::new(),
@@ -1420,6 +1499,7 @@ impl<P: AccountProver> Wallet<P> {
             pending: p.pending,
             attempt,
             incoming: p.incoming,
+            failed_incoming: p.failed_incoming,
             proof: p.proof,
             prover,
             entropy,
@@ -1441,26 +1521,38 @@ impl<P: AccountProver> Wallet<P> {
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
         };
-        // A pending sigil is the one `finalise` signed over this very state:
-        // its prepare proof states this state's sigil — its key, commitment
-        // and anchor — and pending tree, and the sigil is that one, signed by
-        // the key. The ratchet matches the publication against the sigil, so
-        // the sigil has to be the state's own.
+        // A pending sigil is the one `finalise` signed over this very core:
+        // its prepare proof states this core's sigil — its key, core, sigil
+        // anchor and tag — and pending tree, and the sigil is that one,
+        // signed by the key. The excluded point and the form are not
+        // compared: Disprove and Exclude move them after signing, and a
+        // newer prepare proof states the newer ones
+        // (`docs/shielded-csv-sigil-mac.md` §6.4).
         if let Some(Pending {
             prepared, sigil, ..
-        }) = &wallet.pending
+        }) = wallet.pending.as_deref()
         {
             let record = wallet.state.record();
-            let statement = PrepareStatement::Sigil {
-                nf: record.nf_cur,
-                commitment: wallet.commitment(),
-                anchor: record.anchor,
-                pending: record.pending_root(),
+            let PrepareStatement::Sigil {
+                entry,
+                nf,
+                core,
+                sigil_anchor,
+                pending,
+                ..
+            } = prepared.statement
+            else {
+                return Err(WalletError::BadKeyfile);
             };
-            if prepared.statement != statement
+            if entry != wallet.sigil_entry(&sigil_anchor)
+                || nf != record.nf_cur
+                || core != wallet.core().0
+                || pending != record.pending_root()
                 || sigil.nullifier() != wallet.next_nullifier()
-                || sigil.msg != wallet.commitment()
-                || sigil.anchor != StateRoot::of(&record.anchor).digest()
+                || sigil.msg != wallet.core()
+                || sigil.anchor != sigil_anchor.n
+                || !sigil.verify(&StateRoot::of(&sigil_anchor))
+                || sigil.t != entry.t
                 || !wallet.prover.verify_prepared(prepared)
             {
                 return Err(WalletError::BadKeyfile);
@@ -1468,6 +1560,7 @@ impl<P: AccountProver> Wallet<P> {
         }
         // Bound persisted candidates too: keyfiles and backups are untrusted inputs.
         if wallet.incoming.len() > INCOMING_KEPT
+            || wallet.failed_incoming.len() > INCOMING_KEPT
             || wallet
                 .incoming
                 .iter()
@@ -1649,16 +1742,17 @@ impl<P: AccountProver> Wallet<P> {
         Ok(wallet)
     }
 
-    /// Point `record`'s key material at rotation index `index`: the digests
-    /// of the two consecutive keys the account keeps in flight.
+    /// Point `record`'s key material at rotation index `index`: the current
+    /// key slot and the next one's digest (`docs/shielded-csv-sigil-mac.md`
+    /// §3.1).
     ///
     /// ```text
-    /// nf_cur  = nf(key(index))       exposed by the next spend
-    /// nf_next = nf(key(index + 1))   promoted at the ratchet after
+    /// nf_cur, c_cur = nf(key(index)), H_KEYCOMMIT(K(index))   the next spend's
+    /// next_slot     = H_KEYSLOT(nf(key(index + 1)), C(index + 1))
     /// ```
     ///
-    /// so a ratchet is a bump of `index` and nothing else: both slots shift
-    /// down one. The key just spent (`key(index - 1)`) is not carried in the
+    /// with `K(i)` the MAC key of index `i` ([`ID::mac_key`]), so a ratchet
+    /// is a bump of `index` and nothing else: both slots shift down one. The key just spent (`key(index - 1)`) is not carried in the
     /// committed state — see [`Self::last_nullifier`] for how it is
     /// recovered. All of it is derived, never drawn — the account
     /// reconstructs whole from `(seed, id_ledger, index)`, where the spec
@@ -1669,7 +1763,8 @@ impl<P: AccountProver> Wallet<P> {
     /// keys through [`AccountState::ratchet`] before it bumps the index.
     fn rotate_keys(record: &mut AccountRecord, id: &ID, index: u32) {
         record.nf_cur = id.nullifier_digest(index);
-        record.nf_next = id.nullifier_digest(index + 1);
+        record.c_cur = id.mac_commitment(index);
+        record.next_slot = id.key_slot(index + 1);
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -2015,6 +2110,19 @@ impl<P: AccountProver> Wallet<P> {
         self.id().ephemeral_privkey(self.index)
     }
 
+    /// A sigil under the current key whose tag the account's MAC key does
+    /// not give, with core `[core; 32]` and tag `[t; 16]`: spam a party that
+    /// can sign under the key publishes (`docs/shielded-csv-sigil-mac.md`
+    /// §1). Its core orders it in its block (by anchor, key, core and tag).
+    #[cfg(test)]
+    pub(crate) fn spam(&self, core: u8, t: u8) -> Sigil {
+        self.ephemeral_privkey().sign_account_state(
+            &AccountStateCommitment([core; 32]),
+            &LedgerRef::genesis(),
+            [t; 16],
+        )
+    }
+
     /// The account's ID: its seed and the ledger it is bound to.
     fn id(&self) -> ID {
         ID {
@@ -2167,15 +2275,225 @@ impl<P: AccountProver> Wallet<P> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
+        self.exclude_over(to, tiles, chain)
+    }
+
+    /// [`Self::exclude`] whether or not a sigil is pending: Exclude leaves
+    /// the core a pending sigil commits to as it is, and moves the head to
+    /// the one its tiles show ([`Exclusion::head`],
+    /// `docs/shielded-csv-sigil-mac.md` §6.2).
+    fn exclude_over(
+        &mut self,
+        to: LedgerRef,
+        tiles: &[HistoricalNonInclusion],
+        chain: relations::Chain,
+    ) -> Result<(), WalletError> {
         let step = Exclusion::padded(to, chain, tiles).ok_or(WalletError::NotLifetimeUnique)?;
         if step.chain.newer(&self.ledger(), &to).is_none() {
             return Err(WalletError::UnchainableRoot);
         }
-        let prior = self.state.record().clone();
-        self.state.exclude(to);
+        let record = self.state.record();
+        let q = step
+            .head(&record.nf_cur, record.q)
+            .map_err(WalletError::Relation)?;
+        let prior = record.clone();
+        self.state.exclude(to, q);
         self.advance(prior, |prover, state, claimed, seed| {
             prover.exclude(state, claimed, &step, seed)
         })
+    }
+
+    /// One Disprove step (`docs/shielded-csv-sigil-mac.md` §6.3), as
+    /// [`Self::contest_step`] gives it: the head, segment and mode move to
+    /// what `step` folds them to. The core is left as it is, so a pending
+    /// sigil does not refuse it.
+    fn disprove(&mut self, step: &Disproof) -> Result<(), WalletError> {
+        let (q, x, mode) = step
+            .fold(self.state.record(), self.state_blind)
+            .map_err(WalletError::Relation)?;
+        let prior = self.state.record().clone();
+        self.state.disprove(q, x, mode);
+        self.advance(prior, |prover, state, claimed, seed| {
+            prover.disprove(state, claimed, step, seed)
+        })
+    }
+
+    /// The pending sigil's entry and its sigil anchor, as its prepare proof
+    /// states them.
+    fn pending_entry(&self) -> Option<(Entry, LedgerRef, ExcludedPoint, Form)> {
+        match self.pending.as_ref()?.prepared.statement {
+            PrepareStatement::Sigil {
+                entry,
+                sigil_anchor,
+                excluded,
+                form,
+                ..
+            } => Some((entry, sigil_anchor, excluded, form)),
+            PrepareStatement::Finalised(_) => None,
+        }
+    }
+
+    /// The watcher of the pending sigil (`docs/shielded-csv-sigil-mac.md`
+    /// §7): what to do next, read off `list`, its nullifier's list from the
+    /// first block after the pending prepare proof's excluded anchor, which
+    /// the caller has verified to the tip ([`ListResponse::verify`]).
+    ///
+    /// [`ContestStep::Idle`] while the sigil has not landed, or landed first
+    /// on that excluded point (the statement's form `within` counts its own
+    /// block as first): the payee completes from the proof it holds. Else
+    /// the steps that bring the account's excluded point up to the sigil, one
+    /// at a time and in this order: the block Disprove is folding is
+    /// finished first (§10.3); an Exclude through the block before the next
+    /// block holding entries; a Disprove of that block; and in the sigil's
+    /// own block, Disprove from the sigil (`own`) through the entries ahead
+    /// of it. Then [`ContestStep::Prepare`]. Every block in `list` is
+    /// sealed, so no step folds a block still open. A list that does not
+    /// link over the account's head is [`WalletError::ListRejected`].
+    ///
+    /// An entry under the nullifier whose tag verifies under the account's
+    /// MAC key and is not the pending sigil's, ahead of it or with it absent,
+    /// is another copy's sigil: the account was spent by that copy, and the
+    /// answer is [`WalletError::NotOurPublication`], never a Disprove. One
+    /// that lands after the pending sigil is no matter: this one is first.
+    pub fn contest_step(&self, list: &ListResponse) -> Result<ContestStep, WalletError> {
+        let (entry, sigil_anchor, excluded, form) =
+            self.pending_entry().ok_or(WalletError::NothingToRatchet)?;
+        let nf = Nullifier(self.state.record().nf_cur);
+        let after = |anchor: &LedgerRef| {
+            let first = list.blocks.partition_point(|b| b.ordinal < anchor.n);
+            &list.blocks[first..]
+        };
+        // The first entry after the excluded point that bears this
+        // account's tag: the pending sigil, or another copy's.
+        let Some((landed, ahead)) = after(&excluded.anchor)
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| Some((i, b.entries.iter().position(|e| self.tagged(e))?)))
+        else {
+            return Ok(ContestStep::Idle);
+        };
+        let own = &after(&excluded.anchor)[landed];
+        if own.entries[ahead] != entry {
+            let since = ListResponse {
+                blocks: after(&excluded.anchor).to_vec(),
+                ..list.clone()
+            };
+            return Err(match since.verify(&nf, &excluded.q) {
+                true => WalletError::NotOurPublication,
+                false => WalletError::ListRejected,
+            });
+        }
+        if landed == 0 && (ahead == 0 || form == Form::Within) {
+            return Ok(ContestStep::Idle);
+        }
+        let record = self.state.record();
+        let blocks = after(&record.anchor);
+        let landed = blocks
+            .iter()
+            .position(|b| b.ordinal == own.ordinal)
+            .ok_or(WalletError::ListRejected)?;
+        // The blocks after the anchor already linked into the head: those
+        // the rest of the list links over it from.
+        let linked = (0..=landed)
+            .find(|&linked| {
+                let rest = ListResponse {
+                    blocks: blocks[linked..].to_vec(),
+                    ..list.clone()
+                };
+                rest.verify(&nf, &record.q)
+            })
+            .ok_or(WalletError::ListRejected)?;
+        let k = self.mac_key();
+        let steps = |own: Option<Own>, entries: &[Entry], end: Option<u64>| {
+            let mut slots: Vec<Fold> = entries
+                .iter()
+                .rev()
+                .map(|&entry| Fold {
+                    entry: Some(entry),
+                    end: None,
+                })
+                .collect();
+            if let Some(end) = end {
+                slots.push(Fold {
+                    entry: None,
+                    end: Some(end),
+                });
+            }
+            slots.truncate(DISPROVE_ENTRIES);
+            ContestStep::Disprove(Disproof { k, own, slots })
+        };
+        // The entries of `block` still to fold over the segment held.
+        let unfolded = |block: &ListBlock| {
+            (0..=block.entries.len())
+                .find(|&m| segment(&block.entries[m..]) == record.x)
+                .ok_or(WalletError::ListRejected)
+        };
+        match record.mode {
+            Mode::Partial => {
+                let block = blocks.get(linked).ok_or(WalletError::ListRejected)?;
+                let m = unfolded(block)?;
+                Ok(steps(None, &block.entries[..m], Some(block.ordinal)))
+            }
+            Mode::Own => {
+                let m = unfolded(own)?;
+                Ok(match m {
+                    0 => ContestStep::Prepare,
+                    m => steps(None, &own.entries[..m], None),
+                })
+            }
+            Mode::None => {
+                let next = &blocks[linked];
+                if record.anchor.n < next.ordinal {
+                    return Ok(ContestStep::Exclude {
+                        through: next.ordinal - 1,
+                    });
+                }
+                if linked < landed {
+                    return Ok(steps(None, &next.entries, Some(next.ordinal)));
+                }
+                Ok(match ahead {
+                    0 => ContestStep::Prepare,
+                    _ => steps(
+                        Some(Own {
+                            sigil_anchor,
+                            rest: segment(&own.entries[ahead + 1..]),
+                        }),
+                        &own.entries[..ahead],
+                        None,
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Run a step [`Self::contest_step`] gave: Disprove it, Exclude over
+    /// `tiles` to `to` for an [`ContestStep::Exclude`] (the tiles opened
+    /// under `to`, oldest first, as [`Self::exclude`] takes them), or
+    /// Prepare the pending sigil again at its own sigil anchor, so the same
+    /// `d` and `t` over the newer excluded point (§6.4). The prepare proof
+    /// replaces the pending one, and every pending coin handed over from now
+    /// on carries it ([`Self::pending_coin`]).
+    pub fn contest(&mut self, step: Contest<'_>) -> Result<(), WalletError> {
+        if self.pending.is_none() {
+            return Err(WalletError::NothingToRatchet);
+        }
+        match step {
+            Contest::Exclude { to, tiles, chain } => self.exclude_over(to, tiles, chain),
+            Contest::Disprove(step) => self.disprove(step),
+            Contest::Prepare => {
+                let (_, sigil_anchor, ..) =
+                    self.pending_entry().ok_or(WalletError::NothingToRatchet)?;
+                let prepared = self.prepare_sigil(sigil_anchor)?;
+                let pending = self.pending.as_mut().expect("checked above");
+                debug_assert_eq!(
+                    pending_entry_of(&prepared),
+                    pending_entry_of(&pending.prepared),
+                    "the same sigil anchor gives the same sigil"
+                );
+                pending.prepared = prepared;
+                Ok(())
+            }
+        }
     }
 
     /// Credit unbacked demo value directly to the balance, proved with the
@@ -2667,6 +2985,8 @@ impl<P: AccountProver> Wallet<P> {
         }
         self.incoming
             .retain(|incoming| incoming.pending.coin.coin.seed != coin.seed);
+        self.failed_incoming
+            .retain(|failed| failed.identifier != coin.seed);
         self.kept_proofs.retain(|kept| kept.coin.seed != coin.seed);
         Ok(time)
     }
@@ -2899,6 +3219,34 @@ impl<P: AccountProver> Wallet<P> {
         self.incoming.len() != before
     }
 
+    /// Fail the payment `pending` hands over, whose sigil landed but not as
+    /// the first valid entry under its nullifier after the point its
+    /// prepare proof excluded to: drop the candidate as
+    /// [`Self::drop_incoming_coin`] does, and keep its coin among
+    /// [`Self::failed_incoming`], the oldest going past [`INCOMING_KEPT`].
+    /// The sender may hand the coin over again with a newer prepare proof,
+    /// taken as a fresh arrival, and crediting it removes the record. True
+    /// if it was dropped.
+    pub fn fail_incoming_coin(&mut self, pending: &PendingCoin<P>) -> bool {
+        if !self.drop_incoming_coin(pending) {
+            return false;
+        }
+        let code = CoinCode::new(&pending.coin.coin);
+        self.failed_incoming
+            .retain(|failed| failed.identifier != code.identifier);
+        if self.failed_incoming.len() == INCOMING_KEPT {
+            self.failed_incoming.remove(0);
+        }
+        self.failed_incoming.push(code);
+        true
+    }
+
+    /// The coins of failed incoming payments, oldest first
+    /// ([`Self::fail_incoming_coin`]).
+    pub fn failed_incoming(&self) -> &[CoinCode] {
+        &self.failed_incoming
+    }
+
     /// The completed coins kept for a note to come, oldest first
     /// ([`Self::keep_proof`]).
     pub fn kept_proofs(&self) -> &[SentCoin<P>] {
@@ -3015,38 +3363,30 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// Drop a pending sigil that can never land, so the state can be signed
-    /// afresh. `exclusion` must prove, under the root `attested`, that the
-    /// sigil's nullifier has not been published since the sigil's own
-    /// anchor — the sigil did not land — and that at least the
-    /// network's `max_anchor_age` blocks have since, so no block will ever
-    /// accept it: the same rule ingest applies, read off the range's two ends.
+    /// afresh. `expiry` must show, under the root `attested`, that the
+    /// sigil's last admissible block under `consensus` has passed with no
+    /// entry under its nullifier equal to the sigil's: its expiry evidence ([`CandidateExpiryResponse::verify`],
+    /// `docs/shielded-csv-sigil-mac.md` §10 item 12), the evidence a payee
+    /// drops the sigil's pending coin on.
     pub fn abandon_dead_finalisation(
         &mut self,
         attested: &AttestedRoot,
-        exclusion: &RangeNonInclusionResponse,
-        uniqueness_window: u32,
-        max_anchor_age: u32,
+        expiry: &CandidateExpiryResponse,
+        consensus: &Consensus,
     ) -> Result<(), WalletError> {
-        let Some(sigil) = self.pending_sigil().copied() else {
-            return Err(WalletError::NothingToRatchet);
-        };
-        let anchor = StateRoot(sigil.anchor);
-        if uniqueness_window != self.uniqueness_window()
-            || exclusion.root != attested.root()
-            || !exclusion.verify(&sigil.nullifier(), &anchor, uniqueness_window)
-        {
+        let (sigil, (entry, sigil_anchor, ..)) =
+            match (self.pending_sigil().copied(), self.pending_entry()) {
+                (Some(sigil), Some(entry)) => (sigil, entry),
+                _ => return Err(WalletError::NothingToRatchet),
+            };
+        if !expiry.verify_against_root(
+            &attested.root(),
+            &sigil.nullifier(),
+            &entry,
+            &StateRoot::of(&sigil_anchor),
+            consensus,
+        ) {
             return Err(WalletError::ExclusionRejected);
-        }
-        // Leaves appended since the sigil's anchor: the tip's ordinal past
-        // the anchor block's. Ingest takes an anchor within the last `A`
-        // roots.
-        let tip = exclusion
-            .range
-            .tip_ordinal()
-            .expect("a verified range has tiles");
-        let since_anchor = tip - exclusion.range.anchor_block.ordinal;
-        if since_anchor < u64::from(max_anchor_age) {
-            return Err(WalletError::FinalisationLive);
         }
         self.pending = None;
         // The dead sigil finalised nothing: its payments await the next one,
@@ -3466,106 +3806,99 @@ impl<P: AccountProver> Wallet<P> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        let prepared = self
-            .prover
-            .prepare(&self.account(), &PrepareWitness::Sigil, prover_seed())
-            .map_err(WalletError::Relation)?;
-        // The sigil signs the state its prepare proof names — the state
-        // being finalised, coins already in the pending tree — with that
-        // state's own key, at its anchor; the ratchet opens that commitment.
+        // The sigil anchor is the account's anchor (`docs/shielded-csv-sigil-mac.md`
+        // §3.2): consensus admits the sigil in the blocks after it.
+        let sigil_anchor = self.state.record().anchor;
+        let prepared = self.prepare_sigil(sigil_anchor)?;
+        // The sigil signs the core its prepare proof names — coins already
+        // in the pending tree — with that state's own key, at its anchor,
+        // and carries the tag the proof states.
         let sigil = self.ephemeral_privkey().sign_account_state(
-            &self.commitment(),
-            StateRoot::of(&self.state.record().anchor).digest(),
+            &self.core(),
+            &sigil_anchor,
+            self.sigil_entry(&sigil_anchor).t,
         );
-        self.pending = Some(Pending {
+        self.pending = Some(Box::new(Pending {
             prepared,
             sigil,
             receipt: None,
-        });
+        }));
         Ok(Transaction::new(sigil, TxProof))
+    }
+
+    /// The prepare proof of this state's sigil at `sigil_anchor`, tagged
+    /// under [`Self::mac_key`] (`docs/shielded-csv-sigil-mac.md` §6.4).
+    fn prepare_sigil(&self, sigil_anchor: LedgerRef) -> Result<Prepared<P>, WalletError> {
+        let witness = PrepareWitness::Sigil {
+            sigil_anchor,
+            k: self.mac_key(),
+        };
+        self.prover
+            .prepare(&self.account(), &witness, prover_seed())
+            .map_err(WalletError::Relation)
     }
 
     /// Ratchet on the publication of the pending finalisation. The pending
     /// tree becomes a finalisation of the account, recorded with the ledger
-    /// `ℓ_pub` the sigil was published in, and the account's
+    /// `ℓ_pub` the sigil landed in, and the account's
     /// [`AccountRecord::anchor`] and [`AccountRecord::ledger_state`] both
     /// move there; every pending sent coin takes that root as its time, and
     /// the key schedule shifts down one slot — the key the sigil exposed is
     /// spent, and the one it committed as upcoming becomes the account's.
     ///
-    /// `publication` is verified here ([`InclusionResponse::verify`]): its
-    /// root must be the one `attested`, and the sigil's block that root's
-    /// newest leaf, which names `ℓ_pub` ([`BlockCommitment::ledger`]); and
-    /// it must be the pending sigil, signature included. `consistency` must
-    /// prove the publication's root an append-only extension of the ledger
-    /// state this wallet holds, which is also the sigil's anchor. The
-    /// Ratchet relation then checks the transition from the account's own
-    /// prepare proof: the publication, within `B` blocks of the anchor, and
-    /// the state, under the prover's window.
+    /// `landing` is where the sigil landed ([`Landing`]): its ledger must be
+    /// the one `attested`. The Ratchet relation then checks the transition
+    /// from the account's own prepare proof, the newest the wallet holds:
+    /// that the sigil is the next entry after the excluded point it states,
+    /// within `B` blocks of its anchor (`docs/shielded-csv-sigil-mac.md`
+    /// §5, §6.5), and the state, under the prover's window. A sigil that is
+    /// not first on that point is brought up to it first
+    /// ([`Self::contest_step`]).
     ///
     /// Returns the payments' coins as they now sit among the finalised sent
     /// coins, times set. A payee handed the coins pending needs none of
-    /// this: it completes its coins from the same publication.
-    ///
-    /// [`BlockCommitment::ledger`]: glass_core::ledger::BlockCommitment::ledger
+    /// this: it completes its coins from the same landing.
     pub fn ratchet(
         &mut self,
-        publication: &InclusionResponse,
+        landing: &Landing,
         attested: &AttestedRoot,
-        consistency: &HistoryExtension,
     ) -> Result<Vec<Coin>, WalletError> {
-        // A sigil ratchets the account exactly once. Ratcheting again on the
-        // same publication would rotate the keys a second time and re-time
-        // nothing, so it is refused outright.
-        if self
-            .ratcheted
-            .contains(&publication.inclusion.record.nullifier)
-        {
-            return Err(WalletError::AlreadyRatcheted);
-        }
         let Some(pending) = self.pending.as_ref() else {
             return Err(WalletError::NothingToRatchet);
         };
-        // The publication must be of the pending sigil itself — its key,
-        // commitment, anchor, nonce and signature; the Ratchet relation
-        // matches all but the signature — not merely a transition under the
-        // same key, which a node could serve once the nullifier has aged out
-        // of the window.
+        // A sigil ratchets the account exactly once.
         let nullifier = self.next_nullifier();
-        if publication.root != attested.root() || !publication.verify(&nullifier) {
+        if self.ratcheted.contains(&nullifier) {
+            return Err(WalletError::AlreadyRatcheted);
+        }
+        if StateRoot::of(&landing.published_at) != attested.root() {
             return Err(WalletError::PublicationRejected);
         }
-        if !publication.matches_sigil(&pending.sigil) {
-            return Err(WalletError::NotOurPublication);
-        }
         let prepared = pending.prepared.clone();
-        if !History::verify_consistency(
-            &publication.root.digest(),
-            &self.ledger_state().digest(),
-            consistency,
-        ) {
-            return Err(WalletError::UnchainableRoot);
-        }
-        let published = Publication::new(publication.inclusion.clone(), consistency.clone());
         // Every coin sent so far is finalised by this publication: `send` is
         // refused while a ratchet is pending, so the pending tree is exactly
         // what the sigil committed to.
         let first = self.state.finalised_sent().len();
         let prior = self.state.record().clone();
+        let id = self.id();
         self.state
             .ratchet(
-                self.id().nullifier_digest(self.index + 2),
-                published.published_at,
+                (
+                    id.nullifier_digest(self.index + 1),
+                    id.mac_commitment(self.index + 1),
+                ),
+                id.key_slot(self.index + 2),
+                landing.published_at,
             )
             .map_err(WalletError::Balance)?;
         self.advance(prior, |prover, account, claimed, seed| {
             let blind = account.blind();
-            prover.ratchet(&prepared, account.state, blind, claimed, &published, seed)
+            prover.ratchet(&prepared, account.state, blind, claimed, landing, seed)
         })?;
         self.index += 1;
         self.pending = None;
         self.ratcheted.push(nullifier);
-        let published_at = publication.root;
+        let published_at = StateRoot::of(&landing.published_at);
         let finalised: Vec<Coin> = self.state.sent_coins()[first..]
             .iter()
             .filter(|coin| !coin.is_filler())
@@ -4076,7 +4409,7 @@ impl<P: AccountProver> Wallet<P> {
             prepared,
             coin: self.state.sent_coins()[index],
             opening: self.state.sent_opening(index as u64).expect("a sent coin"),
-            publication: None,
+            landing: None,
         }
     }
 
@@ -4172,9 +4505,41 @@ impl<P: AccountProver> Wallet<P> {
         })
     }
 
-    /// Commitment to the current account state, signed by the sigil.
+    /// Commitment to the current account state, which its validity proof
+    /// states.
+    #[cfg(test)]
     fn commitment(&self) -> AccountStateCommitment {
         self.state.record().commit(self.state_blind)
+    }
+
+    /// The account's core, what its sigil commits to
+    /// (`docs/shielded-csv-sigil-mac.md` §3.2).
+    fn core(&self) -> AccountStateCommitment {
+        AccountStateCommitment(self.state.record().core(self.state_blind))
+    }
+
+    /// The entry `(d, t)` of this state's sigil at `sigil_anchor`: its digest
+    /// over the core and its tag under [`Self::mac_key`]
+    /// (`docs/shielded-csv-sigil-mac.md` §3.2).
+    fn sigil_entry(&self, sigil_anchor: &LedgerRef) -> Entry {
+        let d = sigil_digest(&self.state.record().nf_cur, &self.core(), sigil_anchor);
+        Entry {
+            d,
+            t: tag(&d, &self.mac_key()),
+        }
+    }
+
+    /// Whether `entry`'s tag verifies under the current MAC key: a sigil of
+    /// this account, signed by this copy of the wallet or another.
+    pub fn tagged(&self, entry: &Entry) -> bool {
+        entry.t == tag(&entry.d, &self.mac_key())
+    }
+
+    /// The MAC key of the current key slot (`docs/shielded-csv-sigil-mac.md`
+    /// §2): what tags the sigil and disproves the entries under its
+    /// nullifier. Derived from the seed, never stored.
+    fn mac_key(&self) -> Digest {
+        self.id().mac_key(self.index)
     }
 
     fn saved_account(&self) -> SavedAccount<P> {
@@ -4194,6 +4559,7 @@ impl<P: AccountProver> Wallet<P> {
             pending: self.pending.clone(),
             attempt: self.attempt.clone(),
             incoming: self.incoming.clone(),
+            failed_incoming: self.failed_incoming.clone(),
             proof: self.proof.clone(),
             history: self.history.clone(),
             received_coins: self.state.received_coins().to_vec(),
@@ -4266,11 +4632,8 @@ impl Wallet {
     /// account proof carries. Use [`crate::service::Network::check`] before
     /// using the wallet on a configured network.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        Self::decode_keyfile(bytes).and_then(|p| {
-            let prover = Mock {
-                uniqueness_window: p.account.proof.uniqueness_window,
-            };
-            Self::build(p, prover)
+        Self::from_keyfile_with(bytes, |window| Mock {
+            uniqueness_window: window,
         })
     }
 
@@ -4296,6 +4659,7 @@ impl Wallet {
         match glass_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
             Some(47) => open::<Contacts47>(bytes),
             Some(48) => open::<Contacts48>(bytes),
+            Some(49) => open::<Contacts>(bytes),
             _ => Self::from_keyfile(bytes),
         }
     }
@@ -4323,7 +4687,20 @@ impl<P: AccountProver> Wallet<P> {
     /// Use [`crate::service::Network::check`] before using the wallet on a
     /// configured network.
     pub fn from_keyfile_with_prover(bytes: &[u8], prover: P) -> Result<Self, WalletError> {
-        Self::decode_keyfile(bytes).and_then(|p| Self::build(p, prover))
+        Self::from_keyfile_with(bytes, |_| prover)
+    }
+
+    /// [`Self::from_keyfile_with_prover`] with the prover chosen from the
+    /// window the keyfile's account proof carries: for a reader that knows
+    /// no network.
+    pub fn from_keyfile_with(
+        bytes: &[u8],
+        prover: impl FnOnce(u32) -> P,
+    ) -> Result<Self, WalletError> {
+        Self::decode_keyfile(bytes).and_then(|p| {
+            let prover = prover(p.account.proof.uniqueness_window);
+            Self::build(p, prover)
+        })
     }
 
     /// Count a save: each keyfile saved is a later revision of the wallet,
@@ -4688,19 +5065,20 @@ pub enum WalletError {
     /// A publication proof that does not verify under the pinned validator,
     /// or is not for this wallet's nullifier ([`InclusionResponse::verify`]).
     PublicationRejected,
-    /// An exclusion proof for the pending sigil's nullifier that does not
-    /// verify from the sigil's anchor to the signed root — the sigil may
-    /// have landed ([`Wallet::abandon_dead_finalisation`]).
+    /// Expiry evidence for the pending sigil that does not verify under the
+    /// signed root: it may have landed, or may still land
+    /// ([`Wallet::abandon_dead_finalisation`]).
     ExclusionRejected,
-    /// The pending sigil's anchor is still among the last `A` roots, so it
-    /// can still land: resend it rather than abandon it.
-    FinalisationLive,
     /// A new ledger root could not be proven to extend the wallet's trusted
     /// anchor (stale, forged, or missing consistency proof).
     UnchainableRoot,
     /// A range proof did not show the next nullifier unspent over the whole
     /// lifetime of the current key.
     NotLifetimeUnique,
+    /// A nullifier's list that does not link over the account's head, or
+    /// does not hold the block Disprove is folding
+    /// ([`Wallet::contest_step`]).
+    ListRejected,
     /// [`Wallet::ratchet`] with no finalisation pending.
     NothingToRatchet,
     /// A publication proof for some other account's nullifier.
@@ -4763,15 +5141,13 @@ impl std::fmt::Display for WalletError {
             }
             WalletError::ExclusionRejected => write!(
                 f,
-                "the pending sigil's nullifier is not shown unpublished since its anchor — it may \
-                 have landed; run `ratchet`"
+                "the pending sigil is not shown past its last admissible block without landing — it \
+                 may have landed or still land; run `ratchet`"
             ),
-            WalletError::FinalisationLive => {
-                write!(
-                    f,
-                    "the pending sigil can still land; resend it rather than re-sign"
-                )
-            }
+            WalletError::ListRejected => write!(
+                f,
+                "the pending sigil's list does not link over the account's excluded head"
+            ),
             WalletError::NothingToRatchet => {
                 write!(f, "this wallet has no finalisation awaiting its ratchet")
             }
@@ -5208,30 +5584,42 @@ mod tests {
 
     /// `pending`, handed over again under another sigil of `w`'s key: a
     /// prepare statement over the same pending tree with commitment
-    /// `dummy(n)` at another anchor, its stub proof made for it, signed and
-    /// receipted. What a sender re-signing its state hands over.
+    /// core `dummy(n)` at another sigil anchor, tagged under `w`'s MAC key,
+    /// its stub proof made for it, signed and receipted. What a sender
+    /// re-signing its state hands over.
     fn replaced(w: &Wallet, pending: &PendingCoin, n: u128) -> PendingCoin {
         use glass_core::relations::prepare::PrepareProof;
         let mut replacement = pending.clone();
-        let anchor = fake_ledger(n as u8);
-        let commitment = AccountStateCommitment::dummy(n);
+        let sigil_anchor = fake_ledger(n as u8);
+        let core = AccountStateCommitment::dummy(n);
         let PrepareStatement::Sigil {
-            nf, pending: tree, ..
+            nf,
+            excluded,
+            pending: tree,
+            ..
         } = pending.coin.prepared.statement
         else {
             unreachable!("a pending coin's statement is a sigil")
         };
+        let d = sigil_digest(&nf, &core, &sigil_anchor);
+        let entry = Entry {
+            d,
+            t: tag(&d, &w.mac_key()),
+        };
         let statement = PrepareStatement::Sigil {
+            entry,
             nf,
-            commitment,
-            anchor,
+            core: core.0,
+            sigil_anchor,
+            excluded,
             pending: tree,
+            form: Form::First,
         };
         replacement.coin.prepared.statement = statement;
         replacement.coin.prepared.proof = PrepareProof(statement.digest());
         replacement.sigil = w
             .ephemeral_privkey()
-            .sign_account_state(&commitment, StateRoot::of(&anchor).digest());
+            .sign_account_state(&core, &sigil_anchor, entry.t);
         replacement.receipt = glass_core::testing::test_publisher().receipt(&replacement.sigil);
         replacement
     }
@@ -5293,6 +5681,64 @@ mod tests {
         (coin, w.sign_on(ranges).unwrap())
     }
 
+    /// Where the sigil `prepared` states landed in `ledger`, as a service
+    /// answers `Proofs::locate`: its published record after the excluded
+    /// anchor, its block the newest of its ledger, the segment after it,
+    /// and the prefix from that anchor. `None` before it lands.
+    pub(super) fn landing_in<I: glass_core::ledger::SigilStore>(
+        ledger: &glass_core::ledger::Ledger<I>,
+        prepared: &Prepared,
+    ) -> Option<Landing> {
+        let PrepareStatement::Sigil {
+            entry,
+            nf,
+            excluded,
+            ..
+        } = prepared.statement
+        else {
+            return None;
+        };
+        landing_at(ledger, Nullifier(nf), &excluded.anchor, |e| *e == entry)
+    }
+
+    /// [`landing_in`] for the first entry under `nf` after `anchor` that
+    /// `landed` picks, whoever's sigil it is.
+    fn landing_at<I: glass_core::ledger::SigilStore>(
+        ledger: &glass_core::ledger::Ledger<I>,
+        nf: Nullifier,
+        anchor: &LedgerRef,
+        landed: impl Fn(&Entry) -> bool,
+    ) -> Option<Landing> {
+        let tip = ledger.history_leaf_count() - 1;
+        let blocks = ledger.list_blocks(&nf, anchor.n, tip)?;
+        let entry = blocks.iter().flat_map(|b| &b.entries).find(|e| landed(e))?;
+        let (inclusion, rest) = ledger.landing(&nf, entry, anchor.n).ok()?;
+        let prefix = ledger.history_consistency_between_roots(
+            &StateRoot::of(anchor).digest(),
+            &StateRoot::of(&inclusion.block.ledger()).digest(),
+        )?;
+        Some(Landing::new(inclusion, rest, prefix))
+    }
+
+    /// Where `w`'s pending sigil landed on `archive`.
+    fn landing(w: &Wallet, archive: &glass_core::archive::Archive) -> Landing {
+        landing_in(
+            archive.ledger(),
+            w.pending_prepared().expect("a pending sigil"),
+        )
+        .expect("the pending sigil landed")
+    }
+
+    /// The root of the ledger `landing` landed in.
+    fn root_of(landing: &Landing) -> StateRoot {
+        StateRoot::of(&landing.published_at)
+    }
+
+    /// A ratchet `next` refuses with `why`.
+    fn refused(why: &'static str) -> Result<Vec<Coin>, WalletError> {
+        Err(WalletError::Relation(RelationError::Violated(why)))
+    }
+
     /// Land `tx` on `archive` in block `height` and ratchet on it — the
     /// CLI's `ratchet` — so the wallet can publish again.
     fn land(
@@ -5300,13 +5746,11 @@ mod tests {
         archive: &mut glass_core::archive::Archive,
         height: u32,
         tx: &Transaction,
-    ) -> InclusionResponse {
+    ) -> Landing {
         archive.ingest_block(height, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive.chain(&w.ledger_state(), &publication.root);
-        w.ratchet(&publication, &attest(publication.root), &chain)
-            .unwrap();
-        publication
+        let landing = landing(w, archive);
+        w.ratchet(&landing, &attest(root_of(&landing))).unwrap();
+        landing
     }
 
     fn test_archive() -> glass_core::archive::Archive {
@@ -5331,7 +5775,7 @@ mod tests {
             ledger,
         });
         let Account { state, proof, .. } = Mock { uniqueness_window }
-            .genesis(IDSeed(seed).salt(), state, state_blind, [0; 32])
+            .genesis(state, state_blind, [0; 32])
             .unwrap();
         Wallet::build(
             Persisted {
@@ -5355,6 +5799,7 @@ mod tests {
                     pending: None,
                     attempt: None,
                     incoming: Vec::new(),
+                    failed_incoming: Vec::new(),
                     proof,
                     history: Vec::new(),
                     received_coins: Vec::new(),
@@ -5424,7 +5869,7 @@ mod tests {
         w.send(to, Value(1)).unwrap();
         let tx = w.sign().unwrap();
         w.mark_published(&tx.sigil.nullifier());
-        // A verified publication L2-confirms the pending sigil's payments,
+        // A verified landing L2-confirms the pending sigil's payments,
         // and only that sigil's; they stay unconfirmed until the ratchet.
         assert!(!w.mark_l2_confirmed(&wallet(3).next_nullifier()));
         assert!(w.history().iter().all(|t| t.status == Status::Published));
@@ -5591,7 +6036,7 @@ mod tests {
         // And a copy that re-signed it under the same key once its anchor
         // went stale: another sigil, the same nullifier.
         let mut resigned = signed.clone();
-        resigned.pending.as_mut().unwrap().sigil.anchor = [7; 32];
+        resigned.pending.as_mut().unwrap().sigil.anchor = 7;
         resigned.count_revision();
         assert_ne!(resigned.pending_sigil(), signed.pending_sigil());
         assert!(signed.precedes(&resigned));
@@ -5694,7 +6139,6 @@ mod tests {
         let mut secrets = vec![
             w.seed.to_vec(),
             w.entropy.unwrap().to_vec(),
-            seed.salt().to_vec(),
             seed.backup_cipher_key().to_vec(),
             seed.backup_key().0.secret_bytes().to_vec(),
             seed.master_xpriv(&w.id_accumulator())
@@ -5709,6 +6153,7 @@ mod tests {
                     .secret_bytes()
                     .to_vec(),
             );
+            secrets.push(w.id().mac_key(index).to_vec());
         }
         for secret in secrets {
             assert!(
@@ -5750,27 +6195,20 @@ mod tests {
         assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
     }
 
+    /// Format 51 changed the account record, so a faucet keyfile of format
+    /// 47 to 49 no longer decodes, as the faucet's own path or otherwise:
+    /// formats before 51 are refused, with no migration.
     #[test]
-    fn format_47_and_48_faucet_keyfiles_retain_the_signed_pending_transaction() {
-        // Every fixture used the same deterministic public demo wallet.
-        let current = include_bytes!("../tests/fixtures/pending-format49-no-sent.bin");
+    fn format_47_to_49_faucet_keyfiles_are_refused() {
         for older in [
             &include_bytes!("../tests/fixtures/pending-format47-no-sent.bin")[..],
             &include_bytes!("../tests/fixtures/pending-format48-no-sent.bin")[..],
+            &include_bytes!("../tests/fixtures/pending-format49-no-sent.bin")[..],
         ] {
+            assert!(Wallet::keyfile_is_older(older));
             assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
-            let loaded = Wallet::from_faucet_keyfile(older).unwrap();
-            assert!(loaded.pending_transaction().is_some());
-            assert!(loaded == Wallet::from_keyfile(current).unwrap());
-            assert!(loaded.to_keyfile() == current);
             assert_eq!(
-                Wallet::from_faucet_keyfile(&older[..older.len() - 1]),
-                Err(WalletError::BadKeyfile)
-            );
-            let mut trailing = older.to_vec();
-            trailing.push(0);
-            assert_eq!(
-                Wallet::from_faucet_keyfile(&trailing),
+                Wallet::from_faucet_keyfile(older),
                 Err(WalletError::BadKeyfile)
             );
         }
@@ -5930,17 +6368,17 @@ mod tests {
     }
 
     /// A pending sigil is abandoned only once it is provably dead: its
-    /// nullifier unpublished since its anchor, and the anchor `A` or more
-    /// blocks behind the signed tip, so no block will take it. Until then it
-    /// is live and must be resent; once abandoned, a fresh sigil commits a
-    /// different state.
+    /// expiry evidence (`docs/shielded-csv-sigil-mac.md` §10 item 12) shows
+    /// its last admissible block, `A` blocks past its anchor, passed without
+    /// its entry. Until then there is no evidence and it must be resent;
+    /// once abandoned, a fresh sigil commits a different state.
     #[test]
     fn a_dead_finalisation_is_abandoned() {
         use glass_core::parameters::MAX_ANCHOR_AGE;
         use glass_core::testing::{bundle, sigil};
+        use glass_core::vrpc::candidate_expiry;
 
         let mut vrpc = glass_core::testing::range_vrpc();
-        let window = glass_core::parameters::UNIQUENESS_WINDOW;
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let mut rng: StdRng = rand::make_rng();
@@ -5948,75 +6386,78 @@ mod tests {
         w.mint(Value(5)).unwrap();
         let (_, tx) = pay_on(&mut w, &vrpc, wallet(2).address(), Value(1));
         let nullifier = tx.sigil.nullifier();
-        assert_eq!(tx.sigil.anchor, root1.digest());
+        assert_eq!(
+            tx.sigil.anchor,
+            glass_core::testing::ledger_ref(&vrpc, &root1).n
+        );
 
-        // One block on: unpublished, but still fresh — live.
-        let mut anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
-        let filler = |i: u128, anchor: StateRoot| {
+        // One block on: unpublished, but still fresh — no evidence yet.
+        let mut anchor = vrpc.ledger().lock().unwrap().tip();
+        let filler = |i: u128, anchor: LedgerRef| {
             let mut bytes = [0u8; 32];
             bytes[..16].copy_from_slice(&(1_000_000 + i).to_le_bytes());
             IDSeed(bytes)
                 .genesis_privkey(&ZERO_DIGEST)
-                .sign_account_state(&AccountStateCommitment::dummy(i), anchor.digest())
+                .sign_account_state(&AccountStateCommitment::dummy(i), &anchor, [0; 16])
         };
         vrpc.ingest_block(2, [bundle(&[filler(2, anchor)])]);
-        let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
-        assert_eq!(
-            w.abandon_dead_finalisation(&attest(range.root), &range, window, MAX_ANCHOR_AGE),
-            Err(WalletError::FinalisationLive)
-        );
+        assert_eq!(candidate_expiry(vrpc.ledger(), nullifier, &root1), None);
         assert!(w.ratchet_pending());
 
         // `A` blocks past the anchor: dead.
         for i in 3..=u128::from(MAX_ANCHOR_AGE) + 1 {
-            anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
+            anchor = vrpc.ledger().lock().unwrap().tip();
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
-        let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
-        // A range for someone else's nullifier, or one that stops short,
-        // proves nothing about this sigil.
-        let other = vrpc
-            .range_non_inclusion(sigil(9).nullifier(), &root1)
-            .unwrap();
+        let expiry = candidate_expiry(vrpc.ledger(), nullifier, &root1).unwrap();
+        // Evidence for someone else's nullifier proves nothing about this
+        // sigil.
+        let other = candidate_expiry(vrpc.ledger(), sigil(9).nullifier(), &root1).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(other.root), &other, window, MAX_ANCHOR_AGE),
+            w.abandon_dead_finalisation(&attest(other.root), &other, &Consensus::DEFAULT),
             Err(WalletError::ExclusionRejected)
         );
-        // Nor does the right range when the validator attested another root.
+        // Nor does the right evidence when the validator attested another
+        // root.
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(root1), &range, window, MAX_ANCHOR_AGE),
+            w.abandon_dead_finalisation(&attest(root1), &expiry, &Consensus::DEFAULT),
             Err(WalletError::ExclusionRejected)
         );
-        w.abandon_dead_finalisation(&attest(range.root), &range, window, MAX_ANCHOR_AGE)
+        w.abandon_dead_finalisation(&attest(expiry.root), &expiry, &Consensus::DEFAULT)
             .unwrap();
         assert!(!w.ratchet_pending());
         // The coins are still pending, and the fresh sigil, anchored at the
-        // new tip, commits a different message.
+        // new tip, commits to the same core under another digest and tag
+        // (`docs/shielded-csv-sigil-mac.md` §3.2).
         assert_eq!(w.sent_coins().len(), SEND_SLOTS);
         let tip = vrpc.non_inclusion(Nullifier::RESERVED).root;
         catch_up(&mut w, &vrpc, tip).unwrap();
         let fresh = w.finalise().unwrap();
-        assert_ne!(fresh.sigil.msg, tx.sigil.msg);
+        assert_eq!(fresh.sigil.msg, tx.sigil.msg);
+        assert_ne!(fresh.sigil.t, tx.sigil.t);
         assert_eq!(fresh.sigil.nullifier(), nullifier);
-        assert_eq!(fresh.sigil.anchor, tip.digest());
+        assert_eq!(
+            fresh.sigil.anchor,
+            glass_core::testing::ledger_ref(&vrpc, &tip).n
+        );
 
-        // A sigil that did land is never abandoned: its nullifier is in the
-        // range, so the exclusion does not verify.
+        // A sigil that did land is never abandoned: its entry is in the
+        // list, so the evidence does not verify.
         vrpc.ingest_block(MAX_ANCHOR_AGE + 2, [bundle(&[fresh.sigil])]);
         for i in u128::from(MAX_ANCHOR_AGE) + 3..=2 * u128::from(MAX_ANCHOR_AGE) + 2 {
-            anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
+            anchor = vrpc.ledger().lock().unwrap().tip();
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
-        let landed = vrpc.range_non_inclusion(nullifier, &tip).unwrap();
+        let landed = candidate_expiry(vrpc.ledger(), nullifier, &tip).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(landed.root), &landed, window, MAX_ANCHOR_AGE),
+            w.abandon_dead_finalisation(&attest(landed.root), &landed, &Consensus::DEFAULT),
             Err(WalletError::ExclusionRejected)
         );
     }
 
     /// A wallet driven through every account transition in the order a
     /// real account meets them: genesis, mint, a received coin, two Sends
-    /// on one state, the Ratchet on their publication, a catch-up, a Send,
+    /// on one state, the Ratchet on their landing, a catch-up, a Send,
     /// and the Ratchet that finalises it. Each transition is proved by the
     /// wallet's prover from the account the last one returned, so the chain
     /// only closes if the wallet computes, at every step, exactly the state
@@ -6034,12 +6475,12 @@ mod tests {
         sender.mint(Value(20)).unwrap();
         let mut w = wallet(1);
         let (coin, tx) = pay(&mut sender, w.address(), Value(4));
-        let publication = land(&mut sender, &mut archive, 2, &tx);
+        let landing = land(&mut sender, &mut archive, 2, &tx);
         let coin = sender.coin_proof(&CoinCode::new(&coin)).unwrap();
-        let chain = relations::Chain::Extends(archive.chain(&w.ledger_state(), &publication.root));
+        let chain = relations::Chain::Extends(archive.chain(&w.ledger_state(), &root_of(&landing)));
         w.receive_proof(&coin, &chain).unwrap();
         assert!(w.account().verify(&MOCK));
-        assert_eq!(w.ledger_state(), publication.root);
+        assert_eq!(w.ledger_state(), root_of(&landing));
         w.send(wallet(2).address(), Value(1)).unwrap();
         w.send(wallet(2).address(), Value(2)).unwrap();
         let tx = w.sign_on(&archive).unwrap();
@@ -6104,9 +6545,10 @@ mod tests {
         }
     }
 
-    /// The sigil commits to Σ — the state it *finalises*, coin already in
-    /// the pending tree and keys not yet rotated — not to the successor the
-    /// ratchet leaves behind. That is the state the Ratchet opens.
+    /// The sigil commits to Σ's core — the state it *finalises*, coin
+    /// already in the pending tree and keys not yet rotated — not to the
+    /// successor the ratchet leaves behind. That is the core the Ratchet
+    /// opens.
     #[test]
     fn sigil_commits_to_the_state_being_finalised() {
         let mut w = wallet(1);
@@ -6119,8 +6561,9 @@ mod tests {
             .send(&finalised.coins_for(&[(recipient, Value(3))]))
             .unwrap();
 
+        let core = |record: &AccountRecord, blind| AccountStateCommitment(record.core(blind));
         let (_, tx) = pay(&mut w, recipient, Value(3));
-        assert_eq!(tx.sigil.msg, finalised.commit(w.state_blind));
+        assert_eq!(tx.sigil.msg, core(&finalised, w.state_blind));
         // The sigil nullifies Σ's own key, the one it commits to — and the
         // wallet still holds Σ until the ratchet.
         assert_eq!(tx.sigil.nullifier().0, finalised.nf_cur);
@@ -6128,13 +6571,14 @@ mod tests {
         assert_eq!(*w.state.record(), finalised);
         // Not the successor state, which the *next* sigil will commit to.
         land(&mut w, &mut test_archive(), 1, &tx);
-        assert_ne!(tx.sigil.msg, w.state.record().commit(w.state_blind));
+        assert_ne!(tx.sigil.msg, core(w.state.record(), w.state_blind));
         // It is hidden by the wallet's blind — a different opening fails.
-        assert_ne!(tx.sigil.msg, finalised.commit(w.state_blind ^ 1));
+        assert_ne!(tx.sigil.msg, core(&finalised, w.state_blind ^ 1));
     }
 
-    /// The account keeps the digests of two consecutive keys, and a ratchet
-    /// shifts each one slot down, with a further key entering behind them.
+    /// The account keeps the current key slot `(nf_cur, c_cur)` and the
+    /// digest of the next one, and a ratchet shifts each one slot down, with
+    /// a further slot entering behind them.
     /// The just-spent key is recovered via [`Wallet::last_nullifier`] rather
     /// than carried in the committed state.
     #[test]
@@ -6144,8 +6588,11 @@ mod tests {
 
         // A genesis account has spent nothing, so there is no last nullifier yet.
         assert_eq!(w.last_nullifier(), None);
-        let (spending, upcoming) = (w.state.record().nf_cur, w.state.record().nf_next);
+        let id = w.id();
+        let (spending, upcoming) = (w.state.record().nf_cur, id.nullifier_digest(1));
         assert_ne!(spending, upcoming);
+        assert_eq!(w.state.record().c_cur, id.mac_commitment(0));
+        assert_eq!(w.state.record().next_slot, id.key_slot(1));
 
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
         // The key the sigil exposed is the one the state named `nf_cur`; it
@@ -6159,11 +6606,12 @@ mod tests {
         land(&mut w, &mut archive, 1, &tx);
         assert_eq!(w.last_nullifier(), Some(tx.sigil.nullifier()));
         assert_eq!(w.state.record().nf_cur, upcoming);
-        assert_ne!(w.state.record().nf_next, upcoming);
+        assert_eq!(w.state.record().c_cur, id.mac_commitment(1));
+        assert_eq!(w.state.record().next_slot, id.key_slot(2));
 
         // The next finalisation exposes what is now `nf_cur`, so each key is
         // named a full transition before the sigil that reveals it.
-        let next = w.state.record().nf_next;
+        let next = id.nullifier_digest(2);
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(3));
         assert_eq!(tx.sigil.nullifier().0, upcoming);
         land(&mut w, &mut archive, 2, &tx);
@@ -6201,7 +6649,7 @@ mod tests {
         w.set_ledger_state(ledger_of(archive.ledger(), &root));
 
         // The anchored send's nullifier is known in advance, and its sigil
-        // commits to the anchored state.
+        // commits to the anchored state's core, at its anchor.
         let expected_nullifier = w.next_nullifier();
         let mut finalised = w.state.record().clone();
         finalised
@@ -6211,12 +6659,17 @@ mod tests {
         assert_eq!(tx.sigil.nullifier(), expected_nullifier);
         // ...and is remembered for a later `ratchet`.
         assert_eq!(w.last_nullifier(), Some(expected_nullifier));
-        assert_eq!(tx.sigil.msg, finalised.commit(w.state_blind));
+        let core = AccountStateCommitment(finalised.core(w.state_blind));
+        assert_eq!(tx.sigil.msg, core);
+        assert_eq!(tx.sigil.anchor, finalised.anchor.n);
 
-        // A different anchor opens to a different commitment.
+        // A different ledger state opens to a different account commitment,
+        // over the same core: Exclude moves it after signing
+        // (`docs/shielded-csv-sigil-mac.md` §3.1).
         let mut other = finalised.clone();
         other.ledger_state = LedgerRef::genesis();
-        assert_ne!(tx.sigil.msg, other.commit(w.state_blind));
+        assert_ne!(other.commit(w.state_blind), finalised.commit(w.state_blind));
+        assert_eq!(AccountStateCommitment(other.core(w.state_blind)), core);
 
         // The anchor survives the keyfile round-trip.
         let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
@@ -6425,7 +6878,10 @@ mod tests {
         // wallet had a real anchor from birth.
         w.mint(Value(2)).unwrap();
         let (_, tx) = pay_on(&mut w, &ledger, wallet(2).address(), Value(1));
-        assert_eq!(tx.sigil.anchor, root2.digest());
+        assert_eq!(
+            Some(tx.sigil.anchor),
+            ledger.history_leaf_count_of(&root2.digest())
+        );
 
         // Cold generation binds the genesis root, which is real history too:
         // its first advance also needs a consistency proof.
@@ -6539,8 +6995,8 @@ mod tests {
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(1));
         assert_eq!(w.anchor(), root1);
         let landed = land(&mut w, &mut archive, 2, &tx);
-        assert_eq!(w.anchor(), landed.root);
-        assert_eq!(w.ledger_state(), landed.root);
+        assert_eq!(w.anchor(), root_of(&landed));
+        assert_eq!(w.ledger_state(), root_of(&landed));
 
         // Advance the ledger state over two more blocks, then publish again:
         // the key that publication rotates in only becomes spendable from
@@ -6557,43 +7013,14 @@ mod tests {
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(1));
         assert_eq!(w.anchor(), root4);
         let landed_again = land(&mut w, &mut archive, 5, &tx);
-        assert_eq!(w.anchor(), landed_again.root);
-        assert_ne!(landed_again.root, root4);
+        assert_eq!(w.anchor(), root_of(&landed_again));
+        assert_ne!(root_of(&landed_again), root4);
 
         // The anchor is committed state, so it persists.
         assert_eq!(
             Wallet::from_keyfile(&w.to_keyfile()).unwrap().anchor(),
-            landed_again.root
+            root_of(&landed_again)
         );
-    }
-
-    /// The relations read no signature: the wallet matches the signed sigil
-    /// to the publication itself at the ratchet, so a sigil whose response
-    /// scalar alone was altered is refused.
-    #[test]
-    fn a_sigil_with_a_bad_signature_is_refused_by_the_wallet() {
-        use glass_core::testing::with_bad_response;
-
-        let mut archive = test_archive();
-        let (mut alice, bob) = (wallet(1), wallet(2));
-        alice.mint(Value(10)).unwrap();
-        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive.chain(&alice.ledger_state(), &publication.root);
-
-        let mut forged = alice.clone();
-        let pending = forged.pending.as_mut().unwrap();
-        pending.sigil = with_bad_response(pending.sigil);
-        assert_eq!(
-            forged.ratchet(&publication, &attest(publication.root), &chain),
-            Err(WalletError::NotOurPublication)
-        );
-
-        alice
-            .ratchet(&publication, &attest(publication.root), &chain)
-            .unwrap();
-        assert!(alice.coin_proof(&CoinCode::new(&coin)).is_ok());
     }
 
     /// The keyfile of a wallet holding both a finalisation and a pending
@@ -6618,8 +7045,8 @@ mod tests {
                 ))
             ),
             (
-                3997,
-                "87a98eba1a2252be87226a4ab5900e2f66e373adc7f71c18acd7c6eaf4c2b6b3".to_string()
+                4226,
+                "39aebcb46f7f2b216dbe08a384c3a358a4db1b8bc518986288bff02a0f1cb0e1".to_string()
             )
         );
     }
@@ -6767,25 +7194,18 @@ mod tests {
         assert_eq!(alice.finalised_coin(&code), None);
         assert_eq!(alice.coin_proof(&code), Err(WalletError::NotFinalised));
 
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert!(publication.verify(&tx.sigil.nullifier()));
-        let finalised = alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &archive.chain(&alice.ledger_state(), &publication.root),
-            )
-            .unwrap();
+        let landing = landing(&alice, &archive);
+        let finalised = alice.ratchet(&landing, &attest(root_of(&landing))).unwrap();
         let proof = alice.coin_proof(&code).unwrap();
 
-        // The coin's time is the ledger its sigil was published in, which
-        // its finalisation records; the coin it hands over, timed, is the
+        // The coin's time is the ledger its sigil landed in, which its
+        // finalisation records; the coin it hands over, timed, is the
         // finalised one.
-        let published = publication.inclusion.block.ledger();
+        let published = landing.inclusion.block.ledger();
         assert_eq!(proof.time(), Some(published));
-        assert_eq!(StateRoot::of(&published), publication.root);
+        assert_eq!(published, landing.published_at);
         assert!(!proof.coin.is_finalised());
-        assert_eq!(proof.publication, None);
+        assert_eq!(proof.landing, None);
         // The statement is the finalisation of the pending tree the sigil
         // committed to: the one Send, finalised.
         assert_eq!(
@@ -6795,17 +7215,18 @@ mod tests {
             )
         );
         assert_eq!(proof.prepared.statement.pending().n, SEND_SLOTS as u64);
-        assert_eq!(proof.coin.anchored(publication.root), finalised[0]);
+        assert_eq!(proof.coin.anchored(root_of(&landing)), finalised[0]);
 
         // The receiver checks the handoff string, checks the time against
         // the validator's signed root, then credits the coin.
         let wire: SentCoin = proof.to_string().parse().unwrap();
         assert_eq!(wire, proof);
         assert_eq!(wire.check(&alice.prover), Ok(published));
-        // The time over itself, from the publication's block.
-        let block = &publication.inclusion.block;
+        // The time over itself, from the landing block.
+        use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History};
+        let block = &landing.inclusion.block;
         let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
-        assert!(wire.anchor_is_attested(&attest(publication.root), &itself));
+        assert!(wire.anchor_is_attested(&attest(root_of(&landing)), &itself));
         assert!(!wire.anchor_is_attested(&attest(StateRoot::genesis()), &itself));
         credit(&mut bob, &archive, &wire).unwrap();
         assert_eq!(bob.balance(), Value(3));
@@ -6834,9 +7255,9 @@ mod tests {
     }
 
     /// Ratcheting anchors at the sigil's own block, however many blocks
-    /// landed before the publication was fetched: the publication is served
-    /// under the root right after that block, so a later consistency proof
-    /// starts from that root.
+    /// landed before the landing was fetched: the landing is the ledger that
+    /// block is the newest of, so a later consistency proof starts from that
+    /// root.
     #[test]
     fn ratcheting_late_anchors_at_the_landing_blocks_own_point() {
         use glass_core::archive::Archive;
@@ -6850,21 +7271,15 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (_coin, tx) = pay_on(&mut alice, &archive, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
-        // Two more blocks before the publication is fetched.
+        // Two more blocks before the landing is fetched.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
         archive.ingest_block(3, [bundle(&[sigil(3)])]);
 
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert_eq!(publication.inclusion.block.ordinal, 1);
-        alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &archive.chain(&alice.ledger_state(), &publication.root),
-            )
-            .unwrap();
-        assert_eq!(alice.ledger_state(), publication.root);
-        assert_eq!(alice.anchor(), publication.root);
+        let landing = landing(&alice, &archive);
+        assert_eq!(landing.inclusion.block.ordinal, 1);
+        alice.ratchet(&landing, &attest(root_of(&landing))).unwrap();
+        assert_eq!(alice.ledger_state(), root_of(&landing));
+        assert_eq!(alice.anchor(), root_of(&landing));
 
         // The next catch-up chains from that root.
         archive.ingest_block(4, [bundle(&[sigil(4)])]);
@@ -6894,29 +7309,21 @@ mod tests {
         // First payment, confirmed at root 1.
         let (old_coin, tx1) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx1.sigil])]);
-        let publication1 = archive.inclusion(tx1.sigil.nullifier()).unwrap();
+        let landing1 = landing(&alice, &archive);
         alice
-            .ratchet(
-                &publication1,
-                &attest(publication1.root),
-                &archive.chain(&alice.ledger_state(), &publication1.root),
-            )
+            .ratchet(&landing1, &attest(root_of(&landing1)))
             .unwrap();
         let old_code = CoinCode::new(&old_coin);
-        let root1 = publication1.root;
+        let root1 = root_of(&landing1);
 
         // Second payment, confirmed at root 2: the account's anchor moves on.
         let (new_coin, tx2) = pay_on(&mut alice, &archive, bob.address(), Value(2));
         archive.ingest_block(2, [bundle(&[tx2.sigil])]);
-        let publication2 = archive.inclusion(tx2.sigil.nullifier()).unwrap();
+        let landing2 = landing(&alice, &archive);
         alice
-            .ratchet(
-                &publication2,
-                &attest(publication2.root),
-                &archive.chain(&alice.ledger_state(), &publication2.root),
-            )
+            .ratchet(&landing2, &attest(root_of(&landing2)))
             .unwrap();
-        let root2 = publication2.root;
+        let root2 = root_of(&landing2);
         assert_ne!(root1, root2);
         assert_eq!(alice.anchor(), root2);
         assert_eq!(
@@ -6951,11 +7358,11 @@ mod tests {
         );
     }
 
-    /// A ratchet takes up the pending sigil itself: a publication of another
-    /// transition under the same key — a different commitment — is refused,
-    /// as the relations' publication check refuses it.
+    /// A ratchet takes up the pending sigil itself: the landing of another
+    /// transition under the same key — a different core — is refused, as
+    /// `next` refuses it.
     #[test]
-    fn a_publication_of_another_sigil_under_the_same_key_is_refused() {
+    fn a_landing_of_another_sigil_under_the_same_key_is_refused() {
         use glass_core::testing::{bundle, sigil_committing_to_key};
 
         let mut w = wallet(1);
@@ -6972,19 +7379,27 @@ mod tests {
         assert_ne!(other.msg, tx.sigil.msg);
         let mut archive = test_archive();
         archive.ingest_block(1, [bundle(&[other])]);
-        let publication = archive.inclusion(other.nullifier()).unwrap();
+        let theirs = landing_at(
+            archive.ledger(),
+            other.nullifier(),
+            &w.state.record().anchor,
+            |e| e.t == other.t,
+        )
+        .unwrap();
+        let before = w.clone();
         assert_eq!(
-            w.ratchet(&publication, &attest(publication.root), &unchained(),),
-            Err(WalletError::NotOurPublication)
+            w.ratchet(&theirs, &attest(root_of(&theirs))),
+            refused("landing's list head is not the sigil's segment over the excluded head")
         );
         assert!(w.ratchet_pending());
+        assert!(w == before);
     }
 
-    /// The wallet verifies the publication itself, under the validator it is
-    /// given: a proof signed by a stranger, or one for another nullifier, is
-    /// refused before anything is read off it.
+    /// A landing is taken under the root the validator attested: one in
+    /// another ledger is refused before anything is read off it, and one of
+    /// another nullifier's sigil by `next`.
     #[test]
-    fn a_publication_is_verified_under_the_attested_root() {
+    fn a_landing_is_verified_under_the_attested_root() {
         use glass_core::testing::{bundle, sigil};
 
         let mut w = wallet(1);
@@ -6992,29 +7407,80 @@ mod tests {
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
         let mut archive = test_archive();
         archive.ingest_block(1, [bundle(&[tx.sigil, sigil(1)])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        let landing = landing(&w, &archive);
 
         assert_eq!(
-            w.ratchet(&publication, &attest(StateRoot::genesis()), &unchained(),),
+            w.ratchet(&landing, &attest(StateRoot::genesis())),
             Err(WalletError::PublicationRejected)
         );
-        let someone_elses = archive.inclusion(sigil(1).nullifier()).unwrap();
-        assert_eq!(
-            w.ratchet(&someone_elses, &attest(someone_elses.root), &unchained(),),
-            Err(WalletError::PublicationRejected)
-        );
-        assert!(w.ratchet_pending());
-        w.ratchet(
-            &publication,
-            &attest(publication.root),
-            &archive.chain(&w.ledger_state(), &publication.root),
+        let someone_elses = landing_at(
+            archive.ledger(),
+            sigil(1).nullifier(),
+            &w.state.record().anchor,
+            |_| true,
         )
         .unwrap();
+        assert_eq!(
+            w.ratchet(&someone_elses, &attest(root_of(&someone_elses))),
+            refused("landing's list head is not the sigil's segment over the excluded head")
+        );
+        // A block of a later ledger, its root attested, is not the newest
+        // of the ledger the landing names.
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        let later = landing_at(
+            archive.ledger(),
+            sigil(2).nullifier(),
+            &w.state.record().anchor,
+            |_| true,
+        )
+        .unwrap();
+        let wrong_block = Landing {
+            inclusion: glass_core::ledger::SigilInclusion {
+                block: later.inclusion.block,
+                ..landing.inclusion.clone()
+            },
+            ..landing.clone()
+        };
+        assert_eq!(
+            w.ratchet(&wrong_block, &attest(root_of(&landing))),
+            refused("landing block is not the newest of its ledger")
+        );
+        assert!(w.ratchet_pending());
+        w.ratchet(&landing, &attest(root_of(&landing))).unwrap();
     }
 
-    /// A sigil ratchets the account once: ratcheting on the same publication
-    /// again is refused, and the finalisation list — and with it the relation
-    /// a coin proof names — is unchanged.
+    /// `next` bounds the landing at `B` blocks after the excluded anchor
+    /// (`docs/shielded-csv-sigil-mac.md` §8): a sigil that lands later is
+    /// refused to the ratchet and to the payee's completion. Consensus admits
+    /// a sigil only `A ≤ B` blocks after its anchor, so here the prover's
+    /// window is below the ledger's.
+    #[test]
+    fn a_landing_more_than_b_blocks_after_the_excluded_anchor_is_refused() {
+        use glass_core::testing::{bundle, sigil};
+
+        let (mut alice, bob) = (wallet_with_window(1, 2), wallet_with_window(2, 2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
+        let mut archive = test_archive();
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        archive.ingest_block(3, [bundle(&[tx.sigil])]);
+        let late = landing(&alice, &archive);
+        let why = "landing block is more than B blocks after the excluded point's anchor";
+        assert_eq!(
+            pending.complete(late.clone(), alice.prover()),
+            Err(RelationError::Violated(why))
+        );
+        assert_eq!(alice.ratchet(&late, &attest(root_of(&late))), refused(why));
+        assert!(alice.ratchet_pending());
+    }
+
+    /// A sigil ratchets the account once: ratcheting on the same landing
+    /// again is refused — with nothing pending, and under the next pending
+    /// sigil by `next` — and the finalisation list, and with it the relation
+    /// a coin proof names, is unchanged.
     #[test]
     fn a_sigil_cannot_finalise_the_account_twice() {
         use glass_core::archive::Archive;
@@ -7028,34 +7494,28 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &archive.chain(&alice.ledger_state(), &publication.root),
-            )
-            .unwrap();
+        let landing = landing(&alice, &archive);
+        alice.ratchet(&landing, &attest(root_of(&landing))).unwrap();
         assert_eq!(alice.ratcheted().len(), 1);
         assert_eq!(alice.ratcheted()[0], tx.sigil.nullifier());
 
-        // The ledger moves on; the same sigil, fetched again, is the same
-        // proof under the same root — and is refused.
+        // The ledger moves on; the same landing is refused.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
-        let again = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert_eq!(again.root, publication.root);
-        // Refused before any consistency proof is read.
         assert_eq!(
-            alice.ratchet(&again, &attest(again.root), &unchained()),
-            Err(WalletError::AlreadyRatcheted)
+            alice.ratchet(&landing, &attest(root_of(&landing))),
+            Err(WalletError::NothingToRatchet)
         );
+        // Under the next pending sigil it lands nothing of the account's.
+        let (_, next) = pay_on(&mut alice, &archive, bob.address(), Value(1));
+        assert_ne!(next.sigil.nullifier(), tx.sigil.nullifier());
+        assert!(alice.ratchet(&landing, &attest(root_of(&landing))).is_err());
+        assert!(alice.ratchet_pending());
         assert_eq!(alice.ratcheted().len(), 1);
-        assert_eq!(alice.anchor(), publication.root);
         let code = CoinCode::new(&coin);
         let time = alice.coin_proof(&code).unwrap().time();
         assert_eq!(
             time.map(|time| StateRoot::of(&time)),
-            Some(publication.root)
+            Some(root_of(&landing))
         );
     }
 
@@ -7154,7 +7614,7 @@ mod tests {
         // A pending sigil anchored elsewhere than its prepare proof states.
         let mut persisted: Persisted<Mock> =
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
-        persisted.account.pending.as_mut().unwrap().sigil.anchor = [7; 32];
+        persisted.account.pending.as_mut().unwrap().sigil.anchor = 7;
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
 
         // A finalisation the record's finalisations tree does not hold.
@@ -7300,7 +7760,7 @@ mod tests {
         assert_eq!(encode(&[]), vec![0]);
     }
 
-    /// A publication with nothing pending is a bare ratchet: legal, finalises
+    /// A landing with nothing pending is a bare ratchet: legal, finalises
     /// no coins, and moves the anchor like any other.
     #[test]
     fn a_bare_ratchet_finalises_nothing_and_moves_the_anchor() {
@@ -7312,9 +7772,9 @@ mod tests {
         assert!(w.ratchet_pending());
 
         let mut archive = test_archive();
-        let publication = land(&mut w, &mut archive, 1, &tx);
+        let landing = land(&mut w, &mut archive, 1, &tx);
         assert!(!w.ratchet_pending());
-        assert_eq!(w.anchor(), publication.root);
+        assert_eq!(w.anchor(), root_of(&landing));
         assert!(w.sent_coins().is_empty());
         assert_eq!(w.state.finalised_sent().len(), 0);
         assert_eq!(w.ratcheted().len(), 1);
@@ -7323,11 +7783,12 @@ mod tests {
         pay_on(&mut w, &archive, wallet(2).address(), Value(1));
     }
 
-    /// A ratchet must chain: a publication root that does not extend the
-    /// wallet's ledger state is refused, so a node serving a genuine
-    /// publication under an unrelated history cannot re-anchor the account.
+    /// A ratchet must chain: a landing whose prefix does not extend the
+    /// excluded anchor to its ledger is refused by `next`, so a node serving
+    /// a genuine landing under an unrelated history cannot re-anchor the
+    /// account.
     #[test]
-    fn ratcheting_requires_the_publication_root_to_extend_the_ledger_state() {
+    fn ratcheting_requires_the_landing_to_extend_the_excluded_anchor() {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
@@ -7343,29 +7804,27 @@ mod tests {
         w.mint(Value(10)).unwrap();
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(3));
         archive.ingest_block(2, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        let landing = landing(&w, &archive);
 
         let root1 = at_one.root;
         // Without the chain from 1 to 2, or with an unrelated one, refused.
-        assert_eq!(
-            w.ratchet(&publication, &attest(publication.root), &unchained(),),
-            Err(WalletError::UnchainableRoot)
-        );
         let unrelated = archive
             .root_consistency_between(&StateRoot::genesis(), &root1)
             .unwrap();
-        assert_eq!(
-            w.ratchet(&publication, &attest(publication.root), &unrelated.proof,),
-            Err(WalletError::UnchainableRoot)
-        );
+        for prefix in [unchained(), unrelated.proof] {
+            let unchained = Landing {
+                prefix,
+                ..landing.clone()
+            };
+            assert_eq!(
+                w.ratchet(&unchained, &attest(root_of(&landing))),
+                refused("landing ledger does not extend the excluded point's anchor")
+            );
+        }
         assert!(w.ratchet_pending());
         // With it, finalised.
-        let chain = archive
-            .root_consistency_between(&root1, &publication.root)
-            .unwrap();
-        w.ratchet(&publication, &attest(publication.root), &chain.proof)
-            .unwrap();
-        assert_eq!(w.anchor(), publication.root);
+        w.ratchet(&landing, &attest(root_of(&landing))).unwrap();
+        assert_eq!(w.anchor(), root_of(&landing));
     }
 
     /// Between `finalise` and the ratchet the account is frozen: the sigil
@@ -7397,14 +7856,11 @@ mod tests {
         assert!(bob.ratchet_pending());
         assert_eq!(*bob.state.record(), frozen);
 
-        archive.ingest_block(2, [bundle(&[tx_a.sigil, tx_b.sigil])]);
-        let publication_a = archive.inclusion(tx_a.sigil.nullifier()).unwrap();
+        let payload = glass_core::testing::bundle_on(&[tx_a.sigil, tx_b.sigil], archive.ledger());
+        archive.ingest_block(2, [payload]);
+        let landing_a = landing(&alice, &archive);
         alice
-            .ratchet(
-                &publication_a,
-                &attest(publication_a.root),
-                &archive.chain(&alice.ledger_state(), &publication_a.root),
-            )
+            .ratchet(&landing_a, &attest(root_of(&landing_a)))
             .unwrap();
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
         let advance = archive
@@ -7441,10 +7897,10 @@ mod tests {
 
         // Ratcheted on, the account moves again: it is anchored at its own
         // block, which is the coin's time, so the coin chains it over itself.
-        let publication_b = archive.inclusion(tx_b.sigil.nullifier()).unwrap();
-        bob.ratchet(&publication_b, &attest(publication_b.root), &advance.proof)
+        let landing_b = landing(&bob, &archive);
+        bob.ratchet(&landing_b, &attest(root_of(&landing_b)))
             .unwrap();
-        assert_eq!(bob.anchor(), publication_b.root);
+        assert_eq!(bob.anchor(), root_of(&landing_b));
         assert_eq!(Some(bob.state.record().anchor), proof.time());
         let time = StateRoot::of(&proof.time().unwrap());
         bob.receive_proof(
@@ -7474,15 +7930,9 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(2, [bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &archive.chain(&alice.ledger_state(), &publication.root),
-            )
-            .unwrap();
-        let root2 = publication.root;
+        let landed = landing(&alice, &archive);
+        alice.ratchet(&landed, &attest(root_of(&landed))).unwrap();
+        let root2 = root_of(&landed);
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob holds root 1, before the coin's time: root 1 over itself
@@ -7505,24 +7955,20 @@ mod tests {
         // Carol is cold: the coin's time is her first root, taken on trust.
         let (coin_c, tx_c) = pay_on(&mut alice, &archive, carol.address(), Value(2));
         archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
-        let publication_c = archive.inclusion(tx_c.sigil.nullifier()).unwrap();
+        let landing_c = landing(&alice, &archive);
         alice
-            .ratchet(
-                &publication_c,
-                &attest(publication_c.root),
-                &archive.chain(&alice.ledger_state(), &publication_c.root),
-            )
+            .ratchet(&landing_c, &attest(root_of(&landing_c)))
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
         assert_eq!(carol.ledger_state(), StateRoot::genesis());
         let from_genesis = archive
-            .root_consistency_between(&StateRoot::genesis(), &publication_c.root)
+            .root_consistency_between(&StateRoot::genesis(), &root_of(&landing_c))
             .unwrap();
         carol
             .receive_proof(&proof_c, &relations::Chain::Extends(from_genesis.proof))
             .unwrap();
         assert_eq!(carol.balance(), Value(2));
-        assert_eq!(carol.ledger_state(), publication_c.root);
+        assert_eq!(carol.ledger_state(), root_of(&landing_c));
     }
 
     /// Receiving by proof mirrors the incoming-coin relation's ledger tie: a
@@ -7542,15 +7988,9 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        alice
-            .ratchet(
-                &publication,
-                &attest(publication.root),
-                &archive.chain(&alice.ledger_state(), &publication.root),
-            )
-            .unwrap();
-        let root1 = publication.root;
+        let landed = landing(&alice, &archive);
+        alice.ratchet(&landed, &attest(root_of(&landed))).unwrap();
+        let root1 = root_of(&landed);
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob is ahead of the coin's time.
@@ -7608,16 +8048,12 @@ mod tests {
         let mut carol = wallet_with_window(3, archive.window());
         let (coin_c, tx_c) = pay_on(&mut alice, &archive, carol.address(), Value(2));
         archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
-        let publication_c = archive.inclusion(tx_c.sigil.nullifier()).unwrap();
+        let landing_c = landing(&alice, &archive);
         alice
-            .ratchet(
-                &publication_c,
-                &attest(publication_c.root),
-                &archive.chain(&alice.ledger_state(), &publication_c.root),
-            )
+            .ratchet(&landing_c, &attest(root_of(&landing_c)))
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
-        carol.set_ledger_state(publication_c.inclusion.block.ledger());
+        carol.set_ledger_state(landing_c.published_at);
         let time = StateRoot::of(&proof_c.time().unwrap());
         carol
             .receive_proof(
@@ -7682,18 +8118,11 @@ mod tests {
         assert_eq!(reloaded, bob);
         assert_eq!(reloaded.incoming(), bob.incoming());
 
-        // The sigil lands. Bob completes the coin from the publication and
+        // The sigil lands. Bob completes the coin from the landing and
         // the chain from the sigil's anchor — Alice has not ratcheted.
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
-            .unwrap()
-            .proof;
-        let proof = pending
-            .clone()
-            .complete(publication.clone(), chain.clone(), &MOCK)
-            .unwrap();
+        let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
+        let proof = pending.clone().complete(landing.clone(), &MOCK).unwrap();
         assert!(alice.ratchet_pending());
         credit(&mut bob, &archive, &proof).unwrap();
         assert_eq!(bob.balance(), Value(3));
@@ -7704,9 +8133,7 @@ mod tests {
 
         // After Alice's ratchet she hands the same coin over at the same
         // time, under a prepare proof of her finalisation.
-        alice
-            .ratchet(&publication, &attest(publication.root), &chain)
-            .unwrap();
+        alice.ratchet(&landing, &attest(root_of(&landing))).unwrap();
         let finalised = alice.coin_proof(&code).unwrap();
         assert_eq!(
             (finalised.coin, finalised.time()),
@@ -7884,12 +8311,8 @@ mod tests {
         // Successful credit, unlike refusal, consumes every candidate of a coin.
         let mut archive = test_archive();
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive
-            .root_consistency_between(&StateRoot(old.sigil.anchor), &publication.root)
-            .unwrap()
-            .proof;
-        let proof = old.complete(publication.clone(), chain, &MOCK).unwrap();
+        let landing = landing_in(archive.ledger(), &old.coin.prepared).unwrap();
+        let proof = old.complete(landing.clone(), &MOCK).unwrap();
         credit(&mut bob, &archive, &proof).unwrap();
         assert!(bob.incoming().is_empty());
         assert_eq!(bob.balance(), Value(3));
@@ -7967,12 +8390,8 @@ mod tests {
         // Its proof, with no note of its own, inherits the kept candidate's.
         let mut archive = test_archive();
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
-            .unwrap()
-            .proof;
-        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
+        let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
+        let proof = pending.complete(landing.clone(), &MOCK).unwrap();
         let chain =
             glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
         // A note that does not open it is not its note: the kept one is.
@@ -8093,12 +8512,8 @@ mod tests {
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let mut archive = test_archive();
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
-        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = archive
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
-            .unwrap()
-            .proof;
-        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
+        let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
+        let proof = pending.complete(landing.clone(), &MOCK).unwrap();
         let tie =
             glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
@@ -9284,5 +9699,492 @@ mod tests {
             Wallet::from_keyfile(&parent.to_keyfile()).err(),
             Some(WalletError::BadKeyfile)
         );
+    }
+}
+
+/// The payment flows of a MAC-authenticated sigil under [`Mock`], against an
+/// in-memory vRPC (`docs/shielded-csv-sigil-mac.md` §7).
+#[cfg(test)]
+mod contest_tests {
+    use super::*;
+    use glass_core::testing::{bundle, chain_between, range_vrpc, test_publisher};
+    use glass_core::vrpc::FullVrpc;
+    use rand::SeedableRng;
+
+    /// The vRPC's current root.
+    fn root(vrpc: &FullVrpc) -> StateRoot {
+        vrpc.ledger().lock().unwrap().root()
+    }
+
+    /// The vRPC's current ledger.
+    fn tip(vrpc: &FullVrpc) -> LedgerRef {
+        vrpc.ledger().lock().unwrap().tip()
+    }
+
+    /// Where the sigil `prepared` states landed on `vrpc`
+    /// ([`super::tests::landing_in`]).
+    fn landing_on(vrpc: &FullVrpc, prepared: &Prepared) -> Option<Landing> {
+        super::tests::landing_in(&vrpc.ledger().lock().unwrap(), prepared)
+    }
+
+    /// What the watcher ran, step by step.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ran {
+        Exclude,
+        Disprove,
+        Prepare,
+    }
+
+    /// The service's watcher over `vrpc` (`WalletService::watch`): the
+    /// steps [`Wallet::contest_step`] gives, run until it is idle.
+    fn watch(w: &mut Wallet, vrpc: &FullVrpc) -> Vec<Ran> {
+        std::iter::from_fn(|| step(w, vrpc)).collect()
+    }
+
+    /// Run one Exclude toward the block at `through`: its tiles at most `B`
+    /// apart and at most three, the last at `through` if in reach.
+    fn exclude(w: &mut Wallet, vrpc: &FullVrpc, through: u64) -> Result<(), WalletError> {
+        let nf = w.next_nullifier();
+        let b = u64::from(w.uniqueness_window());
+        let (mut at, mut ordinals) = (w.ledger().n - 1, Vec::new());
+        while at < through && ordinals.len() < 3 {
+            at = (at + b).min(through);
+            ordinals.push(at);
+        }
+        let last = *ordinals.last().unwrap();
+        let to = vrpc
+            .window_sighting(nf, last, root(vrpc))
+            .unwrap()
+            .proof
+            .block
+            .ledger();
+        let tiles: Vec<_> = (ordinals.iter())
+            .map(|&o| {
+                vrpc.window_sighting(nf, o, StateRoot::of(&to))
+                    .unwrap()
+                    .proof
+            })
+            .collect();
+        let chain = chain_between(vrpc, &w.ledger(), &to);
+        w.contest(Contest::Exclude {
+            to,
+            tiles: &tiles,
+            chain,
+        })
+    }
+
+    /// The pending sigil's list on `vrpc` from its excluded anchor, as the
+    /// watcher reads it.
+    fn list_of(w: &Wallet, vrpc: &FullVrpc) -> ListResponse {
+        let (_, _, excluded, _) = w.pending_entry().expect("a pending sigil");
+        vrpc.list(w.next_nullifier(), excluded.anchor.n)
+            .expect("retained")
+    }
+
+    /// One step of [`watch`]: the step [`Wallet::contest_step`] gives, run,
+    /// with the Exclude tiles at most `B` apart and at most three a step, as
+    /// `Proofs::exclusion_tiles` gives them; `None` when it is idle.
+    fn step(w: &mut Wallet, vrpc: &FullVrpc) -> Option<Ran> {
+        Some(match w.contest_step(&list_of(w, vrpc)).unwrap() {
+            ContestStep::Idle => return None,
+            ContestStep::Exclude { through } => {
+                exclude(w, vrpc, through).unwrap();
+                Ran::Exclude
+            }
+            ContestStep::Disprove(step) => {
+                w.contest(Contest::Disprove(&step)).unwrap();
+                Ran::Disprove
+            }
+            ContestStep::Prepare => {
+                w.contest(Contest::Prepare).unwrap();
+                Ran::Prepare
+            }
+        })
+    }
+
+    /// Alice, minted 10, pays Bob 3 and signs; the receipt is held. Bob holds
+    /// the pending coin as handed over.
+    fn paid() -> (Wallet, Wallet, Sigil, PendingCoin) {
+        paid_under(UNIQUENESS_WINDOW)
+    }
+
+    /// [`paid`] with both wallets proving under the window `b`.
+    fn paid_under(b: u32) -> (Wallet, Wallet, Sigil, PendingCoin) {
+        let mut rng = StdRng::seed_from_u64(51);
+        let mut alice = Wallet::generate_at_with_window(&mut rng, LedgerRef::genesis(), b);
+        let mut bob = Wallet::generate_at_with_window(&mut rng, LedgerRef::genesis(), b);
+        alice.mint(Value(10)).unwrap();
+        let coin = alice.send(bob.address(), Value(3)).unwrap();
+        let tx = alice.finalise().unwrap();
+        alice.set_receipt(test_publisher().receipt(&tx.sigil));
+        let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
+        assert!(bob.receive_pending(pending.clone(), None).unwrap());
+        (alice, bob, tx.sigil, pending)
+    }
+
+    /// Bob completes `pending` from the chain alone and credits it.
+    fn complete(bob: &mut Wallet, vrpc: &FullVrpc, pending: &PendingCoin) -> SentCoin {
+        let landing = landing_on(vrpc, &pending.coin.prepared).expect("landed");
+        let coin = pending
+            .clone()
+            .complete(landing, bob.prover())
+            .expect("the landing completes the coin");
+        let time = coin.time().unwrap();
+        let chain = chain_between(vrpc, &bob.ledger(), &time);
+        bob.receive_proof(&coin, &chain).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+        coin
+    }
+
+    /// Alice ratchets on her sigil's landing.
+    fn ratchet(alice: &mut Wallet, vrpc: &FullVrpc) {
+        let landing = landing_on(vrpc, alice.pending_prepared().unwrap()).unwrap();
+        let attested = glass_core::testing::attested(
+            &glass_core::testing::validator_key(5),
+            StateRoot::of(&landing.published_at),
+        );
+        alice.ratchet(&landing, &attested).unwrap();
+        assert!(!alice.ratchet_pending());
+    }
+
+    /// T1: an uncontested payment. Alice prepares once and signs; her
+    /// watcher runs no Disprove, Exclude or Prepare after signing; Bob
+    /// completes from the proof first handed over and the chain alone.
+    #[test]
+    fn an_uncontested_payment_completes_from_the_first_prepare_proof() {
+        let (mut alice, mut bob, sigil, pending) = paid();
+        let signed = alice.clone();
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil])]);
+        assert_eq!(watch(&mut alice, &vrpc), []);
+        // Nothing moved after signing: the one prepare proof, the record and
+        // its validity proof are the ones `finalise` left.
+        assert!(alice == signed);
+        let original = glass_core::wire::encode(&pending.coin.prepared);
+        let coin = complete(&mut bob, &vrpc, &pending);
+        assert_eq!(glass_core::wire::encode(&coin.prepared), original);
+        assert!(alice == signed, "Bob asked Alice for nothing");
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// T2: the watcher is idle when the sigil is first on its excluded head,
+    /// also with spam after it in its block (hidden in `rest`).
+    #[test]
+    fn the_watcher_is_idle_when_the_sigil_is_first_on_its_head() {
+        let (mut alice, mut bob, sigil, pending) = paid();
+        let mut vrpc = range_vrpc();
+        let after = alice.spam(0xff, 1);
+        vrpc.ingest_block(1, [bundle(&[sigil, after])]);
+        let list = vrpc
+            .list(sigil.nullifier(), LedgerRef::genesis().n)
+            .unwrap();
+        assert_eq!(list.blocks[0].entries.len(), 2);
+        assert_eq!(list.blocks[0].entries[0].t, sigil.t, "first in its block");
+        assert_eq!(alice.contest_step(&list), Ok(ContestStep::Idle));
+        assert_eq!(watch(&mut alice, &vrpc), []);
+        complete(&mut bob, &vrpc, &pending);
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// The entry and the sigil anchor a prepare proof states.
+    fn stated(prepared: &Prepared) -> (Entry, LedgerRef) {
+        let PrepareStatement::Sigil {
+            entry,
+            sigil_anchor,
+            ..
+        } = prepared.statement
+        else {
+            unreachable!()
+        };
+        (entry, sigil_anchor)
+    }
+
+    /// T3: spam under Alice's nullifier in earlier blocks. Bob cannot
+    /// complete from the first proof; Alice's watcher disproves the spam,
+    /// excludes over it and prepares the same sigil again (the same `d` and
+    /// `t`), and Bob completes from the newer proof.
+    #[test]
+    fn spam_in_earlier_blocks_is_disproved_and_the_same_sigil_prepared_again() {
+        let (mut alice, mut bob, sigil, pending) = paid();
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[alice.spam(1, 1), alice.spam(2, 2)])]);
+        vrpc.ingest_block(2, [bundle(&[alice.spam(3, 3)])]);
+        vrpc.ingest_block(3, [bundle(&[sigil])]);
+        let landing = landing_on(&vrpc, &pending.coin.prepared).unwrap();
+        assert!(pending.clone().complete(landing, bob.prover()).is_err());
+        // The payment fails at Bob, who keeps its coin's code alone.
+        assert!(bob.fail_incoming_coin(&pending));
+        assert!(bob.incoming().is_empty());
+        let code = CoinCode::new(&pending.coin.coin);
+        let reloaded = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
+        assert_eq!(reloaded.failed_incoming(), [code]);
+        assert_eq!(
+            watch(&mut alice, &vrpc),
+            [
+                Ran::Disprove,
+                Ran::Exclude,
+                Ran::Disprove,
+                Ran::Exclude,
+                Ran::Prepare
+            ]
+        );
+        let newer = alice
+            .pending_coin(&CoinCode::new(&pending.coin.coin))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stated(&newer.coin.prepared), stated(&pending.coin.prepared));
+        assert_ne!(newer.coin.prepared, pending.coin.prepared);
+        assert_eq!(newer.sigil, sigil);
+        assert_eq!(watch(&mut alice, &vrpc), [], "idle once prepared again");
+        assert!(bob.receive_pending(newer.clone(), None).unwrap());
+        complete(&mut bob, &vrpc, &newer);
+        assert!(bob.failed_incoming().is_empty());
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// T4: spam ahead of Alice's sigil in its own block. Disprove starts
+    /// from her sigil and takes the entry ahead of it; the prepare proof
+    /// is at form `within`; Bob completes from it and Alice ratchets.
+    #[test]
+    fn spam_ahead_in_its_own_block_gives_the_within_form() {
+        let (mut alice, mut bob, sigil, pending) = paid();
+        let mut vrpc = range_vrpc();
+        let ahead = alice.spam(0, 1);
+        vrpc.ingest_block(1, [bundle(&[sigil, ahead])]);
+        let list = vrpc
+            .list(sigil.nullifier(), LedgerRef::genesis().n)
+            .unwrap();
+        assert_eq!(list.blocks[0].entries[1].t, sigil.t, "behind the spam");
+        assert_eq!(watch(&mut alice, &vrpc), [Ran::Disprove, Ran::Prepare]);
+        let newer = alice
+            .pending_coin(&CoinCode::new(&pending.coin.coin))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            newer.coin.prepared.statement,
+            PrepareStatement::Sigil {
+                form: Form::Within,
+                ..
+            }
+        ));
+        assert_eq!(stated(&newer.coin.prepared), stated(&pending.coin.prepared));
+        complete(&mut bob, &vrpc, &newer);
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// Two copies of one account sign different sigils under its nullifier.
+    /// The one behind finds the other's entry ahead of its own, or in place
+    /// of it: a tag that verifies under its own MAC key, so a sigil of this
+    /// account it did not sign. It is told the account was spent by another
+    /// copy, and is given no Disprove, which that entry's valid tag would
+    /// fail. The copy ahead is idle: the other's entry after its own is no
+    /// matter to it.
+    #[test]
+    fn a_copy_behind_another_copys_sigil_is_told_it_was_spent_and_disproves_nothing() {
+        let mut rng = StdRng::seed_from_u64(52);
+        let mut first = Wallet::generate_at(&mut rng, LedgerRef::genesis());
+        let payee = Wallet::generate_at(&mut rng, LedgerRef::genesis());
+        first.mint(Value(10)).unwrap();
+        let mut second = first.clone();
+        first.send(payee.address(), Value(3)).unwrap();
+        let ahead = first.finalise().unwrap().sigil;
+        second.send(payee.address(), Value(4)).unwrap();
+        let behind = second.finalise().unwrap().sigil;
+        assert_eq!(ahead.nullifier(), behind.nullifier());
+        assert_ne!(ahead, behind);
+        let landed = |blocks: &[&[Sigil]]| {
+            let mut vrpc = range_vrpc();
+            for (height, sigils) in (1..).zip(blocks) {
+                vrpc.ingest_block(height, sigils.iter().map(|s| bundle(&[*s])));
+            }
+            vrpc
+        };
+        for vrpc in [
+            landed(&[&[ahead, behind]]),
+            landed(&[&[ahead], &[behind]]),
+            landed(&[&[ahead]]),
+        ] {
+            let list = list_of(&second, &vrpc);
+            assert_eq!(
+                second.contest_step(&list),
+                Err(WalletError::NotOurPublication)
+            );
+            assert_eq!(first.contest_step(&list), Ok(ContestStep::Idle));
+            assert_eq!(watch(&mut first.clone(), &vrpc), []);
+        }
+    }
+
+    /// A vRPC whose window `B` is 8, below its anchor age `A`, as no
+    /// network may configure (`Consensus::check_bounds`), and which retains
+    /// every block a test here ingests.
+    fn short_window_vrpc() -> FullVrpc {
+        FullVrpc::new_for_testing(glass_core::vrpc::VrpcConfig {
+            uniqueness_window: 8,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 64,
+        })
+    }
+
+    /// Blocks `from..=to` of `vrpc`, each holding one sigil of another key
+    /// anchored at the root before it.
+    fn fill(vrpc: &mut FullVrpc, from: u32, to: u32) {
+        for height in from..=to {
+            let filler = glass_core::testing::sigil_anchored(height.into(), tip(vrpc));
+            assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
+        }
+    }
+
+    /// A block of more than [`DISPROVE_ENTRIES`] spam entries takes two
+    /// Disprove steps. The first leaves the block half folded (mode
+    /// `Partial`); a wallet reopened from its keyfile resumes it from the
+    /// entries still unfolded, then excludes and prepares again, and Bob
+    /// completes from the newer proof.
+    #[test]
+    fn a_block_of_more_entries_than_a_step_is_disproved_in_two_resumed_after_a_reload() {
+        let (mut alice, mut bob, sigil, pending) = paid();
+        let mut vrpc = range_vrpc();
+        let flood: Vec<Sigil> = (1..=DISPROVE_ENTRIES as u8 + 4)
+            .map(|i| alice.spam(i, i))
+            .collect();
+        vrpc.ingest_block(1, [bundle(&flood)]);
+        vrpc.ingest_block(2, [bundle(&[sigil])]);
+        assert_eq!(list_of(&alice, &vrpc).blocks[0].entries.len(), flood.len());
+        assert_eq!(step(&mut alice, &vrpc), Some(Ran::Disprove));
+        assert_eq!(alice.state.record().mode, Mode::Partial);
+        let mut alice = Wallet::from_keyfile(&alice.to_keyfile()).unwrap();
+        assert_eq!(alice.state.record().mode, Mode::Partial);
+        assert_eq!(
+            watch(&mut alice, &vrpc),
+            [Ran::Disprove, Ran::Exclude, Ran::Prepare]
+        );
+        let newer = alice
+            .pending_coin(&CoinCode::new(&pending.coin.coin))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stated(&newer.coin.prepared), stated(&pending.coin.prepared));
+        complete(&mut bob, &vrpc, &newer);
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// Outside valid parameters: this vRPC's `A` exceeds its `B`, which
+    /// `Consensus::check_bounds` refuses (`docs/shielded-csv-sigil-mac.md`
+    /// §10 item 13). It shows the watcher's split of an Exclude spanning
+    /// more than three tiles `B` apart into two steps, which no network can
+    /// ask for: consensus bounds a sigil's landing at `A ≤ B` blocks after
+    /// its anchor.
+    #[test]
+    fn an_exclude_of_more_than_three_tiles_is_run_in_two_steps_when_a_exceeds_b() {
+        let mut vrpc = short_window_vrpc();
+        let b = vrpc.uniqueness_window();
+        let (mut alice, mut bob, sigil, pending) = paid_under(b);
+        let spam_at = 3 * b + 6;
+        fill(&mut vrpc, 1, spam_at - 1);
+        vrpc.ingest_block(spam_at, [bundle(&[alice.spam(1, 1)])]);
+        vrpc.ingest_block(spam_at + 1, [bundle(&[sigil])]);
+        assert_eq!(
+            alice.contest_step(&list_of(&alice, &vrpc)),
+            Ok(ContestStep::Exclude {
+                through: u64::from(spam_at) - 1
+            })
+        );
+        assert_eq!(
+            watch(&mut alice, &vrpc),
+            [
+                Ran::Exclude,
+                Ran::Exclude,
+                Ran::Disprove,
+                Ran::Exclude,
+                Ran::Prepare
+            ]
+        );
+        let newer = alice
+            .pending_coin(&CoinCode::new(&pending.coin.coin))
+            .unwrap()
+            .unwrap();
+        complete(&mut bob, &vrpc, &newer);
+        ratchet(&mut alice, &vrpc);
+    }
+
+    /// Outside valid parameters: this vRPC's `A` exceeds its `B`, which
+    /// `Consensus::check_bounds` refuses (`docs/shielded-csv-sigil-mac.md`
+    /// §10 item 13). It shows what the wallet's list search does at such
+    /// parameters, where it is not made restart-aware.
+    ///
+    /// A list that restarted from the empty head after the nullifier left
+    /// the window (`docs/shielded-csv-sigil-mac.md` §4) is not handled: the
+    /// watcher takes the restarted part as the part already linked over the
+    /// account's empty head, skips the spam block before it undisproved and
+    /// asks for an Exclude over it, which the relation refuses; the account
+    /// is left as it was. Bob cannot complete either, the sigil having landed
+    /// more than `B` blocks after the excluded anchor, so the account is
+    /// stuck with a sigil that landed and cannot be ratcheted on or
+    /// abandoned. Consensus admits a sigil `A ≤ B` blocks after its anchor,
+    /// so the list cannot restart between it and the sigil at any network's
+    /// parameters; this vRPC's `A` exceeds its `B`.
+    #[test]
+    fn a_list_restarted_after_the_nullifier_left_the_window_leaves_the_account_stuck_when_a_exceeds_b()
+     {
+        use glass_core::claim::sigil::list::EMPTY;
+        let mut vrpc = short_window_vrpc();
+        let b = vrpc.uniqueness_window();
+        let (mut alice, bob, sigil, pending) = paid_under(b);
+        vrpc.ingest_block(1, [bundle(&[alice.spam(1, 1)])]);
+        fill(&mut vrpc, 2, b + 3);
+        vrpc.ingest_block(b + 4, [bundle(&[sigil])]);
+        let list = list_of(&alice, &vrpc);
+        assert_eq!(
+            list.blocks.iter().map(|b| b.ordinal).collect::<Vec<_>>(),
+            [1, u64::from(b) + 4]
+        );
+        assert!(!list.verify(&sigil.nullifier(), &EMPTY), "it restarted");
+        let through = u64::from(b) + 3;
+        assert_eq!(
+            alice.contest_step(&list),
+            Ok(ContestStep::Exclude { through })
+        );
+        let before = alice.clone();
+        assert_eq!(
+            exclude(&mut alice, &vrpc, through),
+            Err(WalletError::Relation(RelationError::Violated(
+                "exclusion tile's list holds an entry not disproved"
+            )))
+        );
+        assert!(alice == before);
+        assert_eq!(
+            alice.contest_step(&list_of(&alice, &vrpc)),
+            Ok(ContestStep::Exclude { through })
+        );
+        let landing = landing_on(&vrpc, &pending.coin.prepared).unwrap();
+        assert_eq!(
+            pending.complete(landing, bob.prover()),
+            Err(RelationError::Violated(
+                "landing block is more than B blocks after the excluded point's anchor"
+            ))
+        );
+    }
+
+    /// A sigil that never lands, with spam under its nullifier in its
+    /// admissible range, is shown dead: its expiry evidence
+    /// (`docs/shielded-csv-sigil-mac.md` §10 item 12) lists the nullifier's
+    /// entries through the sigil's last admissible block, none of them the
+    /// sigil's. Without the spam the window leaf there is a gap.
+    #[test]
+    fn an_unlanded_sigil_with_spam_under_its_nullifier_is_shown_dead() {
+        let a = glass_core::parameters::MAX_ANCHOR_AGE;
+        let (alice, _, sigil, pending) = paid();
+        let (entry, sigil_anchor) = stated(&pending.coin.prepared);
+        let anchor = StateRoot::of(&sigil_anchor);
+        let expired = |spam: &[Sigil]| {
+            let mut vrpc = range_vrpc();
+            let filler = glass_core::testing::sigil_anchored(0, tip(&vrpc));
+            vrpc.ingest_block(1, [bundle(&[&[filler], spam].concat())]);
+            fill(&mut vrpc, 2, a + 1);
+            glass_core::vrpc::candidate_expiry(vrpc.ledger(), sigil.nullifier(), &anchor)
+                .is_some_and(|expiry| {
+                    expiry.verify(&sigil.nullifier(), &entry, &anchor, &Consensus::DEFAULT)
+                })
+        };
+        assert!(expired(&[]));
+        assert!(expired(&[alice.spam(1, 1)]));
     }
 }

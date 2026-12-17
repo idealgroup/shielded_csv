@@ -158,9 +158,11 @@ async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
         ..Default::default()
     });
     let pay = Arc::new(PreviewPay::open(lnd.clone(), dir).unwrap());
+    let prover = NetworkProver::new(&network.consensus, None).unwrap();
     let payouts = Arc::new(
         Payouts::open_in(
             network,
+            prover,
             dir,
             lnd.clone(),
             pay.clone(),

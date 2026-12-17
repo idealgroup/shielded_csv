@@ -825,8 +825,9 @@ const ANNEX_DATA_TAG: &str = "00";
 struct SigilView {
     nullifier: String,
     commitment: String,
-    /// The root the sigil was made against: its group's in a bundle, its
-    /// own field in a batch's block.
+    /// The leaf count of the root the sigil was made against, as its wire
+    /// bytes (8, little-endian): its group's in a bundle, its own field in
+    /// a batch's block.
     anchor: String,
     signature: String,
 }
@@ -836,7 +837,7 @@ impl From<&Sigil> for SigilView {
         Self {
             nullifier: s.nullifier().to_string(),
             commitment: hex::encode(s.msg.0),
-            anchor: hex::encode(s.anchor),
+            anchor: hex::encode(s.anchor.to_le_bytes()),
             signature: hex::encode(s.sig.0.serialize()),
         }
     }
@@ -918,14 +919,14 @@ impl From<&CarriedBlock> for CarriedBlockView {
 fn group_views(sigils: &[PublishedSigil]) -> Vec<GroupView> {
     anchor_groups(sigils)
         .map(|group| GroupView {
-            anchor: hex::encode(group[0].anchor),
+            anchor: hex::encode(group[0].anchor.to_le_bytes()),
             count: group.len(),
             sigils: group
                 .iter()
                 .map(|s| CompactSigilView {
                     nullifier: s.nullifier().to_string(),
                     commitment: hex::encode(s.msg.0),
-                    anchor: hex::encode(s.anchor),
+                    anchor: hex::encode(s.anchor.to_le_bytes()),
                     nonce: hex::encode(s.nonce),
                 })
                 .collect(),
@@ -1360,7 +1361,7 @@ mod tests {
             },
             test_publisher(),
         );
-        let root = |publisher: &Publisher<MemoryDa>| publisher.validator().lock().unwrap().root();
+        let root = |publisher: &Publisher<MemoryDa>| publisher.validator().lock().unwrap().tip();
         let index = PublicationIndex::default();
         let record = |publisher: &Publisher<MemoryDa>, height: u32, payload: &[u8]| {
             for block in PublishedBlock::scanned(
@@ -1557,13 +1558,13 @@ mod tests {
             .sequence_block(&[sigil(1)], &test_validator())
             .unwrap();
         let second = ledger
-            .sequence_block(&[sigil_anchored(2, ledger.root())], &test_validator())
+            .sequence_block(&[sigil_anchored(2, ledger.tip())], &test_validator())
             .unwrap();
         let dir = std::env::temp_dir().join(format!("glass-follower-pages-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let index = PublicationIndex::open(&dir).unwrap();
         for (height, block) in [(1, &first), (2, &second), (3, &first)] {
-            let bytes = Batch::encode_blocks(std::slice::from_ref(block));
+            let bytes = Batch::encode_blocks(std::slice::from_ref(block), &ledger);
             for entry in PublishedBlock::scanned(
                 height,
                 [height as u8; 32],
@@ -1659,9 +1660,10 @@ mod tests {
             .sequence_block(&[sigil(2)], &test_validator())
             .unwrap()
             .signature;
-        let payload = Batch::encode_blocks(&[block]);
-        let raw_bundle =
-            glass_core::claim::sigil::encode_bundle(&test_publisher().sign(vec![sigil(1)]));
+        let payload = Batch::encode_blocks(&[block], &ledger);
+        let raw_bundle = glass_core::claim::sigil::encode_bundle(
+            &test_publisher().sign(vec![sigil(1)], &ledger),
+        );
         for (payload, sequencing, kind) in [
             (payload, Sequencing::Validator, Some("batch")),
             (raw_bundle.clone(), Sequencing::L1, Some("bundle")),

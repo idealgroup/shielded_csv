@@ -161,7 +161,7 @@ impl Payments {
         for _ in 0..blocks {
             let (root, count) = {
                 let ledger = self.node.ledger.lock().unwrap();
-                (ledger.root(), ledger.history_leaf_count())
+                (ledger.tip(), ledger.history_leaf_count())
             };
             self.node
                 .publisher
@@ -254,15 +254,7 @@ impl Transport for ProofFault {
                 let mut proof: AttestedResponse<CandidateExpiryResponse> =
                     glass_core::wire::decode_exact(&response.body).unwrap();
                 match self.fault {
-                    // Before a block lands after the candidate's root the
-                    // response has no tile whose ordinal to forge, and
-                    // then it answers for another nullifier.
-                    Fault::ExpiryOrdinal => match proof.response.tiles.last_mut() {
-                        Some(tile) => tile.block.ordinal = u64::MAX,
-                        None => {
-                            proof.response.nullifier = glass_core::claim::sigil::Nullifier::RESERVED
-                        }
-                    },
+                    Fault::ExpiryOrdinal => proof.response.window.block.ordinal = u64::MAX,
                     Fault::ExpiryRoot => {
                         proof.response.root = StateRoot([42; 32]);
                         proof.attestation = None;
@@ -565,27 +557,24 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
     let signed = *alice.wallet().pending_sigil().unwrap();
     let vrpc_url = fixture.node.network.vrpc.as_deref().unwrap();
+    let anchor = fixture
+        .node
+        .ledger
+        .lock()
+        .unwrap()
+        .ledger_ref_at(signed.anchor);
     let expiry_url = format!(
         "{vrpc_url}/non-inclusion-range/{}/{}/deadline",
         signed.nullifier(),
-        hex::encode(signed.anchor),
+        hex::encode(glass_core::ledger::StateRoot::of(&anchor.unwrap()).digest()),
     );
+    // Before the deadline there is no expiry evidence: the vRPC that stays
+    // there answers this way after it too.
     let short = ReqwestTransport::new()
         .get(&expiry_url, 1 << 20)
         .await
         .unwrap();
-    assert_eq!(short.status, 200);
-    // No block has landed since the candidate's root: nothing is covered.
-    let proof: AttestedResponse<CandidateExpiryResponse> =
-        glass_core::wire::decode_exact(&short.body).unwrap();
-    let end = StateRoot(signed.anchor);
-    assert_eq!(proof.response.root, end);
-    assert_eq!(
-        proof
-            .response
-            .verify(&signed.nullifier(), &end, CONSENSUS.uniqueness_window),
-        Some(0)
-    );
+    assert_eq!(short.status, 404);
 
     fixture.advance(CONSENSUS.max_anchor_age).await;
     let end = bob.wallet().to_keyfile();
@@ -607,14 +596,11 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
             ),
         )
         .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let short = short.body.clone();
-                async move {
-                    if request.uri().path().ends_with("/deadline") {
-                        return short.into_response();
-                    }
-                    next.run(request).await
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.uri().path().ends_with("/deadline") {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
                 }
+                next.run(request).await
             },
         )),
     )
@@ -654,11 +640,13 @@ async fn l2_full_queue_overflow_is_retried_and_credited_once_after_landing() {
     );
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.pending, glass_wallet::INCOMING_KEPT);
-    assert_eq!(receipts.deferred, 1);
+    // The overflowed coin, and the sigil the kept ones wait on before its
+    // deadline.
+    assert_eq!(receipts.deferred, 2);
     bob = fixture
         .open(&bob.wallet().to_keyfile(), ReqwestTransport::shared())
         .await;
-    assert_eq!(bob.receive(Origin::Courier).await.unwrap().deferred, 1);
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().deferred, 2);
     fixture.sequence().await;
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), glass_wallet::INCOMING_KEPT + 1);

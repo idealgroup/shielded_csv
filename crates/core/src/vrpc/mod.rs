@@ -36,11 +36,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
+use crate::claim::sigil::list::{self, Entry, ListBlock};
+use crate::hash::Digest;
+use crate::ledger::accumulator::{
+    AppendOnlyAccumulator, History, HistoryExtension, Sighting, Window,
+};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::{
-    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
-    RangeNonInclusion, SharedLedger, SigilInclusion, SigilStore, StateRoot, share, tiles_cover,
+    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, NoLanding,
+    Pruned, RangeNonInclusion, SharedLedger, SigilInclusion, SigilStore, StateRoot, share,
 };
 use crate::parameters::Consensus;
 
@@ -202,6 +206,34 @@ impl<S: SigilStore> VrpcService<S> {
             root: ledger.root(),
             tip_height: ledger.last_height(),
         }
+    }
+
+    /// The window leaf holding `nullifier` as of the block at history
+    /// `ordinal`, under `end` ([`window_sighting`]).
+    pub fn window_sighting(
+        &self,
+        nullifier: Nullifier,
+        ordinal: u64,
+        end: StateRoot,
+    ) -> Option<SightingResponse> {
+        window_sighting(&self.ledger, nullifier, ordinal, end)
+    }
+
+    /// `nullifier`'s list entries from history ordinal `first` to the tip
+    /// ([`list`]).
+    pub fn list(&self, nullifier: Nullifier, first: u64) -> Option<ListResponse> {
+        list(&self.ledger, nullifier, first)
+    }
+
+    /// Where the pair `entry` first landed under `nullifier` after the
+    /// root `after` ([`landing`]).
+    pub fn landing(
+        &self,
+        nullifier: Nullifier,
+        entry: Entry,
+        after: StateRoot,
+    ) -> Result<LandingResponse, NoLanding> {
+        landing(&self.ledger, nullifier, entry, after)
     }
 
     /// A consistency proof between two roots this ledger has had — that `to`
@@ -382,71 +414,85 @@ pub fn canonical_inclusion_from<I: SigilStore>(
     })
 }
 
-/// Absence from every admissible publication block of a candidate whose
-/// exclusion proof ended at root `anchor`, even if the current tip has since
-/// advanced past that deadline: the blocks strictly after `anchor`'s newest
-/// (ordinal `t`) through ordinal `t + A`, or through the tip while that is
-/// earlier. The anchor's own block is no part of the statement, since the
-/// candidate's exclusion proof already ends there, and none of it is opened:
-/// a vRPC that has pruned it still answers while it can make the tiles,
-/// which at the deadline is the tip tile alone.
-///
-/// Past the deadline the tile there is a window to rebuild, from blocks a
-/// pruned ledger may have dropped. While the tip is within `B` blocks of
-/// `t` the tip's own window still holds every admissible block, so the
-/// answer then ends at the tip instead: absence from more than was asked.
-/// The deadline is tried first, since a nullifier that recurs after it is
-/// in the tip's window without having been published in time.
+/// The expiry evidence for a sigil anchored at root `anchor` under
+/// `nullifier` (`docs/shielded-csv-sigil-mac.md` §10 item 12), `a` the
+/// anchor's newest block and `D = a + A` its last admissible block, from
+/// the window at `m`, the tip while it is at most `a + B` and block
+/// `a + B` after that, under the root right after `m`: the window leaf at
+/// `m`, the nullifier's blocks of `(a, D]` entry by entry and of `(D, m]`
+/// by segment, and the head they link over, the empty head when that gives
+/// the leaf's head and otherwise the link of the nullifier's newest block
+/// at or before `a`. The ledger is held to place `m`, as
+/// [`serving::window_sighting`] holds it, and again to read the blocks.
+/// `None` while the tip is before `D`, if `anchor` is not a root of this
+/// history, or once the window at `m`, a block of `(a, m]` or the blocks
+/// that give the starting link are out of reach.
 pub fn candidate_expiry<I: SigilStore>(
     ledger: &impl WithLedger<I>,
     nullifier: Nullifier,
     anchor: &StateRoot,
 ) -> Option<CandidateExpiryResponse> {
-    // Both proofs are settled in one hold, with everything their tiles
-    // take. Each is good for a few blocks at the edge of what a pruned
-    // ledger retains, and a block landing between choosing a tile and
-    // reading it could leave neither.
-    let (deadline, live, consensus) = ledger.with_ledger(|ledger| {
-        let ordinal = InclusionStart::At(*anchor).ordinal(ledger)?;
+    let (anchored, deadline, window, at, root, tip_height) = ledger.with_ledger(|ledger| {
+        let anchored = InclusionStart::At(*anchor).ordinal(ledger)?;
         let consensus = ledger.config().consensus;
-        let deadline = ordinal.checked_add(u64::from(consensus.max_anchor_age))?;
-        let tip = ledger.history_leaf_count().checked_sub(1)?;
+        let deadline = anchored.checked_add(u64::from(consensus.max_anchor_age))?;
         let window = u64::from(consensus.uniqueness_window);
-        let live = (tip > deadline && tip - ordinal <= window)
-            .then(|| ledger.plan_tiles_after(&nullifier, anchor, &ledger.root()))
-            .flatten();
-        let end = ledger.root_after(deadline.min(tip))?;
+        let at = (ledger.history_leaf_count().checked_sub(1)?).min(anchored.checked_add(window)?);
+        (deadline <= at).then_some(())?;
         Some((
-            ledger.plan_tiles_after(&nullifier, anchor, &end),
-            live,
-            consensus,
+            anchored,
+            deadline,
+            window,
+            at,
+            ledger.root_after(at)?,
+            ledger.last_height(),
         ))
     })?;
-    let prove = |plan: serving::TilesAfter, max_leaves: u32| {
-        let end = plan.end();
-        let (tiles, tip_height) = plan.tiles(ledger, &nullifier)?;
-        let consistency = serving::consistency_between_roots(
-            ledger,
-            &anchor.digest(),
-            &end.digest(),
-            u64::from(max_leaves),
-        )
-        .ok()?;
-        let response = CandidateExpiryResponse {
-            nullifier,
-            tiles,
-            consistency,
-            root: end,
-            tip_height,
+    let consistency =
+        serving::consistency_between_roots(ledger, &anchor.digest(), &root.digest(), u64::MAX)
+            .ok()?;
+    let sighting = serving::window_sighting(ledger, &nullifier, at, &root)?;
+    let head = head(sighting.sighting(&root.digest(), &nullifier)?);
+    let (start, mut blocks) = ledger.with_ledger(|ledger| {
+        let blocks = ledger.list_blocks(&nullifier, anchored + 1, at)?;
+        if list::extend(&list::EMPTY, &blocks) == head {
+            return Some((ExpiryStart::Empty, blocks));
+        }
+        let (block, _) = ledger.newest_list_block(
+            &nullifier,
+            (anchored + 1).saturating_sub(window),
+            anchored,
+        )??;
+        let before = block.ordinal.checked_sub(1)?;
+        let prev = ledger
+            .newest_list_block(&nullifier, block.ordinal.saturating_sub(window), before)?
+            .map_or(list::EMPTY, |(_, head)| head);
+        let start = ExpiryStart::Before {
+            prev,
+            block: ListSegment::of(&block),
         };
-        response
-            .verify(&nullifier, anchor, consensus.uniqueness_window)
-            .is_some()
-            .then_some(response)
-    };
-    deadline
-        .and_then(|plan| prove(plan, consensus.max_anchor_age))
-        .or_else(|| prove(live?, consensus.uniqueness_window))
+        Some((start, blocks))
+    })?;
+    let sealed = blocks.split_off(blocks.partition_point(|block| block.ordinal <= deadline));
+    Some(CandidateExpiryResponse {
+        nullifier,
+        consistency,
+        start,
+        blocks,
+        sealed: sealed.iter().map(ListSegment::of).collect(),
+        window: sighting,
+        root,
+        tip_height,
+    })
+}
+
+/// The list head a window sighting shows: the empty head when the
+/// nullifier is absent.
+fn head(sighting: Sighting) -> Digest {
+    match sighting {
+        Sighting::Absent => list::EMPTY,
+        Sighting::Present { head } => head,
+    }
 }
 
 /// The inclusion response for a located sigil: its record, its path in its
@@ -471,6 +517,67 @@ pub fn recent_inclusion<I: SigilStore>(
 ) -> Option<InclusionResponse> {
     ledger.with_ledger(|ledger| {
         inclusion_response(ledger, ledger.recent_nullifier_inclusion(&nullifier)?)
+    })
+}
+
+/// A sighting response: the window leaf holding `nullifier` as of the block
+/// at history `ordinal`, its path under `end`
+/// ([`serving::window_sighting`], which says how the ledger is held).
+/// `None` if `end` is not a root of this history, the block is not in it,
+/// or its window is out of reach.
+pub fn window_sighting<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    ordinal: u64,
+    end: StateRoot,
+) -> Option<SightingResponse> {
+    Some(SightingResponse {
+        nullifier,
+        proof: serving::window_sighting(ledger, &nullifier, ordinal, &end)?,
+        root: end,
+    })
+}
+
+/// A list response: `nullifier`'s list entries in every block from history
+/// ordinal `first` to the tip that has any, with the tip's window leaf for
+/// it, under the current root (`docs/shielded-csv-sigil-mac.md` §4, §6.3),
+/// under one hold of whatever guards the ledger. `None` unless every block
+/// from `first` is retained.
+pub fn list<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    first: u64,
+) -> Option<ListResponse> {
+    ledger.with_ledger(|ledger| {
+        let tip = ledger.history_leaf_count() - 1;
+        Some(ListResponse {
+            nullifier,
+            blocks: ledger.list_blocks(&nullifier, first, tip)?,
+            tip: ledger.tip_non_inclusion(&nullifier),
+            root: ledger.root(),
+        })
+    })
+}
+
+/// A landing response: where the pair `entry` first landed under
+/// `nullifier`, as a published sigil, in a block after the root `after`
+/// ([`Ledger::landing`]), under the root right after that block, under one
+/// hold of whatever guards the ledger. [`NoLanding::Absent`] also while
+/// `after` is not a root of this history: the ledger may be behind.
+pub fn landing<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    entry: Entry,
+    after: StateRoot,
+) -> Result<LandingResponse, NoLanding> {
+    ledger.with_ledger(|ledger| {
+        let start = (InclusionStart::After(after).ordinal(ledger)).ok_or(NoLanding::Absent)?;
+        let (inclusion, rest) = ledger.landing(&nullifier, &entry, start)?;
+        Ok(LandingResponse {
+            root: (ledger.root_after(inclusion.block.ordinal)).ok_or(NoLanding::NotKept)?,
+            inclusion,
+            rest,
+        })
     })
 }
 
@@ -626,6 +733,129 @@ impl NonInclusionResponse {
     }
 }
 
+/// The window leaf holding a nullifier as of one block, with the root its
+/// block verifies under (`docs/shielded-csv-sigil-mac.md` §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SightingResponse {
+    /// The nullifier asked about.
+    pub nullifier: Nullifier,
+    /// The block and the window leaf.
+    pub proof: HistoricalNonInclusion,
+    /// The root the block's history path verifies under.
+    pub root: StateRoot,
+}
+
+impl SightingResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::wire::encode(self)
+    }
+
+    /// Decode; `None` unless `bytes` is exactly one encoded response.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        crate::wire::decode_exact(bytes)
+    }
+
+    /// What the response shows of `expected_nullifier` in the window as of
+    /// its block, the block's ordinal beside it; `None` if it answers
+    /// another nullifier or does not verify under [`Self::root`].
+    /// Hash-only: that the root is one the ledger had is the caller's to
+    /// establish.
+    pub fn verify(&self, expected_nullifier: &Nullifier) -> Option<(u64, Sighting)> {
+        (&self.nullifier == expected_nullifier)
+            .then(|| self.proof.sighting(&self.root.digest(), &self.nullifier))
+            .flatten()
+            .map(|sighting| (self.proof.block.ordinal, sighting))
+    }
+}
+
+/// Where a pair `(d, t)` landed under a nullifier: what a landing in
+/// `next` reads (`docs/shielded-csv-sigil-mac.md` §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingResponse {
+    /// The published sigil's record, its path in its block's sigil tree,
+    /// and the block, the newest of [`Self::root`].
+    pub inclusion: SigilInclusion,
+    /// The segment of the nullifier's entries accepted after this one in
+    /// its block; [`list::EMPTY`] when it is the last.
+    pub rest: Digest,
+    /// The root right after the block.
+    pub root: StateRoot,
+}
+
+impl LandingResponse {
+    /// Whether this shows the pair `entry` under `nullifier` accepted as a
+    /// published sigil in the newest block of [`Self::root`]
+    /// ([`SigilInclusion::verify`]). Hash-only: that the root is one the
+    /// ledger had is the caller's to establish. `rest` is not checked here:
+    /// `next` refuses a wrong one.
+    pub fn verify(&self, nullifier: &Nullifier, entry: &Entry) -> bool {
+        let record = &self.inclusion.record;
+        record.publisher.is_some()
+            && record.entry() == *entry
+            && self.inclusion.verify(&self.root, nullifier)
+    }
+}
+
+/// A nullifier's list entries block by block from a first block to the
+/// tip, with the tip's window leaf, under the root it was served at
+/// (`docs/shielded-csv-sigil-mac.md` §4, §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResponse {
+    /// The nullifier asked about.
+    pub nullifier: Nullifier,
+    /// Each block with entries, oldest first.
+    pub blocks: Vec<ListBlock>,
+    /// The window leaf holding the nullifier at the tip.
+    pub tip: HistoricalNonInclusion,
+    /// The root the tip is the newest block of.
+    pub root: StateRoot,
+}
+
+impl ListResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::wire::encode(self)
+    }
+
+    /// Decode; `None` unless `bytes` is exactly one encoded response.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        crate::wire::decode_exact(bytes)
+    }
+
+    /// Whether the blocks are every entry of `expected_nullifier`'s list
+    /// after the head `start`: linked over `start` in increasing ordinal,
+    /// they give the head of its leaf at the tip, the newest block of
+    /// [`Self::root`]. A `start` of the empty head with no blocks also
+    /// matches a tip without the nullifier. Hash-only, as
+    /// [`SightingResponse::verify`].
+    pub fn verify(&self, expected_nullifier: &Nullifier, start: &Digest) -> bool {
+        let ordered = self
+            .blocks
+            .windows(2)
+            .all(|pair| pair[0].ordinal < pair[1].ordinal)
+            && self
+                .blocks
+                .last()
+                .is_none_or(|block| block.ordinal <= self.tip.block.ordinal);
+        let head = list::extend(start, &self.blocks);
+        let sighting = (self.tip.block.newest(&self.root.digest()))
+            .then(|| {
+                Window::sighting(
+                    &self.tip.block.smt_root,
+                    &self.nullifier.0,
+                    &self.tip.smt_proof,
+                )
+            })
+            .flatten();
+        &self.nullifier == expected_nullifier
+            && ordered
+            && match sighting {
+                Some(Sighting::Present { head: tip }) => tip == head,
+                Some(Sighting::Absent) => head == list::EMPTY,
+                None => false,
+            }
+    }
+}
+
 /// A [`RangeNonInclusion`] bundled with the root it verifies against:
 /// `nullifier` was absent from the consensus window across every
 /// nullifier-bearing block from the account's anchor to that root — provable
@@ -689,28 +919,66 @@ impl RangeNonInclusionResponse {
     }
 }
 
-/// Absence of a candidate's nullifier from the blocks it could have been
-/// published in ([`candidate_expiry`]): every block strictly after the
-/// newest of the root its exclusion proof ended at, through the newest of
-/// [`Self::root`]. Both ends are authenticated by the consistency proof:
-/// it counts the blocks `root` appends to the candidate's root, and the last
-/// tile is `root`'s newest leaf, so the tiles must begin at the first block
-/// appended. The candidate's own root is not opened.
+/// The evidence that a sigil `(d, t)` anchored at a root, under a
+/// nullifier, can no longer land ([`candidate_expiry`],
+/// `docs/shielded-csv-sigil-mac.md` §10 item 12), `a` the anchor's newest
+/// block and `D = a + A` its last admissible block: the nullifier's window
+/// leaf at a block `m` of `[D, a + B]` is a gap, or its head is the list
+/// linked over a start from no block after `a` through the nullifier's
+/// blocks of `(a, m]`, those of `(a, D]` given entry by entry and none of
+/// them `(d, t)`. Every opening is under [`Self::root`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateExpiryResponse {
-    /// The nullifier this proves was absent across the interval.
+    /// The nullifier asked about.
     pub nullifier: Nullifier,
-    /// The window tiles, oldest first, the last at `root`'s newest block;
-    /// none when `root` is the candidate's own root.
-    pub tiles: Vec<HistoricalNonInclusion>,
-    /// That `root` extends the candidate's root, by the blocks covered.
+    /// That `root` extends the anchor: its count places `a`.
     pub consistency: HistoryExtension,
-    /// The root the proof verifies against: the one after the candidate's
-    /// last admissible block, or the tip while that is earlier, or while it
-    /// is later and the service can only prove from its tip.
+    /// The head the blocks link over.
+    pub start: ExpiryStart,
+    /// The blocks with entries under the nullifier linked first, oldest
+    /// first, entry by entry: every one of `(a, D]`.
+    pub blocks: Vec<ListBlock>,
+    /// The blocks linked after [`Self::blocks`], oldest first, by segment:
+    /// each after `D`.
+    pub sealed: Vec<ListSegment>,
+    /// The window leaf holding the nullifier as of block `m`.
+    pub window: HistoricalNonInclusion,
+    /// The root every opening verifies under: the tip's while it is at most
+    /// `a + B`.
     pub root: StateRoot,
     /// The service's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
+}
+
+/// One block's link material without its entries: the block's ordinal and
+/// its segment under one nullifier (`docs/shielded-csv-sigil-mac.md` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSegment {
+    pub ordinal: u64,
+    pub segment: Digest,
+}
+
+impl ListSegment {
+    pub fn of(block: &ListBlock) -> Self {
+        Self {
+            ordinal: block.ordinal,
+            segment: list::segment(&block.entries),
+        }
+    }
+
+    /// The head after this block over `prev`.
+    fn link(&self, prev: &Digest) -> Digest {
+        list::link(prev, &self.segment, self.ordinal)
+    }
+}
+
+/// The head a [`CandidateExpiryResponse`]'s blocks link over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpiryStart {
+    /// The empty head: the list at `m` began after `a`, or is empty.
+    Empty,
+    /// The link of `block`, at or before `a`, over the head `prev`.
+    Before { prev: Digest, block: ListSegment },
 }
 
 impl CandidateExpiryResponse {
@@ -724,20 +992,26 @@ impl CandidateExpiryResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// How many blocks after the newest of `anchor` this proves
-    /// `expected_nullifier` absent from, all of those up to [`Self::root`],
-    /// for the caller's own consensus window (see the soundness precondition
-    /// on [`RangeNonInclusion::verify`]); `None` if it proves no such
-    /// thing. Hash-only: that the root is one the ledger had is the caller's
-    /// to establish. A candidate anchored at `anchor` has expired once this
-    /// is `max_anchor_age` or more.
+    /// Whether this shows the sigil with list entry `entry` under
+    /// `expected_nullifier`, anchored at `anchor`, expired under the
+    /// caller's own `consensus`. Hash-only: that the root is one the ledger
+    /// had is the caller's to establish. In order: the root extends the
+    /// anchor, which places `a`; the window is opened at a block `m` of
+    /// `[D, a + B]`; the start is the empty head or a link at or before
+    /// `a`; the blocks' ordinals are in `(a, m]` and increasing, each
+    /// sealed one after `D`; no block holds `entry`; and the start linked
+    /// through them gives the leaf's head, the empty head for a gap. Sound
+    /// while `A ≤ B` (`Consensus::check_bounds`): an entry landed in
+    /// `(a, D]` is then within `B` blocks of `m`, so the list did not drop
+    /// after it and the head at `m` commits to it, past the start.
     pub fn verify(
         &self,
         expected_nullifier: &Nullifier,
+        entry: &Entry,
         anchor: &StateRoot,
-        uniqueness_window: u32,
-    ) -> Option<u64> {
-        self.verify_against_root(&self.root, expected_nullifier, anchor, uniqueness_window)
+        consensus: &Consensus,
+    ) -> bool {
+        self.verify_against_root(&self.root, expected_nullifier, entry, anchor, consensus)
     }
 
     /// [`Self::verify`] against a `root` the caller holds rather than the
@@ -746,29 +1020,50 @@ impl CandidateExpiryResponse {
         &self,
         root: &StateRoot,
         expected_nullifier: &Nullifier,
+        entry: &Entry,
         anchor: &StateRoot,
-        uniqueness_window: u32,
-    ) -> Option<u64> {
-        if &self.nullifier != expected_nullifier {
-            return None;
-        }
-        let blocks =
-            History::verified_extension(&root.digest(), &anchor.digest(), &self.consistency)?;
-        if blocks == 0 {
-            return self.tiles.is_empty().then_some(0);
-        }
-        // The last tile is checked to be `root`'s newest leaf, which places
-        // the first block appended to `anchor`.
-        let newest = self.tiles.last()?.block.ordinal;
-        let first = newest.checked_add(1)?.checked_sub(blocks)?;
-        tiles_cover(
-            &self.tiles,
-            &root.digest(),
-            &self.nullifier,
-            first,
-            uniqueness_window,
-        )
-        .then_some(blocks)
+        consensus: &Consensus,
+    ) -> bool {
+        let root = root.digest();
+        let nullifier = &self.nullifier;
+        // The extension binds its older count to `anchor`.
+        let Some(anchored) =
+            History::verified_extension(&root, &anchor.digest(), &self.consistency)
+                .and_then(|_| self.consistency.from.checked_sub(1))
+        else {
+            return false;
+        };
+        let (Some(deadline), Some(last)) = (
+            anchored.checked_add(u64::from(consensus.max_anchor_age)),
+            anchored.checked_add(u64::from(consensus.uniqueness_window)),
+        ) else {
+            return false;
+        };
+        // Opened under `root`, so a tip before `D` has none.
+        let at = self.window.block.ordinal;
+        let Some(sighting) = (deadline..=last)
+            .contains(&at)
+            .then(|| self.window.sighting(&root, nullifier))
+            .flatten()
+        else {
+            return false;
+        };
+        let start = match &self.start {
+            ExpiryStart::Empty => list::EMPTY,
+            ExpiryStart::Before { prev, block } if block.ordinal <= anchored => block.link(prev),
+            ExpiryStart::Before { .. } => return false,
+        };
+        let links: Vec<ListSegment> = (self.blocks.iter().map(ListSegment::of))
+            .chain(self.sealed.iter().copied())
+            .collect();
+        let in_range = links.first().is_none_or(|b| b.ordinal > anchored)
+            && links.windows(2).all(|p| p[0].ordinal < p[1].ordinal)
+            && links.last().is_none_or(|b| b.ordinal <= at)
+            && self.sealed.iter().all(|b| b.ordinal > deadline);
+        nullifier == expected_nullifier
+            && in_range
+            && self.blocks.iter().all(|b| !b.entries.contains(entry))
+            && links.iter().fold(start, |head, block| block.link(&head)) == head(sighting)
     }
 }
 
@@ -792,11 +1087,14 @@ pub struct InclusionResponse {
 
 impl InclusionResponse {
     /// Match the signed wallet submission to the compact statement proved on
-    /// DA: its published fields ([`SigilInclusion::matches_published`]) and
-    /// its BIP340 signature, so a different response scalar cannot open the
-    /// same leaf.
+    /// DA: its pair `(d, t)` ([`SigilInclusion::matches_published`]) and a
+    /// valid BIP340 signature by its key over the root of the record's
+    /// anchor, the ledger the proof opens at the sigil's count. The leaf
+    /// binds no signature, so any valid signature over the same sigil
+    /// matches.
     pub fn matches_sigil(&self, sigil: &crate::claim::sigil::Sigil) -> bool {
-        self.inclusion.matches_published(&sigil.published()) && sigil.verify(&sigil.sig)
+        self.inclusion.matches_published(&sigil.published())
+            && sigil.verify(&StateRoot::of(&self.inclusion.record.anchor))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -819,199 +1117,302 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
-    /// At the smallest retention a network allows (`A = B = retention`), the
-    /// block a candidate's exclusion proof ended at has left retention by
-    /// the candidate's deadline. Expiry is absence from the blocks after
-    /// it, so the proof is still served, and it counts those blocks from
-    /// roots alone.
-    #[test]
-    fn a_pruned_vrpc_proves_expiry_at_the_deadline_without_the_anchor_block() {
-        use crate::testing::{bundle, sigil_anchored};
+    use crate::claim::sigil::Sigil;
+    use crate::ledger::LedgerRef;
 
-        let config = VrpcConfig {
-            uniqueness_window: 2,
-            max_anchor_age: 2,
-            retention: 2,
-        };
-        let land = |service: &mut Vrpc, height, sigil| {
-            assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
-            service.ledger().lock().unwrap().root()
-        };
-        let filler = |service: &mut Vrpc, height: u32| {
-            let root = service.ledger().lock().unwrap().root();
-            land(
-                service,
-                height,
-                sigil_anchored(u128::from(height) + 100, root),
+    /// A sigil under the key `k`, of core `core` and tag `t`, anchored at
+    /// `anchor`: one nullifier for each `k`.
+    fn keyed(k: u8, core: u8, t: u8, anchor: LedgerRef) -> Sigil {
+        crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[k; 32]).unwrap())
+            .sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment([core; 32]),
+                &anchor,
+                [t; 16],
             )
-        };
-        let covered = |service: &Vrpc, nullifier, end: &StateRoot| {
-            candidate_expiry(service.ledger(), nullifier, end)
-                .map(|expiry| (expiry.root, expiry.verify(&nullifier, end, 2)))
-        };
-
-        let mut service = Vrpc::new(config);
-        let before = filler(&mut service, 1);
-        let end = filler(&mut service, 2);
-        let candidate = sigil_anchored(7, end);
-        let nullifier = candidate.nullifier();
-        assert_eq!(covered(&service, nullifier, &end), Some((end, Some(0))));
-        let next = filler(&mut service, 3);
-        assert_eq!(covered(&service, nullifier, &end), Some((next, Some(1))));
-        let deadline = filler(&mut service, 4);
-
-        // The range that opens the candidate's own block is out of reach.
-        assert!(range_non_inclusion(service.ledger(), nullifier, &end, Some(&deadline)).is_none());
-        let expiry = candidate_expiry(service.ledger(), nullifier, &end).unwrap();
-        assert_eq!(expiry.root, deadline);
-        assert_eq!(expiry.verify(&nullifier, &end, 2), Some(2));
-        // The interval is the one after the root asked about, and all of it.
-        assert_eq!(expiry.verify(&nullifier, &before, 2), None);
-        assert_eq!(expiry.verify(&nullifier, &next, 2), None);
-        let mut shifted = expiry.clone();
-        shifted.consistency = root_consistency(service.ledger(), &next, &deadline, u64::MAX)
-            .unwrap()
-            .proof;
-        assert_eq!(shifted.verify(&nullifier, &end, 2), None);
-        assert_eq!(shifted.verify(&nullifier, &next, 2), Some(1));
-        assert_eq!(
-            CandidateExpiryResponse::from_bytes(&expiry.to_bytes()),
-            Some(expiry)
-        );
-
-        // A candidate published in its last admissible block has not expired.
-        let mut service = Vrpc::new(config);
-        filler(&mut service, 1);
-        let end = filler(&mut service, 2);
-        let candidate = sigil_anchored(7, end);
-        filler(&mut service, 3);
-        land(&mut service, 4, candidate);
-        assert_eq!(covered(&service, candidate.nullifier(), &end), None);
     }
 
-    /// A ledger a block lands in right after its first hold: between a
-    /// proof's being planned and its tiles being read.
-    struct Racing<'a> {
-        service: std::cell::RefCell<&'a mut Vrpc>,
-        land: std::cell::Cell<Option<(u32, crate::claim::sigil::Sigil)>>,
+    /// A ledger of `B = 4` and anchor age `A` retaining every block, and its
+    /// roots, the genesis root first: block `h` is at ordinal `h`.
+    struct Chain {
+        vrpc: FullVrpc,
+        roots: Vec<StateRoot>,
     }
 
-    impl WithLedger<Pruned> for Racing<'_> {
-        fn with_ledger<R>(&self, read: impl FnOnce(&Ledger<Pruned>) -> R) -> R {
-            let read = read(&self.service.borrow().ledger().lock().unwrap());
-            if let Some((height, sigil)) = self.land.take() {
-                let payload = crate::testing::bundle(&[sigil]);
-                let outcome = self.service.borrow_mut().ingest_block(height, [payload]);
-                assert_eq!(outcome.accepted, 1);
+    impl Chain {
+        fn new(max_anchor_age: u32) -> Self {
+            Self {
+                vrpc: FullVrpc::new(VrpcConfig {
+                    uniqueness_window: 4,
+                    max_anchor_age,
+                    retention: 64,
+                }),
+                roots: vec![StateRoot::genesis()],
             }
-            read
+        }
+
+        fn consensus(&self) -> Consensus {
+            self.vrpc.ledger().lock().unwrap().config().consensus
+        }
+
+        /// The next block: one entry `(core, t)` under key 1 for each of
+        /// `spam`, and a sigil of another key.
+        fn block(&mut self, spam: &[(u8, u8)]) {
+            let height = self.roots.len() as u32;
+            let anchor = crate::testing::ledger_ref(&self.vrpc, self.roots.last().unwrap());
+            let mut sigils: Vec<Sigil> = spam
+                .iter()
+                .map(|&(core, t)| keyed(1, core, t, anchor))
+                .collect();
+            sigils.push(crate::testing::sigil_anchored(
+                u128::from(height) + 100,
+                anchor,
+            ));
+            let payload = crate::testing::bundle_on(&sigils, &*self.vrpc.ledger().lock().unwrap());
+            let accepted = self.vrpc.ingest_block(height, [payload]).accepted;
+            assert_eq!(accepted, sigils.len());
+            self.roots.push(self.vrpc.ledger().lock().unwrap().root());
+        }
+
+        /// The entry of key 1's sigil of core and tag 9 anchored at the
+        /// root after block `a`, which never lands.
+        fn unlanded(&self, a: usize) -> Entry {
+            let anchor = crate::testing::ledger_ref(&self.vrpc, &self.roots[a]);
+            let sigil = keyed(1, 9, 9, anchor);
+            Entry {
+                d: crate::claim::sigil::sigil_digest(&sigil.nullifier().0, &sigil.msg, &anchor),
+                t: sigil.t,
+            }
+        }
+
+        fn nullifier(&self) -> Nullifier {
+            keyed(1, 0, 0, LedgerRef::genesis()).nullifier()
+        }
+
+        /// The window leaf for key 1 at `ordinal`, under the tip.
+        fn sighting(&self, ordinal: u64) -> Option<Sighting> {
+            let root = self.vrpc.ledger().lock().unwrap().root();
+            window_sighting(self.vrpc.ledger(), self.nullifier(), ordinal, root)?
+                .verify(&self.nullifier())
+                .map(|(_, sighting)| sighting)
         }
     }
 
-    /// The deadline's window is rebuilt from retained blocks, and the block
-    /// that prunes the oldest of them can land while the proof is made.
-    /// What the tile takes was read with the plan, so the proof is served.
+    /// Key 1's blocks with entries among `first..=last`.
+    fn list(chain: &Chain, first: u64, last: u64) -> Vec<ListBlock> {
+        let ledger = chain.vrpc.ledger().lock().unwrap();
+        ledger.list_blocks(&chain.nullifier(), first, last).unwrap()
+    }
+
+    /// An unlanded sigil anchored at block 2, `A = 2` and `B = 4`, with spam
+    /// under its nullifier before the anchor, in its admissible range
+    /// `(2, 4]` and after it, expires: the list from the link of block 2
+    /// holds no `(d, t)` of it in `(2, 4]`. The evidence exists once the tip
+    /// reaches `D = 4`, is opened at the tip up to `a + B = 6` and at 6
+    /// after that, and each tamper is refused
+    /// (`docs/shielded-csv-sigil-mac.md` §10 item 12).
     #[test]
-    fn a_block_pruning_the_deadline_window_mid_request_leaves_the_proof() {
+    fn an_unlanded_sigil_with_spam_under_its_nullifier_expires_and_tampers_are_refused() {
+        let mut chain = Chain::new(2);
+        chain.block(&[(1, 1)]);
+        chain.block(&[(6, 6)]);
+        let a = 2;
+        chain.block(&[(2, 2), (3, 3)]);
+        let nullifier = chain.nullifier();
+        let consensus = chain.consensus();
+        let anchor = chain.roots[a];
+        let entry = chain.unlanded(a);
+        // The tip is before `D`: no evidence yet.
+        assert!(candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).is_none());
+        chain.block(&[]);
+        chain.block(&[(4, 4)]);
+        let honest = candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).unwrap();
+        let blocks = list(&chain, 1, 5);
+        let [one, two, three, five] = [0, 1, 2, 3].map(|i| blocks[i].clone());
+        assert_eq!(honest.root, chain.roots[5]);
+        assert_eq!(honest.window.block.ordinal, 5);
+        let start = ExpiryStart::Before {
+            prev: list::extend(&list::EMPTY, std::slice::from_ref(&one)),
+            block: ListSegment::of(&two),
+        };
+        assert_eq!(honest.start, start);
+        assert_eq!(honest.blocks, std::slice::from_ref(&three));
+        assert_eq!(honest.sealed, [ListSegment::of(&five)]);
+        assert!(honest.verify(&nullifier, &entry, &anchor, &consensus));
+        assert_eq!(
+            CandidateExpiryResponse::from_bytes(&honest.to_bytes()).as_ref(),
+            Some(&honest)
+        );
+        let refused = |evidence: &CandidateExpiryResponse| {
+            !evidence.verify(&nullifier, &entry, &anchor, &consensus)
+        };
+
+        // A landed entry is not expired, and the evidence is for its anchor.
+        let landed = three.entries[1];
+        assert!(!honest.verify(&nullifier, &landed, &anchor, &consensus));
+        assert!(!honest.verify(&nullifier, &entry, &chain.roots[3], &consensus));
+        // A block after `D` may be opened too.
+        let mut opened = honest.clone();
+        opened.blocks.push(five.clone());
+        opened.sealed.clear();
+        assert!(opened.verify(&nullifier, &entry, &anchor, &consensus));
+
+        let mut dropped = honest.clone();
+        dropped.blocks[0].entries.pop();
+        assert!(refused(&dropped), "an entry dropped from a block");
+        let mut skipped = honest.clone();
+        skipped.blocks.clear();
+        assert!(refused(&skipped), "a block skipped");
+        let mut empty = honest.clone();
+        empty.start = ExpiryStart::Empty;
+        assert!(refused(&empty), "the empty head where the list went on");
+        // Each of the following links to the leaf's head.
+        let mut hidden = honest.clone();
+        hidden.start = ExpiryStart::Before {
+            prev: list::extend(&list::EMPTY, &[one.clone(), two.clone()]),
+            block: ListSegment::of(&three),
+        };
+        hidden.blocks.clear();
+        assert!(refused(&hidden), "a start after the anchor");
+        let mut early = honest.clone();
+        early.start = ExpiryStart::Before {
+            prev: list::EMPTY,
+            block: ListSegment::of(&one),
+        };
+        early.blocks = vec![two.clone(), three.clone()];
+        assert!(refused(&early), "a block at or before the anchor");
+        let mut sealed = honest.clone();
+        sealed.blocks.clear();
+        sealed.sealed.insert(0, ListSegment::of(&three));
+        assert!(refused(&sealed), "a block of (a, D] by its segment alone");
+        let mut before = honest.clone();
+        before.window =
+            serving::window_sighting(chain.vrpc.ledger(), &nullifier, 3, &honest.root).unwrap();
+        before.sealed.clear();
+        assert!(refused(&before), "the window at a block before D");
+        // Out of order, and so not the list either.
+        let mut swapped = honest.clone();
+        swapped.blocks = vec![five.clone(), three.clone()];
+        swapped.sealed.clear();
+        assert!(refused(&swapped), "blocks out of order");
+
+        // Up to `a + B` the window is the tip's; past it, the one at `a + B`.
+        chain.block(&[(5, 5)]);
+        let at_last = candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).unwrap();
+        assert_eq!(at_last.window.block.ordinal, 6);
+        assert!(at_last.verify(&nullifier, &entry, &anchor, &consensus));
+        chain.block(&[(7, 7)]);
+        let past = candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).unwrap();
+        assert_eq!((past.root, past.window.block.ordinal), (chain.roots[6], 6));
+        assert!(past.verify(&nullifier, &entry, &anchor, &consensus));
+        let root = chain.roots[7];
+        let mut late = past.clone();
+        late.window = serving::window_sighting(chain.vrpc.ledger(), &nullifier, 7, &root).unwrap();
+        late.consistency = serving::consistency_between_roots(
+            chain.vrpc.ledger(),
+            &anchor.digest(),
+            &root.digest(),
+            u64::MAX,
+        )
+        .unwrap();
+        late.root = root;
+        late.sealed.push(ListSegment::of(&list(&chain, 7, 7)[0]));
+        assert!(refused(&late), "the window after a + B");
+    }
+
+    /// The list restarts inside the admissible range: an entry at block 2
+    /// is in the window at the anchor's block 3 and leaves it at block
+    /// `2 + B = 6`, and spam at `D = 7` starts a new list from the empty
+    /// head. The evidence links from the empty head; linked from block 2
+    /// it is refused (`docs/shielded-csv-sigil-mac.md` §10 item 12).
+    #[test]
+    fn a_list_restarted_inside_the_range_expires_from_the_empty_head() {
+        let mut chain = Chain::new(4);
+        chain.block(&[]);
+        chain.block(&[(1, 1)]);
+        for _ in 3..=6 {
+            chain.block(&[]);
+        }
+        chain.block(&[(2, 2)]);
+        let a = 3;
+        let (nullifier, anchor, entry) = (chain.nullifier(), chain.roots[a], chain.unlanded(a));
+        let consensus = chain.consensus();
+        assert!(matches!(chain.sighting(3), Some(Sighting::Present { .. })));
+        assert_eq!(chain.sighting(6), Some(Sighting::Absent));
+        let honest = candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).unwrap();
+        assert_eq!(honest.start, ExpiryStart::Empty);
+        assert!(honest.verify(&nullifier, &entry, &anchor, &consensus));
+        let mut from = honest.clone();
+        from.start = ExpiryStart::Before {
+            prev: list::EMPTY,
+            block: ListSegment::of(&list(&chain, 2, 2)[0]),
+        };
+        assert!(!from.verify(&nullifier, &entry, &anchor, &consensus));
+    }
+
+    /// The window keeps an entry for `B` blocks: one at block `e` is in it
+    /// at `e + B - 1` and gone at `e + B`. With `A = B` and the only entry
+    /// in range at the first admissible block `a + 1`, the leaf is still
+    /// present at `D = a + B`, and the evidence holds that entry.
+    #[test]
+    fn an_entry_at_the_first_admissible_block_is_in_the_window_at_d() {
+        let mut chain = Chain::new(4);
+        chain.block(&[]);
+        chain.block(&[]);
+        let a = 2;
+        chain.block(&[(1, 1)]);
+        for _ in 4..=7 {
+            chain.block(&[]);
+        }
+        let (nullifier, anchor, entry) = (chain.nullifier(), chain.roots[a], chain.unlanded(a));
+        let consensus = chain.consensus();
+        assert!(matches!(chain.sighting(6), Some(Sighting::Present { .. })));
+        assert_eq!(chain.sighting(7), Some(Sighting::Absent));
+        let honest = candidate_expiry(chain.vrpc.ledger(), nullifier, &anchor).unwrap();
+        assert_eq!(honest.root, chain.roots[6]);
+        assert_eq!(honest.start, ExpiryStart::Empty);
+        assert_eq!(honest.blocks.len(), 1);
+        assert!(honest.verify(&nullifier, &entry, &anchor, &consensus));
+        let landed = honest.blocks[0].entries[0];
+        assert!(!honest.verify(&nullifier, &landed, &anchor, &consensus));
+    }
+
+    /// A pruned vRPC retaining exactly `B` blocks serves the evidence from
+    /// its tip while the tip is in `[D, a + B]`, here with the nullifier in
+    /// no window, and not once block `a + 1` has left retention.
+    #[test]
+    fn a_pruned_vrpc_serves_expiry_while_its_tip_is_within_a_window_of_the_anchor() {
         use crate::testing::{bundle, sigil_anchored};
 
         let mut service = Vrpc::new(VrpcConfig {
-            uniqueness_window: 4,
-            max_anchor_age: 4,
-            retention: 5,
+            uniqueness_window: 2,
+            max_anchor_age: 1,
+            retention: 2,
         });
+        let consensus = service.ledger().lock().unwrap().config().consensus;
         let filler = |service: &mut Vrpc, height: u32| {
-            let root = service.ledger().lock().unwrap().root();
-            let sigil = sigil_anchored(u128::from(height) + 100, root);
+            let tip = service.ledger().lock().unwrap().tip();
+            let sigil = sigil_anchored(u128::from(height) + 100, tip);
             assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
             service.ledger().lock().unwrap().root()
         };
-        let mut roots = vec![StateRoot::genesis()];
-        for height in 1..=13 {
-            roots.push(filler(&mut service, height));
-        }
-        let (end, deadline, tip) = (roots[8], roots[12], roots[13]);
-        let nullifier = sigil_anchored(7, end).nullifier();
-        // Blocks 9 to 13 are retained: the deadline's window, 9 to 12, is
-        // whole until block 14 lands, and the tip is past the live window.
-        let racing = Racing {
-            land: std::cell::Cell::new(Some((14, sigil_anchored(114, tip)))),
-            service: std::cell::RefCell::new(&mut service),
-        };
-        let raced = candidate_expiry(&racing, nullifier, &end).unwrap();
-        assert!(racing.land.take().is_none(), "the block landed meanwhile");
-        assert_eq!(raced.root, deadline);
-        assert_eq!(raced.verify(&nullifier, &end, 4), Some(4));
-    }
-
-    /// Past the deadline a pruned vRPC can no longer rebuild the window
-    /// there, but while its tip window still holds every admissible block it
-    /// proves the candidate dead from the tip.
-    #[test]
-    fn a_pruned_vrpc_proves_expiry_from_its_tip_after_the_deadline() {
-        use crate::testing::{bundle, sigil_anchored};
-
-        let config = VrpcConfig {
-            uniqueness_window: 4,
-            max_anchor_age: 2,
-            retention: 4,
-        };
-        let mut service = Vrpc::new(config);
-        let land = |service: &mut Vrpc, height: u32, sigil| {
-            assert_eq!(service.ingest_block(height, [bundle(&[sigil])]).accepted, 1);
-            service.ledger().lock().unwrap().root()
-        };
-        let filler = |service: &mut Vrpc, height: u32| {
-            let root = service.ledger().lock().unwrap().root();
-            land(
-                service,
-                height,
-                sigil_anchored(u128::from(height) + 100, root),
-            )
-        };
-        let mut end = StateRoot::genesis();
-        for height in 1..=8 {
-            end = filler(&mut service, height);
-        }
-        let candidate = sigil_anchored(7, end);
+        filler(&mut service, 1);
+        let end = filler(&mut service, 2);
+        let candidate = sigil_anchored(7, service.ledger().lock().unwrap().tip());
         let nullifier = candidate.nullifier();
-        let covered = |service: &Vrpc| {
-            candidate_expiry(service.ledger(), nullifier, &end)
-                .map(|expiry| (expiry.root, expiry.verify(&nullifier, &end, 4)))
+        let entry = Entry {
+            d: [7; 32],
+            t: candidate.t,
         };
-        filler(&mut service, 9);
-        let deadline = filler(&mut service, 10);
-        assert_eq!(covered(&service), Some((deadline, Some(2))));
-        // The deadline's window reaches back to block 7, which is gone.
-        let tip = filler(&mut service, 11);
-        assert_eq!(covered(&service), Some((tip, Some(3))));
-        let tip = filler(&mut service, 12);
-        assert_eq!(covered(&service), Some((tip, Some(4))));
-        // A block landing while that last proof is made changes nothing:
-        // the tip and its tile were taken in one hold of the ledger.
-        let racing = Racing {
-            land: std::cell::Cell::new(Some((13, sigil_anchored(113, tip)))),
-            service: std::cell::RefCell::new(&mut service),
-        };
-        let raced = candidate_expiry(&racing, nullifier, &end).unwrap();
-        assert!(racing.land.take().is_none(), "the block landed meanwhile");
-        assert_eq!(raced.root, tip);
-        assert_eq!(raced.verify(&nullifier, &end, 4), Some(4));
-        // With that block the tip's window has let go of block 9.
-        assert_eq!(covered(&service), None);
-
-        // Published in time, the candidate is in every window that could
-        // have proved it absent.
-        let mut service = Vrpc::new(config);
-        let mut end = StateRoot::genesis();
-        for height in 1..=8 {
-            end = filler(&mut service, height);
+        for (height, ordinal) in [(3, 3), (4, 4)] {
+            let tip = filler(&mut service, height);
+            let expiry = candidate_expiry(service.ledger(), nullifier, &end).unwrap();
+            assert_eq!(expiry.root, tip);
+            assert_eq!(expiry.window.block.ordinal, ordinal);
+            assert_eq!(expiry.start, ExpiryStart::Empty);
+            assert!(expiry.verify(&nullifier, &entry, &end, &consensus));
         }
-        let candidate = sigil_anchored(7, end);
-        filler(&mut service, 9);
-        land(&mut service, 10, candidate);
-        filler(&mut service, 11);
-        assert!(candidate_expiry(service.ledger(), candidate.nullifier(), &end).is_none());
+        filler(&mut service, 5);
+        assert!(candidate_expiry(service.ledger(), nullifier, &end).is_none());
     }
 
     #[test]
@@ -1024,18 +1425,20 @@ mod tests {
             retention: 2,
         });
         let end = service.ledger().lock().unwrap().root();
-        let candidate = sigil_anchored(1, end);
+        let at_end = service.ledger().lock().unwrap().tip();
+        let candidate = sigil_anchored(1, at_end);
         assert_eq!(
             service
-                .ingest_block(1, [bundle(&[sigil_anchored(2, end)])])
+                .ingest_block(1, [bundle(&[sigil_anchored(2, at_end)])])
                 .accepted,
             1
         );
         assert_eq!(service.ingest_block(2, [bundle(&[candidate])]).accepted, 1);
         let published = service.ledger().lock().unwrap().root();
+        let at_published = service.ledger().lock().unwrap().tip();
         assert_eq!(
             service
-                .ingest_block(3, [bundle(&[sigil_anchored(3, published)])])
+                .ingest_block(3, [bundle(&[sigil_anchored(3, at_published)])])
                 .accepted,
             1
         );
@@ -1065,8 +1468,8 @@ mod tests {
         };
         let mut service = FullVrpc::new(config);
         let land = |service: &mut FullVrpc, height, key| {
-            let root = service.ledger().lock().unwrap().root();
-            let outcome = service.ingest_block(height, [bundle(&[sigil_anchored(key, root)])]);
+            let tip = service.ledger().lock().unwrap().tip();
+            let outcome = service.ingest_block(height, [bundle(&[sigil_anchored(key, tip)])]);
             assert_eq!(outcome.accepted, 1);
             service.ledger().lock().unwrap().root()
         };
@@ -1075,7 +1478,7 @@ mod tests {
             land(&mut service, height, u128::from(height) + 100);
         }
         let endpoint = land(&mut service, 5, 105);
-        let nullifier = sigil_anchored(5, endpoint).nullifier();
+        let nullifier = sigil_anchored(5, LedgerRef::genesis()).nullifier();
         let inclusive =
             canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::At(old))
                 .expect("account lookup includes the account anchor's block");
@@ -1090,8 +1493,8 @@ mod tests {
         );
         service.ingest_block(6, [b"unrelated"]);
         land(&mut service, 7, 107);
-        let deadline = land(&mut service, 8, 108);
-        land(&mut service, 9, 5);
+        land(&mut service, 8, 108);
+        let tip = land(&mut service, 9, 5);
         let (recent, archive) = (
             recent_inclusion_from(service.ledger(), nullifier, InclusionStart::After(endpoint))
                 .unwrap(),
@@ -1102,12 +1505,20 @@ mod tests {
         assert_eq!(archive.inclusion.block.ordinal, 8);
         assert_eq!(archive.inclusion.block.height, 9);
         let expiry = candidate_expiry(service.ledger(), nullifier, &endpoint).unwrap();
-        assert_eq!(expiry.root, deadline);
-        assert_eq!(expiry.tiles.last().unwrap().block.ordinal, 7);
+        // The late landing is after `D = 7`, within `a + B = 9` of the
+        // tip: by its segment, in the tip's window.
+        assert_eq!(expiry.root, tip);
+        assert_eq!(expiry.window.block.ordinal, 8);
         assert_eq!(
-            expiry.verify(&nullifier, &endpoint, config.uniqueness_window),
-            Some(2)
+            expiry.sealed.iter().map(|b| b.ordinal).collect::<Vec<_>>(),
+            [8]
         );
+        let entry = Entry {
+            d: [5; 32],
+            t: sigil_anchored(5, LedgerRef::genesis()).t,
+        };
+        let consensus = service.ledger().lock().unwrap().config().consensus;
+        assert!(expiry.verify(&nullifier, &entry, &endpoint, &consensus));
 
         for height in 10..25 {
             land(&mut service, height, u128::from(height) + 100);
@@ -1142,6 +1553,149 @@ mod tests {
         })
     }
 
+    /// A landing names the published leaf a pair was accepted as and
+    /// `rest`: the leaf's head is the block's, an entry first in its block
+    /// links it over the head before, and each entry over its `rest` is the
+    /// `rest` of the one before, so the block's whole segment is reproduced
+    /// in order. A pair never accepted, or accepted before the root asked
+    /// after, is absent; one asked after a root whose next block a pruned
+    /// ledger no longer keeps is not kept.
+    #[test]
+    fn a_landing_opens_the_head_and_the_segment_of_its_block() {
+        let mut vrpc = vrpc(4, 8);
+        let key =
+            crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap());
+        let mac = |t: u8| {
+            key.sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment([1; 32]),
+                &LedgerRef::genesis(),
+                [t; 16],
+            )
+        };
+        let nullifier = mac(1).nullifier();
+        let genesis = StateRoot::genesis();
+        vrpc.ingest_block(1, [bundle(&[mac(1), mac(2), mac(3)])]);
+        let first = vrpc.ledger().lock().unwrap().root();
+        vrpc.ingest_block(2, [bundle(&[sigil(1)])]);
+        vrpc.ingest_block(3, [bundle(&[mac(4)])]);
+        let root = vrpc.ledger().lock().unwrap().root();
+        let head_at = |ordinal: u64| match vrpc
+            .window_sighting(nullifier, ordinal, root)
+            .unwrap()
+            .verify(&nullifier)
+        {
+            Some((_, Sighting::Present { head })) => head,
+            Some((_, Sighting::Absent)) => list::EMPTY,
+            None => panic!("a sighting under the root it names"),
+        };
+        let blocks = vrpc.list(nullifier, 1).unwrap().blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].entries.len(), 3);
+        for block in &blocks {
+            let n = block.ordinal;
+            let mut segment = list::segment(&block.entries);
+            for (at, entry) in block.entries.iter().enumerate() {
+                let landing = vrpc.landing(nullifier, *entry, genesis).unwrap();
+                assert!(landing.verify(&nullifier, entry));
+                assert!(!landing.verify(&sigil(1).nullifier(), entry));
+                assert_eq!(landing.inclusion.block.ordinal, n);
+                assert_eq!(entry.over(&landing.rest), segment);
+                segment = landing.rest;
+                assert_eq!(landing.inclusion.record.head, head_at(n));
+                if at == 0 {
+                    assert_eq!(
+                        list::link(&head_at(n - 1), &entry.over(&landing.rest), n),
+                        head_at(n)
+                    );
+                }
+            }
+            assert_eq!(segment, list::EMPTY);
+        }
+        let stranger = list::Entry {
+            d: [9; 32],
+            t: [9; 16],
+        };
+        assert_eq!(
+            vrpc.landing(nullifier, stranger, genesis),
+            Err(NoLanding::Absent)
+        );
+        assert_eq!(
+            vrpc.landing(nullifier, blocks[0].entries[0], first),
+            Err(NoLanding::Absent)
+        );
+        assert!(vrpc.landing(nullifier, blocks[1].entries[0], first).is_ok());
+        // Retaining two blocks, block 1 has left: after the genesis root
+        // nothing is told, after block 1's root the three blocks are kept.
+        let mut pruned = self::vrpc(2, 2);
+        for (height, sigils) in [
+            (1, [mac(1)]),
+            (2, [sigil(1)]),
+            (3, [mac(4)]),
+            (4, [sigil(2)]),
+        ] {
+            pruned.ingest_block(height, [bundle(&sigils)]);
+        }
+        let kept = pruned.ledger().lock().unwrap().root_after(2).unwrap();
+        assert_eq!(
+            pruned.landing(nullifier, blocks[1].entries[0], genesis),
+            Err(NoLanding::NotKept)
+        );
+        assert!(
+            pruned
+                .landing(nullifier, blocks[1].entries[0], kept)
+                .is_ok()
+        );
+        assert_eq!(
+            pruned.landing(nullifier, stranger, kept),
+            Err(NoLanding::Absent)
+        );
+    }
+
+    /// A list response links to the tip's head from the head the client
+    /// starts at, and from no other; a sighting response reads each block's
+    /// window under the root it names, and survives the wire.
+    #[test]
+    fn list_and_sighting_responses_verify_against_the_window() {
+        let mut vrpc = vrpc(4, 8);
+        let key =
+            crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap());
+        let mac = |t: u8| {
+            key.sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment([1; 32]),
+                &LedgerRef::genesis(),
+                [t; 16],
+            )
+        };
+        let nullifier = mac(1).nullifier();
+        vrpc.ingest_block(1, [bundle(&[mac(1), mac(2)])]);
+        vrpc.ingest_block(2, [bundle(&[sigil(1)])]);
+        vrpc.ingest_block(3, [bundle(&[mac(3)])]);
+        let list = vrpc.list(nullifier, 1).unwrap();
+        assert_eq!(list.blocks.len(), 2);
+        let list = ListResponse::from_bytes(&list.to_bytes()).unwrap();
+        assert!(list.verify(&nullifier, &list::EMPTY));
+        assert!(!list.verify(&nullifier, &[1; 32]));
+        assert!(!list.verify(&sigil(1).nullifier(), &list::EMPTY));
+        let later = vrpc.list(nullifier, 2).unwrap();
+        let head = list::extend(&list::EMPTY, &list.blocks[..1]);
+        assert!(later.verify(&nullifier, &head));
+        assert!(!later.verify(&nullifier, &list::EMPTY));
+
+        let root = vrpc.ledger().lock().unwrap().root();
+        let at = |ordinal| {
+            let response = vrpc.window_sighting(nullifier, ordinal, root).unwrap();
+            SightingResponse::from_bytes(&response.to_bytes())
+                .unwrap()
+                .verify(&nullifier)
+        };
+        assert_eq!(at(0), Some((0, Sighting::Absent)));
+        assert_eq!(at(1), Some((1, Sighting::Present { head })));
+        assert_eq!(at(2), Some((2, Sighting::Present { head })));
+        let tip = list::extend(&list::EMPTY, &list.blocks);
+        assert_eq!(at(3), Some((3, Sighting::Present { head: tip })));
+        assert!(vrpc.window_sighting(nullifier, 4, root).is_none());
+    }
+
     /// The wire bytes of an inclusion response, pinned by length and digest:
     /// a wallet sends and persists it, and nothing else pins it. Most of the
     /// length is the fixed-depth paths (`docs/consensus.md`), whatever the
@@ -1157,8 +1711,8 @@ mod tests {
                 hex::encode(crate::hash::hash(crate::hash::Untagged, &[&bytes]))
             ),
             (
-                2571,
-                "9a1dcec72fc4501e63229b93527146069c0e07cf07b63fd1ffd9d156dde5c74f".to_string()
+                2587,
+                "97d1046f68ab7f99abef4d0cd631fbd8535679d6fd2c29b852812837e14e19c1".to_string()
             )
         );
     }

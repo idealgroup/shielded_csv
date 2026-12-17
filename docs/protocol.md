@@ -31,18 +31,23 @@ entire batch). Each ordered BIP 458 input consists of
 the x-only nullifier key, the 32-byte sigil signing digest, and the original
 signature. Each entry retains its public nonce. One shared scalar replaces the
 individual response scalars. Receipts still cover the original signed sigil.
+A group names its anchor by the anchor's leaf count `n`, never its root: the
+signing digest is over the anchor's signed root, which the publisher and every
+node read from their own history at `n`, so a sigil signed over another
+history fails its signature check there.
 The construction follows [BIP 458](https://github.com/bitcoin/bips/blob/master/bip-0458.mediawiki),
 including the `BIP0458/randomizer` tag and the first coefficient of one.
 
 ```text
-group   = anchor32 ‖ count_u8 ‖ (nullifier32 ‖ commitment32 ‖ nonce32){count}
+group   = anchor_n_le64 ‖ count_u8 ‖ (nullifier32 ‖ commitment32 ‖ nonce32 ‖ tag16){count}
 body    = aggregate_response32 ‖ group+
 bundle  = publisher32 ‖ publisher_sig64 ‖ body
 publisher signing digest = H(0x26 ‖ publisher32 ‖ body)
 ```
 
 Ingest verifies the publisher signature and the aggregate for the complete
-ordered set. An invalid aggregate rejects the entire bundle. With a valid
+ordered set. An invalid aggregate rejects the entire bundle, and so does a
+group whose count is past the ledger's tip, since no root there checks it. With a valid
 aggregate, L1 sequencing still applies freshness and uniqueness per sigil.
 Validator sequencing verifies one aggregate per batch, rejects the entire
 batch if it fails, and then requires every entry of each block to be
@@ -71,11 +76,11 @@ The wire encoding (`encode_bundle`, protocol format) is hand-rolled rather
 than bincode, since every node must agree on it byte for byte. Each anchor is
 written once per group of sigils sharing it. `Bundle::signed` sorts the sigils
 by anchor, then nullifier, and `decode_bundle` admits only that unique
-encoding — entries strictly increasing by (anchor, nullifier), groups of 1 to
+encoding — entries strictly increasing by (anchor count, nullifier), groups of 1 to
 255, an anchor starting a second group only after a full one — so the
 publisher's order is also the block tree's leaf order and the order the
 aggregate is verified in. For `n` sigils and `g` groups the bundle takes
-`128 + 33g + 96n` bytes, saving `32(n−1)` bytes versus the full-signature
+`128 + 9g + 112n` bytes, saving `32(n−1)` bytes versus the full-signature
 bundle. A single sigil's aggregate is its own response (the first BIP 458
 coefficient is one), so a bundle of one sigil is checked as the ordinary
 BIP340 signature `nonce ‖ response`.
@@ -193,9 +198,12 @@ The wallet's full **sigil** represents an **account-state transition**
 It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
 finalised** `cm(Σ)` (the spec's `ξ = (P, cm(Σ), anchor, sig)`), an
-**anchor** (the signed root of the account's anchor, `StateRoot::of(anchor)`,
-which is also its ledger state when it signs), and a BIP340 Schnorr signature by
-`P` over `H(0x06 ‖ cm(Σ) ‖ anchor)`. The commitment is to Σ — the state `P`
+**anchor**, the leaf count `n` of the account's anchor (which is also its
+ledger state when it signs), and a BIP340 Schnorr signature by `P` over
+`H(0x06 ‖ cm(Σ) ‖ StateRoot::of(anchor) ‖ t)`, the anchor's signed root,
+which the sigil does not carry: a verifier reads it from its own history at
+`n`. The standalone sigil is `P ‖ cm(Σ) ‖ n_le64 ‖ sig ‖ t`, 152 bytes
+(`Sigil::canonical_bytes`). The commitment is to Σ — the state `P`
 belongs to, with the outgoing coins already in its pending tree — *not* the
 successor: it is what the ratchet opens against the finalised state.
 `Wallet::finalise` therefore commits the state it signs; the keys rotate at the
@@ -207,9 +215,9 @@ hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier`, from `P` by its
 `From<PublicKey>`), and name a
 sigil without its signature by the sigil digest
 `ξd = H_XI(nf ‖ cm(Σ) ‖ anchor.root ‖ anchor.n)` (`sigil_digest`), the anchor
-as the ledger pair ingest opens it to. The anchor is checked at ingest for
-**freshness** — it must name one of the last `A` roots of this ledger's own
-history. Fork recovery and account rollback are not implemented.
+as the ledger pair ingest reads at `n` in its own history. The anchor is
+checked at ingest for **freshness** — `n` must be the count of one of the last
+`A` roots of this ledger's own history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: a Send has sixteen slots, the payments in the first and fillers
@@ -354,7 +362,7 @@ When the permissioned publisher accepts a sigil, it answers with a receipt: a
 BIP340 signature by the publisher key over
 
 ```
-H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ anchor ‖ sig)   // 1 + 32 + 160 bytes
+H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ n_le64 ‖ sig ‖ t)   // 1 + 32 + 152 bytes
 ```
 
 the publisher's x-only key and the sigil in its `canonical_bytes` form
@@ -368,10 +376,11 @@ payee inside its pending coin, so the payee holds the same promise, and checks
 it under the same key.
 
 The preimage names no network, and does not need to. The sigil inside it is
-anchored at a ledger root, and every root commits to its network's genesis
-leaf, which commits the [network identity](consensus.md#network-identity):
-two networks share no root, so a sigil, and a receipt for it, belongs to
-one. Where two deployments share a publisher key (the default demo key, which
+signed over the ledger root at its anchor's count, and every root commits to
+its network's genesis leaf, which commits the
+[network identity](consensus.md#network-identity): two networks share no
+root, so a sigil verifies on one network only, and a receipt for it promises
+an ingestion only there. Where two deployments share a publisher key (the default demo key, which
 the example config, `scripts/demo.sh` and the deployed demo node all use), a
 receipt signed on one still verifies as a signature on the other, but it is
 for a sigil the other ledger refuses as stale, so it promises nothing there.
@@ -411,7 +420,10 @@ body_digest = H(0x2e ‖ group+)
 (`block_body_digest` in `claim::sigil` and `crates/core/src/validator.rs`;
 **protocol format**, both pinned in their tests), where `network` is the
 [network identity](consensus.md#network-identity) and `body_digest` hashes the
-block's anchor groups exactly as the batch carries them. The message needs no
+block's anchor groups exactly as the batch carries them, each anchor as its
+count: the root after the block, which the message signs, fixes the history
+the counts are read in, and a node checks the signature on a block ahead of
+its ledger, before it has the roots at those counts. The message needs no
 publisher field: under validator sequencing the network identity covers the
 validator key, in both its publisher and its sequencer slot, so a signature
 made for one network names its publisher too. The signature verifies only
@@ -426,7 +438,7 @@ under another ordinal fails there
 block produces is checked when the block is applied. The root costs 32 bytes
 a block. Without it the signature could not be checked until then, and the
 ordinal would be unauthenticated for exactly the blocks that have to wait.
-A block's sigils are in publication order (anchor, then nullifier), since
+A block's sigils are in publication order (anchor count, then nullifier), since
 the group encoding requires it. The encoding is unique: at least one block,
 each body in its unique form, nothing trailing.
 
@@ -487,7 +499,7 @@ signature individually before applying a block (`Ledger::apply_block`), since
 no batch aggregate vouches for a logged block.
 
 For a batch of `k` blocks holding `n` sigils in `g` anchor groups in all, the
-payload takes `40 + 100k + 33g + 96n` bytes (`BATCH_OVERHEAD`,
+payload takes `40 + 1,673k + 9g + 112n` bytes (`BATCH_OVERHEAD`,
 `CARRIED_BLOCK_OVERHEAD`): per block its length, root and validator signature.
 
 ## Payment requests
@@ -791,11 +803,11 @@ the same values.
   |---|---|---|
   | `0x21` | identity ‖ balance_le ‖ nf_cur | `AccountRecord::hash`, the base of the wallet's coin seeds |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_seed`, the seed a wallet picks for a coin |
-  | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
+  | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce ‖ t){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
   | `0x29` | P | `H_nf`, a published key's nullifier digest `nf`, the gap tree's key in the window (`Nullifier`'s `From<PublicKey>`) |
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) ‖ nonce (32 bytes) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
-  | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
+  | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce ‖ t){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
   | `0x30` | txid ‖ vout_le32 | `deposit_coin_seed`, a deposit coin's seed `depSeed`, whose ID is `H_DEP(seed)` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
 
   Retired ledger-side labels, never reused: `0x20` (the account commitment,

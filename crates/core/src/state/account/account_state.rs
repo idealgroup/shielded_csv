@@ -1,16 +1,16 @@
 //! The account state and its committed record — the live, shipping account
 //! model.
 //!
-//! [`AccountRecord`] is the data that is committed and proven: the keys,
-//! ledger and coins records under one account commitment
-//! (`docs/morps.md` §4). It carries no key — only the
-//! nullifiers' digests; the wallet re-derives the keys from its seed and
-//! rotation index.
+//! [`AccountRecord`] is the data that is committed and proven: the core,
+//! the excluded point, the ledger state and the mode under one account
+//! commitment (`docs/shielded-csv-sigil-mac.md` §3.1). It carries no key —
+//! only the key slots' digests; the wallet re-derives the keys from its seed
+//! and rotation index.
 //!
 //! [`AccountState`] is everything the owner holds for the account: the
 //! record, the coins and finalisations behind its trees, and the trees,
 //! kept built. The shipping `Wallet` owns one and drives it (`send`,
-//! `receive`, `mint`, `exclude`, `ratchet`: one method a transition, each
+//! `receive`, `mint`, `exclude`, `disprove`, `ratchet`: one method a transition, each
 //! moving the state in place and returning the witness its relation takes,
 //! and [`AccountState::undo`] back to the prior record when the proof is
 //! refused), and takes from it the witnesses the relations need.
@@ -24,8 +24,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::coin::{Coin, CoinId, PendingRoot, Received, ReceivedCoinsRoot, coin_seed};
-use crate::claim::sigil::AccountStateCommitment;
-use crate::hash::{Digest, hash, kind};
+use crate::claim::sigil::{AccountStateCommitment, list::key_slot};
+use crate::hash::{Digest, ZERO_DIGEST, hash, kind};
 use crate::ledger::LedgerRef;
 use crate::ledger::accumulator::{
     Accumulator, AppendOnlyAccumulator, FinalisationOpening, Finalisations, FinalisationsFrontier,
@@ -110,13 +110,14 @@ impl Finalisation {
 }
 
 /// The committed account record: the data that is persisted and proven, and
-/// what [`Self::commit`] hashes.
+/// what [`Self::commit`] hashes (`docs/shielded-csv-sigil-mac.md` §3.1).
 ///
-/// It holds **no key**: [`Self::nf_cur`] and [`Self::nf_next`] are the
-/// digests of the nullifiers this state's own spend and the one after it
-/// expose ([`Nullifier`](crate::claim::sigil::Nullifier)),
-/// and the secrets stay with whoever can derive them: the wallet, from its
-/// seed and rotation index.
+/// It holds **no key**: [`Self::nf_cur`] and [`Self::c_cur`] are the
+/// digest of the nullifier this state's own sigil exposes and the
+/// commitment to the MAC key that tags it
+/// ([`key_commit`](crate::claim::sigil::list::key_commit)), and
+/// [`Self::next_slot`] the next key slot's digest. The secrets stay with
+/// whoever can derive them: the wallet, from its seed and rotation index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
     /// The account's **identity**, its ID
@@ -124,23 +125,32 @@ pub struct AccountRecord {
     /// addresses open to: one pinned value, so the receive check is an
     /// equality against this account; see [`Self::receive`].
     pub identity: Digest,
-    /// The digest of the nullifier this state's own spend exposes, the
-    /// next sigil's.
+    /// The digest of the nullifier this state's own sigil exposes.
     pub nf_cur: Digest,
-    /// The digest of the nullifier after it, promoted to [`Self::nf_cur`]
-    /// at the next ratchet. Naming a key one state before it is exposed is
-    /// what gives it a birth point: the anchor it is excluded from.
-    pub nf_next: Digest,
+    /// The commitment `C = H_KEYCOMMIT(K)` to the MAC key of this state's
+    /// own sigil.
+    pub c_cur: Digest,
+    /// The next key slot `H_KEYSLOT(nf ‖ C)`, held as its digest and
+    /// opened at the next ratchet, when it becomes the current slot.
+    pub next_slot: Digest,
     /// The latest ledger this account knows of. Moves only to a ledger on
     /// one chain with it, newer or older, against a prefix proof
     /// ([`Chain`](crate::relations::Chain)).
     pub ledger_state: LedgerRef,
-    /// The ledger through which [`Self::nf_cur`] is proven unpublished since
-    /// the account's last finalisation (`docs/morps.md` §4): a ratchet sets it to the
-    /// publication ledger, and an exclusion moves it over blocks it proves
-    /// free of the key. Every valid state holds it a prefix of
-    /// [`Self::ledger_state`].
+    /// The head of [`Self::nf_cur`]'s list the account has disproved
+    /// through, the excluded point's `q`.
+    pub q: Digest,
+    /// The ledger through which the account has excluded [`Self::nf_cur`]
+    /// since its last finalisation, the excluded point's anchor: a ratchet
+    /// sets it to the publication ledger, and an exclusion moves it over
+    /// blocks it proves free of the key or listed through [`Self::q`].
+    /// Every valid state holds it a prefix of [`Self::ledger_state`].
     pub anchor: LedgerRef,
+    /// The segment of the block Disprove is folding, the excluded point's
+    /// `x`; read as zero at [`Mode::None`] ([`Self::segment`]).
+    pub x: Digest,
+    /// Disprove's work inside one block.
+    pub mode: Mode,
     /// The finalisations, one a ratchet, reduced to the tree's frontier:
     /// the record commits to the root and count.
     pub finalisations: FinalisationsFrontier,
@@ -153,20 +163,67 @@ pub struct AccountRecord {
     pub balance: Value,
 }
 
+/// Disprove's work inside one block, the account record's mode byte
+/// (`docs/shielded-csv-sigil-mac.md` §3.1, §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Mode {
+    /// No block in progress: the segment is read as empty.
+    #[default]
+    None = 0,
+    /// Some entries of a block folded, all with invalid tags.
+    Partial = 1,
+    /// The segment holds the account's own sigil and the invalid entries
+    /// ahead of it.
+    Own = 2,
+}
+
+/// The excluded point `(q, anchor, x)`: the list head and the ledger the
+/// account has excluded through, and the segment in progress
+/// (`docs/shielded-csv-sigil-mac.md` §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedPoint {
+    pub q: Digest,
+    pub anchor: LedgerRef,
+    pub x: Digest,
+}
+
+impl ExcludedPoint {
+    /// `excl = H_EXCL(q ‖ anchor.root ‖ anchor.n ‖ x)`, bytes 0–31, 32–63,
+    /// 64–71, 72–103. **Protocol format.**
+    pub fn digest(&self) -> Digest {
+        hash(
+            kind::EXCL,
+            &[
+                &self.q,
+                &self.anchor.root,
+                &self.anchor.n.to_le_bytes(),
+                &self.x,
+            ],
+        )
+    }
+}
+
 impl AccountRecord {
     /// The genesis state of `id`: zero balance, no coins and no
-    /// finalisation, `anchor` and `ledger_state` both at its ledger.
+    /// finalisation, `anchor` and `ledger_state` both at its ledger, an
+    /// empty excluded head and mode none (`docs/shielded-csv-sigil-mac.md`
+    /// §6.1).
     ///
-    /// `nf_cur` is the digest of the key this state's own spend exposes —
-    /// the genesis key the identity binds — and `nf_next` that of the key
-    /// that succeeds it.
+    /// The current key slot is the genesis key's nullifier digest and MAC
+    /// key commitment, which the identity binds, and the next slot is key
+    /// index 1's.
     pub fn genesis(id: &ID) -> Self {
         Self {
             identity: id.identity(),
             nf_cur: id.nullifier_digest(0),
-            nf_next: id.nullifier_digest(1),
+            c_cur: id.mac_commitment(0),
+            next_slot: id.key_slot(1),
             ledger_state: id.ledger,
+            q: ZERO_DIGEST,
             anchor: id.ledger,
+            x: ZERO_DIGEST,
+            mode: Mode::None,
             finalisations: FinalisationsFrontier::default(),
             received: ReceivedCoinsRoot::empty(),
             pending: PendingFrontier::default(),
@@ -186,42 +243,38 @@ impl AccountRecord {
         self.finalisations.leaf_count()
     }
 
-    /// Commitment to this account state, hidden by `blind`: the proven
-    /// record
-    ///
-    /// ```text
-    /// cm = H_ACCOUNT(keys ‖ ledger ‖ coins ‖ blind)   // bytes 0–31, 32–63, 64–95, 96–111
-    /// keys   = H_KEYS(identity ‖ nf_cur ‖ nf_next)
-    /// ledger = H_ACCOUNT_LEDGER(ledger_state.root ‖ anchor.root ‖ finalisations.root
-    ///                           ‖ ledger_state.n ‖ anchor.n ‖ finalisations.n)
-    /// coins  = H_COINS(received.root ‖ pending.root ‖ balance ‖ received.n ‖ pending.n)
-    /// ```
-    ///
-    /// (`docs/morps.md` §4). A sigil signs it, and an
-    /// account transition's proof states it. `blind` hides the *state*,
-    /// and is a different secret from the per-index address blinds.
-    /// **Protocol format.**
-    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        self.commit_over(&self.pending_root(), blind)
+    /// The keys record `H_KEYS(identity ‖ key_slot(nf_cur, c_cur) ‖
+    /// next_slot)`, bytes 0–31, 32–63, 64–95. **Protocol format.**
+    pub fn keys(&self) -> Digest {
+        hash(
+            kind::KEYS,
+            &[
+                &self.identity,
+                &key_slot(&self.nf_cur, &self.c_cur),
+                &self.next_slot,
+            ],
+        )
     }
 
-    /// [`Self::commit`] with `pending` in place of the record's pending tree:
+    /// The core, what a sigil commits to, hidden by `blind`
+    /// (`docs/shielded-csv-sigil-mac.md` §3.1):
+    ///
+    /// ```text
+    /// core  = H_CORE(keys ‖ coins ‖ finalisations.root ‖ finalisations.n ‖ blind)
+    ///                                              // bytes 0–31, 32–63, 64–95, 96–103, 104–119
+    /// coins = H_COINS(received.root ‖ pending.root ‖ balance ‖ received.n ‖ pending.n)
+    /// ```
+    ///
+    /// `blind` hides the state, and is a different secret from the
+    /// per-index address blinds. **Protocol format.**
+    pub fn core(&self, blind: u128) -> Digest {
+        self.core_over(&self.pending_root(), blind)
+    }
+
+    /// [`Self::core`] with `pending` in place of the record's pending tree:
     /// a deposit account's tree, which no frontier holds
     /// ([`crate::claim::deposit::commitment`]).
-    pub(crate) fn commit_over(&self, pending: &PendingRoot, blind: u128) -> AccountStateCommitment {
-        let keys = hash(kind::KEYS, &[&self.identity, &self.nf_cur, &self.nf_next]);
-        let (finalisations, count) = self.finalisations.reference();
-        let ledger = hash(
-            kind::ACCOUNT_LEDGER,
-            &[
-                &self.ledger_state.root,
-                &self.anchor.root,
-                &finalisations,
-                &self.ledger_state.n.to_le_bytes(),
-                &self.anchor.n.to_le_bytes(),
-                &count.to_le_bytes(),
-            ],
-        );
+    pub(crate) fn core_over(&self, pending: &PendingRoot, blind: u128) -> Digest {
         let coins = hash(
             kind::COINS,
             &[
@@ -232,9 +285,63 @@ impl AccountRecord {
                 &pending.n.to_le_bytes(),
             ],
         );
+        let (finalisations, count) = self.finalisations.reference();
+        hash(
+            kind::CORE,
+            &[
+                &self.keys(),
+                &coins,
+                &finalisations,
+                &count.to_le_bytes(),
+                &blind.to_le_bytes(),
+            ],
+        )
+    }
+
+    /// The excluded point as the record holds it.
+    pub fn excluded(&self) -> ExcludedPoint {
+        ExcludedPoint {
+            q: self.q,
+            anchor: self.anchor,
+            x: self.x,
+        }
+    }
+
+    /// The excluded point's digest `H_EXCL`, over `x` as the record holds
+    /// it ([`ExcludedPoint::digest`]).
+    pub fn excl(&self) -> Digest {
+        self.excluded().digest()
+    }
+
+    /// The segment Disprove continues: `x`, or zero at [`Mode::None`]
+    /// (`docs/shielded-csv-sigil-mac.md` §3.1).
+    pub fn segment(&self) -> Digest {
+        match self.mode {
+            Mode::None => ZERO_DIGEST,
+            Mode::Partial | Mode::Own => self.x,
+        }
+    }
+
+    /// Commitment to this account state, its core hidden by `blind`: the
+    /// proven record
+    ///
+    /// ```text
+    /// cm = H_ACCOUNT(core ‖ excl ‖ ledger_state.root ‖ ledger_state.n ‖ mode)
+    ///                                              // bytes 0–31, 32–63, 64–95, 96–103, 104
+    /// ```
+    ///
+    /// (`docs/shielded-csv-sigil-mac.md` §3.1). An account transition's
+    /// proof states it. **Protocol format.**
+    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
         AccountStateCommitment(hash(
             kind::ACCOUNT,
-            &[&keys, &ledger, &coins, &blind.to_le_bytes()],
+            &[
+                &self.core(blind),
+                &self.excl(),
+                &self.ledger_state.root,
+                &self.ledger_state.n.to_le_bytes(),
+                &[self.mode as u8],
+            ],
         ))
     }
 
@@ -274,8 +381,10 @@ impl AccountRecord {
     }
 
     /// Send `coins` (`docs/morps.md` §5): each
-    /// amount debited, and the coins' leaves appended to the pending tree
-    /// through its frontier. Refused with the record unchanged.
+    /// amount debited, the coins' leaves appended to the pending tree
+    /// through its frontier, and the mode set to none, the core changed
+    /// (`docs/shielded-csv-sigil-mac.md` §6.6). Refused with the record
+    /// unchanged.
     pub fn send(&mut self, coins: &[Coin; SEND_SLOTS]) -> Result<(), BalanceError> {
         let mut next = self.clone();
         for coin in coins {
@@ -291,13 +400,15 @@ impl AccountRecord {
                 .append(&coin.outgoing_leaf())
                 .ok_or(BalanceError::PendingFull)?;
         }
+        next.mode = Mode::None;
         *self = next;
         Ok(())
     }
 
     /// Receive `coin`, addressed to this account under `blind` and timed at
-    /// `time`, crediting the balance and moving the ledger state to
-    /// `ledger_state`, the newer of the two.
+    /// `time`, crediting the balance, moving the ledger state to
+    /// `ledger_state`, the newer of the two, and setting the mode to none
+    /// (`docs/shielded-csv-sigil-mac.md` §6.6).
     ///
     /// The address check is an **identity-equality opening**:
     /// `coin.recipient` must equal `H_ADDRESS(identity ‖ blind)` for *this*
@@ -361,27 +472,34 @@ impl AccountRecord {
             n: self.received.n + 1,
         };
         self.ledger_state = ledger_state;
+        self.mode = Mode::None;
         Ok(())
     }
 
-    /// Exclude (`docs/morps.md` §5): the anchor moves
-    /// to `to`, and the ledger state to `ledger_state`, the newer of the two.
-    /// The checks that make it valid are
+    /// Exclude (`docs/shielded-csv-sigil-mac.md` §6.2): the anchor moves
+    /// to `to`, the head to `q` and the ledger state to `ledger_state`, the
+    /// newer of the two. The checks that make it valid are
     /// [`exclude`](crate::relations::state_transition::exclude)'s.
-    pub fn exclude(&mut self, to: LedgerRef, ledger_state: LedgerRef) {
+    pub fn exclude(&mut self, to: LedgerRef, ledger_state: LedgerRef, q: Digest) {
         self.anchor = to;
         self.ledger_state = ledger_state;
+        self.q = q;
     }
 
     /// The ratchet once this state's sigil was published in `published`
-    /// (`docs/morps.md` §5): the pending tree's
-    /// finalisation appended and the tree reset, the key schedule shifted
-    /// down one slot (`nf_cur` takes `nf_next`, and `nf_next` follows), and
-    /// `anchor` and `ledger_state` both at `published`. Refused with the
-    /// record unchanged when the finalisations are full. The checks that
-    /// make it a valid ratchet are
-    /// [`ratchet`](crate::relations::state_transition::ratchet)'s.
-    pub fn ratchet(&mut self, nf_next: Digest, published: LedgerRef) -> Result<(), BalanceError> {
+    /// (`docs/shielded-csv-sigil-mac.md` §6.5): the pending tree's
+    /// finalisation appended and the tree reset, the current key slot
+    /// `(nf, c)` (the opening of [`Self::next_slot`]) and the next slot
+    /// `next_slot`, the excluded point `(0, published, 0)`, mode none and
+    /// `ledger_state` at `published`. Refused with the record unchanged
+    /// when the finalisations are full. The checks that make it a valid
+    /// ratchet are [`ratchet`](crate::relations::state_transition::ratchet)'s.
+    pub fn ratchet(
+        &mut self,
+        (nf, c): (Digest, Digest),
+        next_slot: Digest,
+        published: LedgerRef,
+    ) -> Result<(), BalanceError> {
         let finalisation = Finalisation {
             pending: self.pending_root(),
             published,
@@ -391,20 +509,29 @@ impl AccountRecord {
             .append(&finalisation.leaf())
             .ok_or(BalanceError::FinalisationsFull)?;
         self.pending = PendingFrontier::default();
-        self.nf_cur = self.nf_next;
-        self.nf_next = nf_next;
-        self.anchor = published;
+        (self.nf_cur, self.c_cur, self.next_slot) = (nf, c, next_slot);
+        (self.q, self.anchor, self.x) = (ZERO_DIGEST, published, ZERO_DIGEST);
+        self.mode = Mode::None;
         self.ledger_state = published;
         Ok(())
     }
 
+    /// Disprove (`docs/shielded-csv-sigil-mac.md` §6.3): the head, the
+    /// segment and the mode a step folded to
+    /// ([`Disproof::fold`](crate::relations::state_transition::disprove::Disproof::fold)).
+    pub fn disprove(&mut self, q: Digest, x: Digest, mode: Mode) {
+        (self.q, self.x, self.mode) = (q, x, mode);
+    }
+
     /// Credit `amount` to the balance out of thin air — a bootstrap for the demo
-    /// until there is a real deposit/bridge. Checked against overflow.
+    /// until there is a real deposit/bridge — and set the mode to none, as
+    /// every change to the core does. Checked against overflow.
     pub fn mint(&mut self, amount: Value) -> Result<(), BalanceError> {
         self.balance = self
             .balance
             .checked_add(amount)
             .ok_or(BalanceError::Overflow)?;
+        self.mode = Mode::None;
         Ok(())
     }
 }
@@ -429,8 +556,8 @@ fn newer(a: LedgerRef, b: LedgerRef) -> LedgerRef {
 /// included, made without hashing.
 ///
 /// It holds no key, no blind and no proof. A transition — [`Self::send`],
-/// [`Self::receive`], [`Self::mint`], [`Self::exclude`], [`Self::ratchet`]
-/// — moves the state in place and returns the witness its relation takes
+/// [`Self::receive`], [`Self::mint`], [`Self::exclude`],
+/// [`Self::disprove`], [`Self::ratchet`] — moves the state in place and returns the witness its relation takes
 /// beside the records; a refused one leaves the state unchanged. A caller
 /// keeps the record from before the move to prove the move from, and
 /// returns to it with [`Self::undo`] if the proof is refused.
@@ -739,22 +866,35 @@ impl AccountState {
         self.record.mint(amount)
     }
 
-    /// Move the anchor to `to`, and the ledger state to the newer of the
-    /// two ([`AccountRecord::exclude`]).
-    pub fn exclude(&mut self, to: LedgerRef) {
+    /// Move the anchor to `to`, the head to `q`
+    /// ([`Exclusion::head`](crate::relations::state_transition::exclude::Exclusion::head)),
+    /// and the ledger state to the newer of the two
+    /// ([`AccountRecord::exclude`]).
+    pub fn exclude(&mut self, to: LedgerRef, q: Digest) {
         let ledger_state = newer(self.record.ledger_state, to);
-        self.record.exclude(to, ledger_state);
+        self.record.exclude(to, ledger_state, q);
+    }
+
+    /// Move the head, the segment and the mode to what a Disprove step
+    /// folded them to ([`AccountRecord::disprove`]).
+    pub fn disprove(&mut self, q: Digest, x: Digest, mode: Mode) {
+        self.record.disprove(q, x, mode);
     }
 
     /// Ratchet on a publication in `published` ([`AccountRecord::ratchet`]):
     /// the finalisation appended to the finalisations and their tree, and
     /// the pending tree started afresh. Refused with the state unchanged.
-    pub fn ratchet(&mut self, nf_next: Digest, published: LedgerRef) -> Result<(), BalanceError> {
+    pub fn ratchet(
+        &mut self,
+        current: (Digest, Digest),
+        next_slot: Digest,
+        published: LedgerRef,
+    ) -> Result<(), BalanceError> {
         let finalisation = Finalisation {
             pending: self.record.pending_root(),
             published,
         };
-        self.record.ratchet(nf_next, published)?;
+        self.record.ratchet(current, next_slot, published)?;
         let trees = Trees::held(&mut self.trees);
         trees.finalisations.append(finalisation.leaf());
         trees.pending = PendingCoins::default();
@@ -952,13 +1092,23 @@ mod tests {
         let coins = s.send(&[to(2, 1)]).unwrap();
         let sent = s.clone();
         let batch = s.record().pending_root();
-        let nf = s.record().nf_next;
-        s.ratchet([9; 32], ledger(3)).unwrap();
-        assert_eq!(s.record().nf_cur, nf);
-        assert_eq!(s.record().nf_next, [9; 32]);
+        s.disprove([4; 32], [5; 32], Mode::Own);
+        s.ratchet(([7; 32], [8; 32]), [9; 32], ledger(3)).unwrap();
         assert_eq!(
-            (s.record().anchor, s.record().ledger_state),
-            (ledger(3), ledger(3))
+            (s.record().nf_cur, s.record().c_cur, s.record().next_slot),
+            ([7; 32], [8; 32], [9; 32])
+        );
+        assert_eq!(
+            s.record().excluded(),
+            ExcludedPoint {
+                q: ZERO_DIGEST,
+                anchor: ledger(3),
+                x: ZERO_DIGEST
+            }
+        );
+        assert_eq!(
+            (s.record().mode, s.record().ledger_state),
+            (Mode::None, ledger(3))
         );
         assert_eq!(s.record().pending_root().n, 0);
         assert_eq!(s.record().finalised_count(), 1);
@@ -996,7 +1146,8 @@ mod tests {
         let mut undone = s.clone();
         let ratcheted = {
             let mut r = sent.clone();
-            r.ratchet([9; 32], ledger(3)).unwrap();
+            r.disprove([4; 32], [5; 32], Mode::Own);
+            r.ratchet(([7; 32], [8; 32]), [9; 32], ledger(3)).unwrap();
             r
         };
         undone.undo(ratcheted.record().clone());
@@ -1117,30 +1268,77 @@ mod tests {
         assert_eq!(s.balance, Value(MAX_MONEY));
     }
 
-    /// The commitment binds every field of the three records and the blind.
+    /// The commitment binds every field of the core, the excluded point,
+    /// the ledger state, the mode and the blind; a sigil's core binds the
+    /// core's fields and the blind alone.
     #[test]
     fn the_commitment_binds_every_record_field() {
         let mut s = state();
         s.mint(Value(10)).unwrap();
         s.send(&s.coins_for(&[to(2, 1)])).unwrap();
-        let base = s.commit(7);
+        let (base, core) = (s.commit(7), s.core(7));
         assert_eq!(s.clone().commit(7), base);
         assert_ne!(s.commit(8), base);
-        let changes: [fn(&mut AccountRecord); 9] = [
+        assert_ne!(s.core(8), core);
+        let in_core: [fn(&mut AccountRecord); 8] = [
             |r| r.identity[0] ^= 1,
             |r| r.nf_cur[0] ^= 1,
-            |r| r.nf_next[0] ^= 1,
-            |r| r.ledger_state.n += 1,
-            |r| r.anchor.root[0] ^= 1,
+            |r| r.c_cur[0] ^= 1,
+            |r| r.next_slot[0] ^= 1,
             |r| r.finalisations = r.finalisations.append(&[1; 32]).unwrap(),
             |r| r.received.n += 1,
             |r| r.pending = PendingFrontier::default(),
             |r| r.balance = Value(r.balance.0 + 1),
         ];
-        for change in changes {
+        let outside: [fn(&mut AccountRecord); 6] = [
+            |r| r.ledger_state.n += 1,
+            |r| r.q[0] ^= 1,
+            |r| r.anchor.root[0] ^= 1,
+            |r| r.anchor.n += 1,
+            |r| r.x[0] ^= 1,
+            |r| r.mode = Mode::Partial,
+        ];
+        for change in in_core {
             let mut changed = s.clone();
             change(&mut changed);
             assert_ne!(changed.commit(7), base);
+            assert_ne!(changed.core(7), core);
         }
+        for change in outside {
+            let mut changed = s.clone();
+            change(&mut changed);
+            assert_ne!(changed.commit(7), base);
+            assert_eq!(changed.core(7), core);
+        }
+    }
+
+    /// Send, receive and mint set the mode to none; exclude and disprove
+    /// leave the core alone.
+    #[test]
+    fn a_change_to_the_core_clears_the_mode() {
+        let blind = IDSeed([6u8; 32]).address_blind(0);
+        let mut s = AccountState::new(state(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+        let mine = Address::open(&s.record().identity, &blind);
+        s.disprove([1; 32], [2; 32], Mode::Own);
+        let core = s.record().core(7);
+        s.exclude(ledger(4), [3; 32]);
+        assert_eq!(s.record().core(7), core);
+        assert_eq!((s.record().q, s.record().mode), ([3; 32], Mode::Own));
+        s.mint(Value(10)).unwrap();
+        assert_eq!(s.record().mode, Mode::None);
+        s.disprove([1; 32], [2; 32], Mode::Partial);
+        s.send(&[to(2, 1)]).unwrap();
+        assert_eq!(s.record().mode, Mode::None);
+        s.disprove([1; 32], [2; 32], Mode::Own);
+        let coin = Coin {
+            seed: [4; 32],
+            recipient: mine,
+            amount: Value(4),
+            anchor: crate::ledger::StateRoot::empty(),
+        };
+        s.receive(&coin, &blind, ledger(5)).unwrap();
+        assert_eq!(s.record().mode, Mode::None);
+        // The segment is read as zero at mode none, and kept as it is.
+        assert_eq!((s.record().x, s.record().segment()), ([2; 32], ZERO_DIGEST));
     }
 }

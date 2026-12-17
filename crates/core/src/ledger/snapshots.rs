@@ -20,7 +20,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::{BlockCommitment, BlockEntry, HistoricalNonInclusion, history_leaf};
+use super::{BlockCommitment, BlockEntry, HistoricalNonInclusion, history_leaf, state};
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
 use crate::ledger::accumulator::{
@@ -35,9 +35,10 @@ pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 /// [`range_ordinals`]). Saved as the grid block is appended, when the live window
 /// *is* the newest snapshot — persisting costs serialization only, no
 /// hashing — and loaded on a RAM-cache miss. A snapshot is the window's
-/// nullifiers in accepted order ([`Window::to_snapshot_bytes`]), which a load
-/// rebuilds the tree from: about `4/3` of a hash a nullifier, the rebuild
-/// tier's work, but for a window the retained blocks no longer hold.
+/// nullifiers in accepted order with their list heads
+/// ([`Window::to_snapshot_bytes`]), which a load rebuilds the tree from:
+/// about `4/3` of a hash a nullifier, the rebuild tier's work, but for a
+/// window the retained blocks no longer hold.
 ///
 /// A snapshot's content is a function of the history up to its ordinal, and
 /// a file can outlive the history it was saved for: a block appended and
@@ -174,17 +175,17 @@ impl SnapshotCache {
     }
 }
 
-/// The nullifiers of the window as of the retained block at `idx`: what
-/// rebuilding its window takes, the O(B) materialization the snapshot cache
-/// amortizes. Copied out so the rebuild itself needs no ledger. `None` if
-/// the window at that time (the `B` entries ending at `idx`) is no longer
-/// fully retained.
+/// The nullifiers of the window as of the retained block at `idx`, with
+/// their list heads ([`state::window_entries`]): what rebuilding its window
+/// takes, the O(B) materialization the snapshot cache amortizes. Copied out
+/// so the rebuild itself needs no ledger. `None` if the window at that time
+/// (the `B` entries ending at `idx`) is no longer fully retained.
 fn window_nullifiers(
     blocks: &VecDeque<BlockEntry>,
     deque_start: u64,
     uniqueness_window: u32,
     idx: usize,
-) -> Option<Vec<Digest>> {
+) -> Option<state::WindowEntries> {
     let ordinal = deque_start + idx as u64;
     // The window at that time covered ordinals (ordinal-B, ordinal]; all of
     // them must still be retained to rebuild the snapshot.
@@ -193,14 +194,13 @@ fn window_nullifiers(
         return None;
     }
     let start_idx = (start_ordinal - deque_start) as usize;
-    Some(
+    Some(state::window_entries(
         blocks
             .iter()
             .skip(start_idx)
             .take(idx - start_idx + 1)
-            .flat_map(|entry| entry.records.iter().map(|record| record.nullifier.0))
-            .collect(),
-    )
+            .map(BlockEntry::window_part),
+    ))
 }
 
 /// The read-side inputs of the historical/range provers: the retained blocks,
@@ -226,7 +226,7 @@ pub(super) struct Held {
 }
 
 impl Held {
-    /// The tile: `nullifier` absent from the snapshot's window.
+    /// The tile: the window leaf holding `nullifier` in the snapshot.
     pub(super) fn tile(self, nullifier: &Nullifier) -> HistoricalNonInclusion {
         let key = nullifier.0;
         HistoricalNonInclusion {
@@ -251,10 +251,11 @@ pub(super) struct Missing {
     /// The disk store, if the ledger keeps one: where the snapshot is loaded
     /// from, and where a rebuilt grid snapshot is saved.
     store: Option<SnapshotStore>,
-    /// The block's height and sigil root with its window's nullifiers, to
-    /// rebuild from. Present when there is no store to load from, or when
-    /// the store had nothing usable and the ledger was asked again.
-    rebuild: Option<(u32, Digest, Vec<Digest>)>,
+    /// The block's height and sigil root with its window's nullifiers and
+    /// their heads, to rebuild from. Present when there is no store to load
+    /// from, or when the store had nothing usable and the ledger was asked
+    /// again.
+    rebuild: Option<(u32, Digest, state::WindowEntries)>,
     /// Whether the ordinal is on the grid, whose snapshots the store keeps.
     grid: bool,
 }
@@ -265,21 +266,14 @@ pub(super) struct Missing {
 static BACKFILL: Mutex<()> = Mutex::new(());
 
 impl Missing {
-    /// Whether this holds the window's nullifiers to rebuild from, rather
-    /// than a store to look in.
-    pub(super) fn rebuilds(&self) -> bool {
-        self.rebuild.is_some()
-    }
-
     /// The snapshot, loaded or rebuilt: the work a ledger is not held for.
     /// `None` if the store has no usable file for it; the ledger then says
     /// whether it can still be rebuilt ([`tile_source`] with `rebuild`).
     pub(super) fn materialise(self) -> Option<Held> {
         let (height, sigil_root, snapshot) = match self.rebuild {
             // Rebuild tier: replay the window's nullifiers.
-            Some((height, sigil_root, nullifiers)) => {
-                let mut snapshot = Window::default();
-                snapshot.batch_append(nullifiers);
+            Some((height, sigil_root, entries)) => {
+                let snapshot = state::window_of(entries);
                 // Backfill the store (grid ordinals only), over a file that
                 // failed its check if there was one, so this rebuild never
                 // happens again; best-effort — a failed write only means the

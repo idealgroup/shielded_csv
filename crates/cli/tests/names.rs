@@ -4,6 +4,7 @@
 //! local ports sharing one in-memory DA. The test drives the scan loop and
 //! the service's background poll by hand.
 
+use glass_morps::network::NetworkProver;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +46,9 @@ use glass_cli::faucet::Faucet;
 use glass_cli::names::Names;
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
+const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+    uniqueness_window: WINDOW,
+});
 
 /// The network the nodes run, which the `glass wallet` binary derives from
 /// its flags too: these windows, an empty DA marker and the publisher key
@@ -362,7 +366,7 @@ impl Browser {
     /// `launched` (`names=1`): where the faucet sends the browser back to.
     async fn faucet_sign_in(
         &self,
-        wallet: &WalletService,
+        wallet: &WalletService<NetworkProver>,
         id: u64,
         handle: &str,
         launched: bool,
@@ -431,7 +435,12 @@ impl Browser {
     }
 
     /// Sign in as `id`, now `handle`, and register the code with `wallet`.
-    async fn join(&self, wallet: &WalletService, id: u64, handle: &str) -> Registration {
+    async fn join(
+        &self,
+        wallet: &WalletService<NetworkProver>,
+        id: u64,
+        handle: &str,
+    ) -> Registration {
         let back = self.sign_in(id, handle).await;
         wallet
             .register_name(&code_of(&back), &id_of(&back), false)
@@ -577,11 +586,12 @@ impl Clock {
     }
 }
 
-async fn wallet(network: &Network, clock: &Clock) -> WalletService {
-    let mut wallet = WalletService::create(
+async fn wallet(network: &Network, clock: &Clock) -> WalletService<NetworkProver> {
+    let mut wallet = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -672,6 +682,7 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
     let faucet = Arc::new(
         Faucet::open_with_names(
             nodes.network.clone(),
+            NetworkProver::new(&nodes.network.consensus, None).unwrap(),
             &section,
             None,
             Some(&names_section),
@@ -753,10 +764,12 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
         withdraw: None,
         names: None,
     };
-    let refused = Faucet::open_with_names(network, &section, None, Some(&names_section), &[])
-        .await
-        .err()
-        .expect("refused");
+    let prover = NetworkProver::new(&network.consensus, None).unwrap();
+    let refused =
+        Faucet::open_with_names(network, prover, &section, None, Some(&names_section), &[])
+            .await
+            .err()
+            .expect("refused");
     assert!(format!("{refused:#}").contains("inside"), "{refused:#}");
     assert_eq!(
         std::fs::read(names_dir.join("names.json")).unwrap(),
@@ -783,7 +796,7 @@ fn registry(dir: &std::path::Path, network: &Network) -> PathBuf {
     glass_cli::names::registry_dir(&dir.join("names"), &network.id())
 }
 
-async fn land(nodes: &mut Nodes, sender: &mut WalletService) -> Vec<TipChange> {
+async fn land(nodes: &mut Nodes, sender: &mut WalletService<NetworkProver>) -> Vec<TipChange> {
     nodes.flush_and_scan().await;
     sender.ratchet().await.unwrap();
     sender
@@ -929,6 +942,7 @@ async fn a_faucet_sign_in_a_wallet_launched_also_gets_a_names_code() {
     let faucet = Arc::new(
         Faucet::open_with_names(
             nodes.network.clone(),
+            NetworkProver::new(&nodes.network.consensus, None).unwrap(),
             &faucet_section(&url, &plain, &x, true),
             None,
             None,
@@ -988,10 +1002,11 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
         backup: network.courier.clone(),
         ..network.clone()
     };
-    let (mut both, created) = WalletService::create(
+    let (mut both, created) = WalletService::create_with_prover(
         backed.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -1086,11 +1101,12 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
 
     // Restored from the words: the backup knows neither account, and the
     // handles find both.
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -1439,18 +1455,24 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
 /// `wallet`'s account in a wallet configured for `network`: the same seed,
 /// and so the same name keys, as a copy of it left open on the network
 /// before a restart is.
-async fn copy_on(wallet: &WalletService, network: &Network, clock: &Clock) -> WalletService {
+async fn copy_on(
+    wallet: &WalletService<NetworkProver>,
+    network: &Network,
+    clock: &Clock,
+) -> WalletService<NetworkProver> {
     use glass_wallet::storage::Storage;
-    let keyfile = glass_wallet::Wallet::from_keyfile(&wallet.wallet().to_keyfile())
-        .unwrap()
-        .on_network(network.id())
-        .to_keyfile();
+    let keyfile =
+        glass_wallet::Wallet::from_keyfile_with_prover(&wallet.wallet().to_keyfile(), PROVER)
+            .unwrap()
+            .on_network(network.id())
+            .to_keyfile();
     let storage = MemoryStorage::new();
     storage.save(&keyfile).await.unwrap();
-    let mut copy = WalletService::open(
+    let mut copy = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();
@@ -2175,7 +2197,9 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
     carol.receive(Origin::Courier).await.unwrap();
     assert_eq!(carol.balance(), Value(30));
     // The kept bundle is in the keyfile.
-    let reopened = glass_wallet::Wallet::from_keyfile(&alice.wallet().to_keyfile()).unwrap();
+    let reopened =
+        glass_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
+            .unwrap();
     assert_eq!(reopened.payee("carol"), Some(&payee));
     // A handle with no wallet resolves to escrow, keeping nothing.
     assert_eq!(
@@ -2256,7 +2280,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         .tip("carol", Value(5), None, Duration::ZERO, tokio::time::sleep)
         .await
         .unwrap();
-    let tips = |wallet: &glass_wallet::Wallet| {
+    let tips = |wallet: &glass_wallet::Wallet<NetworkProver>| {
         wallet
             .history()
             .iter()
@@ -2270,7 +2294,9 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         (5, "carol".into()),
     ];
     assert_eq!(tips(alice.wallet()), tipped);
-    let reopened = glass_wallet::Wallet::from_keyfile(&alice.wallet().to_keyfile()).unwrap();
+    let reopened =
+        glass_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
+            .unwrap();
     assert_eq!(tips(&reopened), tipped);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2302,10 +2328,11 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
     let mut carol = carol;
     carol.top_up_bundles("carol", "9", 2).await.unwrap();
     let storage = Durable::default();
-    let mut first = WalletService::create(
+    let mut first = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -2313,10 +2340,11 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
     first.set_clock(clock.boxed());
     let words = first.wallet().mnemonic().unwrap().to_string();
     let copy = storage.0.lock().unwrap().clone();
-    let mut second = WalletService::open(
+    let mut second = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(copy)))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -2341,11 +2369,12 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
         .unwrap();
     let mut carol2 = carol2;
     carol2.top_up_bundles("carol", "9", 2).await.unwrap();
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -2841,11 +2870,15 @@ async fn a_take_back_cut_short_after_signing_resumes_the_same_sigil() {
     } = setup("resume", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
     let storage = Durable::default();
-    let mut sender =
-        WalletService::create(network.clone(), flaky.clone(), Box::new(storage.clone()))
-            .await
-            .unwrap()
-            .0;
+    let mut sender = WalletService::create_with_prover(
+        network.clone(),
+        flaky.clone(),
+        Box::new(storage.clone()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
     sender.set_clock(clock.boxed());
     sender.mint(Value(500)).await.unwrap();
     sender
@@ -2864,9 +2897,10 @@ async fn a_take_back_cut_short_after_signing_resumes_the_same_sigil() {
     let first = flaky.submitted.lock().unwrap().last().unwrap().clone();
     drop(sender);
     // What storage holds is the escrow account with its signed sweep.
-    let mut sender = WalletService::open(network.clone(), flaky.clone(), Box::new(storage))
-        .await
-        .unwrap();
+    let mut sender =
+        WalletService::open_with_prover(network.clone(), flaky.clone(), Box::new(storage), PROVER)
+            .await
+            .unwrap();
     sender.set_clock(clock.boxed());
     let escrow = sender
         .wallet()
@@ -2906,11 +2940,15 @@ async fn a_take_back_stopped_before_signing_keeps_its_refund_address() {
         ..
     } = setup("refund-address", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
-    let mut sender =
-        WalletService::create(network.clone(), flaky.clone(), Box::new(Durable::default()))
-            .await
-            .unwrap()
-            .0;
+    let mut sender = WalletService::create_with_prover(
+        network.clone(),
+        flaky.clone(),
+        Box::new(Durable::default()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
     sender.set_clock(clock.boxed());
     sender.mint(Value(500)).await.unwrap();
     sender
@@ -2973,10 +3011,11 @@ async fn a_take_back_lost_before_it_lands_is_restored_from_the_backup() {
         backup: network.courier.clone(),
         ..network.clone()
     };
-    let (mut sender, created) = WalletService::create(
+    let (mut sender, created) = WalletService::create_with_prover(
         backed.clone(),
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -2999,11 +3038,12 @@ async fn a_take_back_lost_before_it_lands_is_restored_from_the_backup() {
     // backup upload.
     drop(sender);
     nodes.flush_and_scan().await;
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -3057,7 +3097,7 @@ async fn a_take_back_is_submitted_only_once_the_backup_holds_it() {
             .unwrap();
         assert_eq!(uploaded(&land(&mut nodes, &mut sender).await, "wren"), 1);
     }
-    let escrow = |sender: &WalletService, amount: u64| {
+    let escrow = |sender: &WalletService<NetworkProver>, amount: u64| {
         sender
             .tips()
             .into_iter()
@@ -3125,12 +3165,7 @@ async fn a_take_back_is_submitted_only_once_the_backup_holds_it() {
 /// signed before is anchored too far back for any block to take it.
 async fn age_past_every_anchor(nodes: &mut Nodes) {
     for height in 0..=MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(glass_core::claim::sigil::Nullifier::RESERVED)
-            .root;
+        let root = nodes.vrpc.lock().await.ledger().lock().unwrap().tip();
         nodes
             .publisher
             .lock()
@@ -3145,7 +3180,7 @@ async fn age_past_every_anchor(nodes: &mut Nodes) {
 }
 
 /// The sweep the sender's first escrow record holds signed, if any.
-fn signed_sweep(sender: &WalletService) -> Option<glass_core::claim::sigil::Sigil> {
+fn signed_sweep(sender: &WalletService<NetworkProver>) -> Option<glass_core::claim::sigil::Sigil> {
     let account = sender
         .wallet()
         .escrow_account(&sender.wallet().escrows()[0])
@@ -3172,10 +3207,14 @@ async fn a_take_back_signed_again_is_backed_up_again_before_it_is_submitted() {
         ..network.clone()
     };
     let gate = Gate::new();
-    let (mut sender, created) =
-        WalletService::create(backed.clone(), gate.clone(), Box::new(MemoryStorage::new()))
-            .await
-            .unwrap();
+    let (mut sender, created) = WalletService::create_with_prover(
+        backed.clone(),
+        gate.clone(),
+        Box::new(MemoryStorage::new()),
+        PROVER,
+    )
+    .await
+    .unwrap();
     sender.set_clock(clock.boxed());
     let words = created.mnemonic.unwrap().to_string();
     sender.mint(Value(500)).await.unwrap();
@@ -3214,11 +3253,12 @@ async fn a_take_back_signed_again_is_backed_up_again_before_it_is_submitted() {
     // backup upload.
     drop(sender);
     nodes.flush_and_scan().await;
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -3359,10 +3399,11 @@ async fn an_escrow_goes_only_to_the_names_service_it_was_escrowed_with() {
     let (other, seen) = recording_service().await;
     let keyfile = dir.join("sender.bin");
     let escrowed_with = glass_wallet::names::service_origin(network.names.as_deref().unwrap());
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(glass_wallet::storage::FileStorage::open(&keyfile).unwrap()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -3401,10 +3442,11 @@ async fn an_escrow_goes_only_to_the_names_service_it_was_escrowed_with() {
         let keyfile = keyfile.clone();
         let clock = clock.boxed();
         async move {
-            let mut wallet = WalletService::open(
+            let mut wallet = WalletService::open_with_prover(
                 network,
                 ReqwestTransport::shared(),
                 Box::new(glass_wallet::storage::FileStorage::open(&keyfile).unwrap()),
+                PROVER,
             )
             .await
             .unwrap();
@@ -3527,10 +3569,11 @@ async fn an_escrow_is_acknowledged_only_once_the_service_credited_its_coin() {
         ..
     } = setup("credited", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -3559,6 +3602,7 @@ async fn an_escrow_is_acknowledged_only_once_the_service_credited_its_coin() {
             ..network.clone()
         },
         ReqwestTransport::shared(),
+        NetworkProver::new(&network.consensus, None).unwrap(),
         &NamesSection {
             enable: Some(true),
             data_dir: Some(dir.join("lagging")),
@@ -3704,10 +3748,11 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     } = setup("tip-batch", CourierLimits::default().ttl_secs).await;
     let path = dir.join("batch-wallet");
     let gate = Gate::new();
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         gate.clone(),
         Box::new(FileStorage::open(&path).unwrap()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -3799,10 +3844,11 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     let offline_names = Gate::new();
     let names_url = network.names.clone().unwrap();
     offline_names.block(move |_, url| url.starts_with(&names_url));
-    let mut sender = WalletService::open(
+    let mut sender = WalletService::open_with_prover(
         network,
         offline_names.clone(),
         Box::new(FileStorage::open(&path).unwrap()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4005,10 +4051,11 @@ async fn a_take_back_delivered_before_its_record_cleared_completes_on_refresh() 
         ..
     } = setup("cleared", CourierLimits::default().ttl_secs).await;
     let storage = Recorded::default();
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4034,7 +4081,7 @@ async fn a_take_back_delivered_before_its_record_cleared_completes_on_refresh() 
     assert!(sender.wallet().escrows()[0].sweep.is_none());
     // The last save with the sweep delivered and its record not yet cleared.
     let delivered = |keyfile: &Vec<u8>| {
-        let wallet = glass_wallet::Wallet::from_keyfile(keyfile).unwrap();
+        let wallet = glass_wallet::Wallet::from_keyfile_with_prover(keyfile, PROVER).unwrap();
         wallet.escrows()[0].sweep.as_ref().is_some_and(|_| {
             let escrow = wallet.escrow_account(&wallet.escrows()[0]).unwrap();
             let sent: Vec<_> = escrow
@@ -4055,10 +4102,11 @@ async fn a_take_back_delivered_before_its_record_cleared_completes_on_refresh() 
         .cloned()
         .expect("a save between the delivery and the record's clearing");
     drop(sender);
-    let mut sender = WalletService::open(
+    let mut sender = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(interrupted))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -4291,11 +4339,16 @@ impl glass_wallet::transport::Transport for Gate {
     }
 }
 
-async fn gated_wallet(network: &Network, gate: &Arc<Gate>, clock: &Clock) -> WalletService {
-    let mut wallet = WalletService::create(
+async fn gated_wallet(
+    network: &Network,
+    gate: &Arc<Gate>,
+    clock: &Clock,
+) -> WalletService<NetworkProver> {
+    let mut wallet = WalletService::create_with_prover(
         network.clone(),
         gate.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4366,10 +4419,11 @@ async fn a_failed_hand_over_keeps_the_tip_after_another_is_claimed() {
         ..
     } = setup("kept-proof", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4457,10 +4511,11 @@ async fn an_escrow_secret_is_never_resent_to_another_origin() {
     }))
     .await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4530,10 +4585,11 @@ async fn a_tip_handed_over_too_late_goes_back_to_its_sender() {
         ..
     } = setup("too-late", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -4712,7 +4768,7 @@ async fn credited_before_its_backup(
     handle: &str,
     id: u64,
     amount: u64,
-) -> (WalletService, String, Arc<Gate>) {
+) -> (WalletService<NetworkProver>, String, Arc<Gate>) {
     let Setup {
         nodes,
         network,
@@ -4739,10 +4795,14 @@ async fn credited_before_its_backup(
         ..network.clone()
     };
     let gate = Gate::new();
-    let (mut wallet, created) =
-        WalletService::create(backed, gate.clone(), Box::new(MemoryStorage::new()))
-            .await
-            .unwrap();
+    let (mut wallet, created) = WalletService::create_with_prover(
+        backed,
+        gate.clone(),
+        Box::new(MemoryStorage::new()),
+        PROVER,
+    )
+    .await
+    .unwrap();
     wallet.set_clock(clock.boxed());
     let words = created.mnemonic.unwrap().to_string();
     browser.join(&wallet, id, handle).await;
@@ -4788,11 +4848,12 @@ async fn a_payout_credited_before_its_backup_survives_a_lost_wallet() {
         backup: setup.network.courier.clone(),
         ..setup.network.clone()
     };
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -4850,11 +4911,12 @@ async fn a_payout_is_acknowledged_once_a_backup_holds_its_credit() {
         backup: setup.network.courier.clone(),
         ..setup.network.clone()
     };
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -4902,11 +4964,12 @@ async fn a_payout_is_kept_listed_while_the_backup_is_too_large_to_hold_it() {
         backup: setup.network.courier.clone(),
         ..setup.network.clone()
     };
-    let mut restored = WalletService::restore(
+    let mut restored = WalletService::restore_with_prover(
         backed,
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
         &words,
+        PROVER,
     )
     .await
     .unwrap();
@@ -5095,10 +5158,11 @@ async fn a_claim_is_sent_only_once_its_address_is_saved() {
         ..network.clone()
     };
     let storage = Failing::default();
-    let mut recipient = WalletService::create(
+    let mut recipient = WalletService::create_with_prover(
         own.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5116,10 +5180,14 @@ async fn a_claim_is_sent_only_once_its_address_is_saved() {
     let claims = recipient.claim_tips("yan", "23").await.unwrap();
     assert_eq!(claims.attempts[0].result.as_ref().unwrap().amount, 60);
     drop(recipient);
-    let mut recipient =
-        WalletService::open(own.clone(), ReqwestTransport::shared(), Box::new(storage))
-            .await
-            .unwrap();
+    let mut recipient = WalletService::open_with_prover(
+        own.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        PROVER,
+    )
+    .await
+    .unwrap();
     recipient.set_clock(clock.boxed());
     nodes.flush_and_scan().await;
     names.poll().await;
@@ -5147,10 +5215,11 @@ async fn a_tip_returns_with_its_payment_and_is_handed_over_after() {
         ..
     } = setup("returns", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5246,10 +5315,11 @@ async fn an_escrow_uploaded_after_its_courier_forgot_the_tip_is_claimable() {
         ..
     } = setup("forgot", COURIER_TTL).await;
     let flaky = Flaky::new(&network);
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         flaky.clone(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5322,10 +5392,11 @@ async fn a_payout_to_an_address_a_restore_forgot_is_still_collected() {
         .unwrap();
     assert_eq!(uploaded(&land(&mut nodes, &mut sender).await, "vic"), 1);
     let storage = Recorded::default();
-    let mut vic = WalletService::create(
+    let mut vic = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5338,10 +5409,11 @@ async fn a_payout_to_an_address_a_restore_forgot_is_still_collected() {
     nodes.flush_and_scan().await;
     names.poll().await;
     drop(vic);
-    let mut vic = WalletService::open(
+    let mut vic = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5370,10 +5442,11 @@ async fn a_refund_is_credited_whatever_the_courier_kept() {
         ..
     } = setup("refund", COURIER_TTL).await;
     let storage = Durable::default();
-    let mut sender = WalletService::create(
+    let mut sender = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5397,10 +5470,11 @@ async fn a_refund_is_credited_whatever_the_courier_kept() {
     // Away until the courier has forgotten the sweep's coin.
     drop(sender);
     tokio::time::sleep(Duration::from_secs(COURIER_TTL + 1)).await;
-    let mut sender = WalletService::open(
+    let mut sender = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5463,7 +5537,7 @@ async fn a_take_back_of_one_tip_leaves_the_others_waiting() {
         .await;
     assert_eq!(uploaded(&changes, "sid"), 2);
     names.poll().await;
-    let tip = |sender: &WalletService, amount: u64| {
+    let tip = |sender: &WalletService<NetworkProver>, amount: u64| {
         sender
             .tips()
             .into_iter()
@@ -5678,10 +5752,11 @@ async fn a_payout_far_past_a_restored_keyfile_is_still_collected() {
         .unwrap();
     assert_eq!(uploaded(&land(&mut nodes, &mut sender).await, "ned"), 1);
     let storage = Recorded::default();
-    let mut ned = WalletService::create(
+    let mut ned = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5699,10 +5774,11 @@ async fn a_payout_far_past_a_restored_keyfile_is_still_collected() {
     nodes.flush_and_scan().await;
     names.poll().await;
     drop(ned);
-    let mut ned = WalletService::open(
+    let mut ned = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5736,10 +5812,11 @@ async fn a_restored_wallet_still_receives_tips_to_bundles_it_uploaded() {
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5765,10 +5842,11 @@ async fn a_restored_wallet_still_receives_tips_to_bundles_it_uploaded() {
     ));
     nodes.flush_and_scan().await;
     drop(carol);
-    let mut carol = WalletService::open(
+    let mut carol = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5806,13 +5884,14 @@ async fn a_restored_wallet_finds_tips_at_the_courier_its_bundles_named() {
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         Network {
             courier: Some(own.clone()),
             ..network.clone()
         },
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5828,10 +5907,11 @@ async fn a_restored_wallet_finds_tips_at_the_courier_its_bundles_named() {
     nodes.flush_and_scan().await;
     drop(carol);
     // Restored from before its upload, with the network's courier.
-    let mut carol = WalletService::open(
+    let mut carol = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -5871,10 +5951,11 @@ async fn the_cli_recovery_pulls_from_the_courier_it_names_too() {
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -5976,13 +6057,14 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         Network {
             courier: Some(own.clone()),
             ..network.clone()
         },
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -6082,10 +6164,15 @@ async fn the_cli_fails_when_a_payout_or_a_claim_does_not_go_through() {
     // sent. The claimed tip's sweep lands: its payout is ready to collect.
     let gate = Gate::new();
     let storage = Recorded::default();
-    let mut vic = WalletService::create(network.clone(), gate.clone(), Box::new(storage.clone()))
-        .await
-        .unwrap()
-        .0;
+    let mut vic = WalletService::create_with_prover(
+        network.clone(),
+        gate.clone(),
+        Box::new(storage.clone()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
     vic.set_clock(clock.boxed());
     browser.join(&vic, 31, "vic").await;
     let sent = Arc::new(AtomicU64::new(0));
@@ -6233,10 +6320,11 @@ async fn the_cli_tells_the_service_of_a_payout_once_its_backup_is_uploaded() {
         .unwrap();
     assert_eq!(uploaded(&land(&mut nodes, &mut sender).await, "wyn"), 1);
     let storage = Recorded::default();
-    let mut wyn = WalletService::create(
+    let mut wyn = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -6336,10 +6424,11 @@ async fn a_copy_that_saw_a_take_back_land_does_not_succeed_the_copy_owed_its_ref
         ..
     } = setup("two-copies", COURIER_TTL).await;
     let storage = Durable::default();
-    let mut first = WalletService::create(
+    let mut first = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -6354,10 +6443,11 @@ async fn a_copy_that_saw_a_take_back_land_does_not_succeed_the_copy_owed_its_ref
     names.poll().await;
     // A second copy of the wallet, as it was saved then.
     let copy = storage.0.lock().unwrap().clone();
-    let mut second = WalletService::open(
+    let mut second = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(copy)))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -6422,10 +6512,11 @@ async fn a_former_wallet_still_receives_tips_paid_before_its_handle_moved() {
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -6451,10 +6542,11 @@ async fn a_former_wallet_still_receives_tips_paid_before_its_handle_moved() {
     assert_eq!(registration.outcome, "rekeyed");
     dave.top_up_bundles("carol", "9", 2).await.unwrap();
     // The first wallet, restored from before its upload.
-    let mut carol = WalletService::open(
+    let mut carol = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -6486,10 +6578,11 @@ async fn a_wallet_still_receives_tips_paid_before_another_account_took_its_handl
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
     let storage = Recorded::default();
-    let mut carol = WalletService::create(
+    let mut carol = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
+        PROVER,
     )
     .await
     .unwrap()
@@ -6508,10 +6601,11 @@ async fn a_wallet_still_receives_tips_paid_before_another_account_took_its_handl
     let mut dave = wallet(&network, &clock).await;
     browser.join(&dave, 77, "carol").await;
     dave.top_up_bundles("carol", "77", 2).await.unwrap();
-    let mut carol = WalletService::open(
+    let mut carol = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(before))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -6546,7 +6640,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
     .await;
     let mut alice = wallet(&network, &clock).await;
     alice.mint(Value(1_000)).await.unwrap();
-    let (mut wes, created) = WalletService::create(
+    let (mut wes, created) = WalletService::create_with_prover(
         Network {
             courier: Some(own.clone()),
             backup: network.courier.clone(),
@@ -6554,6 +6648,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
         },
         ReqwestTransport::shared(),
         Box::new(MemoryStorage::new()),
+        PROVER,
     )
     .await
     .unwrap();
@@ -6657,11 +6752,15 @@ async fn a_take_back_beaten_by_a_claim_names_the_sweep_it_lost() {
     } = setup("beaten", CourierLimits::default().ttl_secs).await;
     let flaky = Flaky::new(&network);
     let storage = Durable::default();
-    let mut sender =
-        WalletService::create(network.clone(), flaky.clone(), Box::new(storage.clone()))
-            .await
-            .unwrap()
-            .0;
+    let mut sender = WalletService::create_with_prover(
+        network.clone(),
+        flaky.clone(),
+        Box::new(storage.clone()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
     sender.set_clock(clock.boxed());
     sender.mint(Value(500)).await.unwrap();
     sender
@@ -6700,12 +6799,13 @@ async fn a_take_back_beaten_by_a_claim_names_the_sweep_it_lost() {
     assert!(held.precedes(sender.wallet()));
     // A copy from before the take-back sees the key spent, and names no
     // sweep of its own: it does not succeed the copy holding one.
-    let mut other = WalletService::open(
+    let mut other = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(Durable(Arc::new(StdMutex::new(Some(
             unsigned.to_keyfile(),
         ))))),
+        PROVER,
     )
     .await
     .unwrap();
@@ -6758,10 +6858,11 @@ async fn a_restored_wallet_collects_its_payouts_by_key_alone() {
     // Restored elsewhere from the keyfile saved before all that.
     let storage = MemoryStorage::new();
     storage.save(&before).await.unwrap();
-    let mut restored = WalletService::open(
+    let mut restored = WalletService::open_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage),
+        PROVER,
     )
     .await
     .unwrap();

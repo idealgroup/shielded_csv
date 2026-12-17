@@ -11,6 +11,7 @@ testing = []
 
 [dependencies]
 glass-core.workspace = true
+glass-morps.workspace = true
 bitcoin.workspace = true
 secp256k1.workspace = true
 esplora-client.workspace = true

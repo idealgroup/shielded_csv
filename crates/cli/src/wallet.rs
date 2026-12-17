@@ -67,8 +67,10 @@ use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::withdrawal::{L1Network, script_of_address};
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
+use glass_core::relations::AccountProver;
 use glass_core::resource::id::MailboxId;
 use glass_core::resource::value::Value;
+use glass_morps::network::NetworkProver;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
 use glass_wallet::contacts::RequestState;
@@ -210,7 +212,8 @@ impl NetworkArgs {
                 Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None => glass_core::parameters::Sequencing::L1,
             })
-            .with_nonce(file.nonce()?),
+            .with_nonce(file.nonce()?)
+            .with_proof_system(file.proof_system()?),
             marker: self.marker.or(file.marker.clone()).unwrap_or_default(),
             unbound_for_testing: false,
             explorer: self.explorer.or(file.wallet.explorer.clone()),
@@ -260,6 +263,10 @@ enum Commands {
         #[arg(long)]
         amount: u64,
     },
+    /// Credit the network's genesis deposit, the config's `[genesis_deposit]`,
+    /// to the account it pays: how a network that refuses `mint` (MORPS's)
+    /// is funded.
+    Deposit,
     /// Pay every `--to` on one sigil: make the coins, publish, wait for the
     /// block, ratchet, and deliver each proof.
     ///
@@ -683,6 +690,8 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     } = args;
     let file = Config::load(config.as_deref())?;
     let network = network.network(&file)?;
+    let prover = NetworkProver::new(&network.consensus, file.morps_keys()?.as_deref())?;
+    let genesis_deposit = file.genesis_deposit()?;
     let withdrawal_network = withdrawal_network(file.da.as_deref(), network.chain);
     let keyfile = keyfile
         .or(file.wallet.keyfile)
@@ -700,9 +709,12 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);
     let mut wallet = match command {
-        Commands::Init => init(network, storage, &keyfile).await?,
-        Commands::Restore => restore(network, storage, &keyfile).await?,
-        _ => WalletService::open(network, ReqwestTransport::shared(), storage).await?,
+        Commands::Init => init(network, storage, &keyfile, prover).await?,
+        Commands::Restore => restore(network, storage, &keyfile, prover).await?,
+        _ => {
+            WalletService::open_with_prover(network, ReqwestTransport::shared(), storage, prover)
+                .await?
+        }
     };
     let done = match command {
         Commands::Init | Commands::Restore => Ok(()),
@@ -720,6 +732,12 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         Commands::Mint { amount } => {
             let balance = wallet.mint(Value(amount)).await?;
             println!("minted {amount}; balance is now {}", balance.0);
+            Ok(())
+        }
+        Commands::Deposit => {
+            let deposit = genesis_deposit.context("the config names no [genesis_deposit]")?;
+            let balance = wallet.receive_genesis_deposit(&deposit).await?;
+            println!("credited the genesis deposit; balance is now {}", balance.0);
             Ok(())
         }
         Commands::Pay { timeout, tell, .. } => pay(&mut wallet, to_groups, timeout, tell).await,
@@ -876,7 +894,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
 }
 
 async fn tip(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     handle: &str,
     amount: u64,
     timeout: u64,
@@ -953,7 +971,7 @@ async fn tip(
 /// and list them. A tip that could not be (a hand-over, take-back or
 /// refund that failed) is said so and the rest are still listed; the
 /// command then fails, since running it again retries that tip.
-async fn tips(wallet: &mut WalletService, timeout: u64) -> anyhow::Result<()> {
+async fn tips(wallet: &mut WalletService<NetworkProver>, timeout: u64) -> anyhow::Result<()> {
     let mut failed = None;
     for change in wallet
         .refresh_tips(Duration::from_secs(timeout), tokio::time::sleep)
@@ -1020,7 +1038,10 @@ async fn tips(wallet: &mut WalletService, timeout: u64) -> anyhow::Result<()> {
     }
 }
 
-async fn name(wallet: &mut WalletService, command: NameCommand) -> anyhow::Result<()> {
+async fn name(
+    wallet: &mut WalletService<NetworkProver>,
+    command: NameCommand,
+) -> anyhow::Result<()> {
     match command {
         NameCommand::LoginUrl => {
             println!("{}", wallet.cli_name_login_url().await?);
@@ -1157,7 +1178,10 @@ async fn name(wallet: &mut WalletService, command: NameCommand) -> anyhow::Resul
 /// `name` command signs with. The wallet keeps no list of its handles, so
 /// the service's word on the handle is checked against the key this wallet
 /// derives for the account it names.
-async fn own_account(wallet: &WalletService, handle: &str) -> anyhow::Result<String> {
+async fn own_account(
+    wallet: &WalletService<NetworkProver>,
+    handle: &str,
+) -> anyhow::Result<String> {
     wallet.own_account(handle).await?.ok_or_else(|| {
         anyhow::anyhow!(
             "@{} is not linked to this wallet: no wallet has registered it, or another \
@@ -1176,14 +1200,20 @@ async fn own_account(wallet: &WalletService, handle: &str) -> anyhow::Result<Str
 /// does not hold is said so and passed over. An account that fails (a
 /// courier not read, a payout not credited) is said so and the rest are
 /// still recovered; the first failure is then returned.
-async fn recover(wallet: &mut WalletService, handles: &[String]) -> anyhow::Result<()> {
+async fn recover(
+    wallet: &mut WalletService<NetworkProver>,
+    handles: &[String],
+) -> anyhow::Result<()> {
     let done = recover_accounts(wallet, handles).await;
     println!("  balance:   {}", wallet.balance().0);
     done
 }
 
 /// [`recover`], without the balance.
-async fn recover_accounts(wallet: &mut WalletService, handles: &[String]) -> anyhow::Result<()> {
+async fn recover_accounts(
+    wallet: &mut WalletService<NetworkProver>,
+    handles: &[String],
+) -> anyhow::Result<()> {
     // (account, how it is named here): a typed handle names its account
     // where one does; the rest are named by their X id.
     let mut accounts: Vec<(String, String)> = Vec::new();
@@ -1225,7 +1255,7 @@ async fn recover_accounts(wallet: &mut WalletService, handles: &[String]) -> any
 
 /// Recover one X account, `label` naming it in what is printed.
 async fn recover_account(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     account: &str,
     label: &str,
 ) -> anyhow::Result<()> {
@@ -1251,7 +1281,10 @@ async fn recover_account(
 /// still pulled; the first such failure is then returned, since a tip
 /// delivered there is not credited yet. The wallet's own courier is put
 /// back after.
-async fn pull_recovered(wallet: &mut WalletService, couriers: &[String]) -> anyhow::Result<()> {
+async fn pull_recovered(
+    wallet: &mut WalletService<NetworkProver>,
+    couriers: &[String],
+) -> anyhow::Result<()> {
     let own = wallet.network().courier.clone();
     let mut pulled: Vec<&String> = Vec::new();
     let mut failed = None;
@@ -1340,16 +1373,18 @@ async fn init(
     network: Network,
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
-) -> anyhow::Result<WalletService> {
+    prover: NetworkProver,
+) -> anyhow::Result<WalletService<NetworkProver>> {
     let genesis = glass_core::ledger::StateRoot::of(&network.genesis());
-    let (wallet, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
-        .await
-        .map_err(|e| match e {
-            Error::WalletExists(_) => {
-                anyhow::anyhow!("keyfile already exists at {}", keyfile.display())
-            }
-            e => e.into(),
-        })?;
+    let (wallet, created) =
+        WalletService::create_with_prover(network, ReqwestTransport::shared(), storage, prover)
+            .await
+            .map_err(|e| match e {
+                Error::WalletExists(_) => {
+                    anyhow::anyhow!("keyfile already exists at {}", keyfile.display())
+                }
+                e => e.into(),
+            })?;
     println!("wallet created at {}", keyfile.display());
     println!("  address:  {}", hex::encode(created.address.to_bytes()));
     println!("  identity: {}", hex::encode(created.identity));
@@ -1383,17 +1418,20 @@ async fn restore(
     network: Network,
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
-) -> anyhow::Result<WalletService> {
+    prover: NetworkProver,
+) -> anyhow::Result<WalletService<NetworkProver>> {
     let mut words = String::new();
     std::io::stdin().read_line(&mut words)?;
-    let mut wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
-        .await
-        .map_err(|e| match e {
-            Error::WalletExists(_) => {
-                anyhow::anyhow!("keyfile already exists at {}", keyfile.display())
-            }
-            e => e.into(),
-        })?;
+    let transport = ReqwestTransport::shared();
+    let mut wallet =
+        WalletService::restore_with_prover(network, transport, storage, &words, prover)
+            .await
+            .map_err(|e| match e {
+                Error::WalletExists(_) => {
+                    anyhow::anyhow!("keyfile already exists at {}", keyfile.display())
+                }
+                e => e.into(),
+            })?;
     println!("wallet restored at {}", keyfile.display());
     println!("  identity: {}", hex::encode(wallet.wallet().identity()));
     // The backup may predate an upload of bundles, or a claim, and the
@@ -1423,7 +1461,7 @@ async fn restore(
 /// Print a payment request for the receiving address chosen by
 /// `new`/`index`, naming this wallet's courier.
 async fn address(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     new: bool,
     index: Option<u32>,
     amount: Option<u64>,
@@ -1449,7 +1487,10 @@ fn parse_mailbox(mailbox: &str) -> anyhow::Result<MailboxId> {
     Ok(MailboxId(parse_hash(mailbox)?))
 }
 
-async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow::Result<()> {
+async fn contact(
+    wallet: &mut WalletService<NetworkProver>,
+    command: ContactCommand,
+) -> anyhow::Result<()> {
     match command {
         ContactCommand::Card { rotate } => {
             let card = if rotate {
@@ -1567,7 +1608,10 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
     Ok(())
 }
 
-async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow::Result<()> {
+async fn request(
+    wallet: &mut WalletService<NetworkProver>,
+    command: RequestCommand,
+) -> anyhow::Result<()> {
     match command {
         RequestCommand::Send {
             contact,
@@ -1674,7 +1718,7 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
 /// Pull the courier before listing or dismissing requests. A failure, or a
 /// pull that did not check every mailbox, is reported, not returned: the
 /// requests the keyfile holds are still listed and can be dismissed.
-async fn refresh_requests(wallet: &mut WalletService) {
+async fn refresh_requests(wallet: &mut WalletService<NetworkProver>) {
     match pull_courier(wallet, |_, _| {}).await {
         Ok(receipts) => {
             if !report_couriers(&receipts) {
@@ -1690,7 +1734,7 @@ async fn refresh_requests(wallet: &mut WalletService) {
     }
 }
 
-fn history(wallet: &WalletService) {
+fn history(wallet: &WalletService<NetworkProver>) {
     if wallet.history().is_empty() {
         println!("no transfers yet");
     }
@@ -1739,7 +1783,7 @@ fn history(wallet: &WalletService) {
 /// each at most once. A file, or stdout, may be named by one group only: a
 /// second proof would overwrite it or run into it.
 fn recipients(
-    wallet: &WalletService,
+    wallet: &WalletService<NetworkProver>,
     groups: Vec<Vec<String>>,
     tell_sender: bool,
 ) -> anyhow::Result<Vec<Recipient>> {
@@ -1810,7 +1854,7 @@ fn recipients(
 }
 
 async fn pay(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     to: Vec<Vec<String>>,
     timeout: u64,
     tell: bool,
@@ -1868,7 +1912,7 @@ async fn pay(
 /// Make one coin. The coin code it prints is the sender's own handle on the
 /// coin, for `deliver` once the payment is ratcheted on.
 async fn create_coin(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     to: &str,
     amount: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -1897,7 +1941,7 @@ async fn create_coin(
     Ok(())
 }
 
-async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
+async fn publish(wallet: &mut WalletService<NetworkProver>) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
     wallet.deliver_pending().await;
     print_published(&mut std::io::stdout(), &published)?;
@@ -1941,7 +1985,7 @@ fn print_published(
     writeln!(out, "  nullifier: {}", published.nullifier)
 }
 
-async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
+async fn ratchet(wallet: &mut WalletService<NetworkProver>) -> anyhow::Result<()> {
     match wallet.ratchet().await? {
         RatchetOutcome::Landed(ratcheted) => {
             println!("ratcheted on nullifier {}", ratcheted.nullifier);
@@ -1983,7 +2027,7 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
 }
 
 /// The sent payment `payment` names: a history id or a coin code.
-fn sent_payment(wallet: &WalletService, payment: &str) -> anyhow::Result<Transfer> {
+fn sent_payment(wallet: &WalletService<NetworkProver>, payment: &str) -> anyhow::Result<Transfer> {
     let sent = |t: &&Transfer| t.direction == Direction::Sent;
     let found = match payment.parse::<u64>() {
         Ok(id) => wallet.history().iter().filter(sent).find(|t| t.id == id),
@@ -2002,7 +2046,7 @@ fn sent_payment(wallet: &WalletService, payment: &str) -> anyhow::Result<Transfe
 }
 
 async fn deliver(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     payment: &str,
     destination: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -2071,7 +2115,7 @@ impl LightningCost {
 /// and one that asks other terms is refused as it would be with any cap.
 /// Nothing is spent here; a quote that cannot be had fails.
 pub async fn lightning_cost(
-    wallet: &WalletService,
+    wallet: &WalletService<NetworkProver>,
     to: &str,
     amount: u64,
     intent: Option<&str>,
@@ -2121,7 +2165,7 @@ pub async fn lightning_cost(
 /// Pay `to`, a Lightning address or invoice, through the Lightning payout
 /// service, with the routing fee cap [`lightning_cost`] finds.
 pub async fn pay_lightning(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     to: &str,
     amount: u64,
     timeout: u64,
@@ -2194,7 +2238,7 @@ pub async fn pay_lightning(
 
 #[allow(clippy::too_many_arguments)]
 async fn withdraw(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     to: &str,
     amount: u64,
     timeout: u64,
@@ -2299,8 +2343,8 @@ fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
 
 /// The post gate tokens come from: that of the bridge withdrawal `payment`
 /// was made at, or, with none named, of the bridge `withdraw` names.
-async fn withdrawal_gate(
-    wallet: &WalletService,
+async fn withdrawal_gate<P: AccountProver>(
+    wallet: &WalletService<P>,
     payment: Option<u64>,
 ) -> anyhow::Result<Option<glass_wallet::withdrawal_tokens::Gate>> {
     Ok(match payment {
@@ -2323,8 +2367,8 @@ fn no_gate(payment: Option<u64>) -> String {
 /// claim (`withdrawals --token <hex> --payment <id>`) is taken only there,
 /// whatever bridge `withdraw` names now. Without, at the bridge `withdraw`
 /// names, for new withdrawals.
-pub async fn withdrawal_tokens(
-    wallet: &WalletService,
+pub async fn withdrawal_tokens<P: AccountProver>(
+    wallet: &WalletService<P>,
     post: &str,
     payment: Option<u64>,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -2371,8 +2415,8 @@ pub async fn withdrawal_tokens(
 /// handoff yet (not published with a receipt held, nor ratcheted on) is
 /// waiting, not failed: `withdraw` leaves it so, to be claimed by a later
 /// run once the payment is out.
-pub async fn claim_withdrawals(
-    wallet: &mut WalletService,
+pub async fn claim_withdrawals<P: AccountProver>(
+    wallet: &mut WalletService<P>,
     mut token: Option<Vec<u8>>,
     payment: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -2540,7 +2584,7 @@ fn same_bridge(a: &str, b: &str) -> bool {
 }
 
 async fn withdrawals(
-    wallet: &mut WalletService,
+    wallet: &mut WalletService<NetworkProver>,
     token: Option<Vec<u8>>,
     payment: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -2698,7 +2742,10 @@ fn print_delivered(id: u64, delivered: &Delivered) {
     }
 }
 
-async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Result<()> {
+async fn receive(
+    wallet: &mut WalletService<NetworkProver>,
+    proof: Option<&str>,
+) -> anyhow::Result<()> {
     let origin = match proof {
         None => Origin::Courier,
         Some(proof) if std::path::Path::new(proof).is_file() => Origin::File(proof.into()),
@@ -2719,6 +2766,13 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
         receipts
     };
     print_incoming(&mut std::io::stdout(), wallet.incoming())?;
+    for failed in wallet.wallet().failed_incoming() {
+        println!(
+            "incoming {} failed: its sigil is not the first valid entry under its nullifier; \
+             the sender can send it again (coin {failed})",
+            failed.amount,
+        );
+    }
     if pulled {
         if wallet.ratchet_pending() {
             eprintln!(
@@ -2762,7 +2816,7 @@ fn report_couriers(receipts: &Receipts) -> bool {
     receipts.partial.is_empty() && receipts.unreachable.is_empty()
 }
 
-fn print_received(wallet: &WalletService, receipts: &Receipts) {
+fn print_received(wallet: &WalletService<NetworkProver>, receipts: &Receipts) {
     for received in &receipts.received {
         println!(
             "received {}; balance is now {}",
@@ -2932,8 +2986,8 @@ fn merge_pulls(mut total: Receipts, pull: Receipts) -> Receipts {
 }
 
 async fn pull_courier(
-    wallet: &mut WalletService,
-    mut each: impl FnMut(&WalletService, &Receipts),
+    wallet: &mut WalletService<NetworkProver>,
+    mut each: impl FnMut(&WalletService<NetworkProver>, &Receipts),
 ) -> Result<Receipts, Error> {
     let mut total: Option<Receipts> = None;
     let mut run = PullRun::default();

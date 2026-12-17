@@ -22,14 +22,11 @@ use std::borrow::Borrow;
 use secp256k1::{XOnlyPublicKey, schnorr};
 
 use crate::claim::sigil::{
-    AccountStateCommitment, PublishedSigil, SIGIL_BYTES, Sigil, Signature, aggregate_response,
-    decode_block_body, encode_block_body, encoded_block_body_len, strictly_ordered,
-    verify_aggregate,
+    AnchorRoots, GROUP_HEADER_BYTES, PublishedSigil, SIGIL_BYTES, Sigil, aggregate_response,
+    decode_block_body, encode_block_body, encoded_block_body_len, verify_aggregate,
 };
 use crate::hash::Digest;
-use crate::ledger::accumulator::AppendOnlyAccumulator;
-use crate::ledger::sigil_log::SigilRecord;
-use crate::ledger::{Ledger, SigilStore, StateRoot};
+use crate::ledger::{Ledger, SigilRecord, SigilStore, StateRoot};
 use crate::parameters::{NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
 use crate::validator::verify_block;
@@ -48,9 +45,9 @@ pub const BATCH_OVERHEAD: usize = 8 + 32;
 /// the batch holds the one aggregate.
 pub const CARRIED_BLOCK_OVERHEAD: usize = 4 + 32 + 64;
 
-/// The most bytes one sigil adds to a [`Batch`]: its entry (nullifier,
-/// commitment, nonce), in an anchor group of its own (anchor, count).
-pub const CARRIED_SIGIL_BYTES: usize = 32 + 1 + 32 + 32 + 32;
+/// The most bytes one sigil adds to a [`Batch`]: its entry (key, core,
+/// nonce, tag), in an anchor group of its own (anchor count, sigil count).
+pub const CARRIED_SIGIL_BYTES: usize = GROUP_HEADER_BYTES + 32 + 32 + 32 + 16;
 
 /// The most sigils one block holds: what its `u16` count can name.
 pub const MAX_BLOCK_SIGILS: usize = u16::MAX as usize;
@@ -62,7 +59,8 @@ pub struct L2Block {
     /// genesis is ordinal 1. Under validator sequencing it is also the
     /// block's height, the height component of its history leaf.
     pub ordinal: u64,
-    /// The block's sigils, in publication order (by anchor, then nullifier).
+    /// The block's sigils, in publication order
+    /// ([`publication_order`](crate::claim::sigil)).
     pub sigils: Vec<Sigil>,
     /// The ledger root right after the block.
     pub root: StateRoot,
@@ -119,11 +117,14 @@ impl L2Block {
         self.sigils.iter().map(Sigil::published).collect()
     }
 
-    /// Whether every sigil's own BIP340 signature verifies: what stands in
-    /// for a batch aggregate when a block is replayed from a record that
-    /// holds the full signatures (see [`Ledger::apply_block`]).
-    pub fn verify_accounts(&self) -> bool {
-        self.sigils.iter().all(|sigil| sigil.verify(&sigil.sig))
+    /// Whether every sigil's own BIP340 signature verifies over the root
+    /// `roots` has at its count: what stands in for a batch aggregate when
+    /// a block is replayed from a record that holds the full signatures
+    /// (see [`Ledger::apply_block`]).
+    pub fn verify_accounts(&self, roots: &impl AnchorRoots) -> bool {
+        self.sigils
+            .iter()
+            .all(|sigil| (roots.root_at(sigil.anchor)).is_some_and(|anchor| sigil.verify(&anchor)))
     }
 
     /// Read one block off the front of `bytes`, returning it and the rest.
@@ -137,16 +138,8 @@ impl L2Block {
         let (entries, rest) = rest.split_at_checked(count * SIGIL_BYTES)?;
         let mut sigils = Vec::with_capacity(count);
         for entry in entries.as_chunks::<SIGIL_BYTES>().0 {
-            let (pubkey, entry) = entry.split_first_chunk::<32>()?;
-            let (msg, entry) = entry.split_first_chunk::<32>()?;
-            let (anchor, sig) = entry.split_first_chunk::<32>()?;
-            secp256k1::Scalar::from_be_bytes(sig[32..].try_into().ok()?).ok()?;
-            sigils.push(Sigil {
-                pubkey: PublicKey::from_bytes(*pubkey).ok()?,
-                msg: AccountStateCommitment(*msg),
-                anchor: *anchor,
-                sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
-            });
+            secp256k1::Scalar::from_be_bytes(entry[104..136].try_into().ok()?).ok()?;
+            sigils.push(Sigil::from_canonical_bytes(entry)?);
         }
         let (root, rest) = rest.split_first_chunk::<32>()?;
         let (signature, rest) = rest.split_first_chunk::<64>()?;
@@ -216,42 +209,38 @@ impl From<&L2Block> for CarriedBlock {
 }
 
 impl<I: SigilStore> Ledger<I> {
-    /// The root a carried block reached, if the block matches this node's
-    /// canonical accepted history: the root at its ordinal, in a block the
-    /// pinned validator signed, over exactly its records. This also checks old
-    /// blocks, so an exact replay can update its L1 location after a
-    /// reorganisation without applying it again.
+    /// The root a carried block reached, if the block is the one this node
+    /// applied at its ordinal: it reaches the root the history holds there,
+    /// its sigils, as the records ingest makes of them (the validator the
+    /// publisher), are that block's ([`Self::carried_records_root`]), and
+    /// the pinned validator signed it. A copy with a sigil removed, added,
+    /// reordered or changed is refused; one differing only in a nonce, which
+    /// no record holds, is the block. The check needs no record of the
+    /// block, so it holds for a block past retention, and an exact replay
+    /// can update its L1 location after a reorganisation without applying
+    /// it again.
     ///
     /// The account signatures are not checked here: a block carries no
     /// aggregate of its own. A caller asking whether a DA payload carries the
     /// block also checks the batch it came in ([`Batch::verify_accounts`]),
     /// since ingest takes nothing from a batch whose aggregate fails.
     pub fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot> {
-        if self.config.consensus.sequencing != Sequencing::Validator || block.ordinal == 0 {
+        if self.config.consensus.sequencing != Sequencing::Validator {
             return None;
         }
-        let root = StateRoot(
-            self.window
-                .history()
-                .get_root_as_of(block.ordinal.checked_add(1)?)?,
-        );
         let validator = self.config.validator?;
-        if block.root != root
-            || !block.signed_by(&validator, &self.network)
-            || !strictly_ordered(&block.sigils)
-        {
-            return None;
-        }
         let publisher = PublicKey(validator);
-        let records = block
-            .sigils
-            .iter()
+        let records = (block.sigils.iter())
             .map(|sigil| {
-                let anchor = self.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                let anchor = self.ledger_ref_at(sigil.anchor)?;
                 Some(SigilRecord::published(sigil, anchor, publisher))
             })
             .collect::<Option<Vec<_>>>()?;
-        self.complete_block_records(&root, &records).then_some(root)
+        let root = self.root_after(block.ordinal)?;
+        (block.root == root
+            && self.carried_records_root(&records) == Some(root)
+            && block.signed_by(&validator, &self.network))
+        .then_some(root)
     }
 }
 
@@ -268,17 +257,19 @@ pub struct Batch {
 
 impl Batch {
     /// The batch carrying `blocks`, aggregating their sigils' full
-    /// signatures.
+    /// signatures over the roots `roots` has at their counts.
     ///
     /// # Panics
-    /// If a signature's response is not a canonical scalar, which no block
-    /// a ledger sequenced holds (it checks every signature first).
-    pub fn from_blocks<B: Borrow<L2Block>>(blocks: &[B]) -> Self {
+    /// If a signature's response is not a canonical scalar, or `roots` has
+    /// no root at a sigil's count, which no block a ledger sequenced holds
+    /// (it checks every signature first, at its own roots).
+    pub fn from_blocks<B: Borrow<L2Block>>(blocks: &[B], roots: &impl AnchorRoots) -> Self {
         Self {
             response: aggregate_response(
                 blocks.iter().flat_map(|block| block.borrow().sigils.iter()),
+                roots,
             )
-            .expect("canonical responses in signed blocks"),
+            .expect("anchor roots and canonical responses in signed blocks"),
             blocks: blocks
                 .iter()
                 .map(|block| CarriedBlock::from(block.borrow()))
@@ -292,13 +283,34 @@ impl Batch {
     }
 
     /// Whether [`Self::response`] is the aggregate of valid BIP340
-    /// signatures by every sigil of the batch, in order. A batch of exactly
-    /// one sigil is checked as that sigil's ordinary BIP340 signature. This
-    /// is the only check of the batch's account signatures: ingest takes no
-    /// block from a batch that fails it, and a block's sigils can be checked
-    /// only with every other sigil of its batch.
-    pub fn verify_accounts(&self) -> bool {
-        verify_aggregate(self.sigils(), &self.response)
+    /// signatures by every sigil of the batch, in order, each over the root
+    /// at its count: `roots`' (the ledger's), else the root the batch's
+    /// block before that count reached, as the validator signed it. A batch
+    /// of exactly one sigil is checked as that sigil's ordinary BIP340
+    /// signature. This is the only check of the batch's account signatures:
+    /// ingest takes no block from a batch that fails it, and a block's
+    /// sigils can be checked only with every other sigil of its batch.
+    pub fn verify_accounts(&self, roots: &impl AnchorRoots) -> bool {
+        verify_aggregate(self.sigils(), &self.response, &self.with_roots(roots))
+    }
+
+    /// Whether every sigil's count has a root to check its signature
+    /// against, as [`Self::verify_accounts`] reads them.
+    pub fn has_anchor_roots(&self, roots: &impl AnchorRoots) -> bool {
+        let roots = self.with_roots(roots);
+        self.sigils()
+            .all(|sigil| roots.root_at(sigil.anchor).is_some())
+    }
+
+    /// `roots`, else the root the batch's block before the count reached.
+    fn with_roots<'a>(&'a self, roots: &'a impl AnchorRoots) -> impl AnchorRoots + 'a {
+        move |n: u64| {
+            roots.root_at(n).or_else(|| {
+                (self.blocks.iter())
+                    .find(|block| block.ordinal.checked_add(1) == Some(n))
+                    .map(|block| block.root)
+            })
+        }
     }
 
     /// The batch's DA payload:
@@ -337,8 +349,8 @@ impl Batch {
 
     /// [`Self::encode`] for the batch carrying `blocks`
     /// ([`Self::from_blocks`]).
-    pub fn encode_blocks<B: Borrow<L2Block>>(blocks: &[B]) -> Vec<u8> {
-        Self::from_blocks(blocks).encode()
+    pub fn encode_blocks<B: Borrow<L2Block>>(blocks: &[B], roots: &impl AnchorRoots) -> Vec<u8> {
+        Self::from_blocks(blocks, roots).encode()
     }
 
     /// The length of [`Self::encode_blocks`] for `blocks`.
@@ -382,9 +394,9 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{Archival, LedgerConfig};
+    use crate::ledger::{Archival, LedgerConfig, LedgerRef, Pruned};
     use crate::parameters::Consensus;
-    use crate::testing::{sigil, sigil_anchored, test_validator, validator_key};
+    use crate::testing::{genesis_roots, sigil, sigil_anchored, test_validator, validator_key};
 
     fn block(ordinal: u64, sigils: Vec<Sigil>) -> L2Block {
         let key = validator_key(5);
@@ -401,14 +413,28 @@ mod tests {
         }
     }
 
-    fn anchored(i: u128, anchor: u8) -> Sigil {
-        sigil_anchored(i, StateRoot([anchor; 32]))
+    /// A sigil anchored at count `n` (from 2) of a stand-in history whose
+    /// raw root there is `[n; 32]`, and the genesis before it ([`roots`]).
+    fn anchored(i: u128, n: u8) -> Sigil {
+        sigil_anchored(
+            i,
+            LedgerRef {
+                root: [n; 32],
+                n: n.into(),
+            },
+        )
+    }
+
+    /// The signed roots of the stand-in history of [`anchored`].
+    fn roots(n: u64) -> Option<StateRoot> {
+        let root = [u8::try_from(n).ok()?; 32];
+        genesis_roots(n).or(Some(StateRoot::of(&LedgerRef { root, n })))
     }
 
     #[test]
     fn a_batch_round_trips_and_its_encoding_is_unique() {
         let blocks = [block(3, vec![sigil(1), sigil(2)]), block(4, vec![sigil(3)])];
-        let bytes = Batch::encode_blocks(&blocks);
+        let bytes = Batch::encode_blocks(&blocks, &roots);
         assert_eq!(bytes.len(), Batch::encoded_len(&blocks));
         let batch = Batch::decode(&bytes).unwrap();
         assert_eq!(
@@ -417,9 +443,9 @@ mod tests {
         );
         assert_eq!(
             Some(batch.response),
-            aggregate_response(blocks.iter().flat_map(|block| &block.sigils))
+            aggregate_response(blocks.iter().flat_map(|block| &block.sigils), &roots)
         );
-        assert!(batch.verify_accounts());
+        assert!(batch.verify_accounts(&roots));
         assert_eq!(batch.encode(), bytes);
         assert_eq!(
             L2Block::decode(&blocks[0].encode()),
@@ -441,16 +467,35 @@ mod tests {
         assert_eq!(Batch::decode(&long), None);
         let mut unordered = block(3, vec![sigil(1), sigil(2)]);
         unordered.sigils.reverse();
-        assert_eq!(Batch::decode(&Batch::encode_blocks(&[unordered])), None);
+        assert_eq!(
+            Batch::decode(&Batch::encode_blocks(&[unordered], &roots)),
+            None
+        );
         // The block count after the first ordinal must not overflow.
         assert_eq!(
-            Batch::decode(&Batch::encode_blocks(&[block(u64::MAX, vec![sigil(1)])]))
-                .map(|batch| batch.blocks.len()),
+            Batch::decode(&Batch::encode_blocks(
+                &[block(u64::MAX, vec![sigil(1)])],
+                &roots
+            ))
+            .map(|batch| batch.blocks.len()),
             Some(1)
         );
-        let mut overflow = Batch::encode_blocks(&[block(u64::MAX, vec![sigil(1)])]);
-        overflow.extend_from_slice(&Batch::encode_blocks(&[block(0, vec![sigil(2)])])[40..]);
+        let mut overflow = Batch::encode_blocks(&[block(u64::MAX, vec![sigil(1)])], &roots);
+        overflow
+            .extend_from_slice(&Batch::encode_blocks(&[block(0, vec![sigil(2)])], &roots)[40..]);
         assert_eq!(Batch::decode(&overflow), None);
+        // A logged block cut short inside a sigil, or with a byte after
+        // its signature, is refused, not read.
+        let logged = blocks[1].encode();
+        assert_eq!(logged.len(), BLOCK_OVERHEAD + SIGIL_BYTES);
+        for cut in [10 + SIGIL_BYTES - 1, logged.len() - 1] {
+            assert_eq!(L2Block::decode(&logged[..cut]), None);
+        }
+        assert_eq!(L2Block::decode(&[&logged[..], &[0]].concat()), None);
+        // Its sigil's tag widened to 32 bytes is refused.
+        let tag_end = 10 + SIGIL_BYTES;
+        let widened = [&logged[..tag_end], &[0; 16], &logged[tag_end..]].concat();
+        assert_eq!(L2Block::decode(&widened), None);
         let mut empty = block(3, vec![sigil(1)]).encode();
         empty[8..8 + 2].copy_from_slice(&0u16.to_le_bytes());
         assert_eq!(L2Block::decode(&empty), None);
@@ -463,12 +508,18 @@ mod tests {
     #[test]
     fn a_batch_is_laid_out_as_documented() {
         let blocks = [
-            block(3, vec![anchored(1, 1), anchored(2, 2), anchored(3, 2)]),
-            block(4, vec![anchored(4, 1)]),
+            block(3, vec![anchored(1, 2), anchored(2, 3), anchored(3, 3)]),
+            block(4, vec![anchored(4, 2)]),
         ];
         let entry = |sigil: &Sigil| {
             let sigil = sigil.published();
-            [&sigil.pubkey.to_bytes()[..], &sigil.msg.0, &sigil.nonce].concat()
+            [
+                &sigil.pubkey.to_bytes()[..],
+                &sigil.msg.0,
+                &sigil.nonce,
+                &sigil.t,
+            ]
+            .concat()
         };
         let carried = |block: &L2Block, body: Vec<u8>| {
             [
@@ -485,10 +536,10 @@ mod tests {
         let first = carried(
             &blocks[0],
             [
-                &[1; 32][..],
+                &2u64.to_le_bytes()[..],
                 &[1],
                 &entry(a),
-                &[2; 32],
+                &3u64.to_le_bytes(),
                 &[2],
                 &entry(b),
                 &entry(c),
@@ -497,16 +548,17 @@ mod tests {
         );
         let second = carried(
             &blocks[1],
-            [&[1; 32][..], &[1], &entry(&blocks[1].sigils[0])].concat(),
+            [&2u64.to_le_bytes()[..], &[1], &entry(&blocks[1].sigils[0])].concat(),
         );
-        let response = aggregate_response(blocks.iter().flat_map(|block| &block.sigils)).unwrap();
+        let response =
+            aggregate_response(blocks.iter().flat_map(|block| &block.sigils), &roots).unwrap();
         let expected = [&3u64.to_le_bytes()[..], &response, &first, &second].concat();
-        assert_eq!(Batch::encode_blocks(&blocks), expected);
+        assert_eq!(Batch::encode_blocks(&blocks, &roots), expected);
         assert_eq!(expected.len(), Batch::encoded_len(&blocks));
         // Two groups of a block of three and one of a block of one.
         assert_eq!(
             expected.len(),
-            BATCH_OVERHEAD + 2 * CARRIED_BLOCK_OVERHEAD + 3 * 33 + 4 * 96
+            BATCH_OVERHEAD + 2 * CARRIED_BLOCK_OVERHEAD + 3 * GROUP_HEADER_BYTES + 4 * 112
         );
         // A sigil in an anchor group of its own costs the most.
         assert_eq!(
@@ -517,7 +569,7 @@ mod tests {
         assert_eq!(CARRIED_BLOCK_OVERHEAD, 100);
         assert_eq!(BLOCK_OVERHEAD, 106);
         assert_eq!(blocks[0].encode().len(), BLOCK_OVERHEAD + 3 * SIGIL_BYTES);
-        assert_eq!(CARRIED_SIGIL_BYTES, 129);
+        assert_eq!(CARRIED_SIGIL_BYTES, 121);
     }
 
     /// The aggregate is the batch's: the order its randomizers run in is
@@ -530,13 +582,13 @@ mod tests {
             block(4, vec![sigil(3), sigil(4)]),
             block(5, vec![sigil(5)]),
         ];
-        let batch = Batch::from_blocks(&blocks);
-        assert!(batch.verify_accounts());
+        let batch = Batch::from_blocks(&blocks, &roots);
+        assert!(batch.verify_accounts(&roots));
 
         // An altered response.
         let mut altered = batch.clone();
         altered.response[31] ^= 1;
-        assert!(!altered.verify_accounts());
+        assert!(!altered.verify_accounts(&roots));
         // Blocks regrouped into a shorter batch under the original
         // response, from the front, the back or the middle.
         for range in [0..2, 1..3, 1..2] {
@@ -544,23 +596,23 @@ mod tests {
                 response: batch.response,
                 blocks: batch.blocks[range.clone()].to_vec(),
             };
-            assert!(!regrouped.verify_accounts(), "blocks {range:?}");
+            assert!(!regrouped.verify_accounts(&roots), "blocks {range:?}");
             // Re-encoded, it is still a well-formed batch; only the
             // aggregate refuses it.
             let bytes = regrouped.encode();
             assert_eq!(Batch::decode(&bytes), Some(regrouped.clone()));
             // With its own aggregate, the same blocks do verify: regrouping
             // needs the full signatures.
-            assert!(Batch::from_blocks(&blocks[range]).verify_accounts());
+            assert!(Batch::from_blocks(&blocks[range], &roots).verify_accounts(&roots));
         }
         // The blocks reordered.
         let mut swapped = batch.clone();
         swapped.blocks.swap(0, 1);
-        assert!(!swapped.verify_accounts());
+        assert!(!swapped.verify_accounts(&roots));
         // A sigil's nonce altered.
         let mut nonce = batch.clone();
         nonce.blocks[1].sigils[0].nonce = sigil(9).published().nonce;
-        assert!(!nonce.verify_accounts());
+        assert!(!nonce.verify_accounts(&roots));
     }
 
     /// A batch of one sigil is that sigil's own BIP340 signature, split
@@ -568,18 +620,18 @@ mod tests {
     #[test]
     fn a_batch_of_one_sigil_is_its_bip340_signature() {
         let one = block(1, vec![sigil(1)]);
-        let batch = Batch::from_blocks(std::slice::from_ref(&one));
+        let batch = Batch::from_blocks(std::slice::from_ref(&one), &roots);
         assert_eq!(batch.response[..], one.sigils[0].sig.0.serialize()[32..]);
-        assert!(batch.verify_accounts());
+        assert!(batch.verify_accounts(&roots));
         let mut altered = batch.clone();
         altered.response = sigil(2).sig.0.serialize()[32..].try_into().unwrap();
-        assert!(!altered.verify_accounts());
+        assert!(!altered.verify_accounts(&roots));
         // No sigils never verify, whatever the response.
         let empty = Batch {
             response: [0; 32],
             blocks: Vec::new(),
         };
-        assert!(!empty.verify_accounts());
+        assert!(!empty.verify_accounts(&roots));
     }
 
     #[test]
@@ -638,7 +690,7 @@ mod tests {
         let mut changed = carried.clone();
         // The record's sigil-tree leaf does not include the anchor directly;
         // validating the signature must still bind the supplied anchor.
-        changed.sigils[0].anchor = [0x11; 32];
+        changed.sigils[0].anchor = 0x11;
         assert_eq!(ledger.carried_block_root(&changed), None);
         // The same block signed by another validator does not match.
         let mut changed = carried.clone();
@@ -649,10 +701,59 @@ mod tests {
             &carried.root,
         );
         assert_eq!(ledger.carried_block_root(&changed), None);
-        let later = sigil_anchored(3, ledger.root());
+        let later = sigil_anchored(3, ledger.tip());
         ledger.sequence_block(&[later], &test_validator()).unwrap();
         // An archival node can authenticate exact old block replays even
         // after their records leave the retained window.
         assert_eq!(ledger.carried_block_root(&carried), Some(block.root));
+    }
+
+    /// A pruned node confirms a block it no longer keeps by its body digest
+    /// alone, and refuses a copy with a sigil removed, added, reordered or
+    /// changed, even one the validator signed. A signed copy differing only
+    /// in a sigil's nonce is the block.
+    #[test]
+    fn a_dropped_block_is_confirmed_only_whole() {
+        let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(1, 1).with_sequencing(Sequencing::Validator),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(1)
+        });
+        let block = ledger
+            .sequence_block(&[sigil(1), sigil(2)], &test_validator())
+            .unwrap();
+        let later = sigil_anchored(3, ledger.tip());
+        ledger.sequence_block(&[later], &test_validator()).unwrap();
+        let carried = CarriedBlock::from(&block);
+        assert_eq!(ledger.carried_block_root(&carried), Some(block.root));
+        let signed = |sigils: Vec<PublishedSigil>| {
+            let signature =
+                test_validator().sign_block(&ledger.network(), block.ordinal, &sigils, &block.root);
+            let copy = CarriedBlock {
+                sigils,
+                signature,
+                ..carried.clone()
+            };
+            assert!(copy.signed_by(&test_validator().public(), &ledger.network()));
+            copy
+        };
+        let removed = signed(carried.sigils[..1].to_vec());
+        let mut added = carried.sigils.clone();
+        added.push(sigil(4).published());
+        let added = signed(added);
+        let mut reordered = carried.sigils.clone();
+        reordered.reverse();
+        let reordered = signed(reordered);
+        let mut changed = carried.sigils.clone();
+        changed[1].t = [7; 16];
+        let changed = signed(changed);
+        for copy in [removed, added, reordered, changed] {
+            assert_eq!(ledger.carried_block_root(&copy), None);
+        }
+        let mut renonced = carried.sigils.clone();
+        renonced[0].nonce = [7; 32];
+        assert_ne!(renonced, carried.sigils);
+        let renonced = signed(renonced);
+        assert_eq!(ledger.carried_block_root(&renonced), Some(block.root));
     }
 }

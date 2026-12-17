@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 8 Dec 2026*
+*Last revised: 14 Dec 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -284,7 +284,7 @@ The side-channel byte keeps the families apart, so the same 128 payload bytes ha
 | --- | --- | --- |
 | $0x01$ | $\mathsf{H}_{\mathsf{LEDGER}}$, a signed ledger root | root 0–31, $N$ 32–39 |
 | $0x02$ | $\mathsf{H}_{\mathsf{BLOCK}}$, a ledger leaf | window root 0–31, sigil root 32–63, height 64–71 |
-| $0x03$ | $\mathsf{H}_{\mathsf{SIGIL}}$, a sigil-tree leaf | $\xi_d$ 0–31, public nonce 32–63, publisher 64–95 |
+| $0x03$ | $\mathsf{H}_{\mathsf{SIGIL}}$, the deposit sigil's sigil-tree leaf | $\xi_d$ 0–31, zero 32–63, zero 64–95 |
 | $0x04$ | $\mathsf{H}_{\mathsf{GAP}}$, a gap leaf | key 0–31, next 32–63 |
 | $0x05$ | $\mathsf{H}_{\mathsf{ACCOUNT}}$, the account commitment | keys 0–31, ledger 32–63, coins 64–95, blind 96–111 |
 | $0x06$ | $\mathsf{H}_{\mathsf{KEYS}}$ | $\mathsf{id}$ 0–31, $\mathsf{nf}_{\mathsf{cur}}$ 32–63, $\mathsf{nf}_{\mathsf{next}}$ 64–95 |
@@ -298,6 +298,7 @@ The side-channel byte keeps the families apart, so the same 128 payload bytes ha
 | $0x13$ | $\mathsf{H}_{\mathsf{XI}}$, a sigil digest $\xi_d$ | $\mathsf{nf}$ 0–31, $\mathsf{cm}$ 32–63, anchor root 64–95, anchor count 96–103 |
 | $0x14$ | $\mathsf{H}_{\mathsf{PREP}}$, a prepared sigil | $\xi_d$ 0–31, $R$ 32–63, $N$ 64–71 |
 | $0x16$ | $\mathsf{H}_{\mathsf{DEP\_NF}}$, a deposit account's nullifier | ledger root 0–31, ledger count 32–39 |
+| $0x46$ | $\mathsf{H}_{\mathsf{PUBL}}$, a published sigil's sigil-tree leaf | $\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)$ 0–31, publisher 32–63, list head 64–95 |
 | $0x17$ | $\mathsf{H}_{\mathsf{FIN}}$, a finalisation | $R$ 0–31, $\ell_{\mathsf{pub}}$ root 32–63, $N$ 64–71, $\ell_{\mathsf{pub}}$ count 72–79 |
 
 These byte values and layouts are consensus format.
@@ -444,8 +445,8 @@ A sigil $\xi$ commits to an account state $\Sigma$ and contains:
 
 * **$\mathsf{nullifier}$**: The publication key, whose digest is $\Sigma.\mathsf{nf}_{\mathsf{cur}}$.
 * **$\mathsf{cm}$**: The hiding, binding commitment $\mathsf{cm}(\Sigma)$.
-* **$\mathsf{anchor}$**: A recent ledger root satisfying the anchor-age rule ($A$, see [Parameters](#parameters)): the signed root of $\Sigma.\mathsf{anchor}$.
-* **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and sigil anchor.
+* **$\mathsf{anchor}$**: The leaf count $N$ of $\Sigma.\mathsf{anchor}$, a recent ledger satisfying the anchor-age rule ($A$, see [Parameters](#parameters)). The sigil does not carry its root: a verifier reads the root at $N$ from its own history.
+* **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and the signed root of the sigil anchor.
 
 The publication key’s digest was stored as $\mathsf{nf}_{\mathsf{next}}$ in the previous finalised state. For the first signed publication it is the digest bound by the account ID at Genesis. A deposit sigil carries the deposit account’s nullifier digest and has no publication key or signature.
 
@@ -455,7 +456,7 @@ $$
 \xi_d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\,\|\,\mathsf{cm}\,\|\,\ell_t),
 $$
 
-where $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(\xi.\mathsf{nullifier})$ and $\ell_t$ is the ledger whose signed root is $\xi.\mathsf{anchor}$. Consensus computes it at acceptance, opening the anchor against its own history. Two sigils with one digest are the same finalisation of the same state, and only the key’s holder can sign either.
+where $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(\xi.\mathsf{nullifier})$ and $\ell_t$ is the ledger of the verifier's own history at the count $\xi.\mathsf{anchor}$. Consensus computes it at acceptance, reading $\ell_t$ from its own history; a sigil signed over another history's root at that count fails its signature check. Two sigils with one digest are the same finalisation of the same state, and only the key’s holder can sign either.
 
 The sigil anchor and the account anchor are one ledger when the sigil is prepared: the account signs at its own anchor, after catching up. They serve different purposes:
 
@@ -470,17 +471,17 @@ $$
 \mathsf{sig}=(R,s).
 $$
 
-Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and sigil anchor, with a protocol-specific domain separator.
+Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and the signed root of the sigil anchor, with a protocol-specific domain separator.
 
-Consensus verifies the signature of every published sigil other than the deposit sigil, whose leaf has zeros in place of $R$ and $\mathsf{publisher}$ (see [Deposit sigil](#deposit-sigil)). The $\mathsf{sigilRoot}$ leaf of an accepted sigil is
+Consensus verifies the signature of every published sigil other than the deposit sigil (see [Deposit sigil](#deposit-sigil)), whose $\mathsf{sigilRoot}$ leaf is $\mathsf{H}_{\mathsf{SIGIL}}(\xi_d\,\|\,0^{32}\,\|\,0^{32})$. The $\mathsf{sigilRoot}$ leaf of an accepted published sigil is
 
 $$
-\mathsf{H}_{\mathsf{SIGIL}}(\xi_d\,\|\,R\,\|\,\mathsf{publisher}),
+\mathsf{H}_{\mathsf{PUBL}}(\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)\,\|\,\mathsf{publisher}\,\|\,\mathsf{head}),
 $$
 
-which binds its $\mathsf{nullifier}$, $\mathsf{cm}$ and $\mathsf{anchor}$ through $\xi_d$, the nonce $R$ and the publisher’s key, but not the response $s$, which publishers aggregate away (see [Publisher](#publisher)). The first four are the **leaf-bound fields**. Wherever a publication proof is said to open the exact sigil, it opens a leaf with the same leaf-bound fields. A proof opens the leaf at $\xi_d$, and takes $R$ and the publisher as free witness.
+which binds its $\mathsf{nullifier}$, $\mathsf{cm}$ and $\mathsf{anchor}$ through $\xi_d$, its tag $t$, the publisher’s key, and $\mathsf{head}$, the head of its nullifier's list after its block ([`docs/consensus.md`](consensus.md)). It binds no part of the signature $(R, s)$, so two valid signatures over one sigil give one leaf. $\xi_d$ and $t$ are the **leaf-bound fields**. Wherever a publication proof is said to open the exact sigil, it opens a leaf with the same leaf-bound fields. $\xi_d$ is computed by the node from the sigil's own nullifier, commitment and anchor, never read from the DA layer.
 
-No relation verifies a sigil’s signature. For a given key, message and $R$ exactly one $s$ is valid, so $s$ adds nothing the leaf-bound fields do not determine. Consensus accepts a leaf only after verifying the account’s signature, alone or within an aggregate. A sigil whose leaf-bound fields are published therefore differs from the signed one at most in an invalid $s$, which no relation reads. The full signature is verified by the publisher on admission. A [receipt](#receipt) covers it, so a party that checks a receipt for $\xi$ holds the publisher’s promise for that exact signature. A party that runs a relation over a publication first matches its signed sigil to the leaf, signature included, so a different $s$ cannot open the same leaf for it.
+No relation verifies a sigil’s signature. Consensus accepts a leaf only after verifying the account’s signature, alone or within an aggregate. The full signature is verified by the publisher on admission. A [receipt](#receipt) covers it, so a party that checks a receipt for $\xi$ holds the publisher’s promise for that exact signature. A party that runs a relation over a publication first matches its signed sigil to the leaf's fields and checks the sigil's signature.
 
 #### Receipt
 
@@ -490,7 +491,7 @@ $$
 \mathsf{H}_{\mathsf{rcpt}}(K,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
 $$
 
-with a protocol-specific domain separator. $K$ also signs bundles under L1 sequencing, or ledger roots and L2 blocks under validator sequencing, so the separator must differ from each of theirs. A receipt can never be read as a signed bundle, a signed root or a signed block, nor any of those as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message does not name the [network identity](#parameters) directly. It binds the sigil’s anchor, a ledger root, and every ledger root belongs to one network (see [Ledger accumulator](#ledger-accumulator)), so a receipt is a promise on that network only. Whoever relies on a receipt must therefore know its anchor to be a root of their own network: a sender’s live sigil carries an anchor the sender authenticated, and a recipient authenticates it (see the wallet’s [confirmation checks](#confirmations-1)).
+with a protocol-specific domain separator. $K$ also signs bundles under L1 sequencing, or ledger roots and L2 blocks under validator sequencing, so the separator must differ from each of theirs. A receipt can never be read as a signed bundle, a signed root or a signed block, nor any of those as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message does not name the [network identity](#parameters) directly. It binds the sigil, whose signature is over its anchor's ledger root, and every ledger root belongs to one network (see [Ledger accumulator](#ledger-accumulator)), so a receipt is a promise on that network only. Whoever relies on a receipt must therefore know the sigil to be signed over a root of their own network: a sender’s live sigil carries an anchor the sender authenticated, and a recipient authenticates it (see the wallet’s [confirmation checks](#confirmations-1)).
 
 #### Sigil bundle
 
@@ -673,10 +674,10 @@ The tree depths are consensus limits. Consensus accepts into block $n$ at most a
 * **Network identity** $\mathsf{net}$: Names one ledger history:
 
   $$
-  \mathsf{net}=\mathsf{H}_{\mathsf{net}}(\mathsf{version},\ A,\ B,\ \mathsf{mode},\ \mathsf{daId},\ P_{\mathsf{pub}},\ P_{\mathsf{seq}},\ \mathsf{nonce}),
+  \mathsf{net}=\mathsf{H}_{\mathsf{net}}(\mathsf{version},\ A,\ B,\ \mathsf{mode},\ \mathsf{daId},\ P_{\mathsf{pub}},\ P_{\mathsf{seq}},\ \mathsf{nonce},\ \mathsf{proofs}),
   $$
 
-  a domain-separated hash of the protocol version, $A$ and $B$, the sequencing mode, the DA identifier, the publisher key $P_{\mathsf{pub}}$, the sequencer’s key $P_{\mathsf{seq}}$ and a 32-byte $\mathsf{nonce}$, which a new chain draws at random so that two chains of the same rules and keys are distinct networks. The sequencer’s key is the validator key under validator sequencing, where the validator orders the blocks, and absent under L1 sequencing, where the L1 does; the encoding tells an absent key from every key. Under validator sequencing the publisher key is the validator key too. Under L1 sequencing the identity does not name the validator, and whose root signatures a client accepts is settled by the validator key it is configured with: rotating that key is an update of every client’s trusted configuration and leaves the identity and the genesis leaf unchanged, whereas under validator sequencing a new validator key is a new network. The genesis leaf commits the identity (see [Ledger accumulator](#ledger-accumulator)), and the validator signs it with every root and every L2 block. Full nodes and light clients are configured with the same values and derive the identity themselves.
+  a domain-separated hash of the protocol version, $A$ and $B$, the sequencing mode, the DA identifier, the publisher key $P_{\mathsf{pub}}$, the sequencer’s key $P_{\mathsf{seq}}$, a 32-byte $\mathsf{nonce}$, which a new chain draws at random so that two chains of the same rules and keys are distinct networks, and the proof system $\mathsf{proofs}$ every account and prepare proof of the network is made in: the stand-in prover's, or MORPS's under the family key of its key directory, so that an account proved in one is on another network than an account proved in the other. The sequencer’s key is the validator key under validator sequencing, where the validator orders the blocks, and absent under L1 sequencing, where the L1 does; the encoding tells an absent key from every key. Under validator sequencing the publisher key is the validator key too. Under L1 sequencing the identity does not name the validator, and whose root signatures a client accepts is settled by the validator key it is configured with: rotating that key is an update of every client’s trusted configuration and leaves the identity and the genesis leaf unchanged, whereas under validator sequencing a new validator key is a new network. The genesis leaf commits the identity (see [Ledger accumulator](#ledger-accumulator)), and the validator signs it with every root and every L2 block. Full nodes and light clients are configured with the same values and derive the identity themselves.
 
   Independent ledger deployments must differ in at least one committed parameter, which the nonce ensures. The L1 chain, DA scan origin, bridge script and [genesis deposit](#genesis-deposit) are outside the identity preimage. Deployments that differ only in those settings use distinct DA identifiers.
 * **Publisher key**: The key of the deployment’s one [publisher](#publisher), fixed per deployment as a consensus parameter, and the key ledger leaves attribute sigils to. Under L1 sequencing it signs every bundle and every receipt, and consensus accepts published sigils only in bundles it signed (see [Consensus rules](#consensus-rules)). Under validator sequencing the validator is the publisher: the publisher key is the validator key, which signs each L2 block and every receipt.
@@ -780,7 +781,7 @@ $$
 
 **Checks**
 
-1. $\Pi_{\mathsf{pub}}$ opens a leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_d\,\|\,R\,\|\,\mathsf{publisher})$ in the $\mathsf{sigilRoot}$ of a block leaf, with $R$ and $\mathsf{publisher}$ free witness. $\xi.\mathsf{sig}$ is not verified.
+1. $\Pi_{\mathsf{pub}}$ opens a published sigil's leaf $\mathsf{H}_{\mathsf{PUBL}}(\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)\,\|\,\mathsf{publisher}\,\|\,\mathsf{head})$ in the $\mathsf{sigilRoot}$ of a block leaf, $t$ the tag the prepare-proof statement names, with $\mathsf{publisher}$ and $\mathsf{head}$ free witness. $\xi.\mathsf{sig}$ is not verified.
 2. That block leaf is the newest leaf of $\ell_{\mathsf{pub}}$, at height $n=h(\ell_{\mathsf{pub}})$.
 3. The history proof $\pi_t$ shows that $\ell_t$ is a prefix of $\ell_{\mathsf{pub}}$. The count $\ell_t.N$ determines the ordinal $t$ of the anchor.
 4. The publication block follows the anchor by at most $B$ blocks: $1\le n-t\le B.$ The account’s anchor invariant and consensus’s uniqueness window then together cover every possible earlier publication, from the account’s last finalisation through publication.
@@ -1070,7 +1071,7 @@ The pending tree holds only the coins sent since the last finalisation, and $\ma
 
 | Field | Meaning |
 | --- | --- |
-| Sigil leaf and path | The leaf’s nonce and publisher, and its path under the block’s $\mathsf{sigilRoot}$. |
+| Sigil leaf and path | The leaf’s publisher and list head, and its path under the block’s $\mathsf{sigilRoot}$. |
 | Block leaf and history path | Open the newest block under $\ell_{\mathsf{pub}}$. |
 
 **Checks**
@@ -1084,7 +1085,7 @@ The check is hash-only. It does not verify $\xi.\mathsf{sig}$, and the response 
 
 A sigil has one as soon as it is L2-confirmed (see [Confirmations](#confirmations)). Under L1 sequencing that is once the DA block carrying it exists. Under validator sequencing it is as soon as the validator signs the block’s root, before it posts the block.
 
-A lookup for a prepared sigil specifies its publication key $\xi.\mathsf{nullifier}$ and its anchor $\ell_t$, both of which a recipient holds from the handoff. The service returns the first publication after $\ell_t$. Service behaviour is not trusted. The client verifies the publication, and a publication other than the prepared sigil itself fails $\mathsf{verifySigil}$.
+A lookup for a prepared sigil specifies its publication key $\xi.\mathsf{nullifier}$, its pair $(\xi_d, t)$ and its anchor $\ell_t$, all of which a recipient holds from the handoff. The service returns the first publication of that pair after $\ell_t$. Service behaviour is not trusted. The client verifies the publication, and a publication other than the prepared sigil itself fails $\mathsf{verifySigil}$.
 
 <a id="exclusion-proofs"></a>
 
@@ -1244,7 +1245,7 @@ the block, and the validator aggregates per batch: one response scalar over ever
 block in the batch, in order. Consensus rejects the whole batch if that
 aggregate fails, so a block's account signatures can be checked only with its
 whole batch. Blocks can be regrouped into other batches by anyone who has their full signatures, which the validator's node serves and a one-sigil batch shows by itself; each block's validator signature binds its contents and ordinal whichever batch carries it. Each inclusion leaf
-binds the key’s digest, state commitment and anchor through the sigil digest, and the public nonce and publisher. A wallet
+binds the key’s digest, state commitment and anchor through the sigil digest, and the tag, publisher and list head. A wallet
 checks those fields and its original BIP340 signature when matching its sigil
 to a publication. The [bundle format](protocol.md#what-a-client-posts) and
 [batch format](protocol.md#batches) specify the signing transcripts and

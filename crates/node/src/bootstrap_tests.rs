@@ -1,7 +1,9 @@
 use super::*;
 use crate::da::memory::{MemoryBlock, MemoryHandle, MemoryScanner};
-use glass_core::ledger::StateRoot;
-use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher, validator_key};
+use glass_core::ledger::{LedgerRef, StateRoot};
+use glass_core::testing::{
+    bundle, genesis_roots, sigil, sigil_anchored, test_publisher, validator_key,
+};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -46,6 +48,10 @@ fn ledger<D: NullifierDa>(services: &Services<D>) -> SharedLedger<Pruned> {
 
 fn root<D: NullifierDa>(services: &Services<D>) -> StateRoot {
     ledger(services).lock().unwrap().root()
+}
+
+fn tip<D: NullifierDa>(services: &Services<D>) -> LedgerRef {
+    ledger(services).lock().unwrap().tip()
 }
 
 async fn caught_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) {
@@ -227,8 +233,7 @@ async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
 
     da.mine(vec![bundle(&[sigil(1)])]);
     caught_up(&running, &da).await;
-    let first_root = root(&running);
-    let second = sigil_anchored(2, first_root);
+    let second = sigil_anchored(2, tip(&running));
     da.mine(vec![bundle(&[second])]);
     caught_up(&running, &da).await;
     let expected = root(&running);
@@ -330,11 +335,12 @@ async fn restart_replays_publications_mined_during_downtime() {
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
     let before = root(&initial);
+    let anchor = tip(&initial);
     ledger(&initial).lock().unwrap().checkpoint().unwrap();
     drop(initial);
 
     da.mine(vec![]);
-    let during_downtime = sigil_anchored(21, before);
+    let during_downtime = sigil_anchored(21, anchor);
     let later = bundle(&[during_downtime]);
     da.mine(vec![later.clone()]);
     let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
@@ -704,7 +710,7 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
     });
     let first = sequencer.sequence_block(&[sigil(600)], &key).unwrap();
     let da = MemoryDa::default();
-    da.mine(vec![Batch::encode_blocks(&[first])]);
+    da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
     let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
@@ -714,9 +720,9 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
     // directory must recover every predecessor, not seed at the live tip.
     std::fs::remove_dir_all(&dir).unwrap();
     let second = sequencer
-        .sequence_block(&[sigil_anchored(601, sequencer.root())], &key)
+        .sequence_block(&[sigil_anchored(601, sequencer.tip())], &key)
         .unwrap();
-    da.mine(vec![Batch::encode_blocks(&[second])]);
+    da.mine(vec![Batch::encode_blocks(&[second], &genesis_roots)]);
     let rebuilt = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&rebuilt, &da).await.unwrap();
     caught_up(&rebuilt, &da).await;
@@ -866,11 +872,11 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![Batch::encode_blocks(&[second])]);
+    da.mine(vec![Batch::encode_blocks(&[second], &genesis_roots)]);
     for _ in 11..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![Batch::encode_blocks(&[first])]);
+    da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     // Drive commits directly so the test can interrupt precisely when
     // replay rewinds to the old, long-expired DA source.
@@ -1088,7 +1094,7 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
         let block = source
             .sequence_block(&[sigil(i)], &validator_key(5))
             .unwrap();
-        da.mine(vec![Batch::encode_blocks(&[block])]);
+        da.mine(vec![Batch::encode_blocks(&[block], &genesis_roots)]);
     }
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
@@ -1122,12 +1128,12 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
         ordinal: 99,
         ..first.clone()
     };
-    da.mine(vec![Batch::encode_blocks(&[copied])]);
+    da.mine(vec![Batch::encode_blocks(&[copied], &genesis_roots)]);
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(root(&services), StateRoot::genesis());
-    da.mine(vec![Batch::encode_blocks(&[first])]);
+    da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
     caught_up(&services, &da).await;
     assert_eq!(root(&services), source.root());
 }
@@ -1177,11 +1183,17 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         for _ in 0..10 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
+        memory.mine(vec![Batch::encode_blocks(
+            std::slice::from_ref(&second),
+            &genesis_roots,
+        )]);
         for _ in 11..100 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
+        memory.mine(vec![Batch::encode_blocks(
+            std::slice::from_ref(&first),
+            &genesis_roots,
+        )]);
         let old_hash = memory.block_hash(100).await.unwrap().unwrap();
         let mut services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&services, &da).await.unwrap();
@@ -1376,7 +1388,7 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![Batch::encode_blocks(&[future])]);
+    da.mine(vec![Batch::encode_blocks(&[future], &genesis_roots)]);
     for _ in 11..=100 {
         da.mine(vec![]);
     }
@@ -1495,8 +1507,14 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     for _ in 0..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
-    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
+    da.mine(vec![Batch::encode_blocks(
+        std::slice::from_ref(&second),
+        &genesis_roots,
+    )]);
+    da.mine(vec![Batch::encode_blocks(
+        std::slice::from_ref(&first),
+        &genesis_roots,
+    )]);
     let mut follower = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&follower, &da).await.unwrap();
     let mut scanner = da.scanner(100);
@@ -1535,8 +1553,14 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     da.reorg(90);
     for height in 91..=101 {
         let payloads = match height {
-            92 => vec![Batch::encode_blocks(std::slice::from_ref(&second))],
-            100 => vec![Batch::encode_blocks(std::slice::from_ref(&first))],
+            92 => vec![Batch::encode_blocks(
+                std::slice::from_ref(&second),
+                &genesis_roots,
+            )],
+            100 => vec![Batch::encode_blocks(
+                std::slice::from_ref(&first),
+                &genesis_roots,
+            )],
             _ => vec![],
         };
         da.mine(payloads);
@@ -1641,7 +1665,6 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     use glass_core::relations::Mock;
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
-    use glass_core::testing::Ranges;
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1684,8 +1707,11 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
         .sequence_block(&[pending.sigil], &validator_key(5))
         .unwrap();
     // The third block reaches DA before its predecessor.
-    da.mine(vec![Batch::encode_blocks(&[first])]);
-    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&third))]);
+    da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
+    da.mine(vec![Batch::encode_blocks(
+        std::slice::from_ref(&third),
+        &genesis_roots,
+    )]);
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
@@ -1720,7 +1746,7 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
         "a block is held back"
     );
 
-    da.mine(vec![Batch::encode_blocks(&[second])]);
+    da.mine(vec![Batch::encode_blocks(&[second], &genesis_roots)]);
     caught_up(&services, &da).await;
     assert_eq!(root(&services), source.root());
     assert!(!ledger(&services).lock().unwrap().holds_deferred_blocks());
@@ -1731,13 +1757,10 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     );
     let proved = {
         let vrpc = vrpc.lock().await;
-        let publication = vrpc.inclusion(pending.nullifier()).unwrap();
-        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &publication.root);
         pending
             .clone()
             .complete(
-                publication,
-                chain,
+                crate::bridge::landing_on(&vrpc, &pending),
                 &Mock {
                     uniqueness_window: window,
                 },
@@ -2034,9 +2057,18 @@ async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
         .sequence_block(&[early_sigil], &validator_key(5))
         .unwrap();
     assert!(second.ordinal < third.ordinal);
-    da.mine_at(vec![Batch::encode_blocks(&[first])], due - 3_600);
-    da.mine_at(vec![Batch::encode_blocks(&[third])], due - 600);
-    da.mine_at(vec![Batch::encode_blocks(&[second])], due + 60);
+    da.mine_at(
+        vec![Batch::encode_blocks(&[first], &genesis_roots)],
+        due - 3_600,
+    );
+    da.mine_at(
+        vec![Batch::encode_blocks(&[third], &genesis_roots)],
+        due - 600,
+    );
+    da.mine_at(
+        vec![Batch::encode_blocks(&[second], &genesis_roots)],
+        due + 60,
+    );
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;

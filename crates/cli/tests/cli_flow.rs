@@ -4,6 +4,7 @@
 //! against an in-process publisher, DA layer, and vRPC, scanned between steps
 //! as a node's loops would.
 
+use glass_morps::network::NetworkProver;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,10 @@ use tokio::sync::Mutex;
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+/// The prover the binary runs on these Mock networks.
+const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+    uniqueness_window: WINDOW,
+});
 
 /// The genesis root of the network the `glass wallet` binary is on in these
 /// tests: it is given the window and derives its identity with an empty DA marker. The
@@ -58,10 +63,12 @@ fn offline_flags() -> Vec<String> {
 /// A fresh wallet as the binary would make one offline: bound to the genesis
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
-fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
+fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
     let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
-    Wallet::generate_at_with_window(rng, genesis, WINDOW).on_network(network)
+    Wallet::generate_at_with_prover(rng, genesis, PROVER)
+        .unwrap()
+        .on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus
@@ -190,9 +197,17 @@ impl Nodes {
         bytes[31] = 1;
         let sigil = glass_core::resource::id::IDSeed(bytes)
             .genesis_privkey(&[0u8; 32])
-            .sign_account_state(&AccountStateCommitment([i; 32]), genesis().digest());
+            .sign_account_state(
+                &AccountStateCommitment([i; 32]),
+                &glass_core::ledger::LedgerRef::genesis_of(
+                    &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW))
+                        .network(),
+                ),
+                [0; 16],
+            );
         let bundle = encode_bundle(
-            &PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(vec![sigil]),
+            &PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                .sign(vec![sigil], &|n: u64| (n == 1).then(genesis)),
         );
         self.da.publish(&bundle, 0).await.unwrap();
         self.flush_and_scan().await;
@@ -266,13 +281,13 @@ async fn glass(
     .unwrap()
 }
 
-fn load(path: &Path) -> Wallet {
-    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+fn load(path: &Path) -> Wallet<NetworkProver> {
+    Wallet::from_keyfile_with_prover(&std::fs::read(path).unwrap(), PROVER).unwrap()
 }
 
 /// A signed request for `wallet`'s first address naming no courier: what a
 /// payer is given in place of a bare address.
-fn request_to(wallet: &Wallet) -> String {
+fn request_to(wallet: &Wallet<NetworkProver>) -> String {
     wallet
         .signed_request(glass_wallet::request::Chain::Local, 0, None, None, None)
         .unwrap()
@@ -627,7 +642,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     nodes.filler_block(1).await;
     let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
     let bridge = Arc::new(
-        Bridge::open(
+        Bridge::open_with_prover(
             BridgeConfig {
                 lightning: "http://127.0.0.1:8160".into(),
                 key: bridge_key.clone(),
@@ -635,6 +650,7 @@ async fn a_withdrawal_goes_through_the_binary() {
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
+            PROVER,
             nodes.vrpc.clone(),
             nodes.index.clone(),
             None,
@@ -733,12 +749,7 @@ async fn a_withdrawal_goes_through_the_binary() {
         );
     }
     for height in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
-        let root = nodes
-            .vrpc
-            .lock()
-            .await
-            .non_inclusion(glass_core::claim::sigil::Nullifier::RESERVED)
-            .root;
+        let root = nodes.vrpc.lock().await.ledger().lock().unwrap().tip();
         nodes
             .publisher
             .lock()

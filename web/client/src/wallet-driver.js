@@ -367,7 +367,7 @@ export function createWalletDriver({
       const w = requireWallet();
       return {
         view: viewOf(w),
-        history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
+        history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), failed: w.failed_incoming(), requests: w.requests(),
         contacts: w.contacts(), introductions: w.introductions(), paidIntroduced: w.paid_introduced_requests(),
         sentRequests: w.sent_requests(), receivedRequests: w.received_requests(), publicationFailure: publicationRetries.failure(w),
       };

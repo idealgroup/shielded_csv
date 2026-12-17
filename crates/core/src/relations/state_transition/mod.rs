@@ -3,6 +3,7 @@
 //! one transition's check, which [`Mock`] runs.
 
 pub mod deposit;
+pub mod disprove;
 pub mod exclude;
 pub mod genesis;
 pub mod incoming_coin;
@@ -31,6 +32,7 @@ pub enum RelationProof {
     Ratchet,
     Receive,
     ReceiveDeposit,
+    Disprove,
 }
 
 /// An account proof and its public statement: the one digest it exposes,
@@ -133,8 +135,8 @@ impl<P: AccountProver> Account<P> {
 }
 
 /// Mint, the demo's unbacked issuance: `claimed` is `state` with a balance
-/// no lower, within `MAX_MONEY`, and nothing else changed. No spec relation;
-/// a real prover refuses it.
+/// no lower, within `MAX_MONEY`, the mode none, and nothing else changed. No
+/// spec relation; a real prover refuses it.
 pub(crate) fn check_mint(
     state: &Account,
     claimed: &AccountRecord,
@@ -150,6 +152,7 @@ pub(crate) fn check_mint(
     )?;
     let mut expected = state.state.clone();
     expected.balance = claimed.balance;
+    expected.mode = crate::account::Mode::None;
     ensure(
         *claimed == expected,
         "claimed state changes a field other than the balance",
@@ -203,7 +206,7 @@ mod tests {
             RelationError::Violated("minted balance out of range")
         );
         let mut moved = claimed;
-        moved.nf_next = [1; 32];
+        moved.next_slot = [1; 32];
         assert_eq!(
             refused(minted, moved),
             RelationError::Violated("claimed state changes a field other than the balance")

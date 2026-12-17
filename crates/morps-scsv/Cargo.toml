@@ -1,0 +1,43 @@
+[package]
+name = "morps-scsv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+
+# Shielded CSV as an application of the recursive proof
+# (docs/shielded-csv.md): its objects, the seven transitions of `A` and the one
+# of `P` (docs/shielded-csv-relations.md) and the native
+# trees their witnesses open, written over `morps::app` (MORPS docs/public-api.md §3).
+
+[dependencies]
+morps.workspace = true
+
+[features]
+# The worked history and its witnesses (`testing`), for this crate's tests
+# and other crates'; with `morps::testing`'s rows evaluator.
+testing = ["morps/testing"]
+
+[dev-dependencies]
+# This crate's own test-only history, for its integration test.
+morps-scsv = { path = ".", features = ["testing"] }
+# The forged children and proofs the end-to-end test hands the verifier
+# (`morps::testing`).
+morps = { workspace = true, features = ["testing"] }
+# The pinned key, rows and proof sizes (`tests/end_to_end.rs`).
+expect-test = "1.5"
+# An independent SHA3-256 for the hash conformance test.
+sha3 = { version = "0.10", features = ["asm"] }
+
+# Every relation through keygen and a proof: the slow tier, named by the gate.
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end.rs"
+test = false
+
+# A coin received from its file, through `morps` alone (MORPS docs/public-api.md
+# §4.1): a keygen and the history proved, the slow tier, named by the gate.
+[[test]]
+name = "coin"
+path = "tests/coin.rs"
+test = false

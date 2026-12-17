@@ -1,19 +1,21 @@
 //! Prepare: the prepare proof `P`, the one proof a sender hands over
-//! (`docs/morps.md` §5). It verifies the account's
+//! (`docs/shielded-csv-sigil-mac.md` §6.4). It verifies the account's
 //! proof and, by its witness, states one of two digests:
 //!
 //! - **`f = false`** ([`PrepareWitness::Sigil`]): the account is caught up,
-//!   `σ.anchor = σ.ledgerState = ℓ`, and its next sigil is
-//!   `ξd = H_XI(nf_cur ‖ cm ‖ ℓ)`; the statement is
-//!   `prep = H_PREP(ξd ‖ R ‖ N)` over the pending tree it finalises once
-//!   published. The anchor is the exclusion endpoint, so the account's
-//!   Exclude steps are this sigil's exclusion proof.
+//!   `σ.anchor = σ.ledgerState`; the MAC key `K` opens the current key
+//!   slot's commitment `C`; its sigil is `d = H_XI(nf_cur ‖ core ‖ a)` over
+//!   the account's core and a sigil anchor `a` the wallet picks, tagged
+//!   `t = H_TAG(d ‖ K)`; the statement is
+//!   `prep = H_PREP(H_AUTH(d ‖ t) ‖ R ‖ N ‖ excl ‖ form)` over the pending
+//!   tree it finalises once published, the account's excluded point and
+//!   the form, `within` exactly when the account's mode is `own` (§3.3).
 //! - **`f = true`** ([`PrepareWitness::Finalised`]): one of the account's
 //!   finalisations — any past one — opens in its finalisations tree; the
 //!   statement is that finalisation's leaf
 //!   `fin = H_FIN(R ‖ ℓ_pub.root ‖ N ‖ ℓ_pub.n)`. The publication is already
-//!   proven, by the account's Ratchet, so no sigil or publication proof is
-//!   read. Old coins are re-delivered this way.
+//!   proven, by the account's Ratchet, so no sigil or landing is read. Old
+//!   coins are re-delivered this way.
 //!
 //! The statement's kind tells the two apart, so a consumer that reads one
 //! refuses the other: [`Ratchet`](super::state_transition::ratchet) takes a
@@ -25,10 +27,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    account::Finalisation,
+    account::{ExcludedPoint, Finalisation, Mode},
     claim::{
         coin::PendingRoot,
-        sigil::{AccountStateCommitment, sigil_digest},
+        sigil::{
+            AccountStateCommitment,
+            list::{Entry, key_commit, tag},
+            sigil_digest,
+        },
     },
     hash::{Digest, hash, kind},
     ledger::{
@@ -38,49 +44,65 @@ use crate::{
     relations::{AccountProver, Mock, RelationError, ensure, state_transition::Account},
 };
 
+/// Where a prepared sigil stands in its block (`docs/shielded-csv-sigil-mac.md`
+/// §3.3): the `H_PREP` form byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Form {
+    /// The sigil is the first entry of its block.
+    First = 0,
+    /// Entries are ahead of it in its block, and the excluded point's `x` is
+    /// the block's whole segment.
+    Within = 1,
+}
+
 /// What a prepare proof states: the preimage of its one public digest
 /// ([`Self::digest`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a statement is a few hundred bytes, copied as a value"
+)]
 pub enum PrepareStatement {
-    /// `f = false`: the sigil `(nf, commitment, anchor)` and the pending
-    /// tree it finalises.
+    /// `f = false`: the sigil `entry` (its digest opened to `nf`, `core` and
+    /// `sigil_anchor`), the pending tree it finalises, the account's
+    /// excluded point and the form.
     Sigil {
+        entry: Entry,
         nf: Digest,
-        commitment: AccountStateCommitment,
-        anchor: LedgerRef,
+        core: Digest,
+        sigil_anchor: LedgerRef,
+        excluded: ExcludedPoint,
         pending: PendingRoot,
+        form: Form,
     },
     /// `f = true`: a finalisation of the account's.
     Finalised(Finalisation),
 }
 
 impl PrepareStatement {
-    /// The proof's public digest: `prep = H_PREP(ξd ‖ R ‖ N)` or the
-    /// finalisation's leaf. **Protocol format.**
+    /// The proof's public digest:
+    /// `prep = H_PREP(auth ‖ R ‖ N ‖ excl ‖ form)`, bytes 0–31, 32–63,
+    /// 64–71, 72–103, 104, or the finalisation's leaf. **Protocol format.**
     pub fn digest(&self) -> Digest {
         match self {
-            Self::Sigil { pending, .. } => hash(
+            Self::Sigil {
+                entry,
+                excluded,
+                pending,
+                form,
+                ..
+            } => hash(
                 kind::PREP,
                 &[
-                    &self.sigil_digest().expect("a sigil"),
+                    &entry.auth(),
                     &pending.root,
                     &pending.n.to_le_bytes(),
+                    &excluded.digest(),
+                    &[*form as u8],
                 ],
             ),
             Self::Finalised(finalisation) => finalisation.leaf(),
-        }
-    }
-
-    /// The sigil digest `ξd` of a prepared sigil; `None` for a finalisation.
-    pub fn sigil_digest(&self) -> Option<Digest> {
-        match self {
-            Self::Sigil {
-                nf,
-                commitment,
-                anchor,
-                ..
-            } => Some(sigil_digest(nf, commitment, anchor)),
-            Self::Finalised(_) => None,
         }
     }
 
@@ -106,8 +128,10 @@ pub struct Prepared<P: AccountProver = Mock> {
 /// The prepare proof's witness beside the account: its bit `f`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrepareWitness {
-    /// `f = false`: the caught-up account's next sigil.
-    Sigil,
+    /// `f = false`: the caught-up account's sigil at `sigil_anchor`, a free
+    /// witness read by consensus alone, and the MAC key `k` the current key
+    /// slot commits to.
+    Sigil { sigil_anchor: LedgerRef, k: Digest },
     /// `f = true`: one of the account's finalisations and its opening in
     /// the finalisations tree.
     Finalised {
@@ -133,16 +157,28 @@ pub(crate) fn check(
     )?;
     let state = &account.state;
     match witness {
-        PrepareWitness::Sigil => {
+        PrepareWitness::Sigil { sigil_anchor, k } => {
             ensure(
                 state.anchor == state.ledger_state,
                 "account is not caught up: σ.anchor is not σ.ledgerState",
             )?;
+            ensure(
+                key_commit(k) == state.c_cur,
+                "MAC key does not open the current key slot's commitment",
+            )?;
+            let core = state.core(account.blind);
+            let d = sigil_digest(&state.nf_cur, &AccountStateCommitment(core), sigil_anchor);
             Ok(PrepareStatement::Sigil {
+                entry: Entry { d, t: tag(&d, k) },
                 nf: state.nf_cur,
-                commitment: account.proof.commitment,
-                anchor: state.anchor,
+                core,
+                sigil_anchor: *sigil_anchor,
+                excluded: state.excluded(),
                 pending: state.pending_root(),
+                form: match state.mode {
+                    Mode::Own => Form::Within,
+                    Mode::None | Mode::Partial => Form::First,
+                },
             })
         }
         PrepareWitness::Finalised {
@@ -166,25 +202,54 @@ pub(crate) fn check(
 mod tests {
     use super::*;
     use crate::parameters::SEND_SLOTS;
-    use crate::testing::{MOCK, SEED, genesis_account, refresh_account_stub};
+    use crate::testing::{MOCK, SEED, genesis_account, genesis_id, refresh_account_stub};
+
+    /// The genesis account's sigil witness at its own anchor.
+    fn sigil() -> PrepareWitness {
+        let account = genesis_account();
+        PrepareWitness::Sigil {
+            sigil_anchor: account.state.anchor,
+            k: genesis_id().mac_key(0),
+        }
+    }
 
     /// A caught-up account prepares its sigil; the statement names the
-    /// account's commitment, key and anchor, and its pending tree.
+    /// account's key slot, core and excluded point, its pending tree, and
+    /// the form its mode gives.
     #[test]
     fn a_caught_up_account_prepares_its_sigil() {
         let account = genesis_account();
-        let prepared = MOCK
-            .prepare(&account, &PrepareWitness::Sigil, SEED)
-            .unwrap();
+        let prepared = MOCK.prepare(&account, &sigil(), SEED).unwrap();
         assert!(MOCK.verify_prepared(&prepared));
+        let core = account.state.core(account.blind);
+        let d = sigil_digest(
+            &account.state.nf_cur,
+            &AccountStateCommitment(core),
+            &account.state.anchor,
+        );
+        let k = genesis_id().mac_key(0);
+        let statement = PrepareStatement::Sigil {
+            entry: Entry { d, t: tag(&d, &k) },
+            nf: account.state.nf_cur,
+            core,
+            sigil_anchor: account.state.anchor,
+            excluded: account.state.excluded(),
+            pending: account.state.pending_root(),
+            form: Form::First,
+        };
+        assert_eq!(prepared.statement, statement);
         assert_eq!(
-            prepared.statement,
-            PrepareStatement::Sigil {
-                nf: account.state.nf_cur,
-                commitment: account.proof.commitment,
-                anchor: account.state.anchor,
-                pending: account.state.pending_root(),
-            }
+            statement.digest(),
+            hash(
+                kind::PREP,
+                &[
+                    &hash(kind::AUTH, &[&d, &tag(&d, &k)]),
+                    &account.state.pending_root().root,
+                    &0u64.to_le_bytes(),
+                    &account.state.excl(),
+                    &[0],
+                ]
+            )
         );
         // A statement changed after proving, or another window, is refused.
         let mut changed = prepared.clone();
@@ -195,6 +260,23 @@ mod tests {
         let mut window = prepared;
         window.uniqueness_window += 1;
         assert!(!MOCK.verify_prepared(&window));
+
+        // At mode own the form is `within`, and the statement carries the
+        // segment; at partial it is `first`.
+        for (mode, form) in [(Mode::Own, Form::Within), (Mode::Partial, Form::First)] {
+            let mut moded = account.clone();
+            moded.state.disprove([1; 32], [2; 32], mode);
+            refresh_account_stub(&mut moded);
+            let PrepareStatement::Sigil {
+                form: got,
+                excluded,
+                ..
+            } = MOCK.prepare(&moded, &sigil(), SEED).unwrap().statement
+            else {
+                unreachable!()
+            };
+            assert_eq!((got, excluded.x), (form, [2; 32]));
+        }
     }
 
     /// Any finalisation the account holds re-proves its batch, the latest or
@@ -213,7 +295,9 @@ mod tests {
             n,
         };
         for n in [2, 3] {
-            state.ratchet([n as u8; 32], publication(n)).unwrap();
+            state
+                .ratchet(([n as u8; 32], [1; 32]), [n as u8; 32], publication(n))
+                .unwrap();
         }
         let mut account = genesis_account();
         account.state = state.record().clone();
@@ -242,17 +326,24 @@ mod tests {
         let mut stale = account.clone();
         stale.state.balance = crate::resource::value::Value(1);
         assert_eq!(
-            MOCK.prepare(&stale, &PrepareWitness::Sigil, SEED)
-                .unwrap_err(),
+            MOCK.prepare(&stale, &sigil(), SEED).unwrap_err(),
             violated("account validity proof does not verify")
         );
         let mut behind = account.clone();
         behind.state.ledger_state.n += 1;
         refresh_account_stub(&mut behind);
         assert_eq!(
-            MOCK.prepare(&behind, &PrepareWitness::Sigil, SEED)
-                .unwrap_err(),
+            MOCK.prepare(&behind, &sigil(), SEED).unwrap_err(),
             violated("account is not caught up: σ.anchor is not σ.ledgerState")
+        );
+        // Another index's MAC key.
+        let other = PrepareWitness::Sigil {
+            sigil_anchor: account.state.anchor,
+            k: genesis_id().mac_key(1),
+        };
+        assert_eq!(
+            MOCK.prepare(&account, &other, SEED).unwrap_err(),
+            violated("MAC key does not open the current key slot's commitment")
         );
         // A finalisation the account never made.
         let mut state = crate::account::AccountState::new(
@@ -265,6 +356,7 @@ mod tests {
         state.send(&[]).unwrap();
         state
             .ratchet(
+                ([2; 32], [2; 32]),
                 [2; 32],
                 LedgerRef {
                     root: [2; 32],

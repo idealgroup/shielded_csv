@@ -21,7 +21,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
-use crate::hash::Digest;
+use crate::claim::sigil::list::{self, Entry};
+use crate::hash::{Digest, ZERO_DIGEST};
 use crate::ledger::accumulator::{Accumulator, AppendOnlyAccumulator, History, Window};
 use crate::ledger::history_leaf;
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
@@ -62,8 +63,8 @@ impl WindowState {
     }
 
     /// Open the disk-backed part (the history tree). The window is bounded by
-    /// the consensus window and rebuilt from the retained blocks via
-    /// [`Self::apply`], so it is never persisted.
+    /// the consensus window and rebuilt from the retained blocks and the
+    /// list heads they record ([`window_entries`]), so it is never persisted.
     pub fn open(dir: &Path) -> io::Result<Self> {
         Ok(Self {
             smt: Window::default(),
@@ -72,27 +73,42 @@ impl WindowState {
         })
     }
 
-    /// Add a block's nullifiers to the window, in accepted order: the
-    /// window after a block when none left it.
-    pub fn apply<'a>(&mut self, nullifiers: impl IntoIterator<Item = &'a Nullifier>) {
-        self.smt.batch_append(nullifiers.into_iter().map(|n| n.0));
-    }
-
     /// Replace the window with `window`, rebuilt from its blocks'
-    /// nullifiers in the order they were accepted ([`window_of`]): after
-    /// each block, and after an open.
+    /// nullifiers in the order they were accepted, with their list heads
+    /// ([`window_of`]): after each block, and after an open.
     pub fn set_window(&mut self, window: Window) {
         self.smt = window;
     }
 
-    /// Whether `nullifier` is in the current consensus window.
+    /// Grow the window by a block when none leaves it: insert the
+    /// nullifiers it does not hold, in order, then set each list head
+    /// (`docs/shielded-csv-sigil-mac.md` §4). The window [`window_of`]
+    /// rebuilds over the same blocks.
+    pub fn grow<'a>(
+        &mut self,
+        nullifiers: impl IntoIterator<Item = &'a Nullifier>,
+        heads: &[(Nullifier, Digest)],
+    ) {
+        self.smt.insert_all(
+            nullifiers
+                .into_iter()
+                .map(|nullifier| (nullifier.0, nullifier.0)),
+        );
+        for (nullifier, head) in heads {
+            self.smt.set_head(&nullifier.0, head);
+        }
+    }
+
+    /// Whether `nullifier` is in the current consensus window: it had an
+    /// entry in its last `B` blocks.
     pub fn is_spent(&self, nullifier: &Nullifier) -> bool {
         self.smt.retrieve(&nullifier.0).is_some()
     }
 
     /// Record the block's history leaf — its height, `smt_root`, the
     /// post-block window root, and its sigil-tree root — into the history
-    /// tree. Called once per nullifier-bearing block, after apply + expiry.
+    /// tree. Called once per nullifier-bearing block, after the window is
+    /// rebuilt.
     pub fn record_history(&mut self, height: u32, smt_root: &Digest, sigil_root: &Digest) {
         self.history
             .append(history_leaf(height, smt_root, sigil_root));
@@ -163,11 +179,66 @@ impl WindowState {
     }
 }
 
-/// The window over `nullifiers`, inserted in the order given.
-pub(super) fn window_of<'a>(nullifiers: impl IntoIterator<Item = &'a Nullifier>) -> Window {
+/// The window over `entries`, each a nullifier and its list head, inserted
+/// in the order given.
+pub(super) fn window_of(entries: impl IntoIterator<Item = (Digest, Digest)>) -> Window {
     let mut window = Window::default();
-    window.batch_append(nullifiers.into_iter().map(|nullifier| nullifier.0));
+    window.insert_all_with_heads(entries.into_iter().map(|(key, head)| (key, key, head)));
     window
+}
+
+/// A window's nullifiers with their list heads, in the order it inserts
+/// them: what rebuilds it ([`window_of`]).
+pub(super) type WindowEntries = Vec<(Digest, Digest)>;
+
+/// The window's entries over consecutive blocks, each given by its accepted
+/// records and the list heads it left: every nullifier in the order of its
+/// first record, with the head the last of those blocks to link it left,
+/// zero if none did (`docs/shielded-csv-sigil-mac.md` §4).
+pub(super) fn window_entries<'a>(
+    blocks: impl IntoIterator<Item = (&'a [SigilRecord], &'a [(Nullifier, Digest)])>,
+) -> WindowEntries {
+    let mut entries = Vec::new();
+    let mut at: HashMap<Nullifier, usize> = HashMap::new();
+    for (records, heads) in blocks {
+        for record in records {
+            at.entry(record.nullifier).or_insert_with(|| {
+                entries.push((record.nullifier.0, ZERO_DIGEST));
+                entries.len() - 1
+            });
+        }
+        for (nullifier, head) in heads {
+            entries[at[nullifier]].1 = *head;
+        }
+    }
+    entries
+}
+
+/// The list heads a block at ordinal `n` of accepted `records` leaves: for
+/// each nullifier with published sigils in it, in the order of its first,
+/// the link of their segment over its head before the block, `prev`
+/// (`docs/shielded-csv-sigil-mac.md` §4). The deposit sigil adds no entry.
+pub(super) fn block_heads(
+    records: &[SigilRecord],
+    n: u64,
+    prev: impl Fn(&Nullifier) -> Digest,
+) -> Vec<(Nullifier, Digest)> {
+    let mut lists: Vec<(Nullifier, Vec<Entry>)> = Vec::new();
+    let mut at: HashMap<Nullifier, usize> = HashMap::new();
+    for record in records.iter().filter(|record| record.publisher.is_some()) {
+        let i = *at.entry(record.nullifier).or_insert_with(|| {
+            lists.push((record.nullifier, Vec::new()));
+            lists.len() - 1
+        });
+        lists[i].1.push(record.entry());
+    }
+    lists
+        .into_iter()
+        .map(|(nullifier, entries)| {
+            let head = list::link(&prev(&nullifier), &list::segment(&entries), n);
+            (nullifier, head)
+        })
+        .collect()
 }
 
 /// The sigil store's crash-consistency checkpoint, written to the sidecar

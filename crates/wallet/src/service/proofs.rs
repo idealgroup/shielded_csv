@@ -51,21 +51,24 @@
 
 use std::num::NonZeroU32;
 
-use super::{CandidateExpiry, Error, LocatedPublication, Publication, Source, is_txid};
+use super::{CandidateExpiry, Error, LocatedPublication, Source, is_txid};
 use crate::archive::ArchiveClient;
 use crate::rpc::{self, BoundedConsistency, ClientError};
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::list::Entry;
+use glass_core::hash::Digest;
 use glass_core::ledger::{
-    LedgerRef, StateRoot,
-    accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
+    BlockCommitment, HistoricalNonInclusion, LedgerRef, SigilInclusion, StateRoot,
+    accumulator::{AppendOnlyAccumulator, History, HistoryExtension, WindowSighting},
 };
-use glass_core::parameters::Consensus;
+use glass_core::parameters::{Consensus, EXCLUSION_TILES};
+use glass_core::relations::landing::Landing;
 use glass_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
 use glass_core::vrpc::{
-    CandidateExpiryResponse, InclusionResponse, InclusionStart, NonInclusionResponse,
-    RangeNonInclusionResponse,
+    CandidateExpiryResponse, InclusionResponse, InclusionStart, LandingResponse, ListResponse,
+    NonInclusionResponse, RangeNonInclusionResponse, SightingResponse,
 };
 
 /// A root the wallet can move onto: one a service has now, attested by the
@@ -176,6 +179,58 @@ pub(super) struct RangePage {
     /// Whether this is the last page.
     pub(super) last: bool,
     pub(super) via: Source,
+}
+
+/// Where a sigil landed ([`Proofs::locate`]).
+pub(super) struct Located {
+    /// The published sigil's record in its block's sigil tree, the block
+    /// the newest of its ledger.
+    pub(super) inclusion: SigilInclusion,
+    /// The segment after the sigil's entry in its block.
+    pub(super) rest: Digest,
+    /// The ledger the block is the newest of, attested.
+    pub(super) attested: AttestedRoot,
+}
+
+impl Located {
+    /// The landing for a prepare statement whose excluded anchor `prefix`
+    /// extends to the attested ledger ([`Landing`]).
+    pub(super) fn landing(&self, prefix: HistoryExtension) -> Landing {
+        Landing::new(self.inclusion.clone(), self.rest, prefix)
+    }
+}
+
+/// A nullifier's list through the block holding the first entry a watcher
+/// seeks ([`Proofs::listed`]).
+pub(super) struct WatchList {
+    /// The nullifier's list from the first block searched.
+    list: ListResponse,
+    /// The block holding the entry, the newest of its ledger.
+    block: BlockCommitment,
+    /// The block's window leaf for the nullifier.
+    sighting: WindowSighting,
+    /// The ledger the block is the newest of, attested.
+    attested: AttestedRoot,
+}
+
+impl WatchList {
+    /// The list through the block, its tip that block's window leaf under
+    /// the attested ledger: what [`ListResponse::verify`] then links is on
+    /// the ledger the validator signed.
+    pub(super) fn attested_list(&self) -> ListResponse {
+        ListResponse {
+            nullifier: self.list.nullifier,
+            blocks: (self.list.blocks.iter())
+                .take_while(|b| b.ordinal <= self.block.ordinal)
+                .cloned()
+                .collect(),
+            tip: HistoricalNonInclusion {
+                block: self.block.clone(),
+                smt_proof: self.sighting.clone(),
+            },
+            root: self.attested.root(),
+        }
+    }
 }
 
 /// What a lookup for one thing found.
@@ -327,6 +382,41 @@ impl Service<'_> {
         match self {
             Self::Vrpc(vrpc) => vrpc.publications_at(root).await,
             Self::Archive(archive) => archive.publications_at(root).await,
+        }
+    }
+
+    async fn list(
+        self,
+        nullifier: &Nullifier,
+        first: u64,
+    ) -> Result<Option<ListResponse>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.list(nullifier, first).await,
+            Self::Archive(archive) => archive.list(nullifier, first).await,
+        }
+    }
+
+    async fn landing(
+        self,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        after: &StateRoot,
+    ) -> Result<Option<AttestedResponse<LandingResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.landing(nullifier, entry, after).await,
+            Self::Archive(archive) => archive.landing(nullifier, entry, after).await,
+        }
+    }
+
+    async fn window_sighting(
+        self,
+        nullifier: &Nullifier,
+        ordinal: u64,
+        end: &StateRoot,
+    ) -> Result<Option<AttestedResponse<SightingResponse>>, ClientError> {
+        match self {
+            Self::Vrpc(vrpc) => vrpc.window_sighting(nullifier, ordinal, end).await,
+            Self::Archive(archive) => archive.window_sighting(nullifier, ordinal, end).await,
         }
     }
 
@@ -1049,8 +1139,7 @@ impl Proofs {
         if !proof.verify(nullifier) {
             return Err(Error::InvalidProof("invalid publication inclusion proof"));
         }
-        let attested = self
-            .attested(&proof.root, response.attestation.as_ref())
+        self.attested(&proof.root, response.attestation.as_ref())
             .await?;
         // The root over itself, from the publication's block, its newest.
         let block = &proof.inclusion.block;
@@ -1085,94 +1174,228 @@ impl Proofs {
         {
             return Ok(None);
         }
-        let provenance = Publication {
-            via: service.source(),
-            height: proof.inclusion.block.height,
-            tip_height: proof.tip_height,
-        };
-        Ok(Some(LocatedPublication {
-            proof,
-            attested,
-            provenance,
-            consistency,
-        }))
+        Ok(Some(LocatedPublication { proof }))
     }
 
-    /// The publication of the candidate whose exclusion proof ended at
-    /// `end`: one in the next `max_anchor_age` blocks, the only ones it can
-    /// land in.
-    pub(super) async fn candidate_publication(
+    /// Where the pair `entry` first landed under `nullifier` after the
+    /// ledger `after` (`docs/shielded-csv-sigil-mac.md` §5): the published
+    /// sigil's record opened in its block's sigil tree, the block the
+    /// newest of its ledger, the segment after the entry in its block, and
+    /// that ledger attested, from one answer. The services are asked as
+    /// this module says: a vRPC that no longer keeps a block after `after`
+    /// leaves the archive to be asked. [`Sought::None`] while the pair has
+    /// not landed; [`Sought::Unknown`] where no service settled it
+    /// ([`inconclusive`]). The landing is checked by `next`
+    /// ([`Located::landing`]).
+    pub(super) async fn locate(
         &self,
         nullifier: &Nullifier,
-        end: StateRoot,
-        max_anchor_age: u32,
-    ) -> Result<Sought<LocatedPublication>, Error> {
-        self.publication(nullifier, InclusionStart::After(end), Some(max_anchor_age))
+        entry: &Entry,
+        after: &LedgerRef,
+    ) -> Result<Sought<Located>, Error> {
+        self.sought(|service| self.located(service, nullifier, entry, after))
             .await
     }
 
-    /// Whether the candidate whose exclusion proof ended at `end` can still
-    /// land: expired only on a proof, verified under a root the validator
-    /// attests, of absence from every block it could be published in. A
-    /// service proving absence from fewer blocks shows it live; one with no
-    /// proof, one that is out, or one whose proof is under a root not
-    /// attested yet shows nothing, and the next is asked.
+    /// The first evidence `ask` gets from the services in turn, asked as
+    /// this module says; an error only where it is not [`inconclusive`].
+    async fn sought<'a, T, F: Future<Output = Result<Option<T>, Error>>>(
+        &'a self,
+        ask: impl Fn(Service<'a>) -> F,
+    ) -> Result<Sought<T>, Error> {
+        let mut asked = Asked::default();
+        for service in self.services() {
+            if let Some(found) = asked.answer(ask(service).await) {
+                return Ok(Sought::Found(found));
+            }
+        }
+        match asked.none() {
+            Ok(()) => Ok(Sought::None),
+            Err(e) if inconclusive(&e) => Ok(Sought::Unknown(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn located(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        after: &LedgerRef,
+    ) -> Result<Option<Located>, Error> {
+        let answer = match service
+            .landing(nullifier, entry, &StateRoot::of(after))
+            .await
+        {
+            Err(ClientError::Status(410)) => {
+                return Err(Error::Pruned(
+                    "the service does not keep every block since the anchor",
+                ));
+            }
+            answer => answer?,
+        };
+        let Some(AttestedResponse {
+            response,
+            attestation,
+            ..
+        }) = answer
+        else {
+            return Ok(None);
+        };
+        if !response.verify(nullifier, entry) {
+            return Err(Error::InvalidProof("a landing does not verify"));
+        }
+        let attested = self.attested(&response.root, attestation.as_ref()).await?;
+        Ok(Some(Located {
+            inclusion: response.inclusion,
+            rest: response.rest,
+            attested,
+        }))
+    }
+
+    /// The watcher's list (`docs/shielded-csv-sigil-mac.md` §7): a
+    /// service's list of `nullifier` from the first block after `after`,
+    /// through the block holding the first entry `sought` picks, that block
+    /// opened as the newest of its ledger with its window leaf, and that
+    /// ledger attested. The services are asked as this module says: a vRPC
+    /// that no longer retains the block or its window leaves the archive to
+    /// be asked. [`Sought::None`] while the list holds no such entry;
+    /// [`Sought::Unknown`] where no service settled it ([`inconclusive`]).
+    /// The list is checked by whoever reads it ([`ListResponse::verify`]).
+    pub(super) async fn listed(
+        &self,
+        nullifier: &Nullifier,
+        sought: impl Fn(&Entry) -> bool,
+        after: &LedgerRef,
+    ) -> Result<Sought<WatchList>, Error> {
+        self.sought(|service| self.listed_from(service, nullifier, &sought, after))
+            .await
+    }
+
+    async fn listed_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        sought: impl Fn(&Entry) -> bool,
+        after: &LedgerRef,
+    ) -> Result<Option<WatchList>, Error> {
+        let Some(list) = service.list(nullifier, after.n).await? else {
+            return Err(Error::Pruned(
+                "the service does not retain every block since the excluded anchor",
+            ));
+        };
+        let Some(ordinal) = (list.blocks.iter())
+            .find(|block| block.entries.iter().any(&sought))
+            .map(|block| block.ordinal)
+        else {
+            return Ok(None);
+        };
+        let (tip, _) = sighting(service, nullifier, ordinal, &list.root).await?;
+        let published_at = StateRoot::of(&tip.block.ledger());
+        let (landed, relayed) = sighting(service, nullifier, ordinal, &published_at).await?;
+        if !landed.block.newest(&published_at.digest()) {
+            return Err(Error::InvalidProof(
+                "the landing block is not the newest of its ledger",
+            ));
+        }
+        let attested = self.attested(&published_at, relayed.as_ref()).await?;
+        Ok(Some(WatchList {
+            list,
+            block: landed.block,
+            sighting: landed.smt_proof,
+            attested,
+        }))
+    }
+
+    /// One Exclude step's tiles for `nullifier` from the block after
+    /// `anchor` toward the block at `through`: at most
+    /// [`EXCLUSION_TILES`], at most `B` apart, the last at `through` if it
+    /// is in reach, each opened under the ledger the last is the newest of.
+    /// That ledger and the tiles, oldest first
+    /// (`docs/shielded-csv-sigil-mac.md` §6.2).
+    pub(super) async fn exclusion_tiles(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &LedgerRef,
+        through: u64,
+        uniqueness_window: u32,
+    ) -> Result<(LedgerRef, Vec<HistoricalNonInclusion>), Error> {
+        let b = u64::from(uniqueness_window.max(1));
+        let mut ordinals = Vec::new();
+        let mut at = anchor.n.saturating_sub(1);
+        while at < through && ordinals.len() < EXCLUSION_TILES {
+            at = (at + b).min(through);
+            ordinals.push(at);
+        }
+        let last = *ordinals.last().ok_or(Error::InvalidProof(
+            "an exclusion through a block at or before the anchor",
+        ))?;
+        let vrpc = Service::Vrpc(&self.vrpc);
+        let tip = self.vrpc_tip().await?.response.root;
+        let to = sighting(vrpc, nullifier, last, &tip)
+            .await?
+            .0
+            .block
+            .ledger();
+        let end = StateRoot::of(&to);
+        let mut tiles = Vec::with_capacity(ordinals.len());
+        for ordinal in ordinals {
+            tiles.push(sighting(vrpc, nullifier, ordinal, &end).await?.0);
+        }
+        Ok((to, tiles))
+    }
+
+    /// Whether the sigil with list entry `entry` under `nullifier`,
+    /// anchored at `anchor`, can still land: expired only on its expiry
+    /// evidence (`docs/shielded-csv-sigil-mac.md` §10 item 12), verified
+    /// under a root the validator attests. A service with none, one that is
+    /// out, or one whose evidence is under a root not attested yet shows
+    /// nothing, and the next is asked.
     pub(super) async fn candidate_expiry(
         &self,
         nullifier: &Nullifier,
-        end: StateRoot,
+        entry: &Entry,
+        anchor: StateRoot,
         consensus: Consensus,
     ) -> Result<CandidateExpiry, Error> {
         let mut asked = Asked::default();
-        let mut live = false;
-        let age = u64::from(consensus.max_anchor_age);
         for service in self.services() {
-            let covered = self
-                .absence_from(service, nullifier, &end, consensus.uniqueness_window)
+            let evidence = self
+                .expiry_from(service, nullifier, entry, &anchor, &consensus)
                 .await;
-            match asked.answer(covered) {
-                // Absence from more blocks than the admissible `A` includes
-                // all of those: a service that can no longer make the proof
-                // ending at the deadline answers with one ending at its tip.
-                Some(covered) if covered >= age => return Ok(CandidateExpiry::Expired),
-                Some(_) => live = true,
-                None => {}
+            if let Some(evidence) = asked.answer(evidence) {
+                return Ok(CandidateExpiry::Expired(Box::new(evidence)));
             }
         }
         // With no service proving anything, a wrong answer is the error:
-        // the caller is not told a proof was merely unavailable.
+        // the caller is not told evidence was merely unavailable.
         match asked.bad {
-            _ if live => Ok(CandidateExpiry::Live),
             Some(bad) => Err(bad),
             None => Ok(CandidateExpiry::Unavailable),
         }
     }
 
-    /// How many of the blocks after `end` a service proves `nullifier`
-    /// absent from, under a root the validator attests. The response chains
-    /// that root to `end` itself, so the count needs no other fetch.
-    async fn absence_from(
+    /// One service's expiry evidence for the sigil, verified under a root
+    /// the validator attests, with that attestation; `None` if it has none.
+    async fn expiry_from(
         &self,
         service: Service<'_>,
         nullifier: &Nullifier,
-        end: &StateRoot,
-        uniqueness_window: u32,
-    ) -> Result<Option<u64>, Error> {
-        let Some(expiry) = service.candidate_expiry(nullifier, end).await? else {
+        entry: &Entry,
+        anchor: &StateRoot,
+        consensus: &Consensus,
+    ) -> Result<Option<(CandidateExpiryResponse, AttestedRoot)>, Error> {
+        let Some(expiry) = service.candidate_expiry(nullifier, anchor).await? else {
             return Ok(None);
         };
         let attested = self
             .attested(&expiry.response.root, expiry.attestation.as_ref())
             .await?;
-        match expiry.response.verify_against_root(
-            &attested.root(),
-            nullifier,
-            end,
-            uniqueness_window,
-        ) {
-            Some(covered) => Ok(Some(covered)),
-            None => Err(Error::InvalidProof("invalid pending-coin expiry proof")),
-        }
+        expiry
+            .response
+            .verify_against_root(&attested.root(), nullifier, entry, anchor, consensus)
+            .then_some(Some((expiry.response, attested)))
+            .ok_or(Error::InvalidProof("invalid pending-coin expiry evidence"))
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from a
@@ -1218,6 +1441,33 @@ fn connecting(from: &StateRoot, to: &StateRoot, proof: &HistoryExtension) -> Res
     History::verified_extension(&to.digest(), &from.digest(), proof).ok_or(Error::InvalidProof(
         "a consistency proof does not connect the roots asked for",
     ))
+}
+
+/// The window leaf of `nullifier` as of the block at `ordinal`, the block
+/// opened under `end`, from `service`, verified, with the signature of `end`
+/// the service relays beside it, if any.
+async fn sighting(
+    service: Service<'_>,
+    nullifier: &Nullifier,
+    ordinal: u64,
+    end: &StateRoot,
+) -> Result<(HistoricalNonInclusion, Option<SignedRoot>), Error> {
+    let AttestedResponse {
+        response,
+        attestation,
+        ..
+    } = service
+        .window_sighting(nullifier, ordinal, end)
+        .await?
+        .ok_or(Error::Pruned(
+            "the service has no window leaf at that block",
+        ))?;
+    match response.verify(nullifier) {
+        Some((at, _)) if at == ordinal && response.root == *end => {
+            Ok((response.proof, attestation))
+        }
+        _ => Err(Error::InvalidProof("a window sighting does not verify")),
+    }
 }
 
 /// What the services asked so far have left unsettled: the rules this

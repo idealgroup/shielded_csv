@@ -1,0 +1,28 @@
+[package]
+name = "morps-scsv-s2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+description = "Shielded CSV's current relations under one S2-shaped key, through `morps` alone: a cost benchmark beside the family {A, P}, not deployed (D370)."
+
+[dependencies]
+morps.workspace = true
+morps-scsv.workspace = true
+
+[features]
+# The worked history re-filled for this key (`testing`), for this crate's
+# tests and other crates'; with `morps::testing`'s rows evaluator.
+testing = ["morps/testing", "morps-scsv/testing"]
+
+[dev-dependencies]
+# This crate's own test-only history, for its integration tests.
+morps-scsv-s2 = { path = ".", features = ["testing"] }
+# The pinned proof file and directory lengths (`tests/end_to_end.rs`).
+expect-test = "1.5"
+
+# Every relation through keygen and a proof: the slow tier, named by the gate.
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end.rs"
+test = false

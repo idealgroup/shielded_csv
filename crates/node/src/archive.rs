@@ -31,6 +31,15 @@
 //!   malformed value).
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
+//! - `GET /window/{hex}/{ordinal}/{end}`, `GET /list/{hex}/{first}` — the
+//!   vRPC's routes, by its handlers (`rpc::window_sighting`,
+//!   `rpc::list`), over the whole history: a window leaf as of any
+//!   block, and a nullifier's entries in every block from any `first`. A
+//!   window not in the snapshot cache or store is rebuilt from its `B`
+//!   blocks; a list reads every block from `first` to the tip.
+//! - `GET /landing/{hex}/{d}/{t}/{after}` — the vRPC's route, by its
+//!   handler (`rpc::landing`), from the sigil log over the whole history;
+//!   404 while the pair has not landed after `after`.
 //! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
 //!   two roots (hex), over any gap, or at most `?max_leaves=` (else 422).
 //! - `GET /publication/{hex}`, `GET /publications/{root}` — where a sigil
@@ -50,7 +59,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{ConsistencyQuery, RangeQuery, parse_nullifier, proving, reading};
+use crate::rpc::{
+    self, ConsistencyQuery, ProofState, RangeQuery, parse_nullifier, proving, reading,
+};
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
@@ -137,10 +148,18 @@ impl<A: ServedArchive> ArchiveState<A> {
     fn reader(&self) -> Reader<A> {
         Reader(self.archive.clone())
     }
+}
 
-    /// `response`, which verifies under `root`, as a proof route's body,
-    /// carrying the consensus the ledger runs ([`Attestations::serve`]).
-    async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+impl<A: ServedArchive> ProofState for ArchiveState<A> {
+    type Store = Archival;
+    type Ledger = Reader<A>;
+
+    async fn ledger(&self) -> Reader<A> {
+        self.reader()
+    }
+
+    /// The response, carrying the consensus the ledger runs.
+    async fn serve<T: Serialize + Sync>(&self, response: &T, root: &StateRoot) -> Response {
         let consensus = match self.consensus.get() {
             Some(consensus) => *consensus,
             None => {
@@ -180,6 +199,18 @@ pub fn router<A: ServedArchive>(
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}",
             get(range_non_inclusion::<A>),
+        )
+        .route(
+            "/window/{nullifier}/{ordinal}/{end}",
+            get(rpc::window_sighting::<ArchiveState<A>>),
+        )
+        .route(
+            "/list/{nullifier}/{first}",
+            get(rpc::list::<ArchiveState<A>>),
+        )
+        .route(
+            "/landing/{nullifier}/{d}/{t}/{after}",
+            get(rpc::landing::<ArchiveState<A>>),
         )
         .route(
             "/consistency-roots/{from}/{to}",
@@ -285,11 +316,7 @@ async fn candidate_expiry<A: ServedArchive>(
     let response = proving(move || vrpc::candidate_expiry(&ledger, nullifier, &anchor)).await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
-        None => (
-            StatusCode::NOT_FOUND,
-            "no exclusion proof available through the deadline",
-        )
-            .into_response(),
+        None => (StatusCode::NOT_FOUND, "no expiry evidence available").into_response(),
     }
 }
 

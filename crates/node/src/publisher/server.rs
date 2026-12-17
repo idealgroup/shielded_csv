@@ -164,7 +164,7 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
         SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
         SubmitError::UnknownAnchor => StatusCode::SERVICE_UNAVAILABLE,
         SubmitError::StaleAnchor => StatusCode::UNPROCESSABLE_ENTITY,
-        SubmitError::Landed | SubmitError::Spent | SubmitError::Conflict => StatusCode::CONFLICT,
+        SubmitError::Landed => StatusCode::CONFLICT,
         SubmitError::Backlogged => StatusCode::TOO_MANY_REQUESTS,
         SubmitError::PersistenceRequired => StatusCode::INSUFFICIENT_STORAGE,
     }
@@ -175,18 +175,10 @@ fn submit_error_message(e: SubmitError) -> &'static str {
     match e {
         SubmitError::InvalidSignature => "invalid sigil signature",
         SubmitError::UnknownAnchor => {
-            "behind: sigil anchor is not a root this publisher has seen yet; resend once it has \
-             caught up"
+            "behind: sigil anchor is past this publisher's ledger; resend once it has caught up"
         }
         SubmitError::StaleAnchor => "stale: sigil anchor is older than the ledger's last A roots",
         SubmitError::Landed => "in-ledger: this sigil is already in the ledger",
-        SubmitError::Spent => {
-            "in-ledger: another sigil spent this nullifier within the uniqueness window"
-        }
-        SubmitError::Conflict => {
-            "conflict: a different sigil under this nullifier is queued or in flight and still \
-             admissible"
-        }
         SubmitError::Backlogged => {
             "backlogged: the queue is too long for this anchor to stay admissible; resend later"
         }
@@ -260,9 +252,9 @@ mod tests {
             assert_eq!(publisher.queue, vec![admitted.sigil]);
             assert_eq!(publisher.sequence().unwrap().sigils, vec![admitted.sigil]);
         }
-        let spent = submit(&shared, &admitted).await;
-        assert_eq!(spent.0, StatusCode::CONFLICT);
-        assert!(spent.1.starts_with(b"in-ledger:"));
+        let landed = submit(&shared, &admitted).await;
+        assert_eq!(landed.0, StatusCode::CONFLICT);
+        assert!(landed.1.starts_with(b"in-ledger:"));
         assert_eq!(
             submit(&shared, &refused).await.0,
             StatusCode::INSUFFICIENT_STORAGE,

@@ -13,12 +13,13 @@ use std::num::NonZeroU32;
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::list::Entry;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
-    CandidateExpiryResponse, InclusionResponse, InclusionStart, NonInclusionResponse,
-    RangeNonInclusionResponse, RootConsistencyResponse,
+    CandidateExpiryResponse, InclusionResponse, InclusionStart, LandingResponse, ListResponse,
+    NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse, SightingResponse,
 };
 
 pub use crate::rpc::ClientError;
@@ -165,8 +166,9 @@ impl VrpcClient {
             .await
     }
 
-    /// Fetch absence from the blocks after `anchor` through this candidate's
-    /// last admissible block (`GET /non-inclusion-range/{hex}/{anchor}/deadline`).
+    /// Fetch the expiry evidence of a candidate anchored at `anchor`
+    /// ([`glass_core::vrpc::candidate_expiry`],
+    /// `GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
         nullifier: &Nullifier,
@@ -199,6 +201,41 @@ impl VrpcClient {
                 &self.consensus,
             )
             .await
+    }
+
+    /// [`HttpClient::window_sighting`] from the vRPC; `Ok(None)` past its
+    /// retention.
+    pub async fn window_sighting(
+        &self,
+        nullifier: &Nullifier,
+        ordinal: u64,
+        end: &StateRoot,
+    ) -> Result<Option<AttestedResponse<SightingResponse>>, ClientError> {
+        self.http
+            .window_sighting(nullifier, ordinal, end, &self.consensus)
+            .await
+    }
+
+    /// [`HttpClient::landing`] from the vRPC, within its retention.
+    pub async fn landing(
+        &self,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        after: &StateRoot,
+    ) -> Result<Option<AttestedResponse<LandingResponse>>, ClientError> {
+        self.http
+            .landing(nullifier, entry, after, &self.consensus)
+            .await
+    }
+
+    /// [`HttpClient::list`] from the vRPC; `Ok(None)` unless it retains
+    /// every block from `first`.
+    pub async fn list(
+        &self,
+        nullifier: &Nullifier,
+        first: u64,
+    ) -> Result<Option<ListResponse>, ClientError> {
+        self.http.list(nullifier, first, &self.consensus).await
     }
 
     /// Fetch a root-consistency proof between two roots
@@ -295,13 +332,71 @@ mod tests {
         let stranger = VrpcClient::new(&base, elsewhere);
         assert!(matches!(
             stranger.non_inclusion(&sigil(2).nullifier()).await,
-            Err(ClientError::OtherConsensus(ConsensusMismatch { ours, theirs }))
-                if ours == elsewhere && theirs == consensus
+            Err(ClientError::OtherConsensus(mismatch))
+                if *mismatch == ConsensusMismatch { ours: elsewhere, theirs: consensus }
         ));
         assert!(matches!(
             stranger.inclusion(&sigil(1).nullifier()).await,
             Err(ClientError::OtherConsensus(_))
         ));
+    }
+
+    /// A pending coin completes from one by-pair answer: the published
+    /// record in its block's sigil tree, the block the newest of the root
+    /// it names, and `rest`, with the prefix from the excluded anchor. A
+    /// pair that has not landed is `None`.
+    #[tokio::test]
+    async fn a_pending_coin_completes_from_one_landing_answer() {
+        use glass_core::relations::landing::Landing;
+        use glass_core::relations::prepare::PrepareStatement;
+        use glass_core::testing::{MOCK, payment};
+
+        let pay = payment(&[]);
+        let PrepareStatement::Sigil {
+            entry, excluded, ..
+        } = pay.prepared.statement
+        else {
+            unreachable!("a prepared sigil")
+        };
+        let window = pay.vrpc.uniqueness_window();
+        let pending = pay.pending(0);
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(pay.vrpc)),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let client = VrpcClient::new(&base, Consensus::new(MAX_ANCHOR_AGE, window));
+        let nullifier = pay.sigil.nullifier();
+        let after = StateRoot::of(&excluded.anchor);
+        let landed = client
+            .landing(&nullifier, &entry, &after)
+            .await
+            .unwrap()
+            .unwrap()
+            .response;
+        assert!(landed.verify(&nullifier, &entry));
+        let prefix = client
+            .root_consistency_between(&after, &landed.root)
+            .await
+            .unwrap()
+            .unwrap()
+            .proof;
+        let landing = Landing::new(landed.inclusion, landed.rest, prefix);
+        assert_eq!(landing, pay.landing);
+        let coin = pending.complete(landing, &MOCK).unwrap();
+        assert_eq!(coin.check(&MOCK), Ok(pay.landing.published_at));
+        let stranger = glass_core::claim::sigil::list::Entry {
+            t: [9; 16],
+            ..entry
+        };
+        assert!(
+            client
+                .landing(&nullifier, &stranger, &after)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -414,5 +509,43 @@ mod tests {
             &root_at_1.digest(),
             &consistency.proof
         ));
+    }
+
+    /// The client's list and window-sighting paths are the node's routes:
+    /// a spent nullifier's list from the first block verifies over the
+    /// empty head, and its window leaf at the block that holds it opens
+    /// under the list's root.
+    #[tokio::test]
+    async fn list_and_window_sighting_round_trip_over_http() {
+        use glass_core::claim::sigil::list::EMPTY;
+        use glass_core::ledger::accumulator::Sighting;
+
+        let base = spawn_vrpc().await;
+        let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 4));
+        let spent = sigil(1).nullifier();
+
+        let list = client.list(&spent, 0).await.unwrap().unwrap();
+        assert!(list.verify(&spent, &EMPTY));
+        let [block] = list.blocks.as_slice() else {
+            panic!("one block holds the nullifier: {:?}", list.blocks);
+        };
+        let sighting = client
+            .window_sighting(&spent, block.ordinal, &list.root)
+            .await
+            .unwrap()
+            .unwrap()
+            .response;
+        assert!(matches!(
+            sighting.verify(&spent),
+            Some((at, Sighting::Present { .. })) if at == block.ordinal
+        ));
+        // A root the vRPC never had has no block under it.
+        assert!(
+            client
+                .window_sighting(&spent, block.ordinal, &StateRoot([9u8; 32]))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

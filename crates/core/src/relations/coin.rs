@@ -1,17 +1,17 @@
 //! Coins: a coin is the sender's prepare proof `P` with the coin's leaf, its
 //! path in the pending tree `P` names and, for a sigil not yet ratcheted
-//! (`f = false`), the sigil's publication — no proof of its own
+//! (`f = false`), where the sigil landed — no proof of its own
 //! (`docs/morps.md` §5). The handoffs that carry one, and
 //! their encodings, are in [`crate::claim::coin`].
 //!
 //! [`SentCoin::check`] is the one check of a coin, hash-only beside the
 //! prover's decision of `P`: the wallet runs it before proving Receive, and
 //! the bridge runs it in place of proving anything. It finds the coin's
-//! time, the ledger the finalising sigil was published in: for a prepared
-//! sigil by the publication check ([`super::publication`]), for a
-//! finalisation by reading it, since the sender's Ratchet already checked
-//! that publication. Every coin of one sigil shares its pending tree and
-//! time, so the payees of one finalisation can tell they were paid together.
+//! time, the ledger the finalising sigil landed in: for a prepared sigil by
+//! [`next`] (`docs/shielded-csv-sigil-mac.md` §5), for a finalisation by
+//! reading it, since the sender's Ratchet already checked that landing.
+//! Every coin of one sigil shares its pending tree and time, so the payees
+//! of one finalisation can tell they were paid together.
 //!
 //! What a receiver checks beyond it is the time: that it is a ledger the
 //! validator stands behind (`SentCoin::anchor_is_attested`, a receiver's
@@ -25,8 +25,8 @@ use crate::{
     ledger::{LedgerRef, accumulator::PendingOpening},
     relations::{
         AccountProver, Mock, RelationError, ensure,
+        landing::{Landing, next},
         prepare::{PrepareStatement, Prepared},
-        publication::{Publication, check_publication},
     },
 };
 
@@ -38,9 +38,9 @@ pub struct SentCoin<P: AccountProver = Mock> {
     pub prepared: Prepared<P>,
     pub coin: Coin,
     pub opening: PendingOpening,
-    /// The prepared sigil's publication; `None` for a finalisation, or
+    /// Where the prepared sigil landed; `None` for a finalisation, or
     /// before a payee fetched it.
-    pub publication: Option<Publication>,
+    pub landing: Option<Landing>,
 }
 
 impl<P: AccountProver> SentCoin<P> {
@@ -55,9 +55,10 @@ impl<P: AccountProver> SentCoin<P> {
                 .opens(&self.coin.outgoing_leaf(), &self.opening)
     }
 
-    /// Check the coin (see the module docs): it opens, and its sigil was
-    /// published within the window `B` the prepare proof states, which
-    /// `prover`'s decision matches to its own; the coin's time.
+    /// Check the coin (see the module docs): it opens, and its sigil landed
+    /// next after the statement's excluded point within the window `B` the
+    /// prepare proof states, which `prover`'s decision matches to its own;
+    /// the coin's time.
     pub fn check(&self, prover: &P) -> Result<LedgerRef, RelationError> {
         ensure(
             prover.verify_prepared(&self.prepared),
@@ -71,24 +72,23 @@ impl<P: AccountProver> SentCoin<P> {
             "coin does not open in the prepared pending tree",
         )?;
         match &self.prepared.statement {
-            PrepareStatement::Sigil { anchor, .. } => check_publication(
-                &self.prepared.statement.sigil_digest().expect("a sigil"),
-                anchor,
-                self.publication
+            statement @ PrepareStatement::Sigil { .. } => next(
+                statement,
+                self.landing
                     .as_ref()
-                    .ok_or(RelationError::Violated("coin's publication is missing"))?,
+                    .ok_or(RelationError::Violated("coin's landing is missing"))?,
                 prover.uniqueness_window(),
             ),
             PrepareStatement::Finalised(finalisation) => Ok(finalisation.published),
         }
     }
 
-    /// The coin's time as the coin states it, unchecked: the publication's
+    /// The coin's time as the coin states it, unchecked: the landing's
     /// ledger, or the finalisation's. `None` for a prepared sigil whose
-    /// publication is not attached.
+    /// landing is not attached.
     pub fn time(&self) -> Option<LedgerRef> {
         match &self.prepared.statement {
-            PrepareStatement::Sigil { .. } => self.publication.as_ref().map(|p| p.published_at),
+            PrepareStatement::Sigil { .. } => self.landing.as_ref().map(|l| l.published_at),
             PrepareStatement::Finalised(finalisation) => Some(finalisation.published),
         }
     }
@@ -106,18 +106,21 @@ pub(crate) mod tests {
         payment(&[(Address([2; 32]), Value(5)), (Address([3; 32]), Value(7))])
     }
 
-    /// A published coin checks to its publication ledger, every slot of the
-    /// Send, fillers included; one opened at another slot, or under another
-    /// window, does not.
+    /// A landed coin checks to its landing ledger, every slot of the Send,
+    /// fillers included.
     #[test]
-    fn a_published_coin_checks_to_its_publication() {
+    fn a_landed_coin_checks_to_its_landing() {
         let pay = pay();
         for slot in [0, 1, 15] {
-            assert_eq!(
-                pay.coin(slot).check(&MOCK),
-                Ok(pay.publication.published_at)
-            );
+            assert_eq!(pay.coin(slot).check(&MOCK), Ok(pay.landing.published_at));
         }
+    }
+
+    /// A coin opened at another slot, under another window, or with no
+    /// landing does not check.
+    #[test]
+    fn refuses_each_violating_coin() {
+        let pay = pay();
         let violated = RelationError::Violated;
         let mut swapped = pay.coin(0);
         swapped.coin = pay.coins[1];
@@ -132,13 +135,13 @@ pub(crate) mod tests {
             pay.coin(0).check(&other),
             Err(violated("coin's prepare proof does not verify"))
         );
-        let mut unpublished = pay.coin(0);
-        unpublished.publication = None;
-        assert!(unpublished.opens(&MOCK));
-        assert_eq!(unpublished.time(), None);
+        let mut unlanded = pay.coin(0);
+        unlanded.landing = None;
+        assert!(unlanded.opens(&MOCK));
+        assert_eq!(unlanded.time(), None);
         assert_eq!(
-            unpublished.check(&MOCK),
-            Err(violated("coin's publication is missing"))
+            unlanded.check(&MOCK),
+            Err(violated("coin's landing is missing"))
         );
         let mut late = pay.coin(0);
         late.prepared.uniqueness_window = 0;
@@ -146,13 +149,19 @@ pub(crate) mod tests {
     }
 
     /// A coin of a finalised batch is re-delivered under a prepare proof of
-    /// its finalisation, with no publication: its time is the finalisation's.
+    /// its finalisation, with no landing: its time is the finalisation's.
     #[test]
     fn a_finalised_coin_checks_to_its_finalisation() {
         let pay = pay();
         let mut state = pay.state.clone();
-        let published = pay.publication.published_at;
-        state.ratchet([9; 32], published).unwrap();
+        let published = pay.landing.published_at;
+        state
+            .ratchet(
+                (pay.id.nullifier_digest(1), pay.id.mac_commitment(1)),
+                [9; 32],
+                published,
+            )
+            .unwrap();
         let mut sender = pay.sender.clone();
         sender.state = state.record().clone();
         refresh_account_stub(&mut sender);
@@ -165,7 +174,7 @@ pub(crate) mod tests {
             prepared,
             coin: pay.coins[0],
             opening: state.sent_opening(0).unwrap(),
-            publication: None,
+            landing: None,
         };
         assert_eq!(coin.check(&MOCK), Ok(published));
         assert_eq!(coin.time(), Some(published));
@@ -187,8 +196,8 @@ pub(crate) mod tests {
                 pay.coin(0)
             )))),
             (
-                6522,
-                "3f9d9bfeceecaf4f72df1618d91589d67af86051b6ee4d777f2ee0ff96b1e984".to_owned()
+                6716,
+                "5a6702a3909bf03e3ff966157bcef28292187f71e7a11a4cd16a77552f6469fe".to_owned()
             )
         );
         assert_eq!(
@@ -196,8 +205,8 @@ pub(crate) mod tests {
                 pay.pending(0)
             )))),
             (
-                1070,
-                "9b52f0079d8e4e63453e90c555ddac4549772cb4a6d9c016cdcf6bbbe25f5035".to_owned()
+                1201,
+                "738e987bef88b803c4882e13935ed5c2f31247c56b50f70fbe3bfb136f25ec57".to_owned()
             )
         );
     }

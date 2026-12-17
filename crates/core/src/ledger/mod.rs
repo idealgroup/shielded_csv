@@ -26,15 +26,16 @@
 //!    [`Sigil`](crate::claim::sigil::Sigil)s (malformed payloads are rejected
 //!    whole),
 //! 2. checks the sigil signature,
-//! 3. rejects nullifiers already seen within the window (double spends),
-//!    including duplicates inside the same block — the window a candidate
-//!    block `n` is checked against is nullifier-bearing blocks `(n − B, n]`,
-//!    so the oldest block still in the window, which this block would push out,
-//!    no longer counts ([`Ledger::nullifier_is_spent`]),
-//! 4. appends accepted nullifiers to the accumulators, and
-//! 5. if the block contributed at least one nullifier, enters it into the
-//!    window and expires the oldest window block beyond
-//!    the consensus uniqueness window `B` ([`LedgerConfig::consensus`]).
+//! 3. accepts every distinct pair `(d, t)` under a nullifier and suppresses
+//!    an exact repeat of one accepted in blocks `(n − B, n]`, earlier in the
+//!    block included; the MAC is not checked
+//!    (`docs/shielded-csv-sigil-mac.md` §4, [`Ledger::is_repeat`]),
+//! 4. appends accepted sigils to the accumulators, and
+//! 5. if the block accepted at least one sigil, links each nullifier's
+//!    entries in it onto that nullifier's list ([`state::block_heads`]) and
+//!    rebuilds the window over the last `B` blocks
+//!    ([`LedgerConfig::consensus`]): a nullifier with no entry in them
+//!    leaves it, and its next entry starts from the empty head.
 //!
 //! The window counts nullifier-bearing blocks, not heights: blocks without
 //! accepted nullifiers never occupy (or expire) a window slot, so DA heights
@@ -60,13 +61,14 @@ use serde::{Deserialize, Serialize};
 use crate::claim::deposit::GenesisDeposit;
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
+use crate::claim::sigil::list::{self, Entry, ListBlock, Tag};
 use crate::claim::sigil::{
-    Bundle, PublishedSigil, decode_bundle, publication_order, strictly_ordered,
+    AnchorRoots, Bundle, PublishedSigil, decode_bundle, publication_order, strictly_ordered,
 };
 use crate::hash::Digest;
 use crate::ledger::accumulator::{
     Accumulator, AppendOnlyAccumulator, BlockSigils, History, HistoryExtension, HistoryOpening,
-    InclusionAccumulator, NonInclusionAccumulator, SigilOpening, Window, WindowAbsence,
+    InclusionAccumulator, NonInclusionAccumulator, Sighting, SigilOpening, Window, WindowSighting,
 };
 use crate::ledger::batch::{Batch, CarriedBlock, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
@@ -83,11 +85,11 @@ pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, Wi
 pub struct LedgerConfig {
     /// The consensus this ledger runs; every node runs the same one.
     ///
-    /// Its uniqueness window `B`: a nullifier is admitted into
-    /// nullifier-bearing block `n` only if it appears in none of blocks
-    /// `(n − B, n]`, so a nullifier published in block `j` is spendable
-    /// again in block `j + B`. Blocks without accepted nullifiers do not
-    /// occupy a window slot. The window always expires after `B` blocks, so all
+    /// Its uniqueness window `B`: a sigil's pair `(d, t)` is admitted into
+    /// nullifier-bearing block `n` only if its nullifier has not had it in
+    /// blocks `(n − B, n]`, and a nullifier with no entry in them leaves the
+    /// window (`docs/shielded-csv-sigil-mac.md` §4). Blocks without accepted
+    /// sigils do not occupy a window slot. The window always expires after `B` blocks, so all
     /// nodes agree on the window root. Whether the ledger keeps sigil records is
     /// chosen at the type level by its [`SigilStore`] parameter; the
     /// accumulators `B` governs are maintained by every shape.
@@ -319,7 +321,7 @@ impl StateRoot {
 /// leaf count `N`, the block at `N − 1` its newest. Its signed form is
 /// [`StateRoot::of`] it; a ledger opens one of its own roots to the pair
 /// ([`Ledger::ledger_ref_of`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LedgerRef {
     /// The history tree's root.
     pub root: Digest,
@@ -350,7 +352,7 @@ pub struct BlockOutcome {
     pub height: u32,
     /// Sigils accepted and appended to the accumulators.
     pub accepted: usize,
-    /// Sigils rejected (bad signature, double spend) plus malformed or
+    /// Sigils rejected (bad signature, repeated pair) plus malformed or
     /// unverifiable-bundle payloads (counted once each).
     pub rejected: usize,
     /// The distinct publishers whose bundles contributed an accepted sigil, in
@@ -483,7 +485,7 @@ impl SigilInclusion {
     /// Whether this proves `nullifier` was accepted in the newest block of
     /// `root`. Hash-only. The block-tree path is checked against the leaf
     /// recomputed from the whole record, so a genuine path cannot be paired
-    /// with a different commitment, anchor, public nonce or publisher; the
+    /// with a different commitment, anchor, tag, head or publisher; the
     /// block's history leaf is checked as the newest leaf at its claimed
     /// ordinal, so the block cannot be relocated in history or the proof
     /// served under a later root.
@@ -502,28 +504,45 @@ impl SigilInclusion {
     }
 
     /// Whether the accepted transition is `sigil`'s: the same key,
-    /// commitment, anchor and public nonce, its published fields. No
-    /// signature is read.
+    /// commitment, anchor and tag, so the same pair `(d, t)`. No signature
+    /// is read.
     pub fn matches_published(&self, sigil: &PublishedSigil) -> bool {
         self.record.nullifier == sigil.nullifier()
             && self.record.commitment == sigil.msg
-            && StateRoot::of(&self.record.anchor).digest() == sigil.anchor
-            && self.record.nonce == sigil.nonce
+            && self.record.anchor.n == sigil.anchor
+            && self.record.t == sigil.t
     }
+}
+
+/// Why a ledger shows no landing of a pair ([`Ledger::landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoLanding {
+    /// No block from the start that this ledger holds accepted it: it has
+    /// not landed, or not yet as far as this ledger reaches.
+    Absent,
+    /// A block from the start has left this ledger: one that keeps it may
+    /// show the pair there.
+    NotKept,
 }
 
 /// Parse a DA payload as a publisher-signed [`Bundle`]. A payload is rejected
 /// **whole** — as one unit, exactly like an undecodable one — if it is
 /// malformed (bad encoding, trailing bytes), carries no sigils, its
-/// signature does not verify under the publisher key it names, or that key is
-/// not the pinned `publisher` (when one is pinned).
+/// signature or account aggregate does not verify, the latter over the
+/// roots `roots` has at its sigils' counts, under the publisher key it
+/// names, or that key is not the pinned `publisher` (when one is pinned). A
+/// sigil anchored at a count `roots` has no root at fails the aggregate.
 ///
 /// The DA layer is open, so anyone can write a bundle to it; pinning the
 /// permissioned publisher is what keeps everyone else's bundles from landing
 /// sigils or advancing the ledger.
-fn parse_bundle(data: &[u8], publisher: Option<&PublicKey>) -> Option<Bundle> {
+fn parse_bundle(
+    data: &[u8],
+    publisher: Option<&PublicKey>,
+    roots: &impl AnchorRoots,
+) -> Option<Bundle> {
     let bundle = decode_bundle(data)?;
-    (publisher.is_none_or(|key| *key == bundle.publisher) && bundle.verify()).then_some(bundle)
+    (publisher.is_none_or(|key| *key == bundle.publisher) && bundle.verify(roots)).then_some(bundle)
 }
 
 /// A scanned DA block: its height and hash. The newest is the scan cursor;
@@ -549,8 +568,12 @@ const SIDECAR_FILE: &str = "state.bin";
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact. Format 25 keys the window, the
 /// sigil log and the grid snapshots by nullifier digest, and records the
-/// genesis deposit.
-const SIDECAR_FORMAT: u32 = 25;
+/// genesis deposit. Format 26 records a consensus that names its proof
+/// system. Format 27 keeps each sigil's tag and each block's list heads.
+/// Format 29 keeps each sigil record's head in place of its nonce.
+/// Format 30 keeps each block's body digest in its history opening.
+/// Format 31 keeps each sigil's tag in 16 bytes.
+const SIDECAR_FORMAT: u32 = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -569,16 +592,22 @@ struct ReplayChain {
     context: VecDeque<Cursor>,
 }
 
+/// Bytes of one history opening: `height_le32 ‖ smt_root ‖ sigil_root ‖
+/// body`, `body` the [`SigilRecord::block_digest`] of the block's records;
+/// zero for genesis.
+const OPENING_BYTES: usize = 100;
+
 enum LeafOpenings {
-    Memory(Vec<[u8; 68]>),
-    Disk(store::FileStore<68>),
+    Memory(Vec<[u8; OPENING_BYTES]>),
+    Disk(store::FileStore<OPENING_BYTES>),
 }
 impl LeafOpenings {
-    fn append(&mut self, height: u32, smt: Digest, sigils: Digest) {
-        let mut bytes = [0; 68];
+    fn append(&mut self, height: u32, smt: Digest, sigils: Digest, body: Digest) {
+        let mut bytes = [0; OPENING_BYTES];
         bytes[..4].copy_from_slice(&height.to_le_bytes());
         bytes[4..36].copy_from_slice(&smt);
-        bytes[36..].copy_from_slice(&sigils);
+        bytes[36..68].copy_from_slice(&sigils);
+        bytes[68..].copy_from_slice(&body);
         match self {
             Self::Memory(items) => items.push(bytes),
             Self::Disk(file) => file
@@ -586,16 +615,23 @@ impl LeafOpenings {
                 .expect("persist history opening"),
         }
     }
+    fn record(&self, ordinal: u64) -> Option<[u8; OPENING_BYTES]> {
+        match self {
+            Self::Memory(items) => items.get(usize::try_from(ordinal).ok()?).copied(),
+            Self::Disk(file) => file.read_at(ordinal).ok()?,
+        }
+    }
     fn get(&self, ordinal: u64) -> Option<(u32, Digest, Digest)> {
-        let bytes = match self {
-            Self::Memory(items) => *items.get(usize::try_from(ordinal).ok()?)?,
-            Self::Disk(file) => file.read_at(ordinal).ok()??,
-        };
+        let bytes = self.record(ordinal)?;
         Some((
             u32::from_le_bytes(bytes[..4].try_into().ok()?),
             bytes[4..36].try_into().ok()?,
-            bytes[36..].try_into().ok()?,
+            bytes[36..68].try_into().ok()?,
         ))
+    }
+    /// The body digest of the block at `ordinal`, as it was applied.
+    fn body(&self, ordinal: u64) -> Option<Digest> {
+        self.record(ordinal)?[68..].try_into().ok()
     }
 }
 
@@ -611,12 +647,15 @@ pub(super) struct BlockEntry {
     /// The block's accepted sigils, in tree-leaf order. Retention of the full
     /// records is what lets any shape serve inclusion proofs within `B'`.
     records: Vec<SigilRecord>,
+    /// The list heads the block left ([`state::block_heads`]): with the
+    /// records, what rebuilds a window that ends in retained blocks.
+    heads: Vec<(Nullifier, Digest)>,
 }
 
 impl BlockEntry {
-    /// The nullifiers the block contributed to the window.
-    fn nullifiers(&self) -> Vec<Nullifier> {
-        self.records.iter().map(|record| record.nullifier).collect()
+    /// The block as [`state::window_entries`] reads it.
+    fn window_part(&self) -> (&[SigilRecord], &[(Nullifier, Digest)]) {
+        (&self.records, &self.heads)
     }
 }
 
@@ -673,6 +712,51 @@ impl RetainedIndex {
         let ordinals = self.0.get(nullifier)?;
         let at = ordinals.partition_point(|ordinal| *ordinal < start);
         ordinals.get(at).copied()
+    }
+}
+
+/// Where each nullifier of the window sits in its blocks: the history
+/// ordinal of each block and the index of each of its records there,
+/// oldest first. Admission and [`Ledger::is_repeat`] read a nullifier's own
+/// records through it, not every record of the window. Derived from the
+/// window's blocks and kept in memory only: built when a ledger opens,
+/// entered as a block is appended and left as it leaves the window.
+#[derive(Default)]
+struct LiveIndex(HashMap<Nullifier, Vec<(u64, usize)>>);
+
+impl LiveIndex {
+    /// The index of `blocks`, the first of them at history ordinal `first`.
+    fn of<'a>(blocks: impl IntoIterator<Item = &'a BlockEntry>, first: u64) -> Self {
+        let mut index = Self::default();
+        for (ordinal, entry) in (first..).zip(blocks) {
+            index.enter(ordinal, &entry.records);
+        }
+        index
+    }
+
+    /// Record the block at `ordinal`, newer than every block recorded.
+    fn enter(&mut self, ordinal: u64, records: &[SigilRecord]) {
+        for (at, record) in records.iter().enumerate() {
+            self.0
+                .entry(record.nullifier)
+                .or_default()
+                .push((ordinal, at));
+        }
+    }
+
+    /// Forget the block at `ordinal`, the oldest recorded.
+    fn leave(&mut self, ordinal: u64, records: &[SigilRecord]) {
+        for record in records {
+            let places = self
+                .0
+                .get_mut(&record.nullifier)
+                .expect("an entered record");
+            debug_assert_eq!(places.first().map(|(at, _)| *at), Some(ordinal));
+            places.remove(0);
+            if places.is_empty() {
+                self.0.remove(&record.nullifier);
+            }
+        }
     }
 }
 
@@ -893,6 +977,8 @@ pub struct Ledger<I: SigilStore> {
     /// Where each nullifier sits in `blocks`; `None` on a ledger whose sigil
     /// log answers that ([`Self::first_retained_holding`]).
     retained: Option<RetainedIndex>,
+    /// Where each nullifier sits in the window's blocks.
+    live: LiveIndex,
     /// How many front entries of `blocks` are already expired from the window
     /// (they are retention-only history).
     expired_prefix: usize,
@@ -971,6 +1057,7 @@ impl<I: SigilStore> Ledger<I> {
             retained: sigils.archival_log().is_none().then(RetainedIndex::default),
             sigils,
             blocks: VecDeque::new(),
+            live: LiveIndex::default(),
             expired_prefix: 0,
             last_height: None,
             trail: VecDeque::new(),
@@ -1012,16 +1099,18 @@ impl<I: SigilStore> Ledger<I> {
             sigil_root,
             smt_root,
             records: Vec::new(),
+            heads: Vec::new(),
         });
-        self.openings.append(0, smt_root, sigil_root);
+        self.openings
+            .append(0, smt_root, sigil_root, crate::hash::ZERO_DIGEST);
         self.window.record_history(0, &smt_root, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
         if self.config.consensus.sequencing == Sequencing::Validator
             && let Some(record) = self.block_one_deposit()
         {
-            let records = vec![record];
-            let built = self.build_block(&records);
+            let mut records = vec![record];
+            let built = self.build_block(&mut records);
             self.append_block(1, built, records);
         }
     }
@@ -1198,9 +1287,12 @@ impl<I: SigilStore> Ledger<I> {
             }
             sigil_log::SigilLog::check_files(&dir, *records, *blocks)?;
         }
-        store::FileStore::<68>::check_file_prefix(&dir.join("history-openings"), history_leaves)?;
+        store::FileStore::<OPENING_BYTES>::check_file_prefix(
+            &dir.join("history-openings"),
+            history_leaves,
+        )?;
         std::fs::create_dir_all(&dir)?;
-        let openings = store::FileStore::<68>::open(&dir.join("history-openings"))?;
+        let openings = store::FileStore::<OPENING_BYTES>::open(&dir.join("history-openings"))?;
         openings.truncate(history_leaves)?;
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
@@ -1220,12 +1312,12 @@ impl<I: SigilStore> Ledger<I> {
         let expired_prefix = blocks
             .len()
             .saturating_sub(config.consensus.uniqueness_window as usize);
-        window.set_window(state::window_of(
+        window.set_window(state::window_of(state::window_entries(
             blocks
                 .iter()
                 .skip(expired_prefix)
-                .flat_map(|entry| entry.records.iter().map(|record| &record.nullifier)),
-        ));
+                .map(BlockEntry::window_part),
+        )));
         let mut ledger = Self {
             config,
             network: config.network(),
@@ -1235,6 +1327,10 @@ impl<I: SigilStore> Ledger<I> {
                 .archival_log()
                 .is_none()
                 .then(|| RetainedIndex::of(&blocks, history_leaves - blocks.len() as u64)),
+            live: LiveIndex::of(
+                blocks.iter().skip(expired_prefix),
+                history_leaves - (blocks.len() - expired_prefix) as u64,
+            ),
             sigils,
             blocks,
             expired_prefix,
@@ -1680,69 +1776,104 @@ impl<I: SigilStore> Ledger<I> {
         StateRoot(self.window.history().get_root())
     }
 
-    /// The roots recent enough to name as a sigil's `anchor` under the
-    /// configured `A`: the last `A` roots of this history, the current one
-    /// included — historical views of the same unpruned history tree
-    /// `consistency_proof_between` relies on. `A` is small, so a handful of
-    /// root computations is cheaper than consulting the root index.
-    fn fresh_anchors(&self) -> Vec<(Digest, LedgerRef)> {
-        let history = self.window.history();
-        let tip_leaves = history.leaf_count();
-        // Leaf count 0 is the history tree before its genesis leaf: never a root this
-        // ledger had, so never fresh.
-        let earliest_fresh_leaves = tip_leaves
+    /// The ledger as it stands: the history tree's root and leaf count, of
+    /// which [`Self::root`] is the signed form.
+    pub fn tip(&self) -> LedgerRef {
+        self.ledger_ref_at(self.history_leaf_count())
+            .expect("the history holds its genesis leaf")
+    }
+
+    /// The ledger at leaf count `n`, root and count, whatever its age;
+    /// `None` for count 0, the history before its genesis leaf, and past
+    /// the tip. Every node shape keeps the whole history tree, so a pruned
+    /// node answers for every count up to its tip.
+    pub fn ledger_ref_at(&self, n: u64) -> Option<LedgerRef> {
+        if n == 0 {
+            return None;
+        }
+        let (root, n) = self.window.history().reference_at(n)?;
+        Some(LedgerRef { root, n })
+    }
+
+    /// Whether a sigil anchored at leaf count `n` would be accepted into
+    /// the next block, as far as its anchor goes: `n` is one of the last
+    /// `A` counts of this history, the current one included, the rule
+    /// [`Self::ingest_block`] applies, so a publisher can refuse a sigil no
+    /// block will take. A `false` for a count at or below the tip stays
+    /// `false` for every later block, since roots only age.
+    pub fn anchor_is_fresh(&self, n: u64) -> bool {
+        let tip = self.history_leaf_count();
+        let earliest = tip
             .saturating_sub(u64::from(self.config.consensus.max_anchor_age).saturating_sub(1))
             .max(1);
-        (earliest_fresh_leaves..=tip_leaves)
-            .map(|leaves| {
-                let (root, n) = history
-                    .reference_at(leaves)
-                    .expect("within recorded history");
-                let at = LedgerRef { root, n };
-                (StateRoot::of(&at).digest(), at)
-            })
-            .collect()
+        (earliest..=tip).contains(&n)
     }
 
-    /// Whether a sigil anchored at `anchor` would be accepted into the next
-    /// block, as far as its anchor goes: the rule
-    /// [`Self::ingest_block`] applies, so a publisher can refuse a sigil no
-    /// block will take. A `false` here stays `false` for every later block,
-    /// since roots only age.
-    pub fn anchor_is_fresh(&self, anchor: &Digest) -> bool {
-        self.fresh_anchors()
-            .iter()
-            .any(|(fresh, _)| fresh == anchor)
+    /// The blocks of the window that stay in it when the next block is
+    /// appended: the window holds the last `B` blocks, and a candidate block
+    /// `n` is checked against `(n − B, n]`, which the oldest block of a full
+    /// window is no longer in.
+    fn staying_blocks(&self) -> impl Iterator<Item = &BlockEntry> + Clone {
+        let leaving = usize::from(self.leaving_block().is_some());
+        self.blocks.iter().skip(self.expired_prefix + leaving)
     }
 
-    /// The nullifiers of the blocks in the window, in accepted order.
-    fn live_nullifiers(&self) -> impl Iterator<Item = &Nullifier> {
-        self.blocks
-            .iter()
-            .skip(self.expired_prefix)
-            .flat_map(|entry| entry.records.iter().map(|record| &record.nullifier))
-    }
-
-    /// The nullifiers of the oldest block still in the window, if the next
-    /// nullifier-bearing block would push it out of the window: the window
-    /// holds the last `B` blocks, and a candidate block `n` is checked
-    /// against `(n − B, n]`, which that block is no longer in. Empty while
-    /// the window is not yet full.
-    fn leaving_window(&self) -> Vec<Nullifier> {
+    /// The oldest block of a full window, which the next block pushes out,
+    /// with its history ordinal; `None` while the window is not full.
+    fn leaving_block(&self) -> Option<(u64, &BlockEntry)> {
         let live = self.blocks.len() - self.expired_prefix;
-        if live >= self.config.consensus.uniqueness_window as usize {
-            self.blocks[self.expired_prefix].nullifiers()
-        } else {
-            Vec::new()
-        }
+        (live >= self.config.consensus.uniqueness_window as usize).then(|| {
+            let first = self.history_leaf_count() - self.blocks.len() as u64;
+            (
+                first + self.expired_prefix as u64,
+                &self.blocks[self.expired_prefix],
+            )
+        })
     }
 
-    /// Whether the next nullifier-bearing block would refuse `nullifier` as
-    /// spent: it is in the window and not in the block about to leave the
-    /// window. The rule [`Self::ingest_block`]
-    /// applies, for a publisher to refuse ahead of time.
-    pub fn nullifier_is_spent(&self, nullifier: &Nullifier) -> bool {
-        self.window.is_spent(nullifier) && !self.leaving_window().contains(nullifier)
+    /// `nullifier`'s records in the blocks that stay in the window when the
+    /// next block is appended ([`Self::staying_blocks`]), oldest first, read
+    /// through the [`LiveIndex`].
+    fn staying_records(&self, nullifier: &Nullifier) -> impl Iterator<Item = &SigilRecord> {
+        let first = self.history_leaf_count() - self.blocks.len() as u64;
+        let staying =
+            first + self.expired_prefix as u64 + u64::from(self.leaving_block().is_some());
+        self.live
+            .0
+            .get(nullifier)
+            .into_iter()
+            .flatten()
+            .filter(move |(ordinal, _)| *ordinal >= staying)
+            .map(move |&(ordinal, at)| &self.blocks[(ordinal - first) as usize].records[at])
+    }
+
+    /// How many nullifiers the window holds once the next block pushes out
+    /// the leaving block, before that block's own: those with a record in a
+    /// block that stays. A nullifier whose last record is in the leaving
+    /// block leaves.
+    fn staying_keys(&self) -> usize {
+        let leaving = self.leaving_block().map_or(0, |(ordinal, entry)| {
+            (0..entry.records.len())
+                .filter(|&at| {
+                    self.live.0[&entry.records[at].nullifier].last() == Some(&(ordinal, at))
+                })
+                .count()
+        });
+        self.window.smt().len() - leaving
+    }
+
+    /// Whether the next nullifier-bearing block would suppress `sigil` as a
+    /// repeat: a block that stays in the window accepted its pair `(d, t)`
+    /// under its nullifier (`docs/shielded-csv-sigil-mac.md` §4). The rule
+    /// [`Self::ingest_block`] applies, for a publisher to refuse ahead of
+    /// time.
+    pub fn is_repeat(&self, sigil: &PublishedSigil) -> bool {
+        self.staying_records(&sigil.nullifier()).any(|record| {
+            record.publisher.is_some()
+                && record.commitment == sigil.msg
+                && record.t == sigil.t
+                && record.anchor.n == sigil.anchor
+        })
     }
 
     /// The root this ledger had right after the block at history `ordinal`
@@ -1766,7 +1897,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| Some(key) != record.publisher)
+            .is_some_and(|key| Some(key.into()) != record.publisher)
         {
             return None;
         }
@@ -1774,7 +1905,7 @@ impl<I: SigilStore> Ledger<I> {
         let idx = self
             .blocks
             .iter()
-            .position(|entry| entry.records.contains(record))?;
+            .position(|entry| entry.records.iter().any(|kept| kept.same_sigil(record)))?;
         self.root_after(deque_start + idx as u64)
     }
 
@@ -1788,7 +1919,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| Some(key) != record.publisher)
+            .is_some_and(|key| Some(key.into()) != record.publisher)
         {
             return false;
         }
@@ -1805,7 +1936,7 @@ impl<I: SigilStore> Ledger<I> {
             .iter()
             .skip((first - retained) as usize)
             .take((last - first + 1) as usize)
-            .any(|entry| entry.records.contains(record))
+            .any(|entry| entry.records.iter().any(|kept| kept.same_sigil(record)))
     }
 
     /// Whether it is certain that no block with a history ordinal in
@@ -1829,35 +1960,35 @@ impl<I: SigilStore> Ledger<I> {
             .skip((first - retained) as usize)
             .take((last - first + 1) as usize)
             .flat_map(|entry| &entry.records)
-            .any(|record| nullifiers.contains(&record.nullifier) && records.contains(record))
+            .any(|kept| {
+                nullifiers.contains(&kept.nullifier)
+                    && records.iter().any(|record| kept.same_sigil(record))
+            })
     }
 
-    /// Whether `records` are the complete ordered contents of the block
-    /// whose publication root is `root`. Matching individual records does
-    /// not establish that every committed sigil is available at a DA location.
-    /// Uses authenticated leaf openings independent of sigil retention.
-    pub fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
-        let Some(ordinal) = self
-            .window
-            .leaf_count_of(&root.0)
-            .and_then(|n| n.checked_sub(1))
-        else {
-            return false;
-        };
-        if ordinal == 0 || records.is_empty() {
-            return false;
+    /// The root after the block whose accepted records are exactly
+    /// `records`, in leaf order: the one, among the ordinals every
+    /// record's anchor was fresh at, whose opening kept their
+    /// [`SigilRecord::block_digest`]. Reads no record of the block, so it
+    /// finds a block past retention. `None` for no records.
+    pub fn carried_records_root(&self, records: &[SigilRecord]) -> Option<StateRoot> {
+        let anchors = records.iter().map(|record| record.anchor.n);
+        let first = anchors.clone().max()?.max(1);
+        let last = anchors.min()? + u64::from(self.config.consensus.max_anchor_age) - 1;
+        let body = SigilRecord::block_digest(records);
+        (first..=last.min(self.history_leaf_count() - 1))
+            .find(|&ordinal| self.openings.body(ordinal) == Some(body))
+            .and_then(|ordinal| self.root_after(ordinal))
+    }
+
+    /// The records of the block at history `ordinal`, heads set: from the
+    /// retained blocks, else from the sigil log; `None` for a block neither
+    /// keeps.
+    fn kept_block_records(&self, ordinal: u64) -> Option<Vec<SigilRecord>> {
+        match ordinal.checked_sub(self.first_retained_ordinal()) {
+            Some(at) => Some(self.blocks.get(usize::try_from(at).ok()?)?.records.clone()),
+            None => self.sigils.archival_log()?.block_records(ordinal),
         }
-        let Some((height, smt_root, sigil_root)) = self.openings.get(ordinal) else {
-            return false;
-        };
-        if self.window.history().retrieve(&ordinal)
-            != Some(history_leaf(height, &smt_root, &sigil_root))
-        {
-            return false;
-        }
-        let mut sigils = BlockSigils::default();
-        sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
-        sigils.get_root() == sigil_root
     }
 
     pub fn last_height(&self) -> Option<u32> {
@@ -1895,7 +2026,7 @@ impl<I: SigilStore> Ledger<I> {
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
-            let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref())
+            let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref(), self)
             else {
                 malformed += 1;
                 continue;
@@ -1909,13 +2040,13 @@ impl<I: SigilStore> Ledger<I> {
         }
         let accepted = self.accept(&candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
-        let records: Vec<_> = self
+        let mut records: Vec<_> = self
             .block_one_deposit()
             .into_iter()
             .chain(accepted.records)
             .collect();
         if !records.is_empty() {
-            let built = self.build_block(&records);
+            let built = self.build_block(&mut records);
             self.append_block(height, built, records);
         }
         self.last_height = Some(height);
@@ -1931,25 +2062,29 @@ impl<I: SigilStore> Ledger<I> {
 
     /// The candidates the next block would accept, in order, under the
     /// state-dependent rules, after its caller authenticates each candidate
-    /// individually or with a bundle's or batch's aggregate: a nullifier neither reserved,
-    /// spent in the window nor repeated in this block, and a fresh anchor,
-    /// while the block's sigil tree, the window and the history have room
-    /// ([`Self::room`]). Computed against the history as it stands entering
-    /// the block.
+    /// individually or with a bundle's or batch's aggregate: a nullifier
+    /// not reserved, a fresh anchor, and a pair `(d, t)` its nullifier has
+    /// not had in the blocks that stay in the window or earlier in this one
+    /// (`docs/shielded-csv-sigil-mac.md` §4), while the block's sigil tree,
+    /// the window and the history have room ([`Self::room`]). Computed
+    /// against the history as it stands entering the block.
     fn accept<S: Copy>(
         &self,
         candidates: &[(S, PublicKey)],
         published: impl Fn(&S) -> PublishedSigil,
     ) -> Accepted<S> {
-        let fresh_anchors = self.fresh_anchors();
-        let leaving = self.leaving_window();
-        // Block 1's deposit leads the block: its nullifier is taken and its
-        // leaf filled.
+        // The nullifiers and pairs this block takes; the staying blocks'
+        // are read through the live index.
+        let mut pairs: HashSet<Pair> = HashSet::new();
+        // Block 1's deposit leads the block: it fills a leaf and its
+        // nullifier holds a window key. It adds no pair, so a published
+        // sigil under that nullifier is admitted as any other is
+        // (`docs/shielded-csv-sigil-mac.md` §4).
         let deposit = self.block_one_deposit().map(|record| record.nullifier);
-        let room = self
-            .room(leaving.len())
-            .saturating_sub(usize::from(deposit.is_some()));
-        let mut seen: HashSet<Nullifier> = deposit.into_iter().collect();
+        let mut keys: HashSet<Nullifier> = deposit.into_iter().collect();
+        let (sigil_room, key_room) = self.room(self.staying_keys() + keys.len());
+        let sigil_room = sigil_room.saturating_sub(usize::from(deposit.is_some()));
+        let mut new_keys = 0;
         let mut accepted = Accepted {
             records: Vec::new(),
             sigils: Vec::new(),
@@ -1959,62 +2094,79 @@ impl<I: SigilStore> Ledger<I> {
         for (original, publisher) in candidates {
             let sigil = published(original);
             let nullifier = sigil.nullifier();
+            let anchor = (self.anchor_is_fresh(sigil.anchor))
+                .then(|| self.ledger_ref_at(sigil.anchor))
+                .flatten();
+            let record = anchor.map(|anchor| SigilRecord::published(&sigil, anchor, *publisher));
+            let new_key =
+                self.staying_records(&nullifier).next().is_none() && !keys.contains(&nullifier);
             // The reserved nullifier, which clients query roots with, can
             // never be spent.
-            let anchor = fresh_anchors
-                .iter()
-                .find(|(fresh, _)| *fresh == sigil.anchor)
-                .map(|(_, at)| *at);
             let valid = nullifier != Nullifier::RESERVED
-                && accepted.records.len() < room
-                && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
-                && !seen.contains(&nullifier);
-            if let (true, Some(anchor)) = (valid, anchor) {
-                seen.insert(nullifier);
-                accepted
-                    .records
-                    .push(SigilRecord::published(&sigil, anchor, *publisher));
-                accepted.sigils.push(*original);
-                if !accepted.publishers.contains(publisher) {
-                    accepted.publishers.push(*publisher);
+                && accepted.records.len() < sigil_room
+                && (!new_key || new_keys < key_room);
+            let repeat = |record: &SigilRecord| {
+                self.staying_records(&nullifier)
+                    .any(|staying| pair(staying) == pair(record))
+            };
+            match record {
+                Some(record)
+                    if valid
+                        && !repeat(&record)
+                        && pairs.insert(pair(&record).expect("published")) =>
+                {
+                    keys.insert(nullifier);
+                    new_keys += usize::from(new_key);
+                    accepted.records.push(record);
+                    accepted.sigils.push(*original);
+                    if !accepted.publishers.contains(publisher) {
+                        accepted.publishers.push(*publisher);
+                    }
                 }
-            } else {
-                accepted.rejected += 1;
+                _ => accepted.rejected += 1,
             }
         }
         accepted
     }
 
-    /// How many sigils the next block may accept: its sigil tree's leaves,
-    /// the window's capacity less the nullifiers that stay in it once
-    /// `leaving` leave, and none once the history is full. **Consensus
-    /// rule**: a sigil past them is refused.
-    fn room(&self, leaving: usize) -> usize {
+    /// How many sigils the next block may accept, its sigil tree's leaves,
+    /// and how many new nullifiers, the window's capacity less the `staying`
+    /// it holds; none once the history is full. **Consensus rule**: a sigil
+    /// past them is refused, and a nullifier the window holds takes no new
+    /// position.
+    fn room(&self, staying: usize) -> (usize, usize) {
         let history = 1u64 << (2 * crate::parameters::LEDGER_DEPTH);
         if self.history_leaf_count() + 1 >= history {
-            return 0;
+            return (0, 0);
         }
-        let staying = self.window.smt().len() - leaving;
-        (1usize << (2 * crate::parameters::SIGIL_DEPTH)).min(Window::CAPACITY - staying)
+        (
+            1usize << (2 * crate::parameters::SIGIL_DEPTH),
+            Window::CAPACITY.saturating_sub(staying),
+        )
     }
 
     /// Append one nullifier-bearing block of accepted `records`, its history
-    /// leaf at `height`. The window holds its last `B` blocks, this one
-    /// included, in accepted order: this block's nullifiers are appended
-    /// to it, or, when a block leaves it, it is rebuilt without that block,
-    /// so a nullifier accepted here exactly `B` blocks after its last
-    /// occurrence is held once.
-    /// Its window and sigil root are `built` ([`Self::build_block`]).
+    /// leaf at `height`. Its window, list heads and sigil root are `built`
+    /// ([`Self::build_block`]); its opening keeps the records'
+    /// [`SigilRecord::block_digest`].
     fn append_block(&mut self, height: u32, built: BuiltBlock, records: Vec<SigilRecord>) {
         debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
         let BuiltBlock {
             window,
+            heads,
             smt_root,
             sigil_root,
         } = built;
         let ordinal = self.history_leaf_count();
         if let Some(retained) = &mut self.retained {
             retained.retain(ordinal, &records);
+        }
+        self.live.enter(ordinal, &records);
+        match window {
+            NextWindow::Grown => self
+                .window
+                .grow(records.iter().map(|record| &record.nullifier), &heads),
+            NextWindow::Rebuilt(window) => self.window.set_window(window),
         }
         self.blocks.push_back(BlockEntry {
             height,
@@ -2023,19 +2175,19 @@ impl<I: SigilStore> Ledger<I> {
             // recorded.
             smt_root: crate::hash::ZERO_DIGEST,
             records: records.clone(),
+            heads,
         });
         // Consensus expiry: entries sliding past B leave the window (but stay
         // retained in the deque, marked by `expired_prefix`).
         while self.blocks.len() - self.expired_prefix
             > self.config.consensus.uniqueness_window as usize
         {
+            let leaving = &self.blocks[self.expired_prefix];
+            self.live.leave(
+                ordinal + 1 + self.expired_prefix as u64 - self.blocks.len() as u64,
+                &leaving.records,
+            );
             self.expired_prefix += 1;
-        }
-        match window {
-            NextWindow::Grown => self
-                .window
-                .apply(records.iter().map(|record| &record.nullifier)),
-            NextWindow::Rebuilt(window) => self.window.set_window(window),
         }
         // Retention: drop history-only entries beyond `retention`.
         while self.blocks.len() > self.config.retention as usize {
@@ -2049,7 +2201,8 @@ impl<I: SigilStore> Ledger<I> {
         }
         debug_assert_eq!(self.window.smt().get_root(), smt_root);
         self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
-        self.openings.append(height, smt_root, sigil_root);
+        let body = SigilRecord::block_digest(&records);
+        self.openings.append(height, smt_root, sigil_root, body);
         self.window.record_history(height, &smt_root, &sigil_root);
         self.sigils.append_block(height, &smt_root, &records);
         // The live window is this block's snapshot only until the next append,
@@ -2062,28 +2215,47 @@ impl<I: SigilStore> Ledger<I> {
         self.replay_ready |= self.deferred_from.is_some();
     }
 
-    /// The window and sigil root appending `records` makes, built without
-    /// changing the ledger: the window holds its last `B` blocks, so it
-    /// grows by this block, or is rebuilt without the block that leaves it.
-    fn build_block(&self, records: &[SigilRecord]) -> BuiltBlock {
-        let added = records.iter().map(|record| &record.nullifier);
-        let (window, smt_root) = match self.leaving_window().len() {
-            0 => (
-                NextWindow::Grown,
-                self.window
-                    .smt()
-                    .root_after_appending(added.map(|nullifier| nullifier.0)),
-            ),
-            leaving => {
-                let window = state::window_of(self.live_nullifiers().skip(leaving).chain(added));
-                let root = window.get_root();
-                (NextWindow::Rebuilt(window), root)
-            }
+    /// The window, list heads and sigil root appending `records` makes,
+    /// built without changing the ledger, and each published record's head
+    /// set to its nullifier's: each nullifier's entries are
+    /// linked onto its head in the window before the block, and the window
+    /// holds its last `B` blocks, this one included
+    /// (`docs/shielded-csv-sigil-mac.md` §4). It grows by the block, its
+    /// root previewed from the changed leaves alone, or, when a block
+    /// leaves it, is rebuilt: the keys are laid out by first occurrence, so
+    /// the leaving block's keys leave or move.
+    fn build_block(&self, records: &mut [SigilRecord]) -> BuiltBlock {
+        let heads = state::block_heads(records, self.history_leaf_count(), |nullifier| {
+            self.window.smt().head(&nullifier.0)
+        });
+        let head_of: HashMap<Nullifier, Digest> = heads.iter().copied().collect();
+        for record in records
+            .iter_mut()
+            .filter(|record| record.publisher.is_some())
+        {
+            record.head = head_of[&record.nullifier];
+        }
+        let records = &*records;
+        let (window, smt_root) = if self.leaving_block().is_none() {
+            let root = self.window.smt().root_after(
+                records.iter().map(|record| record.nullifier.0),
+                heads.iter().map(|(nullifier, head)| (nullifier.0, *head)),
+            );
+            (NextWindow::Grown, root)
+        } else {
+            let window = state::window_of(state::window_entries(
+                self.staying_blocks()
+                    .map(BlockEntry::window_part)
+                    .chain([(records, &heads[..])]),
+            ));
+            let root = window.get_root();
+            (NextWindow::Rebuilt(window), root)
         };
         let mut sigils = BlockSigils::default();
         sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
         BuiltBlock {
             window,
+            heads,
             smt_root,
             sigil_root: sigils.get_root(),
         }
@@ -2127,8 +2299,8 @@ impl<I: SigilStore> Ledger<I> {
 
     /// Whether `batch` is one this ledger takes blocks from: the pinned
     /// validator signed every block in it ([`Self::check_block_header`]),
-    /// and its aggregate is of valid signatures by every sigil in it
-    /// ([`Batch::verify_accounts`]).
+    /// and its aggregate is of valid signatures by every sigil in it, over
+    /// this ledger's roots and the batch's own ([`Batch::verify_accounts`]).
     ///
     /// The headers come first, all of them, including those of blocks the
     /// ledger already holds. The aggregate costs two point multiplications
@@ -2141,7 +2313,7 @@ impl<I: SigilStore> Ledger<I> {
             .blocks
             .iter()
             .all(|block| self.check_block_header(block).is_ok())
-            && batch.verify_accounts()
+            && batch.verify_accounts(self)
     }
 
     /// Under validator sequencing, order `sigils` into the next ledger
@@ -2173,16 +2345,18 @@ impl<I: SigilStore> Ledger<I> {
         let publisher = PublicKey(key.public());
         let mut candidates: Vec<(Sigil, PublicKey)> = sigils
             .iter()
-            .filter(|sigil| sigil.verify(&sigil.sig))
+            .filter(|sigil| {
+                (self.root_at(sigil.anchor)).is_some_and(|anchor| sigil.verify(&anchor))
+            })
             .map(|sigil| (*sigil, publisher))
             .collect();
         candidates.sort_by_key(|(sigil, _)| publication_order(sigil));
-        let accepted = self.accept(&candidates, Sigil::published);
+        let mut accepted = self.accept(&candidates, Sigil::published);
         if accepted.records.is_empty() {
             return None;
         }
         let ordinal = self.history_leaf_count();
-        let built = self.build_block(&accepted.records);
+        let built = self.build_block(&mut accepted.records);
         self.append_block(block_height(ordinal), built, accepted.records);
         let root = self.root();
         let published: Vec<_> = accepted.sigils.iter().map(Sigil::published).collect();
@@ -2204,7 +2378,7 @@ impl<I: SigilStore> Ledger<I> {
     /// block, the rules accept every sigil in it, and appending it produces
     /// the root the validator signed.
     pub fn apply_block(&mut self, block: &L2Block) -> Result<(), BlockViolation> {
-        if !block.verify_accounts() {
+        if !block.verify_accounts(self) {
             return Err(BlockViolation::Refused(format!(
                 "block {}: a sigil's signature does not verify",
                 block.ordinal
@@ -2242,11 +2416,11 @@ impl<I: SigilStore> Ledger<I> {
             .iter()
             .map(|sigil| (*sigil, publisher))
             .collect();
-        let accepted = self.accept(&candidates, |sigil| *sigil);
+        let mut accepted = self.accept(&candidates, |sigil| *sigil);
         if accepted.rejected > 0 || accepted.records.is_empty() {
             return Err(refuse("the rules reject a sigil in it"));
         }
-        let built = self.build_block(&accepted.records);
+        let built = self.build_block(&mut accepted.records);
         let leaf = history_leaf(
             block_height(block.ordinal),
             &built.smt_root,
@@ -2288,9 +2462,11 @@ impl<I: SigilStore> Ledger<I> {
     /// that produces another root is rejected by itself, and the blocks
     /// applied before it stay. A batch of blocks the
     /// ledger already holds is not checked, since nothing is taken from it.
-    /// The checks need nothing but the batch and this node's pinned keys, so
-    /// a deferred block is checked again when the replay re-reads its
-    /// payload from the DA layer.
+    /// The aggregate reads the root at each sigil's count from this ledger
+    /// or the batch's earlier blocks. A batch whose first block is ahead of
+    /// the ledger with a sigil anchored at a count neither has a root at
+    /// yet is deferred on its headers alone, and checked whole when the
+    /// replay re-reads its payload from the DA layer.
     fn ingest_batches(
         &mut self,
         height: u32,
@@ -2317,7 +2493,17 @@ impl<I: SigilStore> Ledger<I> {
             {
                 continue;
             }
-            if !self.batch_verifies(&batch) {
+            // A batch whose first block is ahead of the ledger may carry
+            // sigils anchored at counts this ledger has no root at yet: its
+            // aggregate then waits for the replay that re-reads it, and its
+            // headers are checked now.
+            let ahead = batch.blocks[0].ordinal > self.history_leaf_count();
+            let verifies = if ahead && !batch.has_anchor_roots(self) {
+                (batch.blocks.iter()).all(|block| self.check_block_header(block).is_ok())
+            } else {
+                self.batch_verifies(&batch)
+            };
+            if !verifies {
                 outcome.rejected += batch.sigils().count();
                 continue;
             }
@@ -2356,16 +2542,33 @@ fn note_applied(outcome: &mut BlockOutcome, block: &CarriedBlock, publisher: Opt
 /// ([`Ledger::build_block`]).
 struct BuiltBlock {
     window: NextWindow,
+    heads: Vec<(Nullifier, Digest)>,
     smt_root: Digest,
     sigil_root: Digest,
 }
 
 /// The window once a block is appended.
 enum NextWindow {
-    /// No block leaves it: it grows by the block's nullifiers.
+    /// No block leaves it: it grows by the block ([`WindowState::grow`]).
     Grown,
     /// A block leaves it: rebuilt from the blocks that stay and this one.
     Rebuilt(Window),
+}
+
+/// A published sigil's pair `(d, t)` under its nullifier, as its record's
+/// fields: what admission suppresses a repeat of.
+type Pair = (Nullifier, Digest, LedgerRef, Tag);
+
+/// The pair of a published sigil's record; `None` for the deposit sigil.
+fn pair(record: &SigilRecord) -> Option<Pair> {
+    record.publisher.map(|_| {
+        (
+            record.nullifier,
+            record.commitment.0,
+            record.anchor,
+            record.t,
+        )
+    })
 }
 
 /// The candidates a block accepts: see [`Ledger::accept`].
@@ -2415,8 +2618,9 @@ pub struct HistoricalNonInclusion {
     /// [`RangeNonInclusion`] uses its `ordinal` to check that a range's tiles
     /// overlap with no gap.
     pub block: BlockCommitment,
-    /// Non-inclusion of the nullifier against `block.smt_root`.
-    pub smt_proof: WindowAbsence,
+    /// The window leaf holding the nullifier under `block.smt_root`
+    /// ([`Window::sighting`]); [`Self::verify`] reads it as absence.
+    pub smt_proof: WindowSighting,
 }
 
 impl HistoricalNonInclusion {
@@ -2432,6 +2636,16 @@ impl HistoricalNonInclusion {
     /// bind, a snapshot from before a recent spend would pass as current.
     pub fn verify_tip(&self, history_root: &Digest, nullifier: &Nullifier) -> bool {
         self.block.newest(history_root) && self.verify_smt(nullifier)
+    }
+
+    /// What the proof shows of `nullifier` in the window as of `block`, if
+    /// that block is genuine under `history_root`: absent, or present with
+    /// its list head (`docs/shielded-csv-sigil-mac.md` §6.2).
+    pub fn sighting(&self, history_root: &Digest, nullifier: &Nullifier) -> Option<Sighting> {
+        if !self.block.verify(history_root) {
+            return None;
+        }
+        Window::sighting(&self.block.smt_root, &nullifier.0, &self.smt_proof)
     }
 
     fn verify_smt(&self, nullifier: &Nullifier) -> bool {
@@ -2569,8 +2783,7 @@ impl Ledger<Archival> {
     /// and prove its inclusion, or `None` if it was never accepted.
     ///
     /// Returns the record (the block-tree leaf's preimage: nullifier,
-    /// account-state commitment, anchor, public nonce, publisher — see
-    /// [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), the path to
+    /// account-state commitment, anchor, publisher, tag and head — see [`SigilRecord::inclusion_leaf`]), the path to
     /// its block's sigil root, and the [`BlockCommitment`] binding that root
     /// at the block's history ordinal — so the proof attests *which
     /// transition* landed, *who submitted it*, and *in which block*. The
@@ -2681,30 +2894,6 @@ impl<I: SigilStore> Ledger<I> {
         self.history_leaf_count() - self.blocks.len() as u64
     }
 
-    /// Whether a nullifier is absent from every block in the inclusive
-    /// interval `first..=last`. All of those blocks must still be retained,
-    /// and each block's full sigil tree must open its canonical history leaf.
-    pub fn retained_nullifier_absent(&self, nullifier: &Nullifier, first: u64, last: u64) -> bool {
-        let retained = self.first_retained_ordinal();
-        if first < retained || first > last || last >= self.history_leaf_count() {
-            return false;
-        }
-        (first..=last).all(|ordinal| {
-            let Some(entry) = self.blocks.get((ordinal - retained) as usize) else {
-                return false;
-            };
-            if entry.records.iter().any(|r| &r.nullifier == nullifier) {
-                return false;
-            }
-            let mut sigils = BlockSigils::default();
-            sigils.batch_append(entry.records.iter().map(SigilRecord::inclusion_leaf));
-            let sigil_root = sigils.get_root();
-            sigil_root == entry.sigil_root
-                && self.window.history().retrieve(&ordinal)
-                    == Some(history_leaf(entry.height, &entry.smt_root, &sigil_root))
-        })
-    }
-
     /// First retained occurrence at or after `start`. A positive result is
     /// useful even if the requested start predates retention. A miss only
     /// shows absence from the retained blocks. The block is found through
@@ -2731,6 +2920,114 @@ impl<I: SigilStore> Ledger<I> {
             block_proof: sigils.get_inclusion_proof(&(position as u64))?,
             block: self.retained_block_commitment(ordinal)?,
         })
+    }
+
+    /// Where the pair `entry` first landed under `nullifier`, as a published
+    /// sigil, in a block at history ordinal `start` or later: its record's
+    /// inclusion, the block opened as the newest of the ledger it made, and
+    /// `rest`, the segment of the nullifier's entries accepted after it in
+    /// that block (`docs/shielded-csv-sigil-mac.md` §4, §5). Read from the
+    /// retained blocks or the sigil log; no window is opened. Fails
+    /// [`NoLanding::NotKept`] when a block from `start` has left this
+    /// ledger, so an earlier landing could be missed, and
+    /// [`NoLanding::Absent`] when no block from `start` accepted the pair.
+    pub fn landing(
+        &self,
+        nullifier: &Nullifier,
+        entry: &Entry,
+        start: u64,
+    ) -> Result<(SigilInclusion, Digest), NoLanding> {
+        let holding = |from| match self.sigils.archival_log() {
+            Some(log) => log
+                .find_from(nullifier, from)
+                .map(|(ordinal, _, _)| ordinal),
+            None => self.first_retained_holding(nullifier, from),
+        };
+        if start < self.first_retained_ordinal() && !self.sigils.keeps_block(start) {
+            return Err(NoLanding::NotKept);
+        }
+        let mut from = start;
+        while let Some(ordinal) = holding(from) {
+            let records = self.kept_block_records(ordinal).ok_or(NoLanding::NotKept)?;
+            let (at, ours): (Vec<usize>, Vec<Entry>) = (records.iter().enumerate())
+                .filter(|(_, r)| &r.nullifier == nullifier && r.publisher.is_some())
+                .map(|(at, r)| (at, r.entry()))
+                .unzip();
+            if let Some(i) = ours.iter().position(|e| e == entry) {
+                let mut sigils = BlockSigils::default();
+                sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
+                let inclusion = SigilInclusion {
+                    record: records[at[i]],
+                    block_proof: (sigils.get_inclusion_proof(&(at[i] as u64)))
+                        .ok_or(NoLanding::NotKept)?,
+                    block: (self.retained_block_commitment(ordinal)).ok_or(NoLanding::NotKept)?,
+                };
+                return Ok((inclusion, list::segment(&ours[i + 1..])));
+            }
+            from = ordinal + 1;
+        }
+        Err(NoLanding::Absent)
+    }
+
+    /// The entries of `nullifier`'s list in each block with history ordinal
+    /// in `first..=last` that has any, oldest first: every pair `(d, t)` in
+    /// accepted order (`docs/shielded-csv-sigil-mac.md` §4, §6.3). `None`
+    /// unless every block of the range is retained; `first = last + 1` is the
+    /// empty range just past `last`.
+    pub fn list_blocks(
+        &self,
+        nullifier: &Nullifier,
+        first: u64,
+        last: u64,
+    ) -> Option<Vec<ListBlock>> {
+        let retained = self.first_retained_ordinal();
+        if first < retained || first > last + 1 || last >= self.history_leaf_count() {
+            return None;
+        }
+        let blocks = self.blocks.iter().zip(retained..);
+        let range = blocks
+            .skip((first - retained) as usize)
+            .take((last + 1 - first) as usize);
+        Some(
+            range
+                .filter_map(|(entry, ordinal)| {
+                    let entries: Vec<Entry> = entry
+                        .records
+                        .iter()
+                        .filter(|record| {
+                            record.nullifier == *nullifier && record.publisher.is_some()
+                        })
+                        .map(SigilRecord::entry)
+                        .collect();
+                    (!entries.is_empty()).then_some(ListBlock { ordinal, entries })
+                })
+                .collect(),
+        )
+    }
+
+    /// The newest block with history ordinal in `first..=last` that has
+    /// entries under `nullifier`, and the list head it left
+    /// (`docs/shielded-csv-sigil-mac.md` §4); `Some(None)` if no block of the
+    /// range has any. `None` if the retained part of the range has none and
+    /// an older part is not retained.
+    pub fn newest_list_block(
+        &self,
+        nullifier: &Nullifier,
+        first: u64,
+        last: u64,
+    ) -> Option<Option<(ListBlock, Digest)>> {
+        let retained = self.first_retained_ordinal();
+        let Some(block) = self
+            .list_blocks(nullifier, first.max(retained), last)?
+            .pop()
+        else {
+            return (first >= retained).then_some(None);
+        };
+        let entry = self
+            .blocks
+            .get(usize::try_from(block.ordinal - retained).ok()?)?;
+        let (_, head) = entry.heads.iter().find(|(n, _)| n == nullifier)?;
+        Some(Some((block, *head)))
     }
 
     /// The first retained block at or after ordinal `start` that holds
@@ -2865,24 +3162,34 @@ impl<I: SigilStore> Ledger<I> {
     }
 }
 
+/// The signed root at each count this history has had
+/// ([`Ledger::ledger_ref_at`]): the roots a node checks sigil signatures
+/// against.
+impl<I: SigilStore> AnchorRoots for Ledger<I> {
+    fn root_at(&self, n: u64) -> Option<StateRoot> {
+        self.ledger_ref_at(n).as_ref().map(StateRoot::of)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hash::ZERO_DIGEST;
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
-    use crate::testing::{bundle, sigil};
+    use crate::testing::{bundle, bundle_on, genesis_roots, sigil};
 
     /// A distinct, validly-signed filler sigil anchored at `anchor`, for
     /// histories longer than `A` blocks, where the fixture sigils' empty
     /// anchor goes stale.
-    fn fresh_sigil(i: u128, anchor: Digest) -> crate::claim::sigil::Sigil {
+    fn fresh_sigil(i: u128, anchor: LedgerRef) -> crate::claim::sigil::Sigil {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         crate::resource::id::IDSeed(bytes)
             .genesis_privkey(&ZERO_DIGEST)
             .sign_account_state(
                 &crate::claim::sigil::AccountStateCommitment::dummy(i),
-                anchor,
+                &anchor,
+                [0; 16],
             )
     }
 
@@ -2933,14 +3240,18 @@ mod tests {
         let root = node.root();
         let leaves = node.history_leaf_count();
         let ordinal = leaves - 1;
-        // A single-sigil block's sigil root: the tree over its one leaf.
+        // A single-sigil block's sigil root: the tree over its one leaf,
+        // which binds the head the window holds for its nullifier.
         let mut sigils = BlockSigils::default();
         sigils.append(
-            SigilRecord::of(
-                &sigil(10),
-                LedgerRef::genesis(),
-                crate::testing::test_publisher().public(),
-            )
+            SigilRecord {
+                head: node.window().smt().head(&sigil(10).nullifier().0),
+                ..SigilRecord::of(
+                    &sigil(10),
+                    LedgerRef::genesis(),
+                    crate::testing::test_publisher().public(),
+                )
+            }
             .inclusion_leaf(),
         );
         let sigil_root = sigils.get_root();
@@ -2960,6 +3271,69 @@ mod tests {
             ordinal,
             &proof
         ));
+    }
+
+    /// Two published sigils of one nullifier in one block carry one head,
+    /// the head the window holds for the nullifier after the block. The
+    /// block's sigil root is rebuilt from its stored records, retained and
+    /// logged alike, and records made from the sigils alone are matched to
+    /// it.
+    #[test]
+    fn published_records_carry_their_list_head_after_the_block() {
+        let mut node = archival_test_node(3);
+        let key =
+            crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap());
+        let mac = |t: u8| {
+            key.sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment([1; 32]),
+                &LedgerRef::genesis(),
+                [t; 16],
+            )
+        };
+        let nullifier = mac(1).nullifier();
+        node.ingest_block(1, [bundle(&[mac(1), mac(2), sigil(1)])]);
+        let ordinal = node.history_leaf_count() - 1;
+        let entry = node.blocks.back().expect("the block");
+        let head = |nullifier: &Nullifier| node.window().smt().head(&nullifier.0);
+        let ours: Vec<_> = entry
+            .records
+            .iter()
+            .filter(|record| record.nullifier == nullifier)
+            .collect();
+        assert_eq!(ours.len(), 2);
+        assert_ne!(head(&nullifier), ZERO_DIGEST);
+        assert!(ours.iter().all(|record| record.head == head(&nullifier)));
+        assert!(
+            entry
+                .records
+                .iter()
+                .all(|record| record.head == head(&record.nullifier))
+        );
+
+        let rebuilt = |records: &[SigilRecord]| {
+            let mut sigils = BlockSigils::default();
+            sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
+            sigils.get_root()
+        };
+        assert_eq!(rebuilt(&entry.records), entry.sigil_root);
+        let logged = node.sigils().log().block_records(ordinal).expect("logged");
+        assert_eq!(logged, entry.records);
+        assert_eq!(
+            Some(rebuilt(&logged)),
+            node.openings.get(ordinal).map(|(_, _, root)| root)
+        );
+
+        let bare: Vec<_> = entry
+            .records
+            .iter()
+            .map(|record| SigilRecord {
+                head: ZERO_DIGEST,
+                ..*record
+            })
+            .collect();
+        assert_ne!(rebuilt(&bare), entry.sigil_root);
+        assert_eq!(node.carried_records_root(&bare), Some(node.root()));
+        assert_eq!(node.carried_records_root(&bare[1..]), None);
     }
 
     /// Blocks without accepted sigils advance `last_height` but not the
@@ -3002,7 +3376,7 @@ mod tests {
         // The genesis leaf is retained and logged like any block.
         assert_eq!(node.sigils().log().blocks(), 1);
         assert_eq!(node.sigils().log().len(), 0);
-        assert!(node.anchor_is_fresh(&StateRoot::genesis().digest()));
+        assert!(node.anchor_is_fresh(1));
     }
 
     #[test]
@@ -3015,7 +3389,7 @@ mod tests {
         // A bundle whose sigil was altered after signing: the signature no
         // longer covers it, so the *whole* payload is dropped — none of its
         // sigils are accepted, exactly like an undecodable one.
-        let mut tampered = test_publisher().sign(vec![sigil(1), sigil(2)]);
+        let mut tampered = test_publisher().sign(vec![sigil(1), sigil(2)], &genesis_roots);
         tampered.sigils[1].msg.0[0] ^= 1;
         let outcome = node.ingest_block(1, [encode_bundle(&tampered)]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
@@ -3025,7 +3399,7 @@ mod tests {
         // signature is for a different commitment. No sibling can land.
         let mut invalid = sigil(2);
         invalid.msg = sigil(3).msg;
-        let bad_aggregate = test_publisher().sign(vec![sigil(1), invalid]);
+        let bad_aggregate = test_publisher().sign(vec![sigil(1), invalid], &genesis_roots);
         let before = node.root();
         let outcome = node.ingest_block(1, [encode_bundle(&bad_aggregate)]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
@@ -3034,7 +3408,10 @@ mod tests {
         // With no publisher pinned, a bundle from any key is accepted as long
         // as its signature verifies under the key it names.
         let foreign = publisher_key(0x42);
-        let outcome = node.ingest_block(2, [encode_bundle(&foreign.sign(vec![sigil(1)]))]);
+        let outcome = node.ingest_block(
+            2,
+            [encode_bundle(&foreign.sign(vec![sigil(1)], &genesis_roots))],
+        );
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(outcome.publishers, vec![foreign.public()]);
     }
@@ -3051,7 +3428,7 @@ mod tests {
             publisher: Some(test_publisher().public()),
             ..LedgerConfig::new(4)
         });
-        let foreign = publisher_key(0x42).sign(vec![sigil(1)]);
+        let foreign = publisher_key(0x42).sign(vec![sigil(1)], &genesis_roots);
         let outcome = node.ingest_block(1, [encode_bundle(&foreign)]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert_eq!(node.root(), StateRoot::genesis());
@@ -3070,8 +3447,8 @@ mod tests {
         let outcome = node.ingest_block(
             1,
             [
-                encode_bundle(&alice.sign(vec![sigil(1)])),
-                encode_bundle(&bob.sign(vec![sigil(2), sigil(3)])),
+                encode_bundle(&alice.sign(vec![sigil(1)], &genesis_roots)),
+                encode_bundle(&bob.sign(vec![sigil(2), sigil(3)], &genesis_roots)),
             ],
         );
         assert_eq!(outcome.accepted, 3);
@@ -3086,7 +3463,7 @@ mod tests {
         } = node
             .prove_nullifier_inclusion(&sigil(2).nullifier())
             .unwrap();
-        assert_eq!(record.publisher, Some(bob.public()));
+        assert_eq!(record.publisher, Some(bob.public().into()));
         assert!(block_commitment.verify(&node.root().digest()));
         assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
@@ -3095,7 +3472,7 @@ mod tests {
         ));
         // ...and re-attributing it breaks the leaf.
         let mut relabelled = record;
-        relabelled.publisher = Some(alice.public());
+        relabelled.publisher = Some(alice.public().into());
         assert!(!BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &relabelled.inclusion_leaf(),
@@ -3139,8 +3516,8 @@ mod tests {
         // though the window still holds it until the block is recorded.
         node.ingest_block(1001, [block(&[2])]);
         assert!(node.window().is_spent(&sigil(1).nullifier()));
-        assert!(!node.nullifier_is_spent(&sigil(1).nullifier()));
-        assert!(node.nullifier_is_spent(&sigil(2).nullifier()));
+        assert!(!node.is_repeat(&sigil(1).published()));
+        assert!(node.is_repeat(&sigil(2).published()));
         let outcome = node.ingest_block(1002, [block(&[1, 2])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
         // The committed window at that block holds exactly the last B blocks.
@@ -3245,40 +3622,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_nullifier_absence_requires_complete_committed_records() {
-        let mut node = Ledger::<Pruned>::new(LedgerConfig {
-            consensus: Consensus::new(2, 4),
-            ..LedgerConfig::new(4)
-        });
-        for height in 1..=5 {
-            let anchor = node.root().digest();
-            let sigils = [
-                fresh_sigil(u128::from(height), anchor),
-                fresh_sigil(100 + u128::from(height), anchor),
-            ];
-            assert_eq!(node.ingest_block(height, [bundle(&sigils)]).accepted, 2);
-        }
-
-        assert_eq!(node.first_retained_ordinal(), 2);
-        let absent = sigil(1000).nullifier();
-        assert!(node.retained_nullifier_absent(&absent, 2, 3));
-        assert!(!node.retained_nullifier_absent(&absent, 1, 3));
-        assert!(!node.retained_nullifier_absent(&absent, 3, 6));
-        assert!(!node.retained_nullifier_absent(&absent, 3, 2));
-
-        let spent = sigil(2).nullifier();
-        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
-        node.blocks[0]
-            .records
-            .retain(|record| record.nullifier != spent);
-        assert!(!node.retained_nullifier_absent(&spent, 2, 3));
-        assert!(node.retained_nullifier_absent(&spent, 3, 3));
-
-        node.blocks[1].height += 1;
-        assert!(!node.retained_nullifier_absent(&spent, 3, 3));
-    }
-
-    #[test]
     fn rejects_a_sigil_whose_anchor_is_a_or_more_blocks_stale() {
         // `uniqueness_window` well above `A` so nothing expires from the window
         // mid-test — this is about the anchor-freshness check, not the
@@ -3317,9 +3660,9 @@ mod tests {
         for height in 1..3 {
             node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
         }
-        assert!(node.anchor_is_fresh(&StateRoot::genesis().digest()));
+        assert!(node.anchor_is_fresh(1));
         node.ingest_block(3, [block(&[1_000_003])]);
-        assert!(!node.anchor_is_fresh(&StateRoot::genesis().digest()));
+        assert!(!node.anchor_is_fresh(1));
     }
 
     /// Scan a bundle into block `n = 1`, anchored one root back (`n − a = 1`,
@@ -3339,21 +3682,21 @@ mod tests {
         } else {
             Ledger::new_for_testing(config)
         };
-        let anchor = node.root().digest();
+        let anchor = node.tip();
         let replayed = bundle(&[fresh_sigil(1, anchor)]);
-        let nullifier = fresh_sigil(1, anchor).nullifier();
+        let replay = fresh_sigil(1, anchor).published();
         assert_eq!(node.ingest_block(1, [replayed.clone()]).accepted, 1);
         for k in 1..b {
             // Block `n + k` is still within both bounds: spent, and fresh.
-            assert!(node.nullifier_is_spent(&nullifier));
-            assert!(node.anchor_is_fresh(&anchor));
-            let filler = bundle(&[fresh_sigil(1_000 + u128::from(k), node.root().digest())]);
+            assert!(node.is_repeat(&replay));
+            assert!(node.anchor_is_fresh(anchor.n));
+            let filler = bundle(&[fresh_sigil(1_000 + u128::from(k), node.tip())]);
             let outcome = node.ingest_block(1 + k, [filler, replayed.clone()]);
             assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
         }
         // Block `n + B`: the first whose window no longer holds block `n`.
-        assert!(!node.nullifier_is_spent(&nullifier));
-        let filler = bundle(&[fresh_sigil(2_000, node.root().digest())]);
+        assert!(!node.is_repeat(&replay));
+        let filler = bundle(&[fresh_sigil(2_000, node.tip())]);
         let outcome = node.ingest_block(1 + b, [filler, replayed]);
         (outcome.accepted == 2, outcome.root)
     }
@@ -3835,35 +4178,77 @@ mod tests {
     }
 
     /// `anchor_is_fresh` is the ingest rule asked ahead of time: the last
-    /// `A` roots are fresh, the one before them is not, and a root the
-    /// ledger never had — the all-zero root of a history tree without its genesis
-    /// leaf included — never is.
+    /// `A` counts are fresh, the one before them is not, and neither is
+    /// count 0, a history tree without its genesis leaf, nor a count past
+    /// the tip.
     #[test]
     fn anchor_freshness_matches_the_ingest_rule() {
         let mut node = archival_node(2);
-        let genesis = StateRoot::genesis().digest();
-        assert!(node.anchor_is_fresh(&genesis));
-        assert!(!node.anchor_is_fresh(&ZERO_DIGEST));
-        let mut roots = vec![genesis];
+        assert!(node.anchor_is_fresh(1));
+        assert!(!node.anchor_is_fresh(0));
+        assert!(!node.anchor_is_fresh(2));
+        let mut anchors = vec![node.tip()];
         for i in 1..=u128::from(MAX_ANCHOR_AGE) {
-            let anchor = *roots.last().unwrap();
-            let sigil = fresh_sigil(i, anchor);
+            let sigil = fresh_sigil(i, *anchors.last().unwrap());
             let outcome = node.ingest_block(i as u32, [bundle(&[sigil])]);
             assert_eq!(outcome.accepted, 1);
-            roots.push(node.root().digest());
+            anchors.push(node.tip());
         }
-        // `A` blocks in, the genesis root is one root too old...
-        assert!(!node.anchor_is_fresh(&genesis));
-        // ...the root after the first block is the oldest fresh one, and the
+        // `A` blocks in, the genesis count is one too old...
+        assert!(!node.anchor_is_fresh(1));
+        // ...the count after the first block is the oldest fresh one, and the
         // tip is fresh.
-        assert!(node.anchor_is_fresh(&roots[1]));
-        assert!(node.anchor_is_fresh(roots.last().unwrap()));
-        assert!(!node.anchor_is_fresh(&[9u8; 32]));
-        // Ingest agrees on both sides of the line.
-        let stale = fresh_sigil(1_000, genesis);
-        let fresh = fresh_sigil(1_001, roots[1]);
-        let outcome = node.ingest_block(MAX_ANCHOR_AGE + 1, [bundle(&[stale, fresh])]);
+        assert!(node.anchor_is_fresh(anchors[1].n));
+        assert!(node.anchor_is_fresh(anchors.last().unwrap().n));
+        assert!(!node.anchor_is_fresh(anchors.last().unwrap().n + 1));
+        // Ingest agrees on both sides of the line: the stale sigil's root is
+        // still in the history, so the bundle verifies and the sigil alone
+        // is refused.
+        let stale = fresh_sigil(1_000, anchors[0]);
+        let fresh = fresh_sigil(1_001, anchors[1]);
+        let payload = bundle_on(&[stale, fresh], &node);
+        let outcome = node.ingest_block(MAX_ANCHOR_AGE + 1, [payload]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    }
+
+    /// A sigil reads its anchor root off the ingesting ledger at its count.
+    /// Beside an honest control: a count past the tip has no root, so the
+    /// bundle's aggregate cannot be checked and the bundle is refused
+    /// whole, and a sigil signed over another root at the same count fails
+    /// its signature, refusing its bundle as any bad signature does.
+    #[test]
+    fn a_sigil_is_checked_against_the_ledgers_own_root_at_its_count() {
+        let mut node = archival_node(4);
+        node.ingest_block(1, [bundle(&[fresh_sigil(1, node.tip())])]);
+        let tip = node.tip();
+        let honest = bundle_on(&[fresh_sigil(2, tip), fresh_sigil(3, tip)], &node);
+        let beyond = LedgerRef {
+            n: tip.n + 1,
+            ..tip
+        };
+        let ahead = bundle_on(&[fresh_sigil(4, tip), fresh_sigil(5, beyond)], &|n: u64| {
+            node.root_at(n)
+                .or((n == beyond.n).then(|| StateRoot::of(&beyond)))
+        });
+        let elsewhere = LedgerRef {
+            root: [7; 32],
+            ..tip
+        };
+        let forked = bundle_on(
+            &[fresh_sigil(6, tip), fresh_sigil(7, elsewhere)],
+            &|n: u64| match n == tip.n {
+                true => Some(StateRoot::of(&elsewhere)),
+                false => node.root_at(n),
+            },
+        );
+        let before = node.root();
+        for refused in [ahead, forked] {
+            let outcome = node.ingest_block(2, [refused]);
+            assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+            assert_eq!(node.root(), before);
+        }
+        let outcome = node.ingest_block(2, [honest]);
+        assert_eq!((outcome.accepted, outcome.rejected), (2, 0));
     }
 
     /// The scan trail keeps the last `SCAN_TRAIL_LEN` scanned blocks, starts
@@ -3929,7 +4314,7 @@ mod tests {
         let record = SigilRecord::of(&sigil(1), LedgerRef::genesis(), test_publisher().public());
         assert_eq!(node.accepted_root(&record), Some(after));
         let other = SigilRecord::of(
-            &sigil_anchored(1, after),
+            &sigil_anchored(1, node.ledger_ref_of(&after).unwrap()),
             node.ledger_ref_of(&after).unwrap(),
             test_publisher().public(),
         );
@@ -3961,7 +4346,7 @@ mod tests {
         assert!(!node.accepted_between(&record, far, u64::MAX));
         assert!(!node.accepted_between(&record, node.history_leaf_count(), u64::MAX));
         let other = SigilRecord::of(
-            &sigil_anchored(2, after),
+            &sigil_anchored(2, node.ledger_ref_of(&after).unwrap()),
             node.ledger_ref_of(&after).unwrap(),
             test_publisher().public(),
         );
@@ -4054,7 +4439,10 @@ mod tests {
         node.commit_block(
             1,
             [1u8; 32],
-            [bundle(&[crate::testing::sigil_anchored(1, genesis)])],
+            [bundle(&[crate::testing::sigil_anchored(
+                1,
+                LedgerRef::genesis_of(&config.network()),
+            )])],
         )
         .unwrap();
         let tip = node.root();
@@ -4116,7 +4504,7 @@ mod tests {
         let mut node = Ledger::<Archival>::new_for_testing(config);
         let genesis = node.root();
         for height in 1..=4u32 {
-            let sigil = crate::testing::sigil_anchored(height as u128, node.root());
+            let sigil = crate::testing::sigil_anchored(height as u128, node.tip());
             node.ingest_block(height, [bundle(&[sigil])]);
         }
         assert_eq!(node.blocks.len(), 2, "the genesis block left the deque");
@@ -4129,7 +4517,7 @@ mod tests {
         // A pruned ledger serves nothing past its retention.
         let mut pruned = Ledger::<Pruned>::new_for_testing(config);
         for height in 1..=4u32 {
-            let sigil = crate::testing::sigil_anchored(height as u128, pruned.root());
+            let sigil = crate::testing::sigil_anchored(height as u128, pruned.tip());
             pruned.ingest_block(height, [bundle(&[sigil])]);
         }
         assert!(pruned.retained_block_commitment(0).is_none());
@@ -4484,7 +4872,7 @@ mod tests {
         assert_eq!(third.root, validator.root());
 
         let mut follower = Ledger::<Archival>::new_for_testing(sequenced_config(8));
-        let later = Batch::encode_blocks(std::slice::from_ref(&third));
+        let later = Batch::encode_blocks(std::slice::from_ref(&third), &genesis_roots);
         let outcome = follower.ingest_block(5, [&later]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
         assert_eq!(
@@ -4492,7 +4880,7 @@ mod tests {
             1,
             "block 3 waits for 1 and 2"
         );
-        let earlier = Batch::encode_blocks(&[first.clone(), second.clone()]);
+        let earlier = Batch::encode_blocks(&[first.clone(), second.clone()], &genesis_roots);
         let outcome = follower.ingest_block(6, [earlier.clone()]);
         assert_eq!(outcome.accepted, 3);
         // The validator is the publisher: its key is what the sigils are
@@ -4511,6 +4899,59 @@ mod tests {
         assert_eq!(follower.root(), validator.root());
     }
 
+    /// The validator sequences a sigil only at its own root at the sigil's
+    /// count, beside an honest control: one anchored past its tip, or
+    /// signed over another root at its tip's count, is left out.
+    #[test]
+    fn the_validator_sequences_a_sigil_only_at_its_own_root() {
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let tip = validator.tip();
+        let beyond = crate::testing::sigil_anchored(
+            1,
+            LedgerRef {
+                n: tip.n + 1,
+                ..tip
+            },
+        );
+        let forked = crate::testing::sigil_anchored(
+            2,
+            LedgerRef {
+                root: [7; 32],
+                ..tip
+            },
+        );
+        let key = crate::testing::test_validator();
+        assert_eq!(validator.sequence_block(&[beyond, forked], &key), None);
+        let block = (validator.sequence_block(&[beyond, forked, sigil(3)], &key)).unwrap();
+        assert_eq!(block.sigils, vec![sigil(3)]);
+    }
+
+    /// A batch ahead of the ledger whose sigils are anchored at a count
+    /// only its missing predecessor reaches cannot have its aggregate
+    /// checked yet: it is deferred on its headers, not rejected, whatever
+    /// its response, and is checked whole when the replay reaches it.
+    #[test]
+    fn a_batch_anchored_past_the_ledger_is_deferred_on_its_headers() {
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let first = sequence(&mut validator, &[sigil(1)]);
+        let tip = validator.tip();
+        let anchored = [2, 3].map(|i| crate::testing::sigil_anchored(i, tip));
+        let second = sequence(&mut validator, &anchored);
+        let mut follower = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let mut ahead = Batch::from_blocks(std::slice::from_ref(&second), &validator);
+        assert!(!ahead.has_anchor_roots(&follower));
+        ahead.response[0] ^= 1;
+        let outcome = follower.ingest_block(4, [ahead.encode()]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
+        assert!(follower.deferred_from.is_some());
+        // Its predecessor applied, the count has a root and the batch is
+        // checked: with the altered response it is refused.
+        let outcome = follower.ingest_block(5, [Batch::encode_blocks(&[first], &validator)]);
+        assert_eq!(outcome.accepted, 1);
+        assert!(ahead.has_anchor_roots(&follower));
+        assert!(!follower.batch_verifies(&ahead));
+    }
+
     /// One aggregate covers a batch of several multi-sigil blocks, which a
     /// follower replays to the validator's roots. The same batch with its
     /// response altered is rejected whole: every sigil counts as rejected,
@@ -4524,7 +4965,7 @@ mod tests {
             sequence(&mut validator, &[sigil(3), sigil(4), sigil(5)]),
             sequence(&mut validator, &[sigil(6), sigil(7)]),
         ];
-        let batch = Batch::from_blocks(&blocks);
+        let batch = Batch::from_blocks(&blocks, &validator);
 
         let mut altered = batch.clone();
         altered.response[0] ^= 1;
@@ -4557,8 +4998,8 @@ mod tests {
         // signatures are untouched. The blocks ahead of it are not taken.
         let mut unsigned = blocks.to_vec();
         unsigned[2].root = StateRoot([9; 32]);
-        let unsigned = Batch::from_blocks(&unsigned);
-        assert!(unsigned.verify_accounts());
+        let unsigned = Batch::from_blocks(&unsigned, &genesis_roots);
+        assert!(unsigned.verify_accounts(&genesis_roots));
         assert!(!follower.batch_verifies(&unsigned));
         let outcome = follower.ingest_block(7, [unsigned.encode()]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 7));
@@ -4580,7 +5021,7 @@ mod tests {
     fn a_batch_of_one_sigil_replays_by_its_bip340_signature() {
         let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
         let block = sequence(&mut validator, &[sigil(1)]);
-        let batch = Batch::from_blocks(std::slice::from_ref(&block));
+        let batch = Batch::from_blocks(std::slice::from_ref(&block), &genesis_roots);
         let mut follower = Ledger::<Archival>::new_for_testing(sequenced_config(8));
         let mut altered = batch.clone();
         altered.response = sigil(2).sig.0.serialize()[32..].try_into().unwrap();
@@ -4620,9 +5061,9 @@ mod tests {
             ..sequenced_config(8)
         };
         let mut source = Ledger::<Archival>::new(old);
-        let first = sigil_anchored(1, source.root());
+        let first = sigil_anchored(1, source.tip());
         let first = sequence(&mut source, &[first]);
-        let second = sigil_anchored(2, source.root());
+        let second = sigil_anchored(2, source.tip());
         let blocks = [first, sequence(&mut source, &[second])];
         let mut newer_version = old;
         newer_version.consensus.version += 1;
@@ -4634,14 +5075,14 @@ mod tests {
             assert_ne!(new.network(), old.network());
             let mut fresh = Ledger::<Archival>::new(new);
             let genesis = fresh.root();
-            let outcome = fresh.ingest_block(10, [Batch::encode_blocks(&blocks)]);
+            let outcome = fresh.ingest_block(10, [Batch::encode_blocks(&blocks, &source)]);
             assert_eq!((outcome.accepted, outcome.rejected), (0, 2));
             assert_eq!(fresh.history_leaf_count(), 1);
             assert!(fresh.deferred_from.is_none());
             assert_eq!(fresh.root(), genesis);
             // The same ledger sequences its own first block as usual, and
             // a ledger of the old network refuses that one in turn.
-            let own = sigil_anchored(1, genesis);
+            let own = sigil_anchored(1, fresh.tip());
             let own = sequence(&mut fresh, &[own]);
             assert_eq!(own.ordinal, 1);
             let mut stale = Ledger::<Archival>::new(old);
@@ -4726,7 +5167,13 @@ mod tests {
             sigils: vec![sigil(1).published(), sigil(1).published()],
             ..good.clone()
         })));
-        let stale = crate::testing::sigil_anchored(1, StateRoot([0x33; 32]));
+        let stale = crate::testing::sigil_anchored(
+            1,
+            LedgerRef {
+                root: [0x33; 32],
+                n: 2,
+            },
+        );
         assert!(refused(&resigned(CarriedBlock {
             sigils: vec![stale.published()],
             ..good.clone()
@@ -4747,7 +5194,8 @@ mod tests {
         let outcome = follower().ingest_block(
             1,
             [Batch {
-                response: Batch::from_blocks(std::slice::from_ref(&sequenced)).response,
+                response: Batch::from_blocks(std::slice::from_ref(&sequenced), &genesis_roots)
+                    .response,
                 blocks: vec![wrong],
             }
             .encode()],
@@ -4779,7 +5227,7 @@ mod tests {
         assert_eq!(follower.window.history_counts(), history);
         assert_eq!(follower.sigils.checkpoint(), sigils);
         let rejected = follower
-            .commit_block(1, [1; 32], [Batch::encode_blocks(&[bad])])
+            .commit_block(1, [1; 32], [Batch::encode_blocks(&[bad], &genesis_roots)])
             .unwrap();
         assert_eq!((rejected.accepted, rejected.rejected), (0, 1));
         drop(follower);
@@ -4787,7 +5235,7 @@ mod tests {
         assert_eq!(follower.root(), root);
         assert_eq!(follower.window.history_counts(), history);
         follower
-            .commit_block(2, [2; 32], [Batch::encode_blocks(&[good])])
+            .commit_block(2, [2; 32], [Batch::encode_blocks(&[good], &genesis_roots)])
             .unwrap();
         assert_eq!(follower.root(), source.root());
         let _ = std::fs::remove_dir_all(dir);
@@ -4800,7 +5248,7 @@ mod tests {
         let mut source = Ledger::<Archival>::new(config);
         let mut follower = Ledger::<Archival>::new(config);
         for i in 1..=6 {
-            let sigil = sigil_anchored(i, source.root());
+            let sigil = sigil_anchored(i, source.tip());
             let block = sequence(&mut source, &[sigil]);
             follower.apply_block(&block).unwrap();
             assert_eq!(follower.root(), source.root());
@@ -4814,7 +5262,7 @@ mod tests {
         let mut source = Ledger::<Archival>::new(config);
         let mut follower = Ledger::<Archival>::new(config);
         for i in 0..8 {
-            let sigil = sigil_anchored(i % 2 + 1, source.root());
+            let sigil = sigil_anchored(i % 2 + 1, source.tip());
             let block = sequence(&mut source, &[sigil]);
             follower.apply_block(&block).unwrap();
             assert_eq!(follower.root(), source.root());
@@ -4832,8 +5280,8 @@ mod tests {
         alternate.apply_block(&first).unwrap();
         let b = sequence(&mut alternate, &[sigil(3)]);
         assert_ne!(a.root, b.root);
-        let at_five = Batch::encode_blocks(&[a]);
-        let at_six = Batch::encode_blocks(&[first, b.clone()]);
+        let at_five = Batch::encode_blocks(&[a], &genesis_roots);
+        let at_six = Batch::encode_blocks(&[first, b.clone()], &genesis_roots);
         let dir =
             std::env::temp_dir().join(format!("glass-equivocation-restart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4874,16 +5322,16 @@ mod tests {
         let bad = crate::testing::rebodied(&second, vec![sigil(99)]);
         let mut follower = Ledger::<Archival>::new(config);
         for candidate in [bad.clone(), second.clone()] {
-            follower.ingest_block(1, [Batch::encode_blocks(&[candidate])]);
+            follower.ingest_block(1, [Batch::encode_blocks(&[candidate], &genesis_roots)]);
         }
-        let outcome = follower.ingest_block(2, [Batch::encode_blocks(&[first])]);
+        let outcome = follower.ingest_block(2, [Batch::encode_blocks(&[first], &genesis_roots)]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(follower.replay_from().unwrap(), Some(1));
         let replayed = follower.ingest_block(
             1,
             [
-                Batch::encode_blocks(&[bad]),
-                Batch::encode_blocks(&[second]),
+                Batch::encode_blocks(&[bad], &genesis_roots),
+                Batch::encode_blocks(&[second], &genesis_roots),
             ],
         );
         assert_eq!((replayed.accepted, replayed.rejected), (1, 1));
@@ -4898,17 +5346,20 @@ mod tests {
         let second = sequence(&mut source, &[sigil(2)]);
         let mut payloads: Vec<Vec<u8>> = (0..128)
             .map(|i| {
-                Batch::encode_blocks(&[crate::testing::rebodied(
-                    &second,
-                    vec![sigil(100 + i as u128)],
-                )])
+                Batch::encode_blocks(
+                    &[crate::testing::rebodied(
+                        &second,
+                        vec![sigil(100 + i as u128)],
+                    )],
+                    &genesis_roots,
+                )
             })
             .collect();
-        payloads.push(Batch::encode_blocks(&[second]));
+        payloads.push(Batch::encode_blocks(&[second], &genesis_roots));
         let mut follower = Ledger::<Archival>::new(config);
         follower.commit_block(10, [10; 32], &payloads).unwrap();
         assert!(follower.deferred_from.is_some());
-        let first_payload = Batch::encode_blocks(std::slice::from_ref(&first));
+        let first_payload = Batch::encode_blocks(std::slice::from_ref(&first), &genesis_roots);
         follower
             .commit_block(11, [11; 32], [&first_payload])
             .unwrap();
@@ -4940,8 +5391,8 @@ mod tests {
         let mut source = Ledger::<Archival>::new(config);
         let first = sequence(&mut source, &[sigil(1)]);
         let second = sequence(&mut source, &[sigil(2)]);
-        let future = Batch::encode_blocks(&[second]);
-        let earlier = Batch::encode_blocks(&[first]);
+        let future = Batch::encode_blocks(&[second], &genesis_roots);
+        let earlier = Batch::encode_blocks(&[first], &genesis_roots);
         let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
         follower
             .commit_block(9, [9; 32], std::iter::empty::<Vec<u8>>())
@@ -5003,7 +5454,11 @@ mod tests {
         let second = sequence(&mut source, &[sigil(2)]);
         let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
         follower
-            .commit_block(0, [0; 32], [Batch::encode_blocks(&[second])])
+            .commit_block(
+                0,
+                [0; 32],
+                [Batch::encode_blocks(&[second], &genesis_roots)],
+            )
             .unwrap();
         drop(follower);
         let mut follower = Ledger::<Archival>::open(config, dir.clone()).unwrap();
@@ -5031,11 +5486,11 @@ mod tests {
             ordinal: 3,
             ..first
         };
-        let future = Batch::encode_blocks(&[relabelled]);
+        let future = Batch::encode_blocks(&[relabelled], &genesis_roots);
         let outcome = follower.ingest_block(10, [&future]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(follower.deferred_from.is_none());
-        follower.ingest_block(11, [Batch::encode_blocks(&[second])]);
+        follower.ingest_block(11, [Batch::encode_blocks(&[second], &genesis_roots)]);
         assert_eq!(follower.replay_from().unwrap(), None);
         assert_eq!(follower.root(), source.root());
     }
@@ -5057,10 +5512,13 @@ mod tests {
         let mut source = Ledger::<Archival>::new(config);
         let first = sequence(&mut source, &[sigil(1)]);
         let relabelled = |ordinal: u64| {
-            Batch::encode_blocks(&[L2Block {
-                ordinal,
-                ..first.clone()
-            }])
+            Batch::encode_blocks(
+                &[L2Block {
+                    ordinal,
+                    ..first.clone()
+                }],
+                &genesis_roots,
+            )
         };
         let mut follower = Ledger::<Archival>::new(config);
         let junk = [
@@ -5075,7 +5533,7 @@ mod tests {
 
         let mut block = first.clone();
         for height in 11..=16u32 {
-            let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+            let payload = Batch::encode_blocks(std::slice::from_ref(&block), &genesis_roots);
             let outcome = follower
                 .commit_block(height, [height as u8; 32], [&payload])
                 .unwrap();
@@ -5083,19 +5541,19 @@ mod tests {
             assert_eq!(follower.root(), source.root());
             assert_eq!(follower.replay_from().unwrap(), None, "at {height}");
             assert!(follower.deferred_from.is_none());
-            let next = sigil_anchored(u128::from(height), source.root());
+            let next = sigil_anchored(u128::from(height), source.tip());
             block = sequence(&mut source, &[next]);
         }
 
         // A block the validator did sign for a later ordinal still waits
         // for the blocks before it, and applies once they arrive.
-        let anchored = sigil_anchored(99, source.root());
+        let anchored = sigil_anchored(99, source.tip());
         let later = sequence(&mut source, &[anchored]);
-        let early = Batch::encode_blocks(std::slice::from_ref(&later));
+        let early = Batch::encode_blocks(std::slice::from_ref(&later), &genesis_roots);
         let outcome = follower.commit_block(17, [17; 32], [&early]).unwrap();
         assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
         assert!(follower.deferred_from.is_some());
-        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block), &genesis_roots);
         follower.commit_block(18, [18; 32], [&payload]).unwrap();
         assert_eq!(follower.replay_from().unwrap(), Some(17));
         follower.commit_block(17, [17; 32], [&early]).unwrap();
@@ -5171,13 +5629,14 @@ mod tests {
         } = node
             .prove_nullifier_inclusion(&sigil(3).nullifier())
             .expect("archived sigil");
+        assert!(record.same_sigil(&sigil_log::SigilRecord::of(
+            &sigil(3),
+            LedgerRef::genesis(),
+            crate::testing::test_publisher().public()
+        )));
         assert_eq!(
-            record,
-            sigil_log::SigilRecord::of(
-                &sigil(3),
-                LedgerRef::genesis(),
-                crate::testing::test_publisher().public()
-            )
+            record.head,
+            node.window().smt().head(&sigil(3).nullifier().0)
         );
         assert_eq!(block_commitment.ordinal, 2);
         assert!(block_commitment.verify(&node.root().digest()));
@@ -5390,13 +5849,13 @@ mod tests {
             Ledger::<Archival>::open_for_testing(config, validator_dir.clone()).unwrap();
         let mut blocks = Vec::new();
         for i in 1..=7u128 {
-            let sigil = crate::testing::sigil_anchored(i, validator.root());
+            let sigil = crate::testing::sigil_anchored(i, validator.tip());
             blocks.push(sequence(&mut validator, &[sigil]));
             validator.checkpoint().unwrap();
         }
         assert_grid_persisted(&validator, &validator_dir);
         // Its own batch landing later appends nothing and changes no file.
-        let batch = Batch::encode_blocks(&blocks);
+        let batch = Batch::encode_blocks(&blocks, &validator);
         validator.commit_block(40, [40; 32], [&batch]).unwrap();
         assert_grid_persisted(&validator, &validator_dir);
 
@@ -6093,7 +6552,7 @@ mod tests {
         );
         assert_eq!(inclusion.record.publisher, None);
         assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 9));
-        assert!(node.nullifier_is_spent(&nullifier));
+        assert!(node.window().is_spent(&nullifier));
         // The genesis root stays an anchor block 2 takes.
         let mut node = node;
         assert_eq!(node.ingest_block(10, [block(&[1])]).accepted, 1);
@@ -6177,10 +6636,10 @@ mod tests {
             let later = sequence(&mut validator, &[sigil(2)]);
             let mut follower = Ledger::<Archival>::new_for_testing(config);
             assert!(!follower.missing_bootstrap_block());
-            follower.ingest_block(10, [Batch::encode_blocks(&[later])]);
+            follower.ingest_block(10, [Batch::encode_blocks(&[later], &genesis_roots)]);
             assert!(follower.deferred_from.is_some());
             assert!(follower.missing_bootstrap_block());
-            follower.ingest_block(11, [Batch::encode_blocks(&[signed])]);
+            follower.ingest_block(11, [Batch::encode_blocks(&[signed], &genesis_roots)]);
             assert!(!follower.missing_bootstrap_block());
         }
     }
@@ -6267,6 +6726,267 @@ mod tests {
         drop(resumed);
         let opened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
         assert_eq!((opened.root(), opened.history_leaf_count()), (root, leaves));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A sigil under key `k`'s nullifier for the core `[core; 32]`, with
+    /// the tag `[t; 32]`, anchored at the genesis root.
+    fn mac_sigil(k: u8, core: u8, t: u8) -> crate::claim::sigil::Sigil {
+        crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[k; 32]).unwrap())
+            .sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment([core; 32]),
+                &LedgerRef::genesis(),
+                [t; 16],
+            )
+    }
+
+    /// `H_ENT(d ‖ t ‖ rest)` of `sigil`, written out from the record kind.
+    fn ent(sigil: &crate::claim::sigil::Sigil, rest: &Digest) -> Digest {
+        let d = crate::claim::sigil::sigil_digest(
+            &sigil.nullifier().0,
+            &sigil.msg,
+            &LedgerRef::genesis(),
+        );
+        crate::hash::hash(crate::hash::kind::ENT, &[&d, &sigil.t, rest])
+    }
+
+    /// `H_OCC(prev ‖ s ‖ n)`, written out from the record kind.
+    fn occ(prev: &Digest, s: &Digest, n: u64) -> Digest {
+        crate::hash::hash(crate::hash::kind::OCC, &[prev, s, &n.to_le_bytes()])
+    }
+
+    /// The newest block's ordinal.
+    fn tip(node: &Ledger<Archival>) -> u64 {
+        node.history_leaf_count() - 1
+    }
+
+    /// What the window as of block `ordinal` shows of `sigil`'s nullifier,
+    /// served under the current root and read under it.
+    fn sighting_at(
+        node: &Ledger<Archival>,
+        sigil: &crate::claim::sigil::Sigil,
+        ordinal: u64,
+    ) -> Option<Sighting> {
+        let nullifier = sigil.nullifier();
+        let tile = serving::window_sighting(node, &nullifier, ordinal, &node.root())?;
+        assert_eq!(tile.block.ordinal, ordinal);
+        tile.sighting(&node.root().digest(), &nullifier)
+    }
+
+    /// Each block links a nullifier's entries in accepted order, the first
+    /// outermost, over its head before the block; a block without its
+    /// entries adds no link, and a sighting at each block reads that
+    /// block's head (`docs/shielded-csv-sigil-mac.md` §4).
+    #[test]
+    fn a_nullifiers_list_links_its_blocks_in_accepted_order() {
+        let mut node = archival_test_node(4);
+        let (a1, a2, b1) = (mac_sigil(1, 1, 2), mac_sigil(1, 1, 1), mac_sigil(2, 1, 1));
+        let outcome = node.ingest_block(1, [bundle(&[a1, a2, b1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (3, 0));
+        let first = tip(&node);
+        // Publication order puts the tag `[1; 32]` first.
+        let head = occ(&ZERO_DIGEST, &ent(&a2, &ent(&a1, &ZERO_DIGEST)), first);
+        assert_eq!(node.window().smt().head(&a1.nullifier().0), head);
+        node.ingest_block(2, [bundle(&[mac_sigil(3, 1, 1)])]);
+        let quiet = tip(&node);
+        let a3 = mac_sigil(1, 2, 9);
+        node.ingest_block(3, [bundle(&[a3])]);
+        let last = tip(&node);
+        let next = occ(&head, &ent(&a3, &ZERO_DIGEST), last);
+        assert_eq!(node.window().smt().head(&a1.nullifier().0), next);
+
+        assert_eq!(sighting_at(&node, &a1, first - 1), Some(Sighting::Absent));
+        assert_eq!(
+            sighting_at(&node, &a1, first),
+            Some(Sighting::Present { head })
+        );
+        assert_eq!(
+            sighting_at(&node, &a1, quiet),
+            Some(Sighting::Present { head })
+        );
+        assert_eq!(
+            sighting_at(&node, &a1, last),
+            Some(Sighting::Present { head: next })
+        );
+        assert_eq!(
+            sighting_at(&node, &mac_sigil(9, 1, 1), last),
+            Some(Sighting::Absent)
+        );
+        // The list as served: every pair per block, which links to the head.
+        let blocks = node.list_blocks(&a1.nullifier(), first, last).unwrap();
+        assert_eq!(
+            blocks.iter().map(|block| block.ordinal).collect::<Vec<_>>(),
+            [first, last]
+        );
+        assert_eq!(blocks[0].entries[0].t, a2.t);
+        assert_eq!(
+            crate::claim::sigil::list::extend(&ZERO_DIGEST, &blocks),
+            next
+        );
+        assert_eq!(node.list_blocks(&a1.nullifier(), 0, last + 1), None);
+        // Just past the tip is the empty range; further is no range.
+        assert_eq!(
+            node.list_blocks(&a1.nullifier(), last + 1, last),
+            Some(vec![])
+        );
+        assert_eq!(node.list_blocks(&a1.nullifier(), last + 2, last), None);
+    }
+
+    /// Distinct pairs under one nullifier are all accepted, in one block and
+    /// across blocks; an exact repeat in the window, earlier in its block or
+    /// in another bundle of it, is suppressed (`docs/shielded-csv-sigil-mac.md`
+    /// §4).
+    #[test]
+    fn distinct_pairs_are_accepted_and_repeats_suppressed() {
+        let mut node = archival_test_node(4);
+        let outcome = node.ingest_block(1, [bundle(&[mac_sigil(1, 1, 1), mac_sigil(1, 1, 2)])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (2, 0));
+        // Another core under the same tag is another pair.
+        let outcome = node.ingest_block(2, [bundle(&[mac_sigil(1, 1, 1), mac_sigil(1, 2, 1)])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+        assert!(node.is_repeat(&mac_sigil(1, 2, 1).published()));
+        assert!(!node.is_repeat(&mac_sigil(1, 2, 2).published()));
+        let repeated = bundle(&[mac_sigil(1, 3, 3)]);
+        let outcome = node.ingest_block(3, [repeated.clone(), repeated]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+        let entries: usize = node
+            .list_blocks(&mac_sigil(1, 1, 1).nullifier(), 1, tip(&node))
+            .unwrap()
+            .iter()
+            .map(|block| block.entries.len())
+            .sum();
+        assert_eq!(entries, 4);
+    }
+
+    /// A nullifier with no entry for `B` blocks leaves the window, and its
+    /// next entry starts its list from the empty head, not from the head it
+    /// had (`docs/shielded-csv-sigil-mac.md` §4).
+    #[test]
+    fn a_list_restarts_from_the_empty_head_after_b_blocks_without_an_entry() {
+        let mut node = archival_test_node(2);
+        let a = mac_sigil(1, 1, 1);
+        node.ingest_block(1, [bundle(&[a])]);
+        let first = tip(&node);
+        let head = occ(&ZERO_DIGEST, &ent(&a, &ZERO_DIGEST), first);
+        node.ingest_block(2, [bundle(&[mac_sigil(2, 1, 1)])]);
+        assert_eq!(
+            sighting_at(&node, &a, tip(&node)),
+            Some(Sighting::Present { head })
+        );
+        node.ingest_block(3, [bundle(&[mac_sigil(3, 1, 1)])]);
+        assert_eq!(sighting_at(&node, &a, tip(&node)), Some(Sighting::Absent));
+        assert_eq!(node.window().smt().head(&a.nullifier().0), ZERO_DIGEST);
+        // Out of the window, the same pair is no repeat.
+        assert!(!node.is_repeat(&a.published()));
+        node.ingest_block(4, [bundle(&[a])]);
+        let again = tip(&node);
+        assert_eq!(
+            sighting_at(&node, &a, again),
+            Some(Sighting::Present {
+                head: occ(&ZERO_DIGEST, &ent(&a, &ZERO_DIGEST), again)
+            })
+        );
+        // An entry within `B` blocks keeps the list: one block apart.
+        node.ingest_block(5, [bundle(&[mac_sigil(4, 1, 1)])]);
+        let b = mac_sigil(1, 1, 2);
+        node.ingest_block(6, [bundle(&[b])]);
+        let head = occ(&ZERO_DIGEST, &ent(&a, &ZERO_DIGEST), again);
+        assert_eq!(
+            node.window().smt().head(&a.nullifier().0),
+            occ(&head, &ent(&b, &ZERO_DIGEST), tip(&node))
+        );
+    }
+
+    /// The window grown block by block, and rebuilt once blocks leave it,
+    /// is the window rebuilt from scratch over its blocks, and the live
+    /// index answers admission as a scan of the staying blocks does, over a
+    /// run in which keys leave the window and re-enter it
+    /// (`docs/shielded-csv-sigil-mac.md` §4).
+    #[test]
+    fn the_grown_window_and_the_live_index_match_a_rebuild() {
+        let mut node = archival_test_node(4);
+        let blocks: [&[(u8, u8, u8)]; 10] = [
+            &[(1, 1, 1), (2, 1, 1)],
+            &[(1, 1, 2), (3, 1, 1)],
+            &[(2, 2, 1)],
+            &[(4, 1, 1)],
+            &[(3, 2, 2)],
+            &[(5, 1, 1)],
+            &[(1, 1, 1)],
+            &[(2, 1, 1), (1, 1, 1)],
+            &[(6, 1, 1)],
+            &[(1, 2, 2)],
+        ];
+        let probes: Vec<_> = blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .map(|&(k, core, t)| mac_sigil(k, core, t).published())
+            .collect();
+        for (height, block) in (1..).zip(blocks) {
+            let sigils: Vec<_> = block.iter().map(|&(k, c, t)| mac_sigil(k, c, t)).collect();
+            node.ingest_block(height, [bundle(&sigils)]);
+            let rebuilt = state::window_of(state::window_entries(
+                node.blocks
+                    .iter()
+                    .skip(node.expired_prefix)
+                    .map(BlockEntry::window_part),
+            ));
+            assert_eq!(node.window().smt().get_root(), rebuilt.get_root());
+            let staying: Vec<_> = node
+                .staying_blocks()
+                .flat_map(|entry| &entry.records)
+                .collect();
+            let keys: HashSet<_> = staying.iter().map(|record| record.nullifier).collect();
+            assert_eq!(node.staying_keys(), keys.len());
+            for probe in &probes {
+                let scanned = staying.iter().any(|record| {
+                    record.nullifier == probe.nullifier()
+                        && record.commitment == probe.msg
+                        && record.t == probe.t
+                });
+                assert_eq!(node.is_repeat(probe), scanned);
+            }
+        }
+        // Key 1 left after block 2 and re-entered at block 7, which block 8
+        // suppresses an exact repeat of.
+        let entries: usize = node
+            .list_blocks(&mac_sigil(1, 1, 1).nullifier(), 7, tip(&node))
+            .unwrap()
+            .iter()
+            .map(|block| block.entries.len())
+            .sum();
+        assert_eq!(entries, 2);
+    }
+
+    /// A reopened ledger restores the window with its heads from the
+    /// retained blocks, and a grid snapshot saved and loaded serves the
+    /// sighting the live window did (`docs/shielded-csv-sigil-mac.md` §9).
+    #[test]
+    fn the_window_and_its_heads_survive_a_reopen_and_a_snapshot() {
+        let dir = std::env::temp_dir().join(format!("glass-list-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::unbounded_retention(2);
+        let a = [mac_sigil(1, 1, 1), mac_sigil(1, 1, 2), mac_sigil(1, 2, 3)];
+        let (root, head, sightings) = {
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+            for (height, sigil) in (1..).zip(&a) {
+                node.commit_block(height, [height as u8; 32], [bundle(&[*sigil])])
+                    .unwrap();
+            }
+            let sightings: Vec<_> = (0..node.history_leaf_count())
+                .map(|ordinal| sighting_at(&node, &a[0], ordinal))
+                .collect();
+            let head = node.window().smt().head(&a[0].nullifier().0);
+            (node.root(), head, sightings)
+        };
+        assert_ne!(head, ZERO_DIGEST);
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(node.root(), root);
+        assert_eq!(node.window().smt().head(&a[0].nullifier().0), head);
+        for (ordinal, sighting) in (0..).zip(&sightings) {
+            assert_eq!(&sighting_at(&node, &a[0], ordinal), sighting);
+        }
+        assert!(sightings.iter().all(Option::is_some));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

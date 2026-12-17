@@ -21,6 +21,9 @@ use crate::names::{self, Lookup, NamesClient, Signed};
 use crate::wallet::{PENDING_PREVIOUS_CHARS, PendingUpload};
 use crate::{Escrow, EscrowState, PAYEE_REQUEST_BYTES, PAYEE_USER_ID_BYTES, TipPayee};
 use glass_core::claim::coin::CoinId;
+use glass_core::relations::AccountProver;
+
+use crate::transport::MaybeSendSync;
 use glass_core::resource::id::PublicKey;
 
 /// Seconds in a day.
@@ -296,7 +299,12 @@ pub struct Claims {
     pub attempts: Vec<ClaimAttempt>,
 }
 
-impl WalletService {
+// The escrow account's storage writes into the owning wallet, shared with
+// the account's service.
+impl<P: AccountProver + 'static> WalletService<P>
+where
+    Wallet<P>: MaybeSendSync,
+{
     fn names_client(&self) -> Result<NamesClient, Error> {
         let url = self.network.names.clone().ok_or(Error::MissingConfig(
             "no names service is configured ([wallet] names, or [names] beside [faucet])",
@@ -771,7 +779,7 @@ impl WalletService {
         handle: &str,
         status: &names::Status,
         epoch: u32,
-    ) -> Result<Escrow, Error> {
+    ) -> Result<Escrow<P>, Error> {
         let now = self.now();
         let names = self.kept_names_origin()?;
         let gift = Gift::from_secret(&self.network, &self.wallet.escrow_secret(handle, epoch))?;
@@ -798,7 +806,7 @@ impl WalletService {
         };
         let escrow = &self.wallet.escrows()[at];
         let secret = self.wallet.escrow_secret(&escrow.handle, escrow.epoch);
-        let account = Gift::wallet(&self.network, &secret, *self.wallet.prover())?;
+        let account = Gift::wallet(&self.network, &secret, self.wallet.prover().clone())?;
         Self::account_key_published(&proofs, &account).await
     }
 
@@ -1106,6 +1114,7 @@ impl WalletService {
         let transport = self.transport.clone();
         let now = self.now();
         let window = self.network.consensus.uniqueness_window;
+        let prover = self.wallet.prover().clone();
         let owner = std::sync::Arc::new(std::sync::Mutex::new(self.wallet.clone()));
         let storage = EscrowStorage {
             owner: owner.clone(),
@@ -1127,11 +1136,12 @@ impl WalletService {
         // unboxed they would sit in every caller's future, which a test
         // holds on its thread's stack.
         let swept = Box::pin(async {
-            let mut account = Box::pin(WalletService::open_gift(
+            let mut account = Box::pin(WalletService::open_gift_with_prover(
                 network,
                 transport,
                 Box::new(storage),
                 &gift,
+                prover,
             ))
             .await?;
             account.submission = submission;
@@ -1144,7 +1154,7 @@ impl WalletService {
                     )
                     .await;
                 }
-                let credited = |account: &WalletService| {
+                let credited = |account: &WalletService<P>| {
                     tip.is_some_and(|coin| account.wallet.has_received(&coin))
                 };
                 if !credited(&account) {
@@ -2095,7 +2105,7 @@ impl WalletService {
                     awaiting_backup: false,
                 }
             } else if let Some(handoff) = &payout.handoff {
-                match handoff.parse::<Handoff>() {
+                match handoff.parse::<Handoff<P>>() {
                     Ok(handoff @ (Handoff::Proof(_) | Handoff::Pending(_))) => {
                         let mut result = self.receive(Origin::Handoff(handoff.clone())).await;
                         // An address issued, and saved, before the claim, that
@@ -2283,7 +2293,7 @@ impl WalletService {
                     ..
                 }) = &result
                     && let Ok(handoff @ Handoff::Pending(_) | handoff @ Handoff::Proof(_)) =
-                        handoff.parse::<Handoff>()
+                        handoff.parse::<Handoff<P>>()
                 {
                     coin = handoff_coin(&handoff);
                     // Best effort: the listing carries it until it is credited.
@@ -2387,7 +2397,7 @@ fn tip_list_digest(
 }
 
 /// The coin a handoff carries.
-fn handoff_coin(handoff: &Handoff) -> Option<CoinId> {
+fn handoff_coin<P: AccountProver>(handoff: &Handoff<P>) -> Option<CoinId> {
     match handoff {
         Handoff::Pending(pending) => Some(pending.coin.coin.id()),
         Handoff::Proof(proof) => Some(proof.coin.id()),
@@ -2416,12 +2426,12 @@ fn wrong_recipient(error: &Error) -> bool {
 /// ([`WalletService::hand_over_tip`]).
 const NOT_FINAL: &str = "the tip is not final yet: the names service is handed its escrow, with the tip's coin proof, once it is";
 
-impl WalletService {
+impl<P: AccountProver> WalletService<P> {
     /// Whether `escrow`'s saved escrow account has signed a sweep (or saved
     /// one's coin): a take-back of it resumes rather than starts. A kept
     /// sweep that does not open is an error, not a sweep unsigned: the
     /// record is left as it is.
-    fn sweep_signed(&self, escrow: &Escrow) -> Result<bool, Error> {
+    fn sweep_signed(&self, escrow: &Escrow<P>) -> Result<bool, Error> {
         match &escrow.sweep {
             None => Ok(false),
             Some(_) => Ok(self.wallet.escrow_account(escrow)?.signed_a_sweep()),
@@ -2435,8 +2445,8 @@ impl WalletService {
 /// it saves the owning wallet's keyfile, so the escrow account's pending
 /// signed state is as durable as the owner's own and no backup of the owner
 /// holds the escrow account's seed.
-struct EscrowStorage {
-    owner: std::sync::Arc<std::sync::Mutex<Wallet>>,
+struct EscrowStorage<P: AccountProver> {
+    owner: std::sync::Arc<std::sync::Mutex<Wallet<P>>>,
     storage: std::sync::Arc<dyn Storage>,
     at: usize,
     /// Whether the owner holds a change its last save did not write.
@@ -2473,7 +2483,10 @@ impl SaveState {
     }
 }
 
-impl Storage for EscrowStorage {
+impl<P: AccountProver + 'static> Storage for EscrowStorage<P>
+where
+    Wallet<P>: MaybeSendSync,
+{
     fn load(&self) -> crate::transport::BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
         let saved = {
             let owner = self.owner.lock().unwrap();
@@ -2494,7 +2507,8 @@ impl Storage for EscrowStorage {
         bytes: &'a [u8],
     ) -> crate::transport::BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            let account = Wallet::from_keyfile(bytes)
+            let prover = self.owner.lock().unwrap().prover().clone();
+            let account = Wallet::from_keyfile_with_prover(bytes, prover)
                 .map_err(|_| StorageError::from("the escrow account's keyfile does not open"))?;
             let keyfile = {
                 let mut owner = self.owner.lock().unwrap();
@@ -2521,12 +2535,12 @@ impl Storage for EscrowStorage {
 
 /// Puts the owning wallet, with what the escrow account saved into it, back
 /// in its service when a take-back ends, however it ends.
-struct WriteBack<'a> {
-    wallet: &'a mut Wallet,
-    owner: std::sync::Arc<std::sync::Mutex<Wallet>>,
+struct WriteBack<'a, P: AccountProver> {
+    wallet: &'a mut Wallet<P>,
+    owner: std::sync::Arc<std::sync::Mutex<Wallet<P>>>,
 }
 
-impl Drop for WriteBack<'_> {
+impl<P: AccountProver> Drop for WriteBack<'_, P> {
     fn drop(&mut self) {
         *self.wallet = self.owner.lock().unwrap().clone();
     }

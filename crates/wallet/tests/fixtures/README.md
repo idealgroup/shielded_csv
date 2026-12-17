@@ -25,8 +25,9 @@ changed transfer schema. There is no migration.
 test wallets**, with unbacked demo balance and no sent-history rows. Each holds a
 signed pending sigil: up to format 42 with a real genesis exclusion range, from
 format 43 (consensus version 23) over a caught-up genesis account, which needs
-none. They are never funded
-or broadcast. The WASM import regression uses the current branch's fixture to
+none; from format 50 (consensus version 25) under the network's prover, Mock's arm
+of `glass_morps::network::NetworkProver`, as the browser wallet saves it. They are
+never funded or broadcast. The WASM import regression uses the current branch's fixture to
 verify retry pauses without inferring pending state from transfer history.
 
 `pending-current.json` selects the fixture matching this branch's keyfile schema
