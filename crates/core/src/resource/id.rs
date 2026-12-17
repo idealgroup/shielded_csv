@@ -229,6 +229,23 @@ pub(crate) mod tag {
     ///
     /// [`deposit_coin_seed`]: crate::claim::coin::deposit_coin_seed
     pub const DEPOSIT_COIN_SEED: Label = Label(0x30);
+    // 0x31 and 0x32 are upstream's key schedule and sigil signing digest
+    // (idealgroup/shielded_csv#318). Not used here yet.
+    /// [`receipt_digest`] — the message a service's inclusion receipt is
+    /// signed over: its service ID and the sigil's digest and MAC.
+    ///
+    /// [`receipt_digest`]: crate::xmss::receipt_digest
+    pub const RECEIPT_V2: Label = Label(0x33);
+    /// [`ServicePublicKey::service_id`] — a service signing key named in 32
+    /// bytes.
+    ///
+    /// [`ServicePublicKey::service_id`]: crate::xmss::ServicePublicKey::service_id
+    pub const SERVICE_ID: Label = Label(0x3b);
+    /// [`ServiceSecretKey::generate`] — a service key's PRF key, public
+    /// parameter and padding nodes, from its seed.
+    ///
+    /// [`ServiceSecretKey::generate`]: crate::xmss::ServiceSecretKey::generate
+    pub const SERVICE_KEY: Label = Label(0x3c);
 }
 
 /// The account's **identity** — its account id: the ledger the account is
