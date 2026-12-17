@@ -266,6 +266,8 @@ case "$require_existing" in
   0|1) ;;
   *) fail "SHIELDED_CSV_REQUIRE_EXISTING_NETWORK must be 0 or 1. Nothing was changed." ;;
 esac
+id -u "$user" >/dev/null 2>&1 \
+  || fail "The host has no user $user for the services: set the host up first. Nothing was changed."
 
 # Everything that can be checked is checked before anything on the host
 # stops, moves or is installed.

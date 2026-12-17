@@ -281,6 +281,9 @@ jobs:
           REPORT_GITHUB_INSTALLATION_ID: ${{ secrets.REPORT_GITHUB_INSTALLATION_ID }}
           REPORT_GITHUB_PRIVATE_KEY: ${{ secrets.REPORT_GITHUB_PRIVATE_KEY }}
         run: |
+          # A secret the repository does not have reads as empty, and a node
+          # without its DA key cannot start: fail before the host is touched.
+          [ -n "$SHIELDED_CSV_DA_SECRET" ] || { echo "::error::the repository has no SHIELDED_CSV_DA_SECRET secret"; exit 1; }
           trap 'rm -f node.env faucet.env app.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"

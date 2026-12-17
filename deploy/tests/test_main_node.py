@@ -205,7 +205,7 @@ class MainNode(unittest.TestCase):
         return change(config) if change else config
 
     def run_script(self, statuses='0', nonce=NONCE, change=None, new_address=FIRST, build='1',
-                   faucet_active=True, **env):
+                   faucet_active=True, user=None, **env):
         """One deploy: stage the files and run the script on the stand-in
         host, whose node exits with `statuses` (see l2_deploy_test_support).
         `build` tells the staged binary apart from an installed one."""
@@ -224,7 +224,7 @@ class MainNode(unittest.TestCase):
             SCRIPT, self.stage, EXIT_STATUS=statuses, NEW_ADDRESS=new_address,
             SHIELDED_CSV_ETC=str(self.etc), SHIELDED_CSV_NODE_DIR=str(self.var / 'node'),
             SHIELDED_CSV_RECORD_DIR=str(self.records), SHIELDED_CSV_BIN_DIR=str(self.bin),
-            SHIELDED_CSV_UNIT_DIR=str(self.units), SHIELDED_CSV_USER=getpass.getuser(),
+            SHIELDED_CSV_UNIT_DIR=str(self.units), SHIELDED_CSV_USER=user or getpass.getuser(),
             SHIELDED_CSV_GROUP=grp.getgrgid(os.getgid()).gr_name, SHIELDED_CSV_LOG=str(self.log),
             SHIELDED_CSV_PERMIT_DIR=str(self.permit_dir), NODE_LOG=str(self.node_log),
             MOCK_SYSTEMCTL=str(self.host.bin / 'systemctl'), MOCK_CURL=str(self.host.bin / 'curl'),
@@ -479,6 +479,15 @@ class MainNode(unittest.TestCase):
                 self.assert_refused_before_anything_changes(result, before, 'SHIELDED_CSV_REQUIRE_EXISTING_NETWORK')
                 if mode in ('different nonce', 'different version'):
                     self.assertIn('Deploy from main with reset_network=true', result.stderr)
+
+    def test_a_host_without_the_services_user_is_refused_before_anything_changes(self):
+        for require_existing in ['0', '1']:
+            with self.subTest(require_existing=require_existing):
+                self.fresh()
+                before = self.everything()
+                result = self.run_script(user='no-such-shielded-csv-user',
+                                         SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=require_existing)
+                self.assert_refused_before_anything_changes(result, before, 'no user no-such-shielded-csv-user')
 
     def test_preserve_mode_allows_a_redeploy_of_the_recorded_network(self):
         self.started()
