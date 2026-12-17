@@ -607,6 +607,19 @@ impl Book {
         Ok(())
     }
 
+    // Lifetime authorization is conservative. Reserve the whole coin
+    // (including the approved fee cap) while it can still be sent. Paid
+    // and unresolved attempts remain reserved even if the coin disappears.
+    pub(super) fn reserved(&self) -> u128 {
+        self.coins
+            .iter()
+            .filter(|c| {
+                c.pays() && (c.paid.is_some() || c.sending.is_some() || c.refund_payment.is_none())
+            })
+            .map(|c| u128::from(c.amount))
+            .sum()
+    }
+
     /// What the coins received on the UTC day `now` is in are paid out
     /// for, of those that stand, `present` naming the coins held.
     pub(super) fn paid_on(&self, now: u64, present: &HashSet<Digest>) -> u128 {

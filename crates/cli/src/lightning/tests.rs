@@ -4,7 +4,7 @@ use super::*;
 /// The account identity of the wallet the logs here are of.
 const WALLET: Digest = [7; 32];
 
-/// Mainnet is refused until launch; the test chains are taken.
+/// A network name alone must never authorize the funded service.
 #[test]
 fn mainnet_payouts_are_refused() {
     let section = |network: &str| LightningSection {
@@ -517,4 +517,66 @@ fn the_standing_request_is_checked_against_the_wallet_that_takes_its_coins() {
         .signed_noted_request(Chain::Local, 0, None, None, None)
         .unwrap();
     assert_eq!(check(&wallet, &own), Ok(()));
+}
+
+#[test]
+fn lifetime_budget_reserves_fees_and_survives_day_changes_and_replay() {
+    let dir = std::env::temp_dir().join(format!("scsv-ln-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(LOG_FILE);
+    let open = || {
+        Book::open(
+            Some(&path),
+            Chain::Local,
+            NetworkId::unbound(),
+            None,
+            "node",
+            &WALLET,
+        )
+        .unwrap()
+    };
+    let mut book = open();
+    for (id, at) in [(1, 86399), (2, 86400), (3, 86401)] {
+        book.record(Entry::Received {
+            fee_cap_sats: 10,
+            coin: hex::encode([id; 32]),
+            at,
+            amount: 110,
+            network: LightningNetwork::Bitcoin,
+            withdrawal: Some(hex::encode([id; 32])),
+            destination: None,
+            refund: None,
+            returned: (id == 3).then(|| "outside budget".into()),
+        })
+        .unwrap();
+    }
+    assert_eq!(book.reserved(), 220);
+    drop(book);
+    assert_eq!(open().reserved(), 220);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_only_allows_the_approved_invoice() {
+    let provider = glass_node::provider::Provider {
+        network_id: "ab".repeat(32),
+        budget_sats: 110,
+        opens_at: "2026-12-17T08:00:00Z".into(),
+        rehearsal_target: Some("42".repeat(32)),
+    };
+    let invoice = |hash: &str| Destination::Invoice {
+        invoice: String::new(),
+        payment_hash: hash.repeat(32),
+        expires_at: 100,
+    };
+    assert!(provider_destination(&provider, Some(&invoice("42"))));
+    assert!(!provider_destination(&provider, Some(&invoice("41"))));
+    assert!(!provider_destination(
+        &provider,
+        Some(&Destination::Address {
+            address: "test@example.com".into(),
+            metadata_hash: "42".repeat(32)
+        })
+    ));
+    assert!(!provider_destination(&provider, None));
 }

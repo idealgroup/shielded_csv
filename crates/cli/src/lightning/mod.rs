@@ -705,6 +705,14 @@ pub struct PayoutStatus {
 /// What `GET /status` tells.
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opens_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_sats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_sats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
     /// The Bitcoin network Lightning is paid on.
     pub network: LightningNetwork,
     pub min_sats: u64,
@@ -744,6 +752,7 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// The Lightning payout service.
 pub struct Payouts {
+    provider: Option<glass_node::provider::Provider>,
     wallet: Mutex<WalletService>,
     /// Shared with the wallet's receipt hook, which logs each coin's
     /// arrival before the wallet saves it ([`Entry::Arrived`]).
@@ -958,6 +967,7 @@ impl Payouts {
             }));
         }
         Ok(Self {
+            provider: None,
             wallet: Mutex::new(wallet),
             book,
             payments,
@@ -993,6 +1003,54 @@ impl Payouts {
         let section = &file.lightning;
         let lightning = lightning_network(section)?;
         let lnd = lnd_config(section)?;
+        if let Some(provider) = &section.provider {
+            let courier = section
+                .courier
+                .as_ref()
+                .or(network.courier.as_ref())
+                .context("provider needs a courier")?;
+            let origin = courier
+                .strip_suffix("/courier")
+                .context("provider needs the wallet courier")?;
+            provider.validate::<glass_core::relations::Mock>(
+                &network.id().to_string(),
+                file.bridge.window()?,
+                110,
+                origin,
+            )?;
+            anyhow::ensure!(
+                lightning == LightningNetwork::Bitcoin
+                    && network.chain == Chain::Main
+                    && network.validator.is_some()
+                    && !network.unbound_for_testing
+                    && network.consensus.sequencing
+                        == glass_core::parameters::Sequencing::Validator
+                    && network.withdraw.as_deref() == Some(&format!("{origin}/bridge"))
+                    && section
+                        .addr
+                        .as_deref()
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .is_some_and(|a| a.ip().is_loopback())
+                    && section.data_dir.is_some()
+                    && lnd.tls_cert.is_some()
+                    && lnd.endpoint == "https://127.0.0.1:8080"
+                    && lnd.fee_limit_sats == 10
+                    && section.min_sats.unwrap_or(100) == 100
+                    && section.max_sats.unwrap_or(20000) == 20000
+                    && section.daily_sats.unwrap_or(500000) == 500000
+                    && section.retry_secs.unwrap_or(600) == 600,
+                "invalid mainnet Lightning endpoints, network or limits"
+            );
+            if let Some(target) = &provider.rehearsal_target {
+                anyhow::ensure!(
+                    target.len() == 64
+                        && target
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "expected BOLT11 payment hash"
+                );
+            }
+        }
         // On Mutinynet the BOLT11 prefix is Signet's, so LND's tip is also
         // checked against the DA backend's chain.
         let chain = match (file.da.as_deref(), lightning) {
@@ -1037,14 +1095,39 @@ impl Payouts {
             // together.
             window: file.bridge.window()?,
         };
-        Self::open_in(
+        if let Some(provider) = &section.provider {
+            anyhow::ensure!(
+                !data_dir.join("lightning.set-aside").try_exists()?,
+                "reconcile prior Lightning wallet state before starting"
+            );
+            provider.bind(
+                &data_dir,
+                &format!("lightning:{}:{:?}", lnd.node_id(), policy.window.closes()),
+                &["wallet/wallet.bin", "wallet/payouts.jsonl"],
+            )?;
+        }
+        let mut instance = Self::open_in(
             network,
             &data_dir,
             Arc::new(lnd),
             Arc::new(Lnurl::new()),
             policy,
         )
-        .await
+        .await?;
+        instance.provider = section.provider.clone();
+        if let Some(provider) = &instance.provider {
+            let book = instance.book.lock().unwrap();
+            anyhow::ensure!(
+                book.reserved() <= u128::from(provider.budget_sats)
+                    && book
+                        .coins
+                        .iter()
+                        .filter(|c| c.pays())
+                        .all(|c| provider_destination(provider, c.destination.as_ref())),
+                "payout log exceeds provider authority"
+            );
+        }
+        Ok(instance)
     }
 
     fn now(&self) -> u64 {
@@ -1052,7 +1135,16 @@ impl Payouts {
     }
 
     pub fn status(&self) -> ServiceStatus {
+        let p = self.provider.as_ref();
+        let exhausted = p.is_some_and(|p| {
+            self.book.lock().unwrap().reserved() + u128::from(self.policy.min_sats)
+                > u128::from(p.budget_sats)
+        });
         ServiceStatus {
+            opens_at: p.map(|p| p.opens_at.clone()),
+            budget_sats: p.map(|p| p.budget_sats),
+            network_id: p.map(|p| p.network_id.clone()),
+            daily_sats: p.map(|_| self.policy.daily_sats),
             network: self.payments.network(),
             min_sats: self.policy.min_sats,
             max_sats: self.policy.max_sats,
@@ -1062,7 +1154,9 @@ impl Payouts {
             request: self.request.clone(),
             opens: self.policy.window.opens(),
             closes: self.policy.window.closes(),
-            paused: self.hold(),
+            paused: self
+                .discovery_hold()
+                .or_else(|| exhausted.then(|| "lifetime budget reserved".into())),
         }
     }
 
@@ -1112,6 +1206,28 @@ impl Payouts {
     /// and `/health` say it, so a wallet pays nothing new meanwhile.
     pub fn hold(&self) -> Option<String> {
         self.hold_locked(&self.book.lock().unwrap())
+    }
+
+    // An empty, scheduled provider can report its standing request before
+    // genesis. This affects discovery only. The send and refund paths always
+    // require the full wallet freshness proof, even before opening.
+    fn discovery_hold(&self) -> Option<String> {
+        let book = self.book.lock().unwrap();
+        let unknown = self.stale.lock().unwrap().is_none();
+        if let Some(provider) = &self.provider
+            && matches!(
+                provider.check(self.policy.window, self.now()),
+                Err(glass_core::claim::withdrawal::WindowShut::NotYetOpen { .. })
+            )
+            && book.coins.is_empty()
+            && book.arrived.is_empty()
+            && book.caught_up
+            && !book.write_failed
+            && unknown
+        {
+            return self.paused_locked(&book);
+        }
+        self.hold_locked(&book)
     }
 
     /// [`Self::hold`], with the book held: asked again under the lock a new
@@ -1219,6 +1335,20 @@ impl Payouts {
                     return Err(Refusal::Return(
                         "another coin was paid for this withdrawal".into(),
                     ));
+                }
+                if let Some(p) = &self.provider {
+                    if p.rehearsal_target
+                        .as_ref()
+                        .is_some_and(|target| *target != hex::encode(hash))
+                        || book.reserved() > u128::from(p.budget_sats)
+                        || !provider_destination(p, record.destination.as_ref())
+                    {
+                        return wait("outside mainnet payout authority");
+                    }
+                    // Do not pay a mainnet invoice on a pending handoff.
+                    if !self.credited.lock().unwrap().contains(coin) {
+                        return wait("waiting for a credited mainnet coin");
+                    }
                 }
                 if book.paid_on(record.at, present) > u128::from(self.policy.daily_sats) {
                     return Err(Refusal::Return(
@@ -1462,12 +1592,21 @@ fn credited(wallet: &WalletService) -> HashSet<Digest> {
         .collect()
 }
 
-/// `[lightning] network`: the Bitcoin network LND pays on. Bitcoin
-/// mainnet is refused until launch: this is unaudited software for test
-/// funds only, and a payout on preconfirmation pays real sats for a coin
-/// that may never land.
+fn provider_destination(
+    provider: &glass_node::provider::Provider,
+    destination: Option<&Destination>,
+) -> bool {
+    match (&provider.rehearsal_target, destination) {
+        (None, Some(_)) => true,
+        (Some(target), Some(Destination::Invoice { payment_hash, .. })) => target == payment_hash,
+        _ => false,
+    }
+}
+
+/// The network LND pays on. Ordinary configurations still refuse Bitcoin.
 fn lightning_network(section: &LightningSection) -> anyhow::Result<LightningNetwork> {
     match section.network.as_deref() {
+        Some("bitcoin") if section.provider.is_some() => Ok(LightningNetwork::Bitcoin),
         Some("bitcoin" | "mainnet") => anyhow::bail!(
             "[lightning] network: Bitcoin mainnet payouts are disabled until launch; use signet or regtest"
         ),

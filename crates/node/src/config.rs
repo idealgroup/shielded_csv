@@ -502,6 +502,8 @@ pub struct FaucetSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightningSection {
+    /// Explicit authority for the private Lightning process only.
+    pub provider: Option<crate::provider::Provider>,
     /// Address the Lightning payout service binds its HTTP API on.
     pub addr: Option<String>,
     /// Directory holding the payout wallet's keyfile and payout log (in

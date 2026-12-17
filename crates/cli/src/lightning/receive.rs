@@ -230,7 +230,12 @@ impl Payouts {
                     expires_at: info.expires_at,
                 })
         };
-        let returned = if let Err(shut) = self.policy.window.check(arrived) {
+        let window = self.policy.window;
+        let admission = match &self.provider {
+            Some(p) => p.check(window, arrived),
+            None => window.check(arrived),
+        };
+        let returned = if let Err(shut) = admission {
             // Outside the withdrawal window: no new payout, whatever else.
             Some(shut.to_string())
         } else if instructions.network.parse::<LightningNetwork>().ok() != Some(network) {
@@ -262,6 +267,9 @@ impl Payouts {
             })
         {
             Some("this Lightning invoice is already being paid".into())
+        } else if let Some(p)=&self.provider
+            && (!provider_destination(p,destination.as_ref()) || book.reserved()+u128::from(amount)>u128::from(p.budget_sats)) {
+            Some("outside the approved payout destination or lifetime budget".into())
         } else if book.paid_on(now, present) + u128::from(amount) > u128::from(self.policy.daily_sats) {
             Some("the Lightning payout service had paid all it pays that day".into())
         } else {
