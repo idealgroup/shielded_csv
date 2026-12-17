@@ -27,7 +27,7 @@ the build does not have. So does one under validator sequencing whose
 `[publisher] pubkey` is not the validator's, which the node refuses. A marker or a pinned key
 the node refuses at startup stops the build as well, before anything is
 installed. A config with
-placeholders for its keys (deploy/glass_coins_l2.toml) is rendered first
+placeholders for its keys is rendered first
 (deploy/render-l2-node-config.sh), and the app built from the rendered file.
 """
 import json

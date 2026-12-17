@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# render-l2-node-config.sh <template> <output>: the L2 node config the deploy
-# installs, from deploy/glass_coins_l2.toml and the l2-demo Environment's
-# L2_VALIDATOR_PUBKEY, L2_SCAN_START_HEIGHT and DEPLOY_HOST (the host in the
+# render-l2-node-config.sh <template> <output>: render a validator-sequenced
+# node config from <template> into <output>, filling in its placeholders
+# L2_VALIDATOR_PUBKEY, L2_SCAN_START_HEIGHT and DEPLOY_HOST from the
+# environment variables of those names (DEPLOY_HOST is the host in the
 # courier's public URL, which its mailbox signatures cover). Under validator
 # sequencing the validator is the publisher, so there is no publisher key to
 # put in.
 #
-# .github/workflows/deploy-l2.yml renders the config once, before it builds
-# the web app, and both the app's network.json (network-identity.py) and the
-# node (the staged glass_coins_l2.toml) read that one file: whatever the
-# substitution does, the app and its node are built from the same text.
-# The output holds public values only; it is still written private (umask
-# 077), and a partial file is never left at <output>.
+# A deploy renders its config once and builds both the app's network.json
+# (network-identity.py) and the node's installed config from <output>:
+# whatever the substitution does, the app and its node are built from the
+# same text. The output holds public values only; it is still written
+# private (umask 077), and a partial file is never left at <output>.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: render-l2-node-config.sh <template> <output>" >&2; exit 2; }
 template=$1

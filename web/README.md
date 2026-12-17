@@ -673,7 +673,7 @@ Rebuild after changing the wallet crates, `client/` or `client/network.json`; th
 
 ## The wallet for other sites
 
-The build also publishes the wasm-bindgen pair for pages on other origins and for servers, under `dist/sdk/`: `glass_wallet.js` and `glass_wallet_bg.wasm` in a directory named by the hash of their content, and `manifest.json`, `{ glue, wasm, network }`, which names those two files (relative to itself) and carries the network description. The server sends all of it with `Access-Control-Allow-Origin: *`; the pair is immutable and cached for good, and the manifest is revalidated on every load (`no-cache`). A reader fetches the manifest and then exactly the files it names, so its glue and wasm are of one build whatever is deployed between its requests, and it gets the build this network runs. A deploy keeps the directories of the five builds published before it beside the new one ([`deploy/keep-sdk-builds.sh`](../deploy/keep-sdk-builds.sh), which the main and L2 deploys, the staging upgrade and the staging reset all call), so a reader that read the manifest before the deploy still finds the pair it named, and a deploy of an unchanged module adds nothing; a reader that finds a named file gone all the same reads the manifest again, and can tell on any origin, since the 404 for a file under `sdk/` carries the header too. The builds are copied out of the old app and back into the new one, so main and L2, which unpack over the app in place, lose them with the app if the unpack fails. Which builds were published, and in what order, the deploy keeps in a list of its own that only root writes (`/etc/glasscoins/sdk-builds` on main, `/etc/glasscoins/sdk-builds-l2` on L2, `/etc/glass-faucet-test/sdk-builds` on staging), never in the app, whose service user could add a build of its own; the new build is read from the release tarball, not the unpacked app, and listed only once the deploy has succeeded, so a staging upgrade that rolls back leaves the list as it was; a build the list does not name, or whose files do not hash to its name, is not kept, and the first deploy that keeps a list keeps no earlier build. The app's own copies under `assets/` stay same-origin. A wallet opened that way lives in the reader's own storage, never this origin's. What is served is the module alone, without what `client/src/client-wallet.js` adds for this app: a page that loads it keeps one tab at a time on a keyfile itself (the app's Web Lock, `wallet-lock.js`), since two tabs each holding the wallet would save over each other, and runs its own background cycle (`wallet-driver.js`). [`sdk/`](../sdk/README.md) is such a reader, for a page or a Node.js process, with both built in. Such a host can keep several wallets in one storage by naming each (the `name` of `GlassWallet.create`, `open`, `restore`, `import_keyfile`, `exists`, `stored_mnemonic` and `clear_keyfile`): a named wallet's keyfile is under `glass_wallet_keyfile_<name>`, with `glass_wallet_name_<identity>` recording that key, and the module refuses to store or open a wallet the storage already keeps under another name, so a storage keeps a wallet under one key. That is all it holds: it does not track open handles, so one name can be opened twice, and a keyfile cleared or replaced under an open handle can be stored under another name while that handle lives. The host keeps one handle per wallet, as this app does with its Web Lock, and closes it before it clears or replaces that wallet's keyfile. Nor can the module lock across tabs or processes: within one thread nothing is awaited between its check and its writes, but two that share a storage can interleave theirs, and both store one wallet under two names; and `open` loads a keyfile before it claims it, so a clear can land between. Such a host holds one lock over the whole storage, not one per name, around each `create`, `open`, `restore`, `import_keyfile` and `clear_keyfile`. `create`, `restore` and `import_keyfile` write the record before the keyfile, so a `create` whose record cannot be written stores nothing; a record whose key no longer holds its wallet (a save that failed after it was written, a removal that failed) is taken over by the next claim of that wallet, and the unnamed wallet's keyfile is always looked at itself, whatever a record says. A replace removes the record of the wallet it replaced, and `clear_keyfile` the record of the one it clears. Keys are compared as written, so the host's storage keeps them case-sensitive, as `localStorage` does. This app's wallet is the unnamed one, under `glass_wallet_keyfile` as before, and leaves no such record; `restored_keyfile`, `checked_keyfile` and `stored_on_other_network`, which serve this app's restore across tabs and its check for a wallet of an earlier network, look only at the unnamed wallet: a host that names its wallets uses `restore`, `import_keyfile` and `open`. A gift account's keyfile (`glass_gift_<address>`) is the gift's own and shared by the wallets of a storage, so a host lets one of them at a time claim a gift. A host without a page's `localStorage`, or with a store of its own, names it with `GlassWallet.use_storage`: each static call takes the storage named as the call is made, whenever its promise settles, and an open wallet keeps the one it was opened in. A gift's `prepare_gift_sweep`, `sweep_gift` and `clear_gift` are such calls, each looking for the gift account's keyfile in the storage named then, so a host that switches storages names the same one through a gift's claim. On main, the redirect from the site's former address carries the CORS header for `/sdk/`, since a cross-origin load follows a redirect only if it may read it.
+The build also publishes the wasm-bindgen pair for pages on other origins and for servers, under `dist/sdk/`: `glass_wallet.js` and `glass_wallet_bg.wasm` in a directory named by the hash of their content, and `manifest.json`, `{ glue, wasm, network }`, which names those two files (relative to itself) and carries the network description. The server sends all of it with `Access-Control-Allow-Origin: *`; the pair is immutable and cached for good, and the manifest is revalidated on every load (`no-cache`). A reader fetches the manifest and then exactly the files it names, so its glue and wasm are of one build whatever is deployed between its requests, and it gets the build this network runs. A deploy keeps the directories of the five builds published before it beside the new one ([`deploy/keep-sdk-builds.sh`](../deploy/keep-sdk-builds.sh), which the main deploy, the staging upgrade and the staging reset all call), so a reader that read the manifest before the deploy still finds the pair it named, and a deploy of an unchanged module adds nothing; a reader that finds a named file gone all the same reads the manifest again, and can tell on any origin, since the 404 for a file under `sdk/` carries the header too. The builds are copied out of the old app and back into the new one, so main, which unpacks over the app in place, loses them with the app if the unpack fails. Which builds were published, and in what order, the deploy keeps in a list of its own that only root writes (`/etc/glasscoins/sdk-builds` on main, `/etc/glass-faucet-test/sdk-builds` on staging), never in the app, whose service user could add a build of its own; the new build is read from the release tarball, not the unpacked app, and listed only once the deploy has succeeded, so a staging upgrade that rolls back leaves the list as it was; a build the list does not name, or whose files do not hash to its name, is not kept, and the first deploy that keeps a list keeps no earlier build. The app's own copies under `assets/` stay same-origin. A wallet opened that way lives in the reader's own storage, never this origin's. What is served is the module alone, without what `client/src/client-wallet.js` adds for this app: a page that loads it keeps one tab at a time on a keyfile itself (the app's Web Lock, `wallet-lock.js`), since two tabs each holding the wallet would save over each other, and runs its own background cycle (`wallet-driver.js`). [`sdk/`](../sdk/README.md) is such a reader, for a page or a Node.js process, with both built in. Such a host can keep several wallets in one storage by naming each (the `name` of `GlassWallet.create`, `open`, `restore`, `import_keyfile`, `exists`, `stored_mnemonic` and `clear_keyfile`): a named wallet's keyfile is under `glass_wallet_keyfile_<name>`, with `glass_wallet_name_<identity>` recording that key, and the module refuses to store or open a wallet the storage already keeps under another name, so a storage keeps a wallet under one key. That is all it holds: it does not track open handles, so one name can be opened twice, and a keyfile cleared or replaced under an open handle can be stored under another name while that handle lives. The host keeps one handle per wallet, as this app does with its Web Lock, and closes it before it clears or replaces that wallet's keyfile. Nor can the module lock across tabs or processes: within one thread nothing is awaited between its check and its writes, but two that share a storage can interleave theirs, and both store one wallet under two names; and `open` loads a keyfile before it claims it, so a clear can land between. Such a host holds one lock over the whole storage, not one per name, around each `create`, `open`, `restore`, `import_keyfile` and `clear_keyfile`. `create`, `restore` and `import_keyfile` write the record before the keyfile, so a `create` whose record cannot be written stores nothing; a record whose key no longer holds its wallet (a save that failed after it was written, a removal that failed) is taken over by the next claim of that wallet, and the unnamed wallet's keyfile is always looked at itself, whatever a record says. A replace removes the record of the wallet it replaced, and `clear_keyfile` the record of the one it clears. Keys are compared as written, so the host's storage keeps them case-sensitive, as `localStorage` does. This app's wallet is the unnamed one, under `glass_wallet_keyfile` as before, and leaves no such record; `restored_keyfile`, `checked_keyfile` and `stored_on_other_network`, which serve this app's restore across tabs and its check for a wallet of an earlier network, look only at the unnamed wallet: a host that names its wallets uses `restore`, `import_keyfile` and `open`. A gift account's keyfile (`glass_gift_<address>`) is the gift's own and shared by the wallets of a storage, so a host lets one of them at a time claim a gift. A host without a page's `localStorage`, or with a store of its own, names it with `GlassWallet.use_storage`: each static call takes the storage named as the call is made, whenever its promise settles, and an open wallet keeps the one it was opened in. A gift's `prepare_gift_sweep`, `sweep_gift` and `clear_gift` are such calls, each looking for the gift account's keyfile in the storage named then, so a host that switches storages names the same one through a gift's claim. On main, the redirect from the site's former address carries the CORS header for `/sdk/`, since a cross-origin load follows a redirect only if it may read it.
 
 ## Run
 
@@ -940,16 +940,15 @@ merge's staging deploy is waiting cancels it: check Actions for a running
 Main uses the demo host's existing server; dev uses the server selected by the
 `staging` Environment's `DEPLOY_HOST` (`dev-wallet.shieldedcsv.com` for the current
 installation). Each faucet DNS record must point at its corresponding wallet
-server. The legacy `validator-demo` / `deploy-l2.yml` network is separate and
-is not the dev-wallet deployment. No branch copying or manual second deploy
-is required for main and dev.
+server. No branch copying or manual second deploy is required for main and
+dev.
 
 Dev's existing independent faucet service remains in use; its network config
 sets `faucet` to `https://dev-faucet.shieldedcsv.com/faucet` and `faucet_page` to
 `https://dev-faucet.shieldedcsv.com/`. Only its public API and callback/page URLs
 move. Its token issuer keeps the old wallet-origin name, and its ledger,
 courier, bridge, campaign settings and server-side secrets stay in the staging
-configuration. The `L2_FAUCET_*` settings belong to the older L2 network and
+configuration. The `L2_FAUCET_*` settings belong to the retired L2 network and
 are not read by staging. GitHub and X must allow the dev callback URLs:
 
 - `https://dev-faucet.shieldedcsv.com/faucet/callback/github`
@@ -1076,8 +1075,11 @@ A completed record is atomically retired before its files are removed. Later
 transactions sweep abandoned preparation and retired snapshot directories under
 the same lock. The helper persists outside the stage directory; recovery is
 available as `sudo /usr/local/sbin/glasscoins-caddy-transaction recover`.
-Its `recover-l2-caddy.sh` dependency is installed alongside it before the main
-helper is published, so explicit recovery also works after staging is removed.
+Its `recover-l2-caddy.sh` dependency, which finishes an interrupted install of
+the retired L2 demo's site (`/etc/caddy/sites/l2.caddy`, from its
+`/etc/caddy/.l2-rollback` snapshot, and does nothing without one), is installed
+alongside it before the main helper is published, so explicit recovery also
+works after staging is removed.
 With no snapshot it is a no-op. An unfinished snapshot restores the previous
 generation; an accepted snapshot only needs enablement completion and cleanup.
 
@@ -1142,154 +1144,11 @@ Browser wallets recognize the old identity and offer to save themselves
 or start anew. The checked-in marker and scan start height are for tests
 and local runs.
 
-**The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's DA marker, its validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
-
-The L2 site installer saves the shared main config and existing L2 site,
-validates the replacement, and gracefully reloads Caddy. Failure restores both
-files and reloads the old configuration. It never restarts Caddy and refuses a
-host without the private admin socket, a reload-capable unit, or with a pending
-main recovery snapshot. The durable `.l2-rollback` snapshot is recovered under
-both deployments' shared lock before installing another generation. Recovery
-reloads a running Caddy; if Caddy is stopped, it restores and validates the
-files and leaves activation to main deployment or main recovery. A failed live
-reload retains the snapshot for another attempt. Recovery must successfully
-query a stable Caddy `ActiveState`; query failures, empty results and
-activating/deactivating or unrecognized states retain the record and fail rather
-than assuming Caddy is stopped. An active/reloading/refreshing service reloads the restored files;
-only confirmed inactive/failed states skip reload.
-
-The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` variable (an x-only public key, hex), the `GLASS_L2_VALIDATOR_SECRET` secret it derives from (a 32-byte secret, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. Under validator sequencing the validator is the publisher, so the network has no publisher key of its own. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes both secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone: [`render-l2-node-config.sh`](../deploy/render-l2-node-config.sh) renders the node config once, early in the job, into a private directory of the runner's, putting the validator's public key and `L2_SCAN_START_HEIGHT` in place of their placeholders, and both the app's `network.json` ([`network-identity.py`](../deploy/network-identity.py)) and the staged `glass_coins_l2.toml` are that one rendered file, so the app is never built from other settings than its node is installed with; an always-run step removes it. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
-
-Setup requires the operator's SSH client to trust the target host. Before
-writing GitHub Environment settings or secrets, it reads the server's Ed25519
-public host key through that authenticated SSH connection with strict host
-checking, validates the key, and pins it for the runner's target host. It
-never trusts a fresh unauthenticated key scan or blindly copies another
-deployment's host pin. A failed read or invalid key stops setup before any
-GitHub mutation.
-
-The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
-substitutes it into `scan_start_height`. Set it to the verified first-batch
-height (or an earlier origin); for a new network, choose a height before its
-first publication. Do not replace an existing network's origin with the current
-tip. `deploy/setup-l2-demo.sh --scan-start-height HEIGHT` sets it, and subsequent
-runs reuse the saved variable. The workflow waits up to 30 minutes for node
-readiness. Exit errors or repeated systemd restarts fail promptly, including
-non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
-30-minute deadline. The L2 workflow uses its own concurrency group.
-Setup on another machine refuses to generate replacement keys for an existing
-network. An established identity remains pinned across failed deployments.
-Legacy installed configs without `scan_start_height` may adopt the explicitly
-verified Environment origin while preserving the validator key and marker.
-Under validator sequencing the validator is the publisher, so the publisher
-compared is the effective one: the `[publisher] pubkey` a config names, or the
-validator key when it names none. An installation whose config names a
-publisher key other than its validator key was a network with a separate
-publisher. No config this version accepts matches it, even with the same
-validator key and marker, so it is refused and that network must be
-provisioned again explicitly.
-The install guard ([`verify-l2-network.py`](../deploy/verify-l2-network.py))
-refuses a config whose network identity differs from the installed one: the
-marker, the validator key, the effective publisher key, the scan origin, `uniqueness_window`,
-`max_anchor_age` and `sequencing` as the node reads them (`""`, 10000, 100 and
-`l1` when unset), so stating a default the installed config omits, or the
-reverse, is no change, while any other value needs a new network.
-
-The install keeps a private `l2-config-pending` snapshot until readiness succeeds.
-A readiness timeout leaves the candidate configuration and node running so
-catch-up can continue; it does not stop or roll back the node. Retrying that
-identity can also install corrections to nonidentity settings. The snapshot
-records both the earlier config and the intended candidate before installation;
-retries authorize against those durable identities even if the installed TOML
-is missing or damaged. Config and environment files are installed through
-sibling temporary files and atomic renames so a failed copy leaves the previous
-file intact. Signed logs and queued sigils are not moved during such a repair. For an
-unfinished first installation, a complete installed identity is checked before
-trusting its intent pin. Older failed cutovers that left a different bootable
-config cannot overwrite activity under that config: a changed identity must
-pass the stopped-state checks again, while retrying the complete installed
-identity preserves its data. Missing/incomplete files remain repairable from
-the durable pin.
-
-Older pending snapshots without a candidate pin can use their original config
-when it has an explicit origin. A legacy original without an origin additionally
-requires an intact installed config with an explicit matching origin; otherwise
-restore the verified config before retrying, rather than guessing an adopted
-origin or deleting node data. Quoted and dotted TOML identity keys are compared
-in the same namespace as bare keys. Unsupported key/table encodings or multiline
-values fail closed; only a genuinely missing legacy origin is adopted.
-
-A mistaken first origin or public key can be corrected through setup and the
-workflow without deleting files by hand. This requires a pending first install
-with no earlier config in its snapshot. The shared read-only
-`deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
-scan checkpoints (of sidecar format 24, or of format 21, 22 or 23 from a first install
-interrupted before it), an empty initialized publisher SQLite cache and a publisher
-log that is exactly its first line, the consensus version the node writes when
-it first opens the directory. SQLite reads
-use a private copy opened writable to allow its WAL/SHM setup; the node's
-original files remain unchanged. Any log holding an event, pending queue (including a temporary write), history beyond genesis,
-courier state, unknown file, incompatible format or unreadable state refuses
-replacement. The installer checks before stopping the first attempt and again
-while it is stopped; if signed activity appeared during that interval, it
-restarts the original process and refuses the change. Otherwise it removes the
-old TOML from the enabled unit's boot path before moving the unused data
-directory into a dated backup or publishing the corrected candidate pin. A
-reboot or interrupted copy therefore cannot start the old identity against the
-reset directory. The corrected config starts with fresh data once installation
-finishes. The existing pruning policy removes those backups after seven
-days. No ledger, queue, signed-log or protocol format changes are involved.
-
-Setup requires strict host authentication on every SSH call, preserves existing
-Environment protections, and watches only the URL returned by its dispatch.
-If the installed gh cannot return that URL, inspect Actions manually. Main-site
-reachability failures stop verification.
-
-Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
-place. It retains the signed publisher log (`bundles.jsonl`) and pending queue
-(`queue.bin`), moves the other ledger files into a unique backup directory, and
-leaves courier mailboxes and backups untouched. Retained blocks, including
-unposted blocks, are replayed before sequencing resumes. This applies to
-on-disk format upgrades as well as reorganisation recovery. A damaged or
-unreadable signed log stops startup rather than being discarded.
-
-A consensus upgrade is the one case in which the signed log goes too. The
-node then exits with status 66, which says the log is of another consensus
-version and cannot be replayed under this one
-([consensus](../docs/consensus.md#sequencer-recovery-indexing-and-service-limits)).
-On that status alone, this deploy moves the log and the
-queue into the dated backup with the ledger and starts a new network under the
-same keys and scan start height. Coins of the old network are gone, though
-its receipts and signed roots still verify under those keys
-([status](../docs/status.md)). The job page shows a warning when this
-happens. Courier
-data stays. The demo's backups
-are removed after seven days by the prune job. Staging also preserves its
-ledger across routine upgrades. An explicit staging reset keeps the previous
-network's state until the next reset.
-
-The L2 app archive includes the runtime's local modules, including
-`create-handler.js`. Its package regression executes the workflow's tar recipe,
-extracts it, starts the real server and handler, and checks local HTTP endpoints.
-Only bare npm dependencies are stand-ins; the smoke does not test ALTCHA
-cryptography, rebuild WASM, or perform a deployment.
-
 No deployment is performed by the local regression checks:
-`python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
-and SCP commands, literal remote stdin payloads, copy failure, cleanup,
-identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
-stop-before-reset ordering, dated backups, and Caddy reload/rollback.
-`cargo test --locked -p glass-cli --test deploy_l2_startup` runs the real node
-binary with offline memory DA and the L2 deployment configuration adapted to
-local paths and test keys. It checks the deployment checker against files the
-node actually created, before and after the genesis scan checkpoint. This test
-also runs in the mandatory `cargo test --locked` CI step: a new ledger or
-publisher startup file, sidecar format or publisher index schema must stay
-compatible with the checker or fail the test. The test disables the courier and
-explorer and fails at the first service bind, so it does not cover files those
-services write; the checker refuses courier data regardless, so such a file
-fails closed (correction then needs operator inspection) rather than being
-caught in CI. The Python fixtures alone do not check that compatibility.
+`python3 -m unittest discover -s deploy/tests` exercises the main and staging
+deploys with fake SSH and SCP commands, literal remote stdin payloads,
+simulated clocks and systemd restarts, dated backups, and Caddy
+reload/rollback.
 `node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
 pages and prevents a DA landing count from being labelled an L2 ordinal.
 Explorer polling refreshes every opened page; byte-limited short pages do not

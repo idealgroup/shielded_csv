@@ -236,7 +236,7 @@ fn completed<const D: usize>(n: u64) -> u64 {
 impl<const D: usize> Tree<D> {
     /// Open (creating if absent) a disk-backed tree under `dir`. The files
     /// keep the names `mmr_leaves` and `mmr_nodes` of the history's earlier
-    /// tree, which deployment checks read (`deploy/check-l2-uncommitted.py`).
+    /// tree.
     pub fn open(dir: &FsPath) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         Ok(Self {

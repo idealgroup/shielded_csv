@@ -86,16 +86,14 @@ takes a new marker with a new DA format never sees the earlier format's
 publications. The L1-sequenced demo network does this: it uses `5c07` for
 half-aggregated bundles, after "5c05" (a full signature per sigil), "5c04"
 (an anchor per sigil), "5c03" (a stored Schnorr challenge) and "5c02" (the
-SHA-256-hashed v2). The validator-sequenced demo does not: it keeps `5c06`
-for its batches across consensus versions, because that network's deploy
-refuses a marker change as a change of network identity
-(`deploy/verify-l2-network.py`). Its scanner therefore does read earlier
-versions' batches when it replays, and ingest rejects them: a validator's
-block signature is over the network identity, which includes the consensus
-version. Staging, also validator-sequenced, does the opposite: every deploy
-there starts a new network under a marker no staging network has had
-(`deploy/staging/fresh-network.py`) and a scan start height just below the
-chain's tip, so it reads none of the batches of the networks before it.
+SHA-256-hashed v2). A network that keeps its marker across consensus
+versions reads earlier versions' batches when it replays, and ingest
+rejects them: a validator's block signature is over the network identity,
+which includes the consensus version. Staging, validator-sequenced, avoids
+even that on a reset: a reset starts a new network under a marker no staging
+network has had (`deploy/staging/fresh-network.py`) and a scan start height
+just below the chain's tip, so it reads none of the batches of the networks
+before it.
 
 On Bitcoin a bundle travels in one of two **carriers**
 (`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
@@ -175,12 +173,12 @@ Consensus version 16 changed bundle verification, inclusion leaves, and
 publication proof fields. Wallet keyfile format 29 introduced the compact
 publication proofs, and format 30 stored the complete account proof statement
 in the wallet record. Historical v15 publications and pending wallet state
-belong to the earlier network. The validator-sequenced demo and staging both
-set `scan_start_height`, so after a consensus version change their nodes
-scan again from that origin, not from the tip. The
-L1-sequenced demo scans under a new marker and sees none of the earlier
-publications; the validator-sequenced demo and staging, on their retained
-markers, read the earlier batches and reject them.
+belong to the earlier network. The L1-sequenced demo scans under a new
+marker and sees none of the earlier publications. A consensus version
+change also changes staging's network identity, which an ordinary staging
+deploy refuses; an explicit reset (`reset_staging_network`) starts the new
+network under a fresh marker and a scan start height just below the chain's
+tip, so it too sees none of the earlier publications.
 
 Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
@@ -440,10 +438,10 @@ the validator's x-only key, which the ledger attributes every sigil to.
 batch, taken over the blocks in order and each block's sigils in publication
 order; that sequence is the order the randomizers run in. A batch of exactly
 one sigil is checked as that sigil's BIP340 signature `nonce ‖ response`.
-Blocks are sequenced and signed about every two seconds and usually hold one
-to three sigils, long before the validator gathers the unposted blocks into a
-batch when it flushes. No signature made at sequencing time can cover an
-aggregate formed at flush time, which is why a block's body has no response
+The validator sequences and signs blocks at the configured minimum interval
+(`[validator] block_time_ms`). At flush time it gathers the unposted blocks
+into batches. No signature made at sequencing time can cover an aggregate
+formed at flush time, which is why a block's body has no response
 and the batch has its own. Aggregating per batch rather than per block saves
 32 bytes for every sigil after the first in the batch, rather than in each
 block. The costs:

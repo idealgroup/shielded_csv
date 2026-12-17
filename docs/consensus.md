@@ -211,9 +211,11 @@ A permit is used once, so a later loss of the ledger is refused instead of
 started over. A permit found beside a checkpointed ledger, left by a crash
 between the checkpoint and its removal, is removed at start-up; one that
 cannot be removed stops the node (status 1), so none stays valid under a
-serving node. The key needs a `data_dir`. Unset, as on development, test and
-staging nodes, a directory without a checkpoint starts a new ledger as
-before. Under the key, a node whose directory was set aside after a
+serving node. The key needs a `data_dir`. Unset, as on development and test
+nodes and on a staging node just after a reset, a directory without a
+checkpoint starts a new ledger as before. Every ordinary staging upgrade
+sets the key and supplies no permit (`deploy/staging/preserve-network.py`),
+so an upgraded staging node is guarded. Under the key, a node whose directory was set aside after a
 status-65 refusal starts with no checkpoint too, so that re-sync needs a
 permit as well.
 
@@ -365,14 +367,13 @@ config:
 
   Blocks reach the DA layer afterwards in **batches**
   (`crates/core/src/ledger/batch.rs`). The flush loop checks every
-  `[publisher] interval` seconds (five in the L2 demo). It packs consecutive unposted
+  `[publisher] interval` seconds (five in the shipped configs). It packs consecutive unposted
   blocks into as many batches as needed, each at most 360,000 bytes. One
   flush sends those batches in ordinal order while earlier batches can still
   be awaiting confirmation. A lost batch is posted again byte for byte.
-  The L2 demo uses
-  `da_publish = "witness"`: each batch is carried by a commit transaction and
-  a reveal transaction, whose witness contains the batch bytes. Under this mode
-  `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
+  Staging uses `da_publish = "witness"`. A commit transaction and a reveal
+  transaction carry each batch in the reveal's witness. Under validator
+  sequencing `Ledger::ingest_block` reads payloads as batches and ignores bundles. A
   batch holds one BIP 458 aggregate response over every sigil of every block
   it carries, and ingest verifies it first: if it fails, the whole batch is
   rejected, every sigil in it counted as rejected and no block applied or
@@ -430,9 +431,10 @@ config:
   On the validator's node the explorer reads the blocks from the publisher's
   record rather than the DA layer, and labels each `sequenced`, `posted` or
   `l1_confirmed` ([explorer API](../API.md#explorer)); a node that only scans
-  lists the blocks it has scanned back. The second demo node,
-  [`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), runs this
-  mode on a network of its own beside the L1-sequenced demo.
+  lists the blocks it has scanned back. The staging site's node,
+  [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml),
+  runs this mode on a network of its own, on another host than the
+  L1-sequenced demo.
 
 The mode and the pinned validator are part of a data directory's identity,
 like the consensus and the publisher.
@@ -712,14 +714,7 @@ keyfile import before it writes anything, compare the record
 with the configured network first (`Network::check`) and refuse another with
 `Error::OtherNetwork`, before any address is issued: the old account's roots
 are not this network's, so it could never spend what such an address
-received. The L2 deploy's identity check (`deploy/verify-l2-network.py`)
-checks the DA marker, scan origin, pinned keys, both windows and sequencing
-mode. It applies the node defaults for the windows and sequencing mode
-(B = 10000, A = 100, L1 sequencing). It refuses to install changes to these
-settings over an existing L2 network because they can invalidate its
-checkpoint and its signed blocks. The L2 deploy renders
-its node config once (`deploy/render-l2-node-config.sh`) and builds the
-browser's `network.json` from that rendered file, the one it installs.
+received.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
@@ -1500,13 +1495,12 @@ remain if an earlier carrier settles the bundle after the current generation
 has saved a signed attempt that never relayed. This includes an outstanding
 legacy carrier landing after an undrained upgrade.
 
-The L2 deploy keeps `da-publications.json` with the log and queue
-during a status-65 ledger rebuild (`deploy/rebuild-l2-ledger.sh`). A new
-network (status 66) sets those files aside. The main L1 deploy moves the
-entire node directory aside on either status, and the staging deploy sets
-its node's whole state aside every time, since each staging deploy starts a
-new network (`deploy/staging/restart-node.sh`). Pending attempts are then
-absent from the active directory, so a resubmission can fund a new anchor.
+The main L1 deploy fails on status 65 or 66 with the data in place, and
+moves the entire node directory aside only when it starts a new network
+(`deploy/install-node.sh`); an explicit staging reset sets the staging
+node's whole state aside, since it starts a new network
+(`deploy/staging/restart-node.sh`). Pending attempts are then absent from
+the active directory, so a resubmission can fund a new anchor.
 
 A validator setup requires its pinned signing key before it can admit
 transactions or persist. The publisher audit log includes `carried` events,
@@ -1518,9 +1512,11 @@ A rollback that keeps the signed publisher state works only between
 builds that are otherwise compatible: the same consensus version, and the
 same publisher log apart from `carried`. Across a consensus-version change
 the older binary refuses the log (status 66), and its deploy sets the
-signed state aside. A staging deploy retains none: deploying an older
-build there starts a new network like any other deploy. Between compatible
-builds, to roll back an L2 VPS deploy while retaining its signed publisher
+signed state aside. An ordinary staging deploy refuses a build that
+changes the network identity, as a consensus-version change does; only an
+explicit reset (`reset_staging_network`) starts a new network there, and it
+retains none of the old one's signed state. Between compatible
+builds, to roll back a validator node while retaining its signed publisher
 state, pause
 submissions, drain pending publications, and wait until the newest landing
 has six confirmations. Stop the node and back up
@@ -1593,14 +1589,10 @@ have signed history skipped, and changes nothing. That log should replay, so
 it is damaged and is restored from a backup; a refusal by the ledger has one
 more cause, which the error names first: a pinned validator key other than
 the one the log was signed with, corrected in the configuration.
-The L2 deploy
-keeps `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
-rebuild; on status 66, and only then, it moves both to the dated backup
-with the ledger and starts the node again. That is a new network under the
-same keys, marker and scan start height: every coin of the old one is gone.
-(Staging does not wait for either status: every deploy there starts a new
-network under a marker and a scan start height of its own, so its node
-replays nothing and scans none of the old network's batches.)
+(A staging reset does not wait for either status: it starts a new network
+under a marker and a scan start height of its own, so its node replays
+nothing and scans none of the old network's batches. An ordinary staging
+deploy keeps the network and refuses a build that would change its identity.)
 The old network's batches are still on the DA layer in the new one's scan
 range. The validator signs each block, and each root, together with the
 [network identity](#network-identity) ([protocol](protocol.md#batches)),
@@ -1691,10 +1683,18 @@ anchors proceeds to fork discovery and reconciliation. An empty backend, or
 one whose tip is below every saved replay anchor, waits rather than discarding
 history.
 Transient reads retry. Only a proven stale scan exits 65; other fatal
-scan errors exit 1. The L2 deploy stops the node, confirms it is inactive, and
-rebuilds its shared `archive/` ledger in place while retaining `bundles.jsonl`
-and `queue.bin`. Other ledger and derived-index files move into a dated backup
-matched by the existing seven-day prune job. Courier data stays untouched.
+scan errors exit 1. An operator who rebuilds a validator node's ledger stops
+the node and keeps `bundles.jsonl`, `queue.bin` and `da-publications.json`
+in place in its ledger directory (the first configured `data_dir`,
+`[archive]` before `[vrpc]` before `[publisher]`; `archive/` on staging),
+moving the other ledger and
+derived-index files aside, `state.bin` among them. A node without
+`ledger_start_permit` then starts a new ledger and replays its log into it.
+A guarded node, as staging is after an upgrade, refuses the directory
+without a checkpoint (status 77) before the publisher replays anything, so
+the operator first writes the network's nonce into the file
+`ledger_start_permit` names; the node uses the permit up when it writes the
+rebuilt ledger's first checkpoint.
 In either sequencing mode startup also writes a durable landing-reconciliation event: claims beyond the
 checkpointed DA cursor are cleared, and a reset with no cursor clears every
 old landing. The original signed blocks and batches remain available and lost
@@ -1705,7 +1705,7 @@ discarded; only a log of another consensus version (status 66, above) is set
 aside by a deploy.
 The publisher replays its log into the rebuilt ledger and checkpoints it
 before the scan starts, so the scan resumes rather than seeding at the tip:
-from `scan_start_height` when one is set, as the L2 deployment's is, and
+from `scan_start_height` when one is set, as staging's is, and
 otherwise from DA height 0. That finds every earlier batch again but reads the
 whole chain before services start, so the node warns at startup when it is
 about to scan from height 0 without having been asked

@@ -219,6 +219,20 @@ fi
         self.assertNotIn(f'amount = {amount}\n', candidate)
         self.assertIn('campaign_repeat = true', candidate)
 
+    def test_publishing_carrier_changes_without_a_reset(self):
+        # da_publish is not part of the network identity: it picks the
+        # carrier the node writes with, and every node reads both, so a
+        # network running without it upgrades in place.
+        self.assertIn('\nda_publish = "witness"\n', self.config)
+        self.installed.write_text(self.installed.read_text()
+                                  .replace('\nda_publish = "witness"\n', '\n'))
+        result = self.prepare(self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidate = self.candidate.read_text()
+        self.assertIn('\nda_publish = "witness"\n', candidate)
+        self.assertIn(f'marker = "{OLD_MARKER}"', candidate)
+        self.assertIn(f'nonce = "{OLD_NONCE}"', candidate)
+
     def assert_installed_release(self):
         self.assertEqual(self.sdk_list.read_text().split(), [OLD_SDK])
         self.assertIn('BUILD=old', (self.install / 'glass').read_text())

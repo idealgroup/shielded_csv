@@ -1,8 +1,7 @@
 """One main revision deploys main before the independent dev-wallet host.
 
 These checks read workflow control fields; they never dispatch a run or use
-the deployment credentials. The legacy validator-demo network is separate
-from dev-wallet and is deliberately outside this automatic pipeline.
+the deployment credentials.
 """
 import json
 import os
@@ -85,7 +84,7 @@ class DeployAutomation(unittest.TestCase):
                          "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.recover_faucet")
         self.assertIn(value(dev_job, 'needs', 4), ['deploy', '[deploy]'])
         self.assertEqual(value(dev_job, 'uses', 4), './.github/workflows/deploy-staging.yml',
-                         'dev-wallet uses the actual staging host, not the legacy validator-demo network')
+                         'dev-wallet uses the actual staging host')
         self.assertEqual(value(dev_job, 'secrets', 4), 'inherit')
         self.assertNotRegex(value(dev_job, 'if', 4) or '', r'\b(?:always|failure|cancelled)\s*\(',
                             'dev must not bypass a failed/cancelled main deployment')
@@ -115,9 +114,6 @@ class DeployAutomation(unittest.TestCase):
                 self.assertEqual(len(actions), 1)
                 self.assertIn(value(actions[0], 'ref', 10), [None, '${{ github.sha }}'],
                               'checkout must use the caller event SHA, not a floating deployment branch')
-        call = block(block(self.main, 'jobs'), 'deploy-dev', 2)
-        self.assertNotIn('deploy-l2.yml', call)
-        self.assertNotIn('validator-demo', block(self.dev, 'on'))
 
     def test_dev_keeps_its_host_environment_and_a_distinct_non_cancelling_lock(self):
         job = block(block(self.dev, 'jobs'), 'deploy', 2)
@@ -125,8 +121,6 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(value(job, 'runs-on', 4), '[self-hosted, chat-demo]')
         self.assertIn('${{ vars.DEPLOY_HOST }}', job)
         self.assertIn('${{ secrets.DEPLOY_SSH_KEY }}', job)
-        self.assertNotIn('environment: l2-demo', job)
-        self.assertNotIn('secrets.GLASS_L2_DA_SECRET', job)
         main_lock = block(self.main, 'concurrency')
         dev_lock = block(self.dev, 'concurrency')
         self.assertEqual(value(dev_lock, 'group', 2), 'deploy-staging')

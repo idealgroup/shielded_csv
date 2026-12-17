@@ -17,8 +17,9 @@ An explicit staging reset starts a new network. This rewrites two settings of <c
   is installed and refuses a repeat). The marker is the first two bytes of the SHA-256 of <deploy>, a
   name for this deploy (the run's id and attempt), that are not in
   <record>, are not a marker staging had before the record was kept
-  (LEGACY) and are not set by one of the <other config>s, the demo
-  networks on the same chain; then of the hash of that hash, and so on.
+  (LEGACY), are not a retired demo network's (RETIRED) and are not set by
+  one of the <other config>s, the demo networks on the same chain; then of
+  the hash of that hash, and so on.
 - `scan_start_height`, where the node starts scanning: MARGIN blocks below
   <tip>, the DA chain's height now. Nothing of this network is published
   before the node starts, and the margin leaves the scan's first blocks a
@@ -36,6 +37,9 @@ import sys
 MARGIN = 6
 # Staging's markers from before the host kept a record of them.
 LEGACY = {"d3a7", "d3b6"}
+# Markers of demo networks on the same chain that no longer run, whose
+# publications stay on it: the validator-sequenced demo's.
+RETIRED = {"5c06"}
 _MARKER = re.compile(r'(?m)^marker = "([0-9a-fA-F]*)"$')
 _HEIGHT = re.compile(r"(?m)^scan_start_height = [0-9]+$")
 
@@ -84,7 +88,7 @@ def main(config_path, deploy, tip, record, *others):
         if len(pattern.findall(head)) != 1 or len(re.findall(rf"(?m)^[ \t]*{name}[ \t]*=", head)) != 1:
             raise SystemExit(f"{config_path} does not set {name} exactly once, in its plain form")
     rest = text[len(head):]
-    marker = choose_marker(deploy, recorded(record) | LEGACY | {marker_of(other) for other in others})
+    marker = choose_marker(deploy, recorded(record) | LEGACY | RETIRED | {marker_of(other) for other in others})
     height = int(tip) - MARGIN
     head = _MARKER.sub(f'marker = "{marker}"', head)
     head = _HEIGHT.sub(f"scan_start_height = {height}", head)

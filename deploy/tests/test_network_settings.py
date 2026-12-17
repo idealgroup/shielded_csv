@@ -2,9 +2,10 @@
 settings from its config, or stops the build: never a default the node does
 not have.
 
-The three generators are the main and L2 deploys' network-identity.py (the
-L2 one on the config render-l2-node-config.sh renders from the template) and
-staging's network-json.py, all reading through deploy/node_config.py.
+The two generators are the main deploy's network-identity.py and staging's
+network-json.py, both reading through deploy/node_config.py. The config
+renderer render-l2-node-config.sh, which puts a validator key, scan start
+height and host in place of a template's placeholders, is checked here too.
 """
 import json
 import os
@@ -24,7 +25,6 @@ LOCAL = json.loads((ROOT / 'web/client/network.json').read_text())
 IDENTITY = ROOT / 'deploy/network-identity.py'
 STAGING = ROOT / 'deploy/staging/network-json.py'
 RENDER = ROOT / 'deploy/render-l2-node-config.sh'
-L2_KEYS = {'L2_VALIDATOR_PUBKEY': 'b0' * 32, 'DEPLOY_HOST': 'l2.example'}
 
 # (section, key, a plain value line's right-hand side) for every setting of
 # the network identity, and the validator key the wallet pins.
@@ -40,21 +40,12 @@ SETTINGS = [
 
 def run_generator(name, config):
     """Run generator `name` on `config` (text) and the checked-in local
-    network.json, as its workflow does (the L2 one on the config rendered
-    from `config` with the keys of L2_KEYS). Returns (result, network)."""
+    network.json, as its workflow does. Returns (result, network)."""
     with tempfile.TemporaryDirectory() as temporary:
         toml = Path(temporary) / 'glass_coins.toml'
         toml.write_text(config)
         network_path = Path(temporary) / 'network.json'
         network_path.write_text(json.dumps(LOCAL, indent=2) + '\n')
-        if name == 'l2':
-            rendered = Path(temporary) / 'rendered.toml'
-            render = subprocess.run(['bash', str(RENDER), str(toml), str(rendered)],
-                                    env={**os.environ, **L2_KEYS, 'L2_SCAN_START_HEIGHT': '7'},
-                                    capture_output=True, text=True)
-            if render.returncode != 0:
-                return render, json.loads(network_path.read_text())
-            toml = rendered
         if name == 'staging':
             command = [STAGING, 'staging.example.org', 'faucet.staging.example.org']
         else:
@@ -66,7 +57,6 @@ def run_generator(name, config):
 
 GENERATORS = {
     'main': (ROOT / 'deploy/glass_coins.toml').read_text(),
-    'l2': (ROOT / 'deploy/glass_coins_l2.toml').read_text(),
     'staging': (ROOT / 'deploy/staging/glass_coins.toml').read_text(),
 }
 
@@ -287,8 +277,6 @@ class Generators(unittest.TestCase):
 
     def test_a_publisher_key_the_node_does_not_parse_stops_the_build(self):
         for name, config in GENERATORS.items():
-            if name == 'l2':
-                continue  # its publisher key is rendered in, and checked there
             for broken in ['ff' * 32, 'd0' * 32, '00' * 32]:
                 with self.subTest(generator=name, key=broken[:2]):
                     edited = in_section(without(config, 'publisher', 'pubkey'), 'publisher', f'pubkey = "{broken}"')
@@ -323,14 +311,12 @@ class Generators(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(network['validator'], custom.lower())
                 self.assertNotEqual(network['validator'], LOCAL['validator'])
-                # The L2 render puts the publisher's key in place of its
-                # placeholder wherever it stands, so that one is a key there.
                 # 64 hex digits are not yet a key: the node parses an x-only
                 # key, and refuses an x at or above the field prime, or one
                 # no point on the curve has.
                 for broken in [None, 'pubkey = "d0d0"', 'pubkey = "L2_VALIDATOR_PUBKEY_OTHER"',
                                'pubkey = "' + 'ff' * 32 + '"', 'pubkey = "' + 'd0' * 32 + '"',
-                               *(['pubkey = "L2_PUBLISHER_PUBKEY"'] if name != 'l2' else [])]:
+                               'pubkey = "L2_PUBLISHER_PUBKEY"']:
                     edited = without(config, 'validator', 'pubkey') if broken is None else set_key(config, broken)
                     result, network = run_generator(name, edited)
                     self.assertNotEqual(result.returncode, 0, broken)
@@ -342,14 +328,14 @@ class Generators(unittest.TestCase):
         # the local file's. A [publisher] pubkey equal to the validator's
         # changes nothing; any other stops the build, as the node refuses to
         # start with it.
-        for name in ['l2', 'staging']:
+        for name in ['staging']:
             config = GENERATORS[name]
             with self.subTest(generator=name):
                 result, network = run_generator(name, config)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn('publisher_key', network)
-                same = in_section(config, 'publisher', 'pubkey = "L2_VALIDATOR_PUBKEY"' if name == 'l2'
-                                  else f'pubkey = "{node_config.setting(config, "validator", "pubkey")}"')
+                same = in_section(config, 'publisher',
+                                  f'pubkey = "{node_config.setting(config, "validator", "pubkey")}"')
                 result, named = run_generator(name, same)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(named, network)
@@ -359,24 +345,77 @@ class Generators(unittest.TestCase):
                 self.assertIn('[publisher] pubkey', result.stderr)
                 self.assertEqual(unchanged['chain'], 'local')
 
-    def test_l2_keys_are_the_rendered_configs(self):
-        result, network = run_generator('l2', GENERATORS['l2'])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(network['validator'], L2_KEYS['L2_VALIDATOR_PUBKEY'])
-        self.assertNotIn('publisher_key', network)
-        # The unrendered template names no key, and the script takes no
-        # option that would keep one from network.json instead.
+    def test_a_template_with_placeholder_keys_stops_the_build(self):
+        # A config names its keys by placeholders until it is rendered; the
+        # script takes no option that would keep a key from network.json
+        # in their place.
+        template = in_section(without(GENERATORS['staging'], 'validator', 'pubkey'), 'validator',
+                              'pubkey = "L2_VALIDATOR_PUBKEY"')
         with tempfile.TemporaryDirectory() as temporary:
+            toml = Path(temporary) / 'glass_coins.toml'
+            toml.write_text(template)
             path = Path(temporary) / 'network.json'
             path.write_text(json.dumps(LOCAL))
             for flags in [[], ['--publisher-placeholder', 'L2_PUBLISHER_PUBKEY',
                                '--validator-placeholder', 'L2_VALIDATOR_PUBKEY']]:
                 with self.subTest(flags=flags):
-                    result = subprocess.run([sys.executable, str(IDENTITY), *flags,
-                                             str(ROOT / 'deploy/glass_coins_l2.toml'), str(path)],
+                    result = subprocess.run([sys.executable, str(IDENTITY), *flags, str(toml), str(path)],
                                             capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(json.loads(path.read_text()), LOCAL)
+
+
+# A template as render-l2-node-config.sh takes one: the validator key, the
+# scan start height and the public host as placeholders.
+TEMPLATE = ('sequencing = "validator"\nscan_start_height = 0\n[validator]\npubkey = "L2_VALIDATOR_PUBKEY"\n'
+            '[courier]\nurl = "https://DEPLOY_HOST/courier"\n')
+RENDER_ENV = {'L2_VALIDATOR_PUBKEY': 'b0' * 32, 'L2_SCAN_START_HEIGHT': '123456', 'DEPLOY_HOST': 'l2.example'}
+
+
+class Render(unittest.TestCase):
+    def render(self, base, template=TEMPLATE, **env):
+        """Render `template` in `base`; returns the result and the output path."""
+        (base / 'template.toml').write_text(template)
+        output = base / 'out.toml'
+        result = subprocess.run(['bash', str(RENDER), str(base / 'template.toml'), str(output)],
+                                env={**os.environ, **RENDER_ENV, **env}, capture_output=True, text=True)
+        return result, output
+
+    def test_the_placeholders_are_filled_and_the_output_is_private(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, output = self.render(Path(temporary))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(output.stat().st_mode & 0o077, 0)
+            text = output.read_text()
+            self.assertIn('pubkey = "' + 'b0' * 32 + '"\n', text)
+            self.assertIn('scan_start_height = 123456\n', text)
+            self.assertIn('\nurl = "https://l2.example/courier"\n', text)
+            self.assertNotIn('L2_VALIDATOR_PUBKEY', text)
+            self.assertEqual(node_config.app_settings(text)['validator'], 'b0' * 32)
+        with tempfile.TemporaryDirectory() as temporary:
+            result, output = self.render(Path(temporary), L2_SCAN_START_HEIGHT='4294967295')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('scan_start_height = 4294967295\n', output.read_text())
+
+    def test_an_invalid_value_leaves_no_output(self):
+        for name, value in [('L2_SCAN_START_HEIGHT', origin)
+                            for origin in ['', 'abc', '-1', '01', '4294967296', '99999999999999999999']] + \
+                           [('L2_VALIDATOR_PUBKEY', bad) for bad in ['', 'aa' * 31, 'zz' * 32, 'aa' * 32 + '#']] + \
+                           [('DEPLOY_HOST', bad) for bad in ['', 'Host.example', 'a/b', 'example.org-']]:
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as temporary:
+                result, output = self.render(Path(temporary), **{name: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'invalid {name}', result.stdout)
+                self.assertEqual(sorted(path.name for path in Path(temporary).iterdir()), ['template.toml'])
+
+    def test_a_template_without_the_origin_line_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, output = self.render(Path(temporary), TEMPLATE.replace('scan_start_height = 0',
+                                                                           'scan_start_height = 5'),
+                                         L2_SCAN_START_HEIGHT='7')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(sorted(path.name for path in Path(temporary).iterdir()), ['template.toml'])
+
 
 if __name__ == '__main__':
     unittest.main()

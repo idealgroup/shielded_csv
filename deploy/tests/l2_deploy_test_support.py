@@ -1,8 +1,8 @@
-"""Stateful commands for L2 readiness and recovery, isolated from Caddy tests.
-
-The shared Caddy transaction fixture models invocation IDs and recovery phases;
-this fixture supplies the deterministic clock and L2 process lifecycle instead.
-Neither fixture calls real host services or network endpoints.
+"""Stateful host commands for node readiness and recovery: a deterministic
+clock and a systemd, curl and Caddy stand-in, for the main and staging node
+tests and the Caddy transaction tests (including recovery of the retired L2
+demo's Caddy site, deploy/recover-l2-caddy.sh).
+It calls no real host services or network endpoints.
 """
 import json
 import os

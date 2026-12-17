@@ -4598,7 +4598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_rebuild_preserves_signed_blocks_and_drops_queued_sigils_the_ledger_holds() {
+    async fn a_ledger_reset_preserves_signed_blocks_and_drops_queued_sigils_the_ledger_holds() {
         use glass_core::testing::sigil_anchored;
         let base =
             std::env::temp_dir().join(format!("glass-deploy-rebuild-{}", std::process::id()));
@@ -4621,17 +4621,21 @@ mod tests {
         publisher.save_queue();
         let signed_log = std::fs::read(dir.join(LOG_FILE)).unwrap();
         drop(publisher);
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/rebuild-l2-ledger.sh");
-        assert!(
-            std::process::Command::new("bash")
-                .arg(script)
-                .arg(&dir)
-                .arg(base.join("backup"))
-                .status()
-                .unwrap()
-                .success()
-        );
+        // Reset the ledger while the node is stopped: every file but the
+        // queue, the signed-block log and the DA publication records moves
+        // aside, and those three stay in place.
+        let backup = base.join("backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_owned();
+            if !matches!(
+                name.to_str(),
+                Some("queue.bin" | "bundles.jsonl" | "da-publications.json")
+            ) {
+                std::fs::rename(&path, backup.join(name)).unwrap();
+            }
+        }
         assert_eq!(std::fs::read(dir.join(LOG_FILE)).unwrap(), signed_log);
         let mut recovered = sequencing_publisher(&da, &dir, &dir);
         assert_eq!(root(&recovered), second.root);
