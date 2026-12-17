@@ -177,6 +177,7 @@ impl Settings {
 }
 
 struct BridgeSettings {
+    provider: Option<crate::provider::Provider>,
     addr: String,
     data_dir: Option<PathBuf>,
     key: glass_core::claim::withdrawal::BridgeKey,
@@ -333,7 +334,77 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
         refuse("[publisher] pubkey is a public demo or test key")?;
     }
     if let Some(bridge) = &settings.bridge {
-        if bridge.payout_key.is_some() {
+        if let Some(provider) = &bridge.provider {
+            let payout = bridge
+                .payout_key
+                .context("provider needs a separate payout key")?;
+            let signer = funding(payout);
+            let ack = bridge.key.public().to_bytes();
+            let validator = settings
+                .validator_pubkey
+                .context("provider needs validator sequencing")?;
+            let vrpc = settings
+                .vrpc
+                .as_ref()
+                .context("provider needs a local vRPC ledger")?;
+            let local = |a: &str| {
+                a.parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+            };
+            anyhow::ensure!(
+                settings.publisher.is_none()
+                    && settings.validator.is_none()
+                    && settings.archive.is_none()
+                    && settings.courier.is_none()
+                    && settings.explorer.is_none()
+                    && vrpc.data_dir.is_some()
+                    && local(&vrpc.addr)
+                    && local(&bridge.addr)
+                    && settings.scan_start_height.is_some_and(|h| h > 0),
+                "provider needs an isolated loopback follower"
+            );
+            anyhow::ensure!(
+                !public_test_keys(funding).any(|k| k == signer)
+                    && signer != validator
+                    && signer.serialize() != ack
+                    && validator.serialize() != ack,
+                "provider signing keys must be distinct and private"
+            );
+            let gate = bridge
+                .gate
+                .as_ref()
+                .context("provider needs the X post gate")?;
+            let origin = gate
+                .issuer
+                .strip_suffix("/bridge")
+                .context("invalid post issuer")?;
+            provider.validate::<glass_core::relations::Mock>(
+                &settings.network().to_string(),
+                bridge.window,
+                2000,
+                origin,
+            )?;
+            anyhow::ensure!(
+                gate.oembed == crate::gate::OEMBED
+                    && gate.tokens == 8
+                    && gate.require == ["@ShieldedCSV"]
+                    && gate.epoch == "mainnet-1"
+                    && bridge.lightning == format!("{origin}/lightning")
+                    && bridge.depth == 1
+                    && bridge.policy.min_value.0 == 800
+                    && bridge.policy.max_value.map(|v| v.0) == Some(20000)
+                    && bridge.policy.scripts
+                        == glass_core::claim::withdrawal::WithdrawalPolicy::default().scripts,
+                "wrong mainnet bridge or gate policy"
+            );
+            if let Some(script) = &provider.rehearsal_target {
+                let script = ::bitcoin::ScriptBuf::from_bytes(hex::decode(script)?);
+                anyhow::ensure!(
+                    script.is_p2wpkh() || script.is_p2wsh() || script.is_p2tr(),
+                    "invalid rehearsal script"
+                );
+            }
+        } else if bridge.payout_key.is_some() {
             refuse(
                 "[bridge] payout_secret would pay real bitcoin for coins that are demo \
                  issuance; unset it, and the bridge records payouts only",
@@ -777,7 +848,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
 
     let bridge = if file.bridge.enable.unwrap_or(false) {
         use glass_core::claim::withdrawal::{BridgeKey, ScriptType, WithdrawalPolicy};
-        let secret = match file.bridge.secret.clone() {
+        let secret = match file
+            .bridge
+            .secret
+            .clone()
+            .or_else(|| secret_from_env("GLASS_BRIDGE_SECRET", file.bridge.enable))
+        {
             Some(hex) => {
                 SecretKey::from_str(&hex).context("parsing [bridge] secret as a hex key")?
             }
@@ -885,6 +961,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             None => None,
         };
         Some(BridgeSettings {
+            provider: file.bridge.provider.clone(),
             addr: file
                 .bridge
                 .addr
@@ -1010,6 +1087,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         bridge,
         bitcoind,
     };
+    if file.bridge.provider.is_some() {
+        anyhow::ensure!(
+            settings.da == MAINNET_DA && settings.bridge.is_some(),
+            "provider requires an enabled bitcoin bridge"
+        );
+    }
     if settings.da == MAINNET_DA {
         refuse_unsafe_mainnet(&settings)?;
     }
@@ -3045,6 +3128,28 @@ where
         // The publisher signs receipts: under validator sequencing that is
         // the validator.
         let receipt_key = s.publisher_key;
+        if let Some(policy) = &cfg.provider {
+            let payer = payer.as_ref().context("missing bridge payer")?;
+            let dir = cfg
+                .data_dir
+                .as_deref()
+                .context("missing provider directory")?;
+            // Establish the dedicated watch-only descriptor before advertising readiness.
+            payer
+                .utxos(&Default::default(), None)
+                .await
+                .context("watching bridge funding address")?;
+            policy.bind(
+                dir,
+                &format!(
+                    "bridge:{}:{}:{:?}",
+                    hex::encode(cfg.key.public().to_bytes()),
+                    payer.address(),
+                    cfg.window.closes()
+                ),
+                &[bridge::LOG_FILE, "gate.key"],
+            )?;
+        }
         let config = BridgeConfig {
             key: cfg.key.clone(),
             receipt_key,
@@ -3092,9 +3197,10 @@ where
             bridge: Bridge<S>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
+            policy: Option<crate::provider::Provider>,
             window: glass_core::claim::withdrawal::WithdrawalWindow,
         ) -> std::io::Result<Arc<Bridge<S>>> {
-            let bridge = bridge.with_window(window);
+            let bridge = bridge.with_window(window).with_provider(policy)?;
             let bridge = match payer {
                 Some(payer) => bridge.with_payer(payer)?,
                 None => bridge,
@@ -3120,6 +3226,7 @@ where
                     )?,
                     payer,
                     gate,
+                    cfg.provider.clone(),
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
@@ -3140,6 +3247,7 @@ where
                     )?,
                     payer,
                     gate,
+                    cfg.provider.clone(),
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
@@ -3396,6 +3504,13 @@ async fn check_mainnet_bitcoind(
         settings.bitcoind.url,
         info.chain
     );
+    if settings
+        .bridge
+        .as_ref()
+        .is_some_and(|b| b.provider.is_some())
+    {
+        anyhow::ensure!(info.synced, "payout follower needs a synced Bitcoin Core");
+    }
     Ok(info.prune_height)
 }
 

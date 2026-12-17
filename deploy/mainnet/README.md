@@ -168,8 +168,8 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
-paying BTC. The bundled `glass lightning` refuses mainnet too. **This
-release includes no mainnet payout signer.** Operators must independently
+paying BTC. The bundled `glass lightning` refuses mainnet too. The [private bridge](private-bridge.md) is a separate follower.
+Public signing remains blocked on the real verifier. Operators must independently
 supply both compatible services, including their own dedicated funds,
 persistent state and recovery. A staging binary or recording bridge cannot
 satisfy the checks. Without both, deployment stops before ledger creation.

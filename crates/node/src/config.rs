@@ -258,6 +258,8 @@ pub struct ValidatorSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeSection {
+    /// Explicit, pinned policy on the separate payout follower only.
+    pub provider: Option<crate::provider::Provider>,
     /// Whether the node runs this service.
     pub enable: Option<bool>,
     /// Address the bridge binds its REST API on.
