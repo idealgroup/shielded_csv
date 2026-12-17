@@ -29,9 +29,9 @@ issuance. Operators must accept and bound that risk independently.
    files. **Skip both `Deploy/reset_network` and `Deploy
    staging/reset_staging_network`.** Neither starts the Bitcoin network. No
    push runs the mainnet job.
-3. Prepare the host and both payout services below. Verify the public values
-   from the exact release offline. Separately approve the runner, launch,
-   operator budgets and funding. Lower both names' DNS TTL a day ahead.
+3. Prepare the host, its validator key and both payout services below.
+   Verify the public values from the exact release offline. Separately
+   approve the runner, launch, operator budgets and funding. Lower both names' DNS TTL a day ahead.
 4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
    from `main` with `first_start=true` once, while the names still point at
    the Mutinynet host. The installer starts and checks every service on
@@ -120,10 +120,13 @@ public test credentials.
 | --- | --- |
 | `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
 | `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
-| `MAINNET_VALIDATOR_PUBKEY` | X-only public key matching the new validator secret |
+| `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
-| Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_VALIDATOR_SECRET`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and separate validator and DA keys. Only the node gets the latter two, via a root-only systemd environment file. |
+| Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and the DA key. Only the node gets the latter, via a root-only systemd environment file. |
+
+The validator's secret key is no input of the workflow, and no GitHub secret
+holds it: it is a file made on the host, below.
 
 Use a dedicated Linux host. Install and sync Bitcoin Core 28+ as
 `bitcoind.service` using [mainnet-bitcoin.conf](../mainnet-bitcoin.conf).
@@ -150,6 +153,87 @@ Install these host-only files there before the first dispatch.
 - `payouts-mainnet.json` (root, 0644) holds public pins and limits only.
   Establish them independently with each operator as described below.
   No payout key, LND credential or OAuth secret belongs in Git or this file.
+- The validator's key file `/var/lib/glasscoins/mainnet-validator-key/validator.key`
+  (`glass-mainnet-node`, 0600, in a directory of its own that the node may
+  write) and, beside it on this host, its leaf stores in
+  `/var/lib/glasscoins/validator-mainnet` (`glass-mainnet-node`, 0700), as
+  `[validator]` in [the config](../glass_coins_mainnet.toml) names them.
+
+The validator signs roots, blocks and receipts with one stateful XMSS
+service key ([The validator key](../../docs/consensus.md#the-validator-key)).
+Generate it once, on this host, before the first dispatch, with a `glass`
+built from the release for this host's system (as for the identity below)
+and copied there for the purpose. Keygen builds the eighty subtrees one
+after another on one thread, about 100 minutes, and prints the key last, so
+run it where a dropped connection does not end it (tmux):
+
+```sh
+install -d -m 700 -o glass-mainnet-node -g glass-mainnet-node \
+  /var/lib/glasscoins/mainnet-validator-key
+GLASS_SERVICE_SEED=$(openssl rand -hex 32) ./glass node keygen \
+  --out /var/lib/glasscoins/mainnet-validator-key/validator.key --leaves 0 5242880 \
+  --data-dir /var/lib/glasscoins/validator-mainnet
+chown -R glass-mainnet-node:glass-mainnet-node \
+  /var/lib/glasscoins/mainnet-validator-key /var/lib/glasscoins/validator-mainnet
+chmod 700 /var/lib/glasscoins/validator-mainnet
+```
+
+It prints `service_key = "<98 hex digits>"` last. Set
+`MAINNET_VALIDATOR_SERVICE_KEY` to the digits alone, then delete the copied
+binary, and delete the `GLASS_MAINNET_VALIDATOR_SECRET` repository secret if
+one was ever set: nothing reads it. The seed exists only in that command's
+environment: keep it nowhere. If keygen is interrupted after it wrote the key
+file and before it printed the key, that key has signed nothing: delete the
+key file and the data directory's `subtree-*` files and run it again.
+
+**Leaf budget.** `--leaves` must be `service_leaves` in the config, and the
+network's identity names the key, so its range is the network's lifetime.
+The range is whole bottom subtrees of 2^16 leaves, and the duties split it:
+roots sign in the first quarter, blocks in the second, receipts in the
+second half. One subtree gives blocks 16,384 leaves, about 9.1 hours of
+continuous 2-second blocks (a block is made only when sigils are queued).
+`service_leaves = [0, 5242880]`, eighty subtrees, gives 1,310,720 blocks,
+about 30 days of continuous blocks (the seven-day campaign is 302,400),
+1,310,720 attested roots and 2,621,440 receipts. Keygen over forty subtrees
+took 50.7 minutes on an Apple M1 Max (release build, one thread, load
+average 40 falling to 2), with 90 MiB peak resident memory and three 2.0 MB
+subtree caches; eighty are not measured and should take twice as long. The
+range may be
+changed until the key is generated, `service_leaves` and `--leaves`
+together; afterwards a new range is a new key and a new network. When a
+duty's quarter or half is used up, that duty stops for good (no more
+blocks, roots or receipts).
+
+**The used marker.** Before it first opens the leaf stores the node writes
+`validator.key.used` beside the key file; from then on it refuses to start
+if any of `roots.leaves`, `blocks.leaves` and `receipts.leaves` is missing,
+rather than create a store that would sign used leaves again. The marker
+holds nothing secret and belongs with the key file: never move one without
+the other. A refusal means the stores must be put back as they were (a
+directory moved back, a disk remounted); never delete the marker to get
+past it, unless the key is being retired. It does not catch a
+leaf store rolled back to an older snapshot, which has all three files:
+never restore one.
+
+**The block check.** After it has caught up with Bitcoin at startup and
+before it sequences, the node refuses to start if `blocks.leaves` has no
+record of the last block the ledger holds: the store is behind the chain,
+lost or restored from an older copy, and signing from it would reuse
+leaves. Put back the store that signed; never work around it. It does not
+catch blocks signed but not yet published when a copy was taken, the root
+and receipt stores, or the key file running on two hosts.
+
+Before every install, and before every start of the node (its unit's
+`ExecStartPre`, a plain restart included), the key file is checked against
+the config's service key, its owner and mode, and the leaf stores, all
+three once the marker exists (deploy/check-validator-key.py); nothing is
+changed or started otherwise. No deploy makes, copies or replaces either.
+Never copy the key file, alone or with its leaf stores, to another machine,
+never back it up to restore elsewhere, and never put the seed, the key file
+or a leaf store in Git, a GitHub secret or `node-mainnet.env`: two signers
+of one key, or a leaf store older than the last signature, let anyone forge
+under it. The staging rehearsal has its own placeholder key, key file and
+leaf stores on its own host; never reuse them here.
 
 To derive the identity offline, set the public rendering variables in a
 clean build of the combined release. Use a temporary copy of the wallet
@@ -186,7 +270,9 @@ caller bypasses the wallet or reuses a previous status.
 - **Bitcoin bridge, `127.0.0.3:9560`.** Implement the [bridge
   API](../../API.md#bridge) including signed acknowledgements, claim
   recovery, post tokens and broadcast payouts. Verify against this ledger
-  and its validator, including the carrier's Bitcoin confirmations. Keep
+  and its validator, including the carrier's Bitcoin confirmations. Its
+  `/status` must report the validator's service key as `receipt_key` (98
+  hex digits); a bridge built for a 32-byte validator key is refused. Keep
   claims, issuance records and the gate signing key together across restarts.
   The launch policy uses depth 1, native P2WPKH/P2WSH/P2TR, positive fees
   and 800–20,000 sats. Check posts directly at
@@ -284,7 +370,10 @@ under `/var/lib/glass-mainnet-faucet`. Keep the wallet, ledger, queues,
 backups, and each names registry's `names.json`, `used.bin` and `escrow/`
 together. Retain the installed configuration, node credentials and root
 record `/etc/glasscoins/network-mainnet` of the network ID, genesis amount
-and faucet address. Block 1 binds that address to its issuance. Keep the
+and faucet address. The validator's key file, its used marker and its
+leaf stores stay on this host as they are: a lost leaf store cannot be restored from a backup,
+since an older one would sign its used leaves again; lost, this network's
+validator signs no more. Block 1 binds that address to its issuance. Keep the
 faucet wallet directory's `welcomed.json` and, until the campaign ends,
 its `tokens.key`, `issued.json` and `spent.json` with the wallet: an empty
 spent or issuance record would pay redeemed tokens or enrol accounts

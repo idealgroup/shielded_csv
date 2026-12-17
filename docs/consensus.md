@@ -382,10 +382,10 @@ config:
   this mode the validator is the publisher: there is no separate publisher
   key, the ledger leaves (the `(sigil, publisher)` leaf, the stored sigil
   records and the inclusion proofs, all in their unchanged formats) hold the
-  validator's x-only key, and the receipt is the validator's
-  (`ValidatorKey::receipt`), so a node that publishes must run the validator.
-  `[publisher] secret` is not read there, and a `[publisher] pubkey` other
-  than the validator's refuses the node's startup.
+  validator's 32-byte service ID (`PublisherId`), and the receipt is the
+  validator's (`ValidatorKey::receipt`, [receipts](#receipts)), so a node
+  that publishes must run the validator. `[publisher] secret` and
+  `[publisher] pubkey` are not read there.
 
   Blocks reach the DA layer afterwards in **batches**
   (`crates/core/src/ledger/batch.rs`). The flush loop checks every
@@ -411,12 +411,13 @@ config:
   [batches](protocol.md#batches)). Under this mode the publisher is the
   validator: there is no separate publisher key or signature, the validator's
   signature is the only one over a block, and the ledger leaves attribute
-  every sigil to the validator's key. That signature is over the network
-  identity (which includes the consensus version and, under this mode, the
-  validator key), the block's ordinal, its body and its root. The node knows
-  the identity and the rest travels with the block, so
+  every sigil to the validator's service ID. That signature is the
+  validator's service signature ([the validator key](#the-validator-key))
+  over the network identity (which includes the consensus version and, under
+  this mode, the validator key), the block's ordinal, its body and its root.
+  The node knows the identity and the rest travels with the block, so
   the node checks it as it reads the block, against the pinned validator
-  (`LedgerConfig::validator`, `[validator] pubkey`). It also refuses a block
+  (`LedgerConfig::validator`, `[validator] service_key`). It also refuses a block
   whose body is out of its unique order or that holds a sigil the rules
   reject. A block's account signatures are covered by its batch's
   aggregate alone, so they can be checked only with the whole batch, and a
@@ -624,6 +625,143 @@ identity: changing which publications are scanned can change the ledger
 history. Nodes record it with their data directory; wallets rely on their
 pinned validator rather than configuring the scan origin.
 
+### The validator key
+
+The validator signs with one stateful hash-based **service key**
+(`glass_core::xmss`, height 32; idealgroup/shielded_csv#318, "Service
+key"): a 49-byte public key, 1,637-byte signatures, and a 32-byte service ID
+`H(0x3b ‖ service_key)` that the ledger and the network identity name. Its
+active leaves `[start, end)` are whole bottom subtrees of 2^16 leaves, and
+`Duties::of` splits them among the key's three duties: roots sign in the
+first quarter, blocks in the second, receipts in the second half. Each duty
+has its own signer and its own durable leaf store (`roots.leaves`,
+`blocks.leaves`, `receipts.leaves` in `[validator] data_dir`), so one duty
+running out never stops another. The secret key lives in its own file
+(`[validator] service_key_file`, mode 0600), written offline by `glass node keygen`
+from a seed and the leaf range, which prints the public key for
+`[validator] service_key`.
+
+**Leaf budget.** A leaf signs one message, once: a store reserves a leaf,
+durably, before its signature leaves the signer, and never reserves a leaf
+twice, a restart included (a torn record burns its leaf). Each store keys a
+leaf by a slot that holds one message: a root's slot is its message, a
+block's is its ordinal under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`),
+a receipt's is its message. The same message at its slot is answered with
+its signature again and takes no leaf; another message at a taken slot is
+refused (`SignError::Taken`). Running out is `SignError::Exhausted` for that
+duty alone.
+
+**Bottom subtrees.** Signing at a leaf needs its bottom subtree's 2^16
+one-time leaves, about a minute to build. The three duties' signers are
+handles on one key and share its subtrees (`ServiceSecretKey::share`): a
+subtree is built once, however many duties sign in it at the same time,
+and the key holds the six it used last (`xmss::SUBTREES`, about 4 MiB each).
+The node caches them in `[validator] data_dir` as `subtree-<index>`
+(`"GLXSUBT1" ‖ index_le64 ‖ leaves[2^16][31]`, 2,031,632 bytes), written
+whole or not at all (a synced temporary file renamed). The leaves are hashes
+of one-time public keys, public values that signatures reveal as siblings,
+so the cache is not secret. At startup the node loads the files of the
+subtrees its duties sign in next, each only once its levels rebuilt from
+the leaves reach the key's own node for that subtree: a torn, corrupt or
+foreign file is not loaded, and is built and written over. A thread then
+checks every 10 s for a subtree a duty will reach and the cache lacks,
+builds it and writes it: a duty's next leaf's subtree, and the following
+one inside its range once the duty is in its current subtree's second
+half, so crossing into it does not stall as long as the duty takes more
+than about 70 s to sign through 32,768 leaves. `glass node keygen
+--data-dir <[validator] data_dir>` leaves each duty's first subtree there,
+so even the node's first signatures build nothing. A key file installed
+without its cache costs one build on
+the node's first start, shared by the duties and written for every later
+start. Files of subtrees no duty signs in again may be deleted.
+
+Measured on an Apple M1 Max, release build, one bottom subtree `[0, 65536)`
+(all three duties in subtree 0): `glass node keygen --data-dir` 62.6 s at
+load average 26 falling to 13 (peak memory footprint 8.4 MiB; a 106-byte
+key file, mode 0600, and a 2.0 MB `subtree-0`). Then a validator restarted
+from that key file and data directory, in-process (read the key file, open
+the leaf stores, load and check the cache), at load average 11 to 12: start
+13–33 ms, then its first root signature 5–16 ms, first block 4–6 ms and
+first receipt 4–6 ms. With the cache file removed, or one byte of it
+flipped, the first root took 61.3 s and 61.8 s (the one build, shared with
+the cache thread), the first block and receipt right after it 15–17 ms
+and 6–8 ms, and the next restart was again 14 ms and milliseconds.
+
+**Operating the key.** Generate it offline, on the machine that will run
+the validator or one that hands over only the key file: `GLASS_SERVICE_SEED`
+(or `--seed`) is read once, and the key file is the only copy of the key
+that the node needs, so keep the seed nowhere. Keep the file mode 0600,
+owned by the node's user, outside any directory a deploy resets or moves
+aside, and keep `[validator] data_dir` beside it on the same machine. Never
+copy a key file together with its leaf files, or the key file alone, to a
+second machine: two signers of one key sign different messages at the same
+leaf, which is what lets anyone forge under it. A restored backup of the
+leaf files is a second machine in time: never sign from one older than the
+last signature. Each duty spends its own range: when the roots quarter is
+used up the validator attests no more roots (wallets cannot verify proofs);
+when the blocks quarter is, it sequences no more blocks; when the receipts
+half is, `POST /tx` answers `503 no-receipt` and admits nothing. Under L1
+sequencing a new key is a trust update for every wallet
+([wallet](wallet.md#rotating-the-validator-key)); under validator
+sequencing the network identity names the key, so its active range is the
+network's lifetime: one subtree gives 16,384 blocks (a block is sequenced
+only when sigils are queued; a network never idle spends them in about 9
+hours at `T_L2` = 2 s), 16,384 attested roots and 32,768 receipts, and a key
+over `n` subtrees `n` times that, at about a minute of keygen each.
+
+**The used marker.** Before the node first opens a key's leaf stores it
+writes `<service_key_file>.used` (`GLXUSED1`, synced with its directory)
+beside the key file, in a directory other than `[validator] data_dir`
+(`glass_node::validator::key_file_stores`). Once it exists, a missing
+`roots.leaves`, `blocks.leaves` or `receipts.leaves` refuses the start,
+naming the file, and is never created: the key has signed, and a fresh
+store would sign its used leaves again. A marker the node cannot write
+refuses the start too. The marker holds nothing secret and travels with the
+key file, not the stores. A refusal means the stores must be put back as
+they were; deleting the marker to get past it is only for a key being
+retired. It does not catch a store rolled back to an older copy, which has
+all three files. `deploy/check-validator-key.py` checks the same before a
+deploy.
+
+**The block check.** Under validator sequencing, once the node has caught
+up with the DA layer at startup and before it sequences, it refuses to
+start if the ledger's last block from the first signed ordinal on (every
+one this key's: the network identity names the key) has no record at its
+slot `H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)` in `blocks.leaves`
+(`Publisher::check_block_store`, through `ValidatorKey::holds_block`, which
+reserves no leaf). An honest store is never behind: the record is synced
+before its block is signed. The last block alone is checked, since nothing
+is signed before the check. It catches a block store restored from a copy
+older than the last block the DA carries. It does not catch blocks signed
+but not yet published when the copy was taken, the root and receipt
+stores, which have no outside record, or the key file running on two
+hosts.
+
+**Block signature.** Under validator sequencing a block's signature is the
+service signature over `block_digest(network, ordinal, body, root)`
+(`crates/core/src/validator.rs`), verified by `verify_block`. One block an
+ordinal: the block signed there is signed again with the same bytes, after a
+restart too, and a different block at that ordinal is refused. A signed
+block adds 1,637 bytes in place of 64: 1,679 bytes of overhead logged, 1,673
+carried in a batch, so a block of `MAX_BUNDLE_SIGILS` still fits one batch
+(243,713 of 360,000 bytes).
+
+### Receipts
+
+Under L1 sequencing a receipt is the publisher's BIP340 signature over the
+sigil (`Receipt::L1`, `PublisherKey::receipt`). Under validator sequencing it
+is the validator's service signature over
+`xmss::receipt_digest(service_id, d, t)` (`Receipt::Validator`,
+`ValidatorKey::receipt`, verified by `validator::verify_receipt`), where `d`
+is the sigil's digest at its anchor's ledger and `t` its 16-byte tag. The two are
+distinct types, chosen by `Publisher::receipt` and checked by
+`ReceiptKey::verify`; a receipt of one mode never verifies under the other's
+key. Several pairs `(d, t)` may be receipted under one nullifier; the same
+pair again is the same receipt and takes no leaf. `POST /tx` answers the
+receipt's bytes, 64 or 1,637, under the route's submission limit, and a
+validator out of receipt leaves refuses with `no-receipt` (`503`), queueing
+nothing, while blocks and roots still sign.
+
 ### Network identity
 
 One history under those rules is named by its `NetworkId`
@@ -646,15 +784,17 @@ config's `morps_key`, hex; [morps](morps.md) §8). `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
 for a ledger that pins none, which only tests run. Under validator sequencing
-the publisher is the validator, so the slot holds the validator's key, the
-preimage keeping its shape and `NetworkId::derive` its one derivation. The pinned key decides
+the publisher is the validator, so the slot holds `0x01` and the validator's
+32-byte service ID, `H(0x3b ‖ service_key)` over its 49-byte service key,
+the preimage keeping its shape and `NetworkId::derive` its one derivation. The pinned key decides
 which bundles count, so two deployments alike in everything else but pinning
 different publishers build different histories; without the key in the
 identity they would share a genesis root, and a root the validator signed for
 one would pass for a root of the other. `sequencer` is encoded the same way:
 under validator sequencing it is the pinned validator, which orders the
 blocks, since two ledgers pinning different validators take different signed
-blocks; under L1 sequencing it is always `0x00`, the validator ordering
+blocks, `0x01` and its service ID as in `publisher`; under L1 sequencing it
+is always `0x00`, the validator ordering
 nothing there. So the two modes treat a new validator key differently. Under
 L1 sequencing it leaves the identity, and the genesis root, as they were:
 rotating the validator key is a trust update every wallet takes by pinning
@@ -1782,6 +1922,13 @@ first 16 of `H_TAG(d ‖ K)`: the standalone sigil is 152 bytes, an anchor
 group's header 9 and each of its entries 112. Wallet keyfile format 55,
 bridge store version 12 (staging data directory `bridge-v12`), publisher index format 14 and ledger sidecar
 format 31 hold sigils in that form.
+Consensus version 27 signs the validator's roots, blocks and receipts with
+its stateful hash-based service key ([the validator key](#the-validator-key))
+and names its service ID in the identity and the ledger leaves. Ledger
+sidecar format 28 records the 49-byte validator key and the 32-byte
+publisher ID, publisher index format 12 the larger blocks, bridge store
+format 10 (staging data directory `bridge-v10`) a pending coin's receipt by
+mode, and wallet keyfile format 52 a pending sigil's receipt by mode.
 Consensus version 25 names the network's proof system and hashes it into the
 identity. Ledger sidecar format 26 records that consensus, bridge store
 format 8 (staging data directory `bridge-v8`) and wallet keyfile and backup
@@ -1879,7 +2026,8 @@ about to scan from height 0 without having been asked
 (`unrequested_genesis_scan`); a validator that may be rebuilt should set
 `scan_start_height` at or before its first batch.
 
-Validator sequencing requires an explicit validator signing secret. An enabled
-validator checks any configured public key against that secret; zero block
-time is rejected. L1-only demo-key behavior remains explicit in its startup
+Validator sequencing requires the validator's service key file
+(`[validator] service_key_file`). An enabled validator refuses to start unless the
+file holds `[validator] service_key` over `[validator] service_leaves`; zero
+block time is rejected. L1-only demo-key behavior remains explicit in its startup
 warning. Invalid batch bodies remain ordinary rejections without mutation.

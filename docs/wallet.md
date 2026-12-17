@@ -239,11 +239,12 @@ the publisher key but not the validator key
 ([consensus](consensus.md#network-identity)), so a new validator key leaves
 the network identity, its genesis root and every account made on it as they
 were. Rotating it is an explicit trust update for every wallet. The browser
-wallet takes the new key in a new `network.json`, which the deploy writes from
-the node config it installs (`deploy/network-identity.py`); a CLI operator
-edits `[validator] pubkey` in the config file (or passes `--validator`). Until
-then a wallet refuses the roots the new key attests, and afterwards it
-refuses the old key's: a root counts only under the one key a wallet pins
+wallet takes the new key in a new `network.json` (`validator`), which the
+deploy writes from the node config it installs (`deploy/network-identity.py`);
+a CLI operator edits `[validator] service_key` in the config file (or passes
+`--validator`). Until then a wallet refuses the
+roots a new service key attests, and afterwards it refuses the old one's: a
+root counts only under the one service key a wallet pins
 (`SignedRoot::checked_root`). Nothing a wallet fetches from a service changes
 which key it pins. The browser wallet's saved requests and other UI metadata
 survive the rotation, since they are kept under the network identity
@@ -262,7 +263,20 @@ it trusts or which signs anything. Each proof names the root it verifies under,
 and the client has the validator it pins attest exactly that root
 (`ValidatorClient::attest_relayed`): from the signature the serving node
 relayed in the proof's `AttestedResponse`, if that is the pinned key's over that root,
-else by asking the validator (`GET /root/{root}` on `validator_url`). Before
+else by asking the validator (`GET /root/{root}` on `validator_url`).
+
+The key a root is pinned to is the validator's one key, its service key
+(`Network::validator`, 49 bytes: `--validator`, else `[validator]
+service_key`; `validator` in the browser wallet's `network.json`), which
+under validator sequencing also verifies its blocks and receipts and is part
+of the network identity. A `SignedRoot` counts only if it names exactly that service key and
+its XMSS signature (height 32, 1,637 bytes) verifies over
+`H(0x2d ‖ network ‖ root)` under the wallet's own network identity and for
+exactly the proof's root (`SignedRoot::attested`); a signature by another key,
+a tampered one, or one over another root or network is not taken, and a relayed
+one of those sends the wallet to the validator instead. Without the service
+key, a wallet with a vRPC or a validator endpoint refuses to fetch proofs
+(`Error::MissingConfig`). Before
 either, it refuses a proof served under another consensus than its own
 (`AttestedResponse::consensus`). The
 validator signs any root its ledger has had, so it need not be at the tip; one
@@ -270,7 +284,7 @@ it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its
 timeout, both while it publishes and while it waits for the ratchet, and a
 courier pull defers the entry). An endpoint that is not a validator, or is one with
-another key, is told apart from one that is behind (`Error::NotAValidator`,
+another service key (its `/status`), is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
 client catches its account up with Exclude (`Wallet::exclude`): window tiles that
@@ -546,20 +560,24 @@ when that save fails (**Backup and restore**).
 including a retry after a failed save
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
-same sigil again. Accepting answers with a **receipt**: the publisher's
-signature over the sigil (`receipt_message`), promising it will be ingested,
-or under validator sequencing the validator's, the validator being the
-publisher there. `publish` requires the network's one publisher key, which
-the wallet resolves from its trusted configuration once
-(`Network::pinned_publisher`): the publisher key (`Network::publisher_key`,
-`[publisher] pubkey`, `--publisher-key`) under L1 sequencing, the validator
-key (`Network::validator`) under validator sequencing (`Network::consensus`,
-`sequencing`, `--sequencing`), where a `publisher_key` may be left unset and,
-if set, must equal the validator key (`Network::require_identity` refuses
-any other). The same key derives the network identity and checks every
-receipt, so nothing else in the wallet tells the modes apart for keys. It verifies the receipt against it and
-the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
-keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
+same sigil again. Accepting answers with a **receipt** (`Receipt`), in the
+form of the network's sequencing mode ([receipts](consensus.md#receipts)):
+under L1 sequencing the publisher's 64-byte BIP340 signature over the sigil
+(`Receipt::L1`, `receipt_message`), under validator sequencing the
+validator's 1,637-byte service signature over the sigil's digest at its
+anchor and its tag (`Receipt::Validator`), the validator being the publisher
+there; either promises the sigil will be ingested. `publish` requires the
+network's one publisher key, which the wallet resolves from its trusted
+configuration once (`Network::pinned_publisher`, a `ReceiptKey`): the
+publisher key (`Network::publisher_key`, `[publisher] pubkey`,
+`--publisher-key`) under L1 sequencing, the validator's service key
+(`Network::validator`) under validator sequencing (`Network::consensus`,
+`sequencing`, `--sequencing`), where a `publisher_key` must be left unset
+(`Network::require_identity` refuses one). The same key derives the network
+identity and checks every receipt, so nothing else in the wallet tells the
+modes apart for keys. It verifies the receipt against it, the pending sigil
+and the ledger the sigil anchors at (`ReceiptKey::verify`), and keeps it with
+the pending sigil (`Pending::receipt`, keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
 but it is not yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
 `WalletService::holds_receipt` is true. Under either sequencing, `ratchet` advances each payment's independent
@@ -654,7 +672,8 @@ ratchet and go over with prepare proofs of their finalisation. On the receiving
 side a courier pull, or a handoff by hand, checks a pending coin, the cheapest
 check first: the receipt verifies under the network's publisher key
 (`Network::pinned_publisher`: the pinned `publisher_key` under L1 sequencing,
-the validator under validator sequencing), the coin is addressed to an issued
+the validator's service key under validator sequencing, checked at the ledger
+the prepare proof states for the sigil's anchor), the coin is addressed to an issued
 address (the mailbox's own, from a courier) and is new, it opens under the
 pending tree its prepare proof states, and the prepare proof verifies and names
 the sigil (`PendingCoin::verify`), its anchor ledger at the sigil's anchor
