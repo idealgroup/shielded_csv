@@ -4,11 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import urlsplit
 
 from deploy_test_support import ROOT
 
@@ -17,6 +19,7 @@ sys.path.insert(0, str(DEPLOY))
 import node_config  # noqa: E402
 
 PUBLIC = DEPLOY / "mainnet"
+MONITOR = DEPLOY / "mainnet-monitor"
 WORKFLOW = (ROOT / ".github/workflows/deploy-mainnet.yml").read_text()
 STAGING = (DEPLOY / "staging/glass_coins.toml").read_text()
 ENV = {
@@ -82,6 +85,22 @@ class PublicWallet(unittest.TestCase):
         for bad in ["glass-faucet-test", "x-standin", "mutinynet.com", "DEPLOY_HOST", "FAUCET_HOST"]:
             self.assertTrue(bad not in self.site + self.config + self.network.read_text(), bad)
         self.assertNotIn("127.0.0.", self.network.read_text())
+
+    def test_monitor_example_uses_public_wallet_routes(self):
+        if not MONITOR.exists():
+            self.skipTest("mainnet monitor has not landed")
+        self.build()
+        host = ENV["MAINNET_WALLET_HOST"]
+        example = (MONITOR / "monitor.env.example").read_text().replace("MAINNET_HOST", host)
+        settings = dict(item.split("=", 1) for item in shlex.split(example, comments=True))
+        self.assertEqual(settings["MONITOR_EXPLORER_URL"], self.wallet["explorer_api"])
+        services = ["publisher", "vrpc", "archive", "validator_url", "explorer_api"]
+        self.assertCountEqual(settings["MONITOR_HEALTH_URLS"].split(),
+                              [self.wallet[key] + "/health" for key in services])
+        # Check the wallet host's proxy routes independently of network.json.
+        wallet_site = self.site.split(host + " {", 1)[1].split("\n}", 1)[0]
+        for key in services:
+            self.assertIn(f'handle_path {urlsplit(self.wallet[key]).path}/* {{', wallet_site)
 
     def test_one_week_at_staging_rates_with_separate_sign_ins(self):
         self.build()
