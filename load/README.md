@@ -134,8 +134,8 @@ the mixed workload does not change which responses count as successful.
 
 ## Faucet
 
-`FAUCET=1 load/profile.sh faucet` runs `shielded_csv faucet` beside the node as a
-deployment does: `shielded_csv faucet address` makes its wallet, the rendered
+`FAUCET=1 load/profile.sh faucet` runs `shielded_csv faucet` beside the node as
+a deployment does: `shielded_csv faucet address` makes its wallet, the rendered
 config's `[genesis_deposit]` pays it, and the faucet credits block 1 when it
 starts. Its public API is on `18140` and its welcome listener on `18141`.
 The sign-in campaign starts today (UTC) for 14 days with no enrolment

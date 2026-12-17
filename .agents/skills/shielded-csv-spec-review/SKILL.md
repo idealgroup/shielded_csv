@@ -1,6 +1,6 @@
 ---
 name: shielded-csv-spec-review
-description: Compare Shielded CSV relations, proof statements, or protocol formats with the checked-in specification, or implement a specified relation change. Use for spec-conformance work.
+description: Compare this implementation's relations, proof statements, or protocol formats with the checked-in Shielded CSV specification, or implement a specified relation change. Use for spec-conformance work.
 ---
 
 # Review a protocol constraint

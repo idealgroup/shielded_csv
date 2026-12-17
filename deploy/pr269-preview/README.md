@@ -82,8 +82,8 @@ in both `deploy/pr269-preview/node.toml` (`nonce`) and
 `deploy/pr269-preview/network.json` (`"nonce"`); the packager refuses a
 package whose two files differ, and the wallet must be rebuilt, since it
 carries `network.json`. Never reuse a nonce the preview has run. Then, on the
-VPS, move `/var/lib/shielded-csv-pr269-node` and the faucet's state directory aside
-and run the command above, which makes the new network's faucet wallet. A
+VPS, move `/var/lib/shielded-csv-pr269-node` and the faucet's state directory
+aside and run the command above, which makes the new network's faucet wallet. A
 release that keeps the network (the same nonce) moves nothing aside. These
 steps have not been run on the VPS.
 

@@ -62,8 +62,8 @@ set, must be the validator's key. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
 inclusion. That protection holds only while the pinned key is private. A publishing
-node whose `[publisher] secret` (and `SHIELDED_CSV_PUBLISHER_SECRET`) is unset signs with a fixed demo key that anyone with
-the repository has; it warns at startup, but it pins that key, so such a node is **not
+node whose `[publisher] secret` (and `SHIELDED_CSV_PUBLISHER_SECRET`) is unset signs with a fixed demo key that
+anyone with the repository has; it warns at startup, but it pins that key, so such a node is **not
 actually permissioned** — anyone can sign a bundle it accepts. The shipped
 `deploy/shielded_csv.toml` sets no secret and has this property until one is provisioned
 (the deploy job writes `SHIELDED_CSV_PUBLISHER_SECRET` to the node's environment file when the repository has that
@@ -636,8 +636,8 @@ What a payee accepts, and what publishing its identity reveals, is in
 A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
 uses two more labels, both unproven hashes of the seed alone
 (`IDSeed::{backup_key, backup_cipher_key}`; pinned in tests), and one courier
-hash over the upload (`shielded_csv_core::backup`; a test checks that the signature
-binds each field, with no fixed vector for the hash):
+hash over the upload (`shielded_csv_core::backup`; a test checks that the
+signature binds each field, with no fixed vector for the hash):
 
 ```
 backup key        = H(0x08 ‖ seed)                          // its x-only key names the backup
@@ -677,7 +677,8 @@ faucet token key = H(0x11 ‖ seed)
 ## Withdrawals
 
 A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
-uses separate destination tags (`shielded_csv_core::claim::withdrawal`; pinned in tests):
+uses separate destination tags (`shielded_csv_core::claim::withdrawal`; pinned in
+tests):
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
@@ -723,9 +724,9 @@ Everything not hand-rolled above (proof responses, transactions, handoffs,
 claims, courier messages, keyfiles, backups and the node's block log and
 sidecar) is serde bincode in its standard configuration: little-endian,
 variable-length integers, a `u64` length before each string, byte buffer,
-sequence and map. `shielded_csv_core::wire` is the one decoder for it at run time
-(encoders call bincode directly or through `wire::encode`; the bytes are the
-same). `decode_exact` takes one value and refuses trailing bytes;
+sequence and map. `shielded_csv_core::wire` is the one decoder for it at run
+time (encoders call bincode directly or through `wire::encode`; the bytes are
+the same). `decode_exact` takes one value and refuses trailing bytes;
 `decode_prefix` takes one value off the front (the block log, a format
 number).
 

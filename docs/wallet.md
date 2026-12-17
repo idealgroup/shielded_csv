@@ -430,7 +430,8 @@ verify under the validator key, not the publisher key, and every scenario
 finishes before any batch is posted to the DA layer. The replacement and
 expiry fixtures explicitly model an issuer that signs a receipt but withholds
 the candidate. These are functional checks; recursive PCD remains stubbed.
-Run them with `cargo test --locked -p shielded-csv-cli --test validator_sequencing pending_payments`.
+Run them with
+`cargo test --locked -p shielded-csv-cli --test validator_sequencing pending_payments`.
 
 ## Account ID, addresses, and keys
 
@@ -726,10 +727,10 @@ Handoffs requiring a credit transition are counted deferred without being
 marked seen, including landed overflow and coins handed over whole. They retry after
 the ratchet; the signed pending state is never modified by the pull.
 `shielded_csv wallet receive` reports that incoming credits are waiting for this
-wallet's pending sigil and suggests `shielded_csv wallet ratchet`. Its deferred-entry
-summary does not attribute all deferrals to proof services, and it does not
-report an empty courier when entries were deferred. Incoming payment lines are
-deduplicated by coin seed, while the wallet retains every prepared
+wallet's pending sigil and suggests `shielded_csv wallet ratchet`. Its
+deferred-entry summary does not attribute all deferrals to proof services, and it
+does not report an empty courier when entries were deferred. Incoming payment lines
+are deduplicated by coin seed, while the wallet retains every prepared
 candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
@@ -2022,11 +2023,11 @@ meantime. A pull first sends the updates that are due
 (`send_contact_updates`, to the due contacts only): a send clears its contact's
 flag, and a failure leaves only that contact due and does not stop the pull.
 
-**Removing a contact.** `remove_contact(id)` (`shielded_csv wallet contact remove`)
-cancels the open requests sent to the contact and then deletes it. The contact
-is told of each cancellation and of nothing else: no message says it was
-removed. An unknown id, or one already removed, is refused
-(`Error::NoSuchContact`). Ids are not used again.
+**Removing a contact.** `remove_contact(id)`
+(`shielded_csv wallet contact remove`) cancels the open requests sent to the
+contact and then deletes it. The contact is told of each cancellation and of
+nothing else: no message says it was removed. An unknown id, or one already
+removed, is refused (`Error::NoSuchContact`). Ids are not used again.
 
 - *Requests sent to it.* Each open one is cancelled as `cancel_contact_request`
   does, so the contact's wallet stops offering to pay it. Each cancellation is
@@ -2513,11 +2514,7 @@ amount, in order: `TipBatch`), and repeating a saved batch returns the
 original payment IDs only for that very list: each recorded payment must
 match its row's handle and amount and carry the list's digest. A changed
 list under the same token, one row's amount included, is refused
-(`BadTipBatch`) before any ID is returned. Earlier builds hashed a single
-shared amount before the ordered recipient rows. The wallet recognizes that
-digest only when looking up already-recorded payments for a batch whose rows
-all carry the original amount. It checks the recorded handles, amounts and
-digest before returning the original IDs. New payments use the per-row digest.
+(`BadTipBatch`) before any ID is returned.
 This digest belongs only to wallet history and retry metadata. The wallet's publication and delivery cycle finishes
 those transfers independently of
 the browser's saved review. A changed or refused route leaves the batch
@@ -2980,8 +2977,8 @@ signature by the name key of the account it acts as over `H(0x18 ‖
 network ‖ statement)`, `network` the wallet's network identity
 (`Network::id`) and the statement naming
 the call, the handle, the time and the call's arguments
-(`shielded_csv_wallet::names::statement`); the service takes it within 300 s of its
-clock. The tag keeps it apart from a request signature.
+(`shielded_csv_wallet::names::statement`); the service takes it within 300 s of
+its clock. The tag keeps it apart from a request signature.
 
 **One network.** A names service serves one network: its names' bundles are
 that network's addresses and its escrow accounts hold that network's coins,
@@ -3446,11 +3443,12 @@ when its escrow account's first key is in the ledger, on evidence the
 pinned validator attests, without this wallet having spent it.
 `WalletService::tips` lists the escrowed tips — the sent payments to escrow
 addresses — with their handle, time, amount and status: landing, waiting,
-spent, taken back, or refunded (taken back past expiry). `shielded_csv wallet tips`
-runs both: a tip `refresh_tips` could not bring up to date (a hand-over, a
-take-back cut short or an expiry refund that failed) is said so, the tips
-are still listed, and the command then fails, since running it again
-retries that tip; a take-back whose sweep has not landed yet is no failure.
+spent, taken back, or refunded (taken back past expiry).
+`shielded_csv wallet tips` runs both: a tip `refresh_tips` could not bring up to
+date (a hand-over, a take-back cut short or an expiry refund that failed) is
+said so, the tips are still listed, and the command then fails, since running it
+again retries that tip; a take-back whose sweep has not landed yet is no
+failure.
 
 **What a sender knows.** Each closed state records only what this copy of
 the sending wallet has evidence for. Taken back or refunded: this copy's own
@@ -3857,10 +3855,10 @@ A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
 recipient is not an account. `WalletService::withdraw` pays an on-chain
 **withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
 L1 `scriptPubKey` and a fresh random salt
-(`shielded_csv_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
-from addresses, so no account can ever receive it and the bridge can never pay
-an account's coin. `Send` constrains nothing about the recipient field, so the
-account relations are untouched; the wallet keeps the opening beside the
+(`shielded_csv_core::claim::withdrawal::WithdrawalOpening`), in a hash domain
+apart from addresses, so no account can ever receive it and the bridge can never
+pay an account's coin. `Send` constrains nothing about the recipient field, so
+the account relations are untouched; the wallet keeps the opening beside the
 payment (`Wallet::withdrawals`, in the keyfile and the backup: the script is
 the user's choice, so nothing re-derives it from the seed).
 
@@ -3988,8 +3986,8 @@ A user with a single L1 address can ask for the reuse explicitly
 then linked on L1 by it. Both frontends refuse first, say why, and take the
 reuse only as the user's own choice. The CLI's refusal names `wallet withdraw
 --reuse-script`. The browser binding says beforehand whether an address was
-withdrawn to (`ShieldedCsvWallet.withdrawal_address_used`), so the app warns before
-an amount is entered and offers a new address or Use anyway
+withdrawn to (`ShieldedCsvWallet.withdrawal_address_used`), so the app warns
+before an amount is entered and offers a new address or Use anyway
 ([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
 with `scriptReused` on the error unless called with `reuse_script: true`.
 
@@ -4227,6 +4225,11 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 56, which holds a tip list's digest, a kept bundle's signature and a
+withdrawal token under the `shielded_csv tip list`, `shielded-csv-names/1` and
+`shielded_csv withdrawal token` labels, in the layout of format 55, which
+holds sigils and list entries with a 16-byte tag, on format 54, which holds
+sigils anchored by their anchor's leaf count, on
 format 53, which keeps the coins of failed incoming payments, on format 52,
 which keeps a pending sigil's receipt in its sequencing mode's form, on
 format 51, which holds the MAC-authenticated account, on format 50, whose
@@ -4285,10 +4288,10 @@ coin: the wallet keeps it and the failure names the payment
 (`WithdrawalAfterSpend`), as every failure after the save does.
 `WalletService::withdrawal_post_code` gives the word this wallet's post on X
 must carry, and `WalletService::withdrawal_tokens` claims the post for its
-tokens (`shielded_csv_wallet::withdrawal_tokens`). The post secret and every token's
-nonce and blind derive from the seed, the issuer, the epoch and the gate's
-key, so a restored wallet writes the same code and gets the same tokens from
-the post it already made; the caller keeps count of the tokens it has used.
+tokens (`shielded_csv_wallet::withdrawal_tokens`). The post secret and every
+token's nonce and blind derive from the seed, the issuer, the epoch and the
+gate's key, so a restored wallet writes the same code and gets the same tokens
+from the post it already made; the caller keeps count of the tokens it has used.
 Each response's proof is checked against the gate's published key, which
 like the policy is unsigned and rests on the endpoint's transport. The token
 is kept with the withdrawal in the keyfile until the bridge acknowledges the
@@ -4643,8 +4646,8 @@ since each names its own.
 
 ## Faucet
 
-`shielded_csv faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
-wallet run as a service that gets new users their first coins. It is funded
+`shielded_csv faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is
+a wallet run as a service that gets new users their first coins. It is funded
 once, by the network's [genesis deposit](spec.md#genesis-deposit)
 (`[genesis_deposit] recipient, amount`): block 1 pays `amount` to the
 faucet's address, and on its first start the faucet credits that coin with
@@ -4720,7 +4723,7 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. It reads the current format, 53, only:
+wallet and keeps its data in place. It reads the current format, 56, only:
 formats 47 to 49 belong to consensus version 24 and its networks, and a
 network of a later version is a new network with a new faucet wallet and genesis deposit.
 A faucet configured without a genesis deposit can set an older wallet's
@@ -5442,9 +5445,9 @@ same mailbox.
 Request acceptance or a duplicate proof creates no additional received entry.
 
 Welcome provenance is saved separately from contact labels as
-`{ address, created }` in the wallet-scoped `shielded_csv_faucet_welcome` metadata
-entry. The same bound wallet transaction saves it before removing the ask;
-a failed marker write retains the ask, and a failed row removal preserves
+`{ address, created }` in the wallet-scoped `shielded_csv_faucet_welcome`
+metadata entry. The same bound wallet transaction saves it before removing the
+ask; a failed marker write retains the ask, and a failed row removal preserves
 the already saved time for retry. An existing time is retained only for the
 same faucet address. Cross-tab storage events and reloads hydrate this entry.
 The browser-wide contact map and any legacy `welcomed` annotation there are
@@ -5496,6 +5499,14 @@ Retry welcome uses the same saved address; a queued sign-in lets the user
 choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
+
+Wallet keyfile and backup format 56 has format 55's layout. It holds what the
+wallet keeps under the `shielded_csv tip list`, `shielded-csv-names/1` and
+`shielded_csv withdrawal token` labels: the digest of a tip list it paid, the
+name key's signature on a registered handle's bundle, and the token an
+unacknowledged claim goes to a gated bridge with. A format 55 keyfile holds
+these under other labels, so every open and restore, the faucet's included,
+refuses format 55.
 
 Wallet keyfile and backup format 53 keeps the coins of failed incoming
 payments (`Wallet::failed_incoming`), without their proofs or sigils; it
@@ -5593,7 +5604,8 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 53.
+record and require format 56, format 55's layout with its label-derived
+values under the current labels.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

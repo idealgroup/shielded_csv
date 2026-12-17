@@ -6,21 +6,22 @@ Crate boundaries and node roles. Start here when locating a change.
 
 A Cargo workspace, `crates/*`:
 
-- `shielded-csv-core` — the protocol: hashing, IDs/keys/addresses, account state,
-  sigils, coins, relations, the consensus ledger (accumulators, persistence),
-  the vRPC/archive proof services and their `*Response` types. No async, no
-  network; builds for `wasm32-unknown-unknown`. Test fixtures in
+- `shielded-csv-core` — the protocol: hashing, IDs/keys/addresses, account
+  state, sigils, coins, relations, the consensus ledger (accumulators,
+  persistence), the vRPC/archive proof services and their `*Response` types. No
+  async, no network; builds for `wasm32-unknown-unknown`. Test fixtures in
   `shielded_csv_core::testing` behind the `testing` feature.
-- `shielded-csv-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
-  `WalletService`: the payment flows over a platform-supplied `Transport` and
-  `Storage`, returning values rather than printing. The flows get every
+- `shielded-csv-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive),
+  and `WalletService`: the payment flows over a platform-supplied `Transport`
+  and `Storage`, returning values rather than printing. The flows get every
   proof through `service/proofs.rs`, which asks the vRPC and the archive
   alike ([wallet lifecycle](wallet.md)). Builds for wasm32 too;
   this is what the CLI, web and iOS wallets drive.
-- `shielded-csv-node` — DA layer, publisher, the axum servers, config, `shielded_csv node`.
-- `shielded-csv-cli` — the `shielded_csv` binary (`shielded_csv wallet` and `shielded_csv faucet` live
-  here; `shielded_csv faucet` also serves the names service, `crates/cli/src/names.rs`)
-  and the e2e tests.
+- `shielded-csv-node` — DA layer, publisher, the axum servers, config,
+  `shielded_csv node`.
+- `shielded-csv-cli` — the `shielded_csv` binary (`shielded_csv wallet` and
+  `shielded_csv faucet` live here; `shielded_csv faucet` also serves the names
+  service, `crates/cli/src/names.rs`) and the e2e tests.
 - `shielded-csv-wallet-wasm` — wasm-bindgen bindings (`ShieldedCsvWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
@@ -57,9 +58,9 @@ binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 
 ## Services (one binary, `shielded_csv node`; `crates/node/src/cli.rs`)
 
-`shielded_csv node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
-toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
-style. A panic on any thread of the node ends the process with status 101
+`shielded_csv node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config
+sections toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`),
+bitcoin.conf style. A panic on any thread of the node ends the process with status 101
 (`cli::exit_on_panic`, installed by the `shielded_csv node` binary): the scan, flush
 and sequencing loops and the request handlers are tasks, and a task that
 panicked would otherwise leave the servers listening over a dead loop and a
@@ -178,10 +179,10 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   admitted only with a withdrawal token, issued blind for a public post on X
   ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
 
-- **Lightning payout** (`crates/cli/src/lightning/`, `shielded_csv lightning`) — a separate process with a Shielded CSV
-  wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`, `[lightning.lnd]`).
-  A wallet pays its standing request as an ordinary Shielded CSV payment, the payout's instructions
-  sealed with the coin as its note; once the service
+- **Lightning payout** (`crates/cli/src/lightning/`, `shielded_csv lightning`) — a separate process with a
+  Shielded CSV wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`,
+  `[lightning.lnd]`). A wallet pays its standing request as an ordinary Shielded CSV payment, the payout's
+  instructions sealed with the coin as its note; once the service
   holds the coin preconfirmed it pays the BOLT11 invoice, or a fresh invoice from a Lightning
   address (`crates/node/src/lnurl.rs`, under SSRF limits), and returns the coin to the wallet's
   refund request if Lightning keeps failing. Each step is logged before it takes effect, and a
@@ -189,13 +190,13 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
   both sides is `shielded_csv_core::lightning`, which commits to nothing on the ledger.
 
-Outside `shielded_csv node`, `shielded_csv faucet` (`crates/cli/src/faucet.rs`) runs a wallet
-of its own that pays social logins during a campaign, and with `[names]
-enable` the **names service** (`crates/cli/src/names.rs`) under `/names` on the
-same address: a registrar binding X accounts, signed in through the faucet's X
-login, to wallets' name keys and handing out their signed payment requests one
-per lookup, and an escrow that holds tips to unregistered handles, in full
-custody, one escrow account per tip, credited from the tip's coin proof,
+Outside `shielded_csv node`, `shielded_csv faucet` (`crates/cli/src/faucet.rs`)
+runs a wallet of its own that pays social logins during a campaign, and with
+`[names] enable` the **names service** (`crates/cli/src/names.rs`) under
+`/names` on the same address: a registrar binding X accounts, signed in through
+the faucet's X login, to wallets' name keys and handing out their signed payment
+requests one per lookup, and an escrow that holds tips to unregistered handles,
+in full custody, one escrow account per tip, credited from the tip's coin proof,
 whose keyfiles it keeps under `[names] data_dir` until the handle's wallet
 has claimed and credited them or their senders take them back ([names and
 tips](wallet.md#names-and-tips)). The wallet side is

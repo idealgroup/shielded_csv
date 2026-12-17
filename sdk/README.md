@@ -590,8 +590,8 @@ slow lookups can take minutes; its failure comes as `sync:error
   The directory's name is fixed, since a pinned app goes to it without the
   manifest: the first 16 hex digits of the build's hash (see Pinning the
   module), with the files called `shielded_csv_wallet.js` and
-  `shielded_csv_wallet_bg.wasm`. A host that names them otherwise serves unpinned
-  apps and no pinned one;
+  `shielded_csv_wallet_bg.wasm`. A host that names them otherwise serves
+  unpinned apps and no pinned one;
 - `network` is the network description the wallet app itself uses.
 
 One reading of the manifest names both files, so the glue and the wasm are

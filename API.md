@@ -432,8 +432,8 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store is format 10 (the staging deployment keeps it in
-`bridge-v10`), whose claims carry coins of consensus version 27, each with its
+The bridge store is format 13 (the staging deployment keeps it in
+`bridge-v13`), whose claims carry coins of consensus version 28, each with its
 window-bound prepare proof, and on-chain openings only, whose settlement
 of a pending coin keeps the coin it completed, and which logs the resolution of the withdrawal
 window's close and the deadline each claim first admitted after it is judged
@@ -531,7 +531,7 @@ would pass over every token tried, and give a withdrawal made with one the
 others too, for good, while the bridge still held them all unspent.
 
 The word was added with no version or format number: the HTTP API has
-none, and neither the bridge's claim log (format 7) nor the wallet's keyfile
+none, and neither the bridge's claim log (format 8) nor the wallet's keyfile
 holds the answer. Across versions:
 
 - An older wallet at a newer bridge takes any `403` for the token's refusal,
@@ -712,12 +712,12 @@ address `b` may have several, one for each key `Q` paired with it. Access
 to each is by its own key `Q`, not by ownership of `b`. Mailboxes and
 entry ids are 64-character hex digests; an entry's id is the hash of its
 stored envelope. Posts are open; every other mailbox route, and backup reads,
-carry `Authorization: Mailbox <hex(subject ‖ t ‖ sig)>` (`shielded_csv_core::courier`,
-spec "Mailbox access"): `subject` is the 64-byte mailbox opening `Q ‖ b`
-(the backup key for a backup read), `t` the Unix time as 8 big-endian bytes,
-and `sig` a BIP340 signature by `Q` over the courier's origin, the
-uppercase method, the request's path and query as received, and `t`. The
-courier answers `401` unless `H_addr(Q, b)` is the path's mailbox, `t` is
+carry `Authorization: Mailbox <hex(subject ‖ t ‖ sig)>`
+(`shielded_csv_core::courier`, spec "Mailbox access"): `subject` is the 64-byte
+mailbox opening `Q ‖ b` (the backup key for a backup read), `t` the Unix time as
+8 big-endian bytes, and `sig` a BIP340 signature by `Q` over the courier's
+origin, the uppercase method, the request's path and query as received, and `t`.
+The courier answers `401` unless `H_addr(Q, b)` is the path's mailbox, `t` is
 within 300 s of its clock and the signature verifies; it keeps no state for
 this. Every response carries a `Date` header for a wallet whose clock
 disagrees.
@@ -1010,8 +1010,8 @@ does not reveal a balance at every refund. It reveals nothing of payers'
 identities or balances through this mechanism; a payer who discloses its
 payout note discloses the instructions in it. This is accepted for the payout
 account, which is a public service; a second account making the refunds would
-avoid it at the cost of another Shielded CSV payment before each refund, and is not
-built.
+avoid it at the cost of another Shielded CSV payment before each refund, and is
+not built.
 
 **Startup check.** Before it serves, the service reads the standing request
 it will advertise as a payer reads it (its signature verified) and checks it
@@ -1134,7 +1134,7 @@ that a wallet pays nothing new through it. It pauses when:
   the log was copied; a hash another coin was attempted at does not
   account for it, while any attempt of that coin does). Every
   payout carries a tag of the coin that funds it as a first-hop custom
-  record (type `0x676c6173`, odd, so a peer that does not know it ignores
+  record (type `0x73686965`, odd, so a peer that does not know it ignores
   it; a hash of the coin's seed, so the operator can tell which coin
   it paid, with or without the log). The record reaches LND's channel peer
   on the first hop: an intermediary on a routed payment, but the payee
@@ -1473,9 +1473,9 @@ their own fields: `signature` is BIP340 by the name key over
 signing wallet's, which the body's `network` names in hex), `statement` the
 UTF-8 line `shielded-csv-names/1 <purpose> <handle> <time>` followed by
 ` <argument>` for each of the call's arguments
-(`shielded_csv_wallet::names::statement`). The service verifies the signature for its
-own network, whatever the body names, so a call signed for one network never
-verifies on another. `time` is Unix seconds within 300 s of the service's
+(`shielded_csv_wallet::names::statement`). The service verifies the signature
+for its own network, whatever the body names, so a call signed for one network
+never verifies on another. `time` is Unix seconds within 300 s of the service's
 clock. The key must be the one bound to `handle`: `409 network` (the body
 names another network), `401 signature` (bad or stale, or signed for another
 network than the one named), `404 not_registered`, `403 key` —

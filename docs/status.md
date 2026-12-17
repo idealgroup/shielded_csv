@@ -91,17 +91,18 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   withdrawal from before the coin is made. Later acknowledgements are checked
   against the kept key, but the first answer is trusted to the address's
   transport ([wallet](wallet.md#withdrawals)).
-- Lightning is paid through the Lightning payout service (`shielded_csv lightning`), not the bridge:
-  a wallet pays the service's standing request as an ordinary Shielded CSV payment,
-  with the payout's instructions as the coin's note, and the
-  service pays a BOLT11 invoice or a Lightning address from its own LND node
-  once it holds the coin preconfirmed, or returns the coin to the wallet's
-  refund request. The service's operator is trusted with the coins in between;
-  the wallet calls a payment paid only when the preimage the service reports
-  hashes to the invoice's payment hash. It needs a separately funded Lightning
-  node and outbound channel liquidity, and carries the same unbacked demo
-  issuance and stub-proof limitations. See [wallet](wallet.md#lightning-payments)
-  and [API](../API.md#lightning-payout-service).
+- Lightning is paid through the Lightning payout service
+  (`shielded_csv lightning`), not the bridge: a wallet pays the service's
+  standing request as an ordinary Shielded CSV payment, with the payout's
+  instructions as the coin's note, and the service pays a BOLT11 invoice or a
+  Lightning address from its own LND node once it holds the coin preconfirmed,
+  or returns the coin to the wallet's refund request. The service's operator is
+  trusted with the coins in between; the wallet calls a payment paid only when
+  the preimage the service reports hashes to the invoice's payment hash. It
+  needs a separately funded Lightning node and outbound channel liquidity, and
+  carries the same unbacked demo issuance and stub-proof limitations. See
+  [wallet](wallet.md#lightning-payments) and
+  [API](../API.md#lightning-payout-service).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles (under validator sequencing, only blocks the
   pinned validator signed, the validator being the publisher). The Bitcoin

@@ -36,14 +36,16 @@ record-only. A receiving Lightning wallet must also use Mutinynet.
 
 ## Deployment layout
 
-- Services: `shielded-csv-lightning-preview-node`, `shielded-csv-lightning-preview-faucet`,
-  and `shielded-csv-lightning-preview-app`, enabled at boot.
+- Services: `shielded-csv-lightning-preview-node`,
+  `shielded-csv-lightning-preview-faucet`, and
+  `shielded-csv-lightning-preview-app`, enabled at boot.
 - Binary and app: `/opt/shielded-csv-lightning-preview/`.
-- Configuration: `/etc/shielded-csv-lightning-preview/`; the root-only `node.env`
-  contains independent DA, publisher, and validator keys.
+- Configuration: `/etc/shielded-csv-lightning-preview/`; the root-only
+  `node.env` contains independent DA, publisher, and validator keys.
 - Persistent node/bridge state: `/var/lib/shielded-csv-lightning-preview/`.
 - Persistent faucet wallet and admission state:
-  `/var/lib/shielded-csv-lightning-preview-faucet/`. Preserve these across restarts.
+  `/var/lib/shielded-csv-lightning-preview-faucet/`. Preserve these across
+  restarts.
 - Network: Mutinynet, validator sequencing, marker `d3b5`, first scan height
   `3599538`. Do not reuse another network's state or raise this height.
 - Loopback ports: publisher 9580, vRPC 9581, archive 9582, validator 9583,
@@ -72,12 +74,12 @@ maintenance.
 
 ## Lightning receiving node
 
-`shielded-csv-lnd-receiver.service` runs a separate Mutinynet LND v0.21.8 wallet on
-the same VPS, sharing only the Bitcoin backend. Its data is under
+`shielded-csv-lnd-receiver.service` runs a separate Mutinynet LND v0.21.8 wallet
+on the same VPS, sharing only the Bitcoin backend. Its data is under
 `/var/lib/shielded-csv-lnd-receiver`, and its private configuration is under
-`/etc/shielded-csv-lnd-receiver`. Peer, gRPC, and REST listeners bind to loopback
-ports 9736, 10019, and 8082 respectively. It starts at boot and unlocks using
-its own systemd credential. Never copy the paying node's wallet or channel
+`/etc/shielded-csv-lnd-receiver`. Peer, gRPC, and REST listeners bind to
+loopback ports 9736, 10019, and 8082 respectively. It starts at boot and unlocks
+using its own systemd credential. Never copy the paying node's wallet or channel
 database into this directory.
 
 Tor forwards the receiver's onion port 8082 to its loopback REST listener.
@@ -87,17 +89,18 @@ own private CA and server certificate, valid for localhost and its onion
 hostname. Its TLS issuance material is kept in the root-only receiver
 recovery directory. The certificate expires after two years.
 
-The `lndconnect` QR in the root-only `/var/lib/shielded-csv-lnd-receiver-recovery/`
-directory contains the onion endpoint, CA certificate, and a dedicated
-macaroon. Copy it privately and scan it with an app that supports LND REST
-over Tor. The macaroon can read node, peer, balance, channel, and invoice
-data and create invoices and receiving addresses. The connection uses its
-own credential, separate from the preview website login. To revoke it, run
-`shielded-csv-receiver-lncli deletemacaroonid 42` on the VPS and generate a replacement
-credential/QR. Do not put the QR or URI in logs or tracked files.
+The `lndconnect` QR in the root-only
+`/var/lib/shielded-csv-lnd-receiver-recovery/` directory contains the onion
+endpoint, CA certificate, and a dedicated macaroon. Copy it privately and scan
+it with an app that supports LND REST over Tor. The macaroon can read node,
+peer, balance, channel, and invoice data and create invoices and receiving
+addresses. The connection uses its own credential, separate from the preview
+website login. To revoke it, run
+`shielded-csv-receiver-lncli deletemacaroonid 42` on the VPS and generate a
+replacement credential/QR. Do not put the QR or URI in logs or tracked files.
 
-`shielded-csv-receiver-lncli` always targets this receiver. After it is synced and
-connected to the Mutinynet faucet peer, use its `getinfo` public key to ask
+`shielded-csv-receiver-lncli` always targets this receiver. After it is synced
+and connected to the Mutinynet faucet peer, use its `getinfo` public key to ask
 the faucet for a 100,000-sat channel with zero push. Wait for `listchannels`
 to report an active channel and sufficient remote balance before testing
 receipt. Use any receiving wallet on Mutinynet that can create an amountless
@@ -106,11 +109,11 @@ when testing. On the VPS receiver, create a one-hour invoice with
 `shielded-csv-receiver-lncli addinvoice --amt=0 --expiry=3600 --private`.
 
 Recovery words and the wallet password are stored privately in
-`/var/lib/shielded-csv-lnd-receiver-recovery/wallet-bootstrap.json`. LND automatically
-updates `data/chain/bitcoin/signet/channel.backup` under its data directory.
-Run `shielded-csv-receiver-backup` as root to create a private `receiver-recovery.tar.gz`
-in the recovery directory, containing the seed/password record, the latest
-static channel backup, and recovery instructions. Keep an encrypted copy off
-the VPS and refresh it after channel changes. A static channel backup recovers
-funds by closing channels with peers; it is not a snapshot for resuming live
-channels. Never restore a stale channel database over a live node.
+`/var/lib/shielded-csv-lnd-receiver-recovery/wallet-bootstrap.json`. LND
+automatically updates `data/chain/bitcoin/signet/channel.backup` under its data
+directory. Run `shielded-csv-receiver-backup` as root to create a private
+`receiver-recovery.tar.gz` in the recovery directory, containing the seed/password
+record, the latest static channel backup, and recovery instructions. Keep an
+encrypted copy off the VPS and refresh it after channel changes. A static channel
+backup recovers funds by closing channels with peers; it is not a snapshot for
+resuming live channels. Never restore a stale channel database over a live node.

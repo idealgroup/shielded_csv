@@ -148,9 +148,9 @@ amount fixes the pad to it, as a payment request does (one naming a fraction
 of a sat is refused, since the service pays whole sats). The invoice is
 checked by the wallet before the pad opens (signature, unexpired with at
 least two minutes left) and again, once the service's terms arrive
-(`ShieldedCsvWallet.lightning_terms`), against the Lightning network the service pays
-on; an invalid, expired or other-network invoice returns to the destination field.
-A Lightning address is resolved through the Lightning payout service
+(`ShieldedCsvWallet.lightning_terms`), against the Lightning network the service
+pays on; an invalid, expired or other-network invoice returns to the destination
+field. A Lightning address is resolved through the Lightning payout service
 (`ShieldedCsvWallet.lightning_address`), since a browser reads an LNURL-pay
 service only when its CORS headers are valid and lnurl.mutinynet.com sends
 `Access-Control-Allow-Origin` twice; one that does not resolve is refused
@@ -255,7 +255,7 @@ person. The wallet rechecks the confirmed routes, balance and its available escr
 slots before creating the batch. If a route changes, edit and review the list before confirming
 again. This feature requires Web Locks to coordinate sends across tabs.
 
-The slide on Send's review, or Send tips on the tip list page, checks the wallet's current limits and saves the list in this browser before spending, as `{ id, recipients: [{ handle, route, address, name, amount }] }` (`shielded_csv_x_tip_batch`). An older saved list with one shared amount is read as if each recipient had that amount. The wallet can resume an unpaid list under the usual installation and service checks. If it already paid the list under the old digest, it retrieves the original payment IDs only for the same routes and amounts. After an interruption or
+The slide on Send's review, or Send tips on the tip list page, checks the wallet's current limits and saves the list in this browser before spending, as `{ id, recipients: [{ handle, route, address, name, amount }] }` (`shielded_csv_x_tip_batch`). An older saved list with one shared amount is read as if each recipient had that amount. The wallet can resume an unpaid list under the usual installation and service checks. If it already paid the list, it retrieves the original payment IDs only for the same routes and amounts. After an interruption or
 reload, open the tip list from Send to multiple recipients to resume it, or to see the original payments if the wallet
 already made them. Each row shows its delivery status, including tips outside Activity's
 recent history. Refresh delivery reads the latest wallet state. View Activity opens the
@@ -863,8 +863,8 @@ status only.
    keeps the one it has, as for `faucet.env`; contacts go to
    `/var/lib/shieldedcsv/app/report-contacts.jsonl`.
 4. Staging: the staging job never reads or writes keys, so place
-   `/etc/shielded-csv-faucet-test/app.env` (root, 0600) on the host by hand, with
-   the three `REPORT_GITHUB_*` lines above, and restart
+   `/etc/shielded-csv-faucet-test/app.env` (root, 0600) on the host by hand,
+   with the three `REPORT_GITHUB_*` lines above, and restart
    `shielded-csv-faucet-test-app`. Contacts go to
    `/var/lib/shielded-csv-faucet-test-app/report-contacts.jsonl`.
 
@@ -1139,9 +1139,10 @@ uses the prepared node config for the network settings and public service
 URLs. The workflow runs on the `chat-demo` runner in the `staging` GitHub
 Environment, which supplies `DEPLOY_HOST`, `DEPLOY_HOST_KEY` and
 `DEPLOY_SSH_KEY`. The host keeps the node and OAuth secrets in
-`/etc/shielded-csv-faucet-test/node.env` and `/etc/shielded-csv-faucet-test/faucet.env`.
-The workflow expects the `shielded-csv-faucet-test` user and a Caddyfile that
-imports `/etc/caddy/conf.d/*.caddy`.
+`/etc/shielded-csv-faucet-test/node.env` and
+`/etc/shielded-csv-faucet-test/faucet.env`. The workflow expects the
+`shielded-csv-faucet-test` user and a Caddyfile that imports
+`/etc/caddy/conf.d/*.caddy`.
 
 To intentionally replace staging, dispatch `Deploy staging` with
 `reset_staging_network=true`. [The reset script](../deploy/staging/fresh-network.py)

@@ -939,8 +939,8 @@ The consensus travels with every root a wallet relies on and every status:
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `shielded_csv node` then exits 65, and a version bump re-syncs every node into a
-  fresh directory (the main demo: a new network, as the version is part of
+  `shielded_csv node` then exits 65, and a version bump re-syncs every node into
+  a fresh directory (the main demo: a new network, as the version is part of
   its identity).
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
   root with its ledger's consensus and marker. The two labels are not signed.

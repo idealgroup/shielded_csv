@@ -23,8 +23,9 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
   ([the nonce rule](CONTRIBUTING.md#the-nonce-rule)).
 - Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,
   or keyfile contents. Live publication and deployment need task authorization.
-- Keep `shielded-csv-core` synchronous and network-free; keep core and wallet usable on
-  wasm32. Shared payment orchestration belongs in `shielded-csv-wallet::WalletService`.
+- Keep `shielded-csv-core` synchronous and network-free; keep core and wallet
+  usable on wasm32. Shared payment orchestration belongs in
+  `shielded-csv-wallet::WalletService`.
 - Verify changed behavior and update its local documentation. Report checks
   actually run and any gaps; a passing demo does not establish protocol security.
 - Mark any GitHub comment, review, or PR/issue text written by an AI agent as

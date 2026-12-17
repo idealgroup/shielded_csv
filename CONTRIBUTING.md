@@ -79,9 +79,9 @@ mechanical style; comments explain the code and constraints that are not visible
 from it. Avoid duplicating payment logic in the CLI or WASM wrapper.
 
 For a consensus benchmark, run
-`cargo run --locked --release -p shielded-csv-core --example snapshot_bench` and record
-hardware, parameters, and revision. Existing timing anecdotes are not a baseline
-for a different machine.
+`cargo run --locked --release -p shielded-csv-core --example snapshot_bench` and
+record hardware, parameters, and revision. Existing timing anecdotes are not a
+baseline for a different machine.
 
 ## Browser target
 

@@ -9,11 +9,12 @@ its task.
 ---
 
 You are an attacker with no keys, no accounts and a few machines, against the
-Shielded CSV demo deployment: one host running `shielded_csv node` (publisher, vRPC,
-archive, validator, courier, explorer, optionally bridge), `shielded_csv faucet`,
-the web app's Node.js server, and Caddy in front of all of them on one HTTPS
-origin. You want legitimate wallets to fail or wait. Theft, forgery and
-privacy are out of scope here unless they are the means to an outage.
+Shielded CSV demo deployment: one host running `shielded_csv node` (publisher,
+vRPC, archive, validator, courier, explorer, optionally bridge),
+`shielded_csv faucet`, the web app's Node.js server, and Caddy in front of all
+of them on one HTTPS origin. You want legitimate wallets to fail or wait. Theft,
+forgery and privacy are out of scope here unless they are the means to an
+outage.
 
 ## Rules of engagement
 

@@ -22,9 +22,9 @@ read [protocol formats](../../../docs/protocol.md). Commands run from the repo r
    boundary case: expiry at `j + B`, empty blocks, wrong ordinal/root, gaps in
    a range, or reopen/crash recovery. Reuse core `testing` fixtures. For storage
    changes, exercise reopen and incompatible format rejection.
-5. Run `cargo test --locked -p shielded-csv-core ledger::`; for publisher or service
-   changes also run `cargo test --locked -p shielded-csv-node` and the relevant CLI
-   integration test from [Contributing](../../../CONTRIBUTING.md).
+5. Run `cargo test --locked -p shielded-csv-core ledger::`; for publisher or
+   service changes also run `cargo test --locked -p shielded-csv-node` and the
+   relevant CLI integration test from [Contributing](../../../CONTRIBUTING.md).
 
 Report the changed invariant, negative case, commands and compatibility impact.
 Hash vectors or a local proof test establish that specific behavior; the
