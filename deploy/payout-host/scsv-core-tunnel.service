@@ -1,0 +1,14 @@
+[Unit]
+Description=Rehearsal Bitcoin Core tunnel from private payout host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=scsv-core
+ExecStart=/usr/bin/ssh -F /dev/null -fNT -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/scsv-core/known_hosts -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -i /etc/scsv-core/id_ed25519 -L 127.0.0.1:18334:127.0.0.1:8332 scsv-core-tunnel@mainnet-private
+TimeoutStartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true

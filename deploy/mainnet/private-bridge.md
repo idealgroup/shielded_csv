@@ -1,6 +1,8 @@
 # Private Bitcoin payout follower
 
-Use a separate process on the payout host with its own synced mainnet Core.
+For launch, use a separate process on the payout host with its own synced
+mainnet Core. Only the capped, private [smoke test](../payout-host/README.md#shared-core-for-rehearsal)
+uses the publisher's Core through a loopback tunnel.
 Keep the public DA node's bridge disabled. The follower runs only a local
 vRPC and the bridge, with publisher and validator disabled. Match the
 validator pin, genesis, consensus, marker, scan height and network ID to

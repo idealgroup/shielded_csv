@@ -10,13 +10,16 @@ The example amounts are ceilings for tests, never funding instructions.
 
 ## Prepare while the public node syncs
 
-1. On a separate private Linux host, run a second pruned Bitcoin Core
-   with [the local cookie and pruning settings](../mainnet-bitcoin.conf).
-   Retain the entire history from the agreed scan origin. Use the same
-   release compatibility options as on the publisher. Verify main chain,
-   current tip and end of initial download. Keep RPC private.
+1. Use a separate private payout VPS. **Rehearsal** reuses the publisher's
+   already-syncing pruned Core through [a dedicated tunnel](#shared-core-for-rehearsal).
+   Install the verified `bitcoin-cli` client on the payout host. No second
+   chain download is needed for the smoke test. **Launch** requires an
+   independent synced Core on the payout VPS with [local cookie access](../mainnet-bitcoin.conf).
+   Allow time for its initial sync before launch provider preflight, which
+   runs before the first public ledger start. Retain history from the scan
+   origin and match the publisher's Core compatibility settings.
 2. Provision a dedicated mainnet LND following the [LND backend guide](https://docs.lightning.engineering/lightning-network-tools/lnd/run-lnd).
-   Configure the local backend's block notifications or polling, TLS on
+   Use RPC polling for rehearsal, local notifications or polling for launch, TLS on
    loopback and retained payment history. Validate the network, chain sync,
    outbound liquidity and route to the independent test recipient. Protect
    seed and current static channel backups offline. Reconcile payment records
@@ -35,6 +38,56 @@ The example amounts are ceilings for tests, never funding instructions.
    launch. Keep rehearsal DNS, Caddy, wallets and credentials private.
    Use an operator-only HTTPS origin such as https://smoke.test with trusted
    private TLS. Never route rehearsal traffic through the public wallet.
+
+## Shared Core for rehearsal
+
+The shared daemon sees rehearsal watch-only descriptors and supplies both
+sides' view of Bitcoin. An outage or a false response can affect both routes.
+Keep the caps, independently check confirmations and recipient receipts,
+and leave signing keys on their respective hosts. Keep the rehearsal
+publisher and its wallet state isolated from the launch instance. If it
+runs off-host it also needs its own restricted loopback tunnel and RPC
+identity. Never give the payout host a publisher credential.
+
+1. Wait for the existing mainnet Core to finish initial download. Check the
+   tip independently and confirm `pruneheight <= scan_start_height`. Keep
+   wallet RPC enabled. Inspect the publisher and bridge watch-only wallets
+   separately. The release uses fixed wallet names, so preserve rehearsal
+   wallets offline and verify fresh launch imports before any funding.
+2. Under separate change approval, create distinct temporary `rpcauth`
+   users on Core for the bridge and LND. Review method restrictions on a
+   disposable host first, including their effect on the existing publisher.
+   Treat both RPC clients as trusted. User names alone do not isolate
+   wallets. Leave RPC bound to 127.0.0.1 and never copy Core's rotating
+   cookie. Follow [Core's RPC guidance](https://github.com/bitcoin/bitcoin/blob/master/doc/JSON-RPC-interface.md).
+3. On the payout host create a non-login `scsv-core` user. Supply its own
+   private key at `/etc/scsv-core/id_ed25519` (0600) and independently
+   pinned `/etc/scsv-core/known_hosts`. Resolve `mainnet-private` to the
+   publisher's private address. Restrict the publisher's `scsv-core-tunnel`
+   SSH account to local forwarding to 127.0.0.1:8332 from the payout host.
+   Deny shell sessions, remote forwards, agent and X11 forwarding. This
+   connection runs in the opposite direction to the provider API forwarder.
+4. Put the bridge RPC login in `/etc/scsv-payout/bridge.rpc` as a single
+   `user:password` line (root:scsv-bridge, 0640). The bridge, readiness
+   check and read-only evidence helper read it in cookie format. Merge
+   [the polling settings](lnd-rehearsal.conf.example) into a private
+   rehearsal LND config with its **own** RPC login. Both use
+   `127.0.0.1:18334`. Do not forward ZMQ, LND administration or any
+   non-loopback RPC socket.
+5. After the reviewed install below, check the effective units. Start
+   `scsv-core-ready.service` first. It brings up the tunnel and checks
+   authenticated mainnet RPC, sync, tip age (within two hours), headers
+   and retained history every five seconds. Start the dedicated LND, verify
+   chain sync and payment readiness, then start both providers manually.
+   Keep all rehearsal units disabled at boot.
+6. On a disposable setup simulate tunnel loss and a failed authenticated
+   check. Both providers must stop and stay stopped. Detection takes time
+   and an in-flight send can still settle. Keep LND monitored, restore its
+   backend promptly, reconcile claims, broadcasts and LND history before
+   any restart, and verify no second payment. Never reset signed state.
+   Before retiring the tunnel, arrange continued chain monitoring for any
+   live channels. Revoke temporary access after the last dependent is off
+   it. Do not reuse a rehearsal installation or LND wallet for launch.
 
 ## Derive the private configuration
 
@@ -96,9 +149,14 @@ The operator supplies the following files in /etc/scsv-payout separately.
   root. Use the restricted binary macaroon and independently verified TLS
   certificate. Use a dedicated LND, separate from the bridge wallet.
 
-Verify the local units are named bitcoind.service and lnd.service.
-After installation approval reload systemd, start the private units and
-forwarder, and verify both private health and status responses. Confirm
+The installer selects dependencies from both rendered configs. Install
+the complete directory with its adjacent `../node_config.py`. The bare
+provider unit templates omit backend dependencies until installation.
+Verify `lnd.service` on both setups. For rehearsal follow the shared Core
+startup order above. For launch verify local `bitcoind.service`, the
+bridge's bitcoin group access and the local LND backend.
+After installation approval reload systemd, start the appropriate backend,
+private units and forwarder, and verify both private health and status responses. Confirm
 the follower sees the right ledger, scan boundary and validator. Pin the
 bridge address, gate and acknowledgement keys and the signed standing
 Lightning recipient, mailbox and identity in the operator policy. Protect
@@ -137,7 +195,7 @@ entry point always enforces the launch schedule.
 4. Preserve each run's signed state, receipt evidence, release SHA, UTC
    time, network ID and operator sign-off separately. Review before launch.
 
-The local check-smoke.py helper reads a private LND payment object on stdin
+On the private rehearsal host with the tunnel active, the check-smoke.py helper reads a private LND payment object on stdin
 and accepts a rehearsal plan and evidence JSON file as arguments. It makes
 only read-only Bitcoin Core queries. Use the plan with the receiving script
 and invoice hash for the approved tests. The evidence object holds release_sha,

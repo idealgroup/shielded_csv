@@ -167,6 +167,8 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 ## Payout services
 
 For the self-hosted providers follow the [private host and rehearsal guide](../payout-host/README.md).
+The capped rehearsal [shares the publisher's synced Core](../payout-host/README.md#shared-core-for-rehearsal).
+Before launch preflight verify independent local Core on the payout host.
 Prepare the faucet recipient offline before starting the follower. Pin the
 same public recipient in the operator policy as `genesis_recipient`.
 First start verifies the prepared wallet before issuing the permit.

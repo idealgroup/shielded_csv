@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import node_config
+from core_rpc import backend
 
 PUBLIC = "https://wallet.shieldedcsv.com"
 ROOT = "/var/lib/scsv"
@@ -99,6 +100,7 @@ budget_sats = {budget}
             text += f'rehearsal_target = "{plan[target]}"\n'
         return text
 
+    url, credential = backend(smoke)
     bridge = common + f"""enable = true
 addr = "127.0.0.1:9560"
 lightning = "{origin}/lightning"
@@ -113,8 +115,8 @@ tokens = 8
 require = ["@ShieldedCSV"]
 oembed = "https://publish.x.com/oembed"
 [bitcoind]
-url = "http://127.0.0.1:8332"
-cookie = "/var/lib/bitcoind/.cookie"
+url = "{url}"
+cookie = "{credential}"
 [vrpc]
 enable = true
 addr = "127.0.0.1:9490"

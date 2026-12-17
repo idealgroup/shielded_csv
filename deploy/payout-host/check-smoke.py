@@ -7,14 +7,8 @@ import re
 import subprocess
 import sys
 
+from core_rpc import rpc as core
 from render import require
-
-
-def core(*args):
-    output = subprocess.run(["bitcoin-cli", "-conf=/etc/bitcoin/bitcoin.conf",
-                             "-datadir=/var/lib/bitcoind", *map(str, args)],
-                            capture_output=True, check=True, timeout=30).stdout.decode().strip()
-    return output if args[0] == "getblockhash" else json.loads(output, parse_float=Decimal)
 
 
 def digest(text):

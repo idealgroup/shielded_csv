@@ -1,0 +1,10 @@
+; Merge these sections into the private rehearsal LND config.
+; Supply bitcoind.rpcuser and bitcoind.rpcpass there separately (mode 0600).
+[Bitcoin]
+bitcoin.active=1
+bitcoin.mainnet=1
+bitcoin.node=bitcoind
+
+[Bitcoind]
+bitcoind.rpchost=127.0.0.1:18334
+bitcoind.rpcpolling=true

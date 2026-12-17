@@ -1,13 +1,11 @@
 [Unit]
 Description=Shielded CSV private bridge provider
-After=network-online.target bitcoind.service
+After=network-online.target
 Wants=network-online.target
-Requires=bitcoind.service
 
 [Service]
 User=scsv-bridge
 Group=scsv-bridge
-SupplementaryGroups=bitcoin
 EnvironmentFile=/etc/scsv-payout/bridge.env
 StateDirectory=scsv-bridge
 StateDirectoryMode=0700
