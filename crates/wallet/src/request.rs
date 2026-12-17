@@ -21,6 +21,9 @@
 //!             or memo; a wallet takes only a request marked so as a card
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
 //! 12 network   32 bytes, required: the deployment NetworkId
+//! 14 kem       1184 bytes: the ML-KEM-768 key of the address, under which
+//!             a contact pair agrees its key; a wallet takes no card
+//!             without it
 //! 15 identity  32 bytes: the payee's account identity; present, a coin paid
 //!             to the request with a note may pay the address that note
 //!             derives under it (Address::of_note) in place of b
@@ -35,7 +38,10 @@
 //! as the same request, as bech32 allows (for QR codes); mixed case is
 //! refused, and [`encode`] writes lowercase. The bech32 90-character
 //! limit does not apply (as in BOLT 11 and Taproot Assets); a request may be
-//! up to bech32m's 1023 characters.
+//! up to bech32m's 1023 characters, and one that carries an ML-KEM key the
+//! 1901 characters of that record longer. Past 1023 characters the checksum
+//! no longer promises to catch a given number of errors; the signature,
+//! which covers every record, refuses a damaged request all the same.
 //!
 //! The signature is by the key `Q` of the address the request pays, over
 //! the **request hash** `H_req(s)` ([`PaymentRequest::request_hash`]), where
@@ -52,10 +58,12 @@
 use std::fmt;
 
 use bech32::primitives::decode::CheckedHrpstring;
-use bech32::{Bech32m, Hrp};
+use bech32::{Bech32m, Checksum, Hrp};
 
 use glass_core::claim::sigil::Signature;
-use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use glass_core::courier::{
+    KEM_PUBLIC_BYTES, PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify,
+};
 use glass_core::hash::Digest;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey};
@@ -106,6 +114,14 @@ pub struct PaymentRequest {
     /// A contact card, not a request to pay: marked under the signature, so
     /// an any-amount request with no memo cannot pass for a card.
     pub card: bool,
+    /// A card's ML-KEM key, that of its address
+    /// ([`glass_core::courier::ContactKemKey`]): whoever introduces itself to
+    /// the card encapsulates to it, so only the card's owner reads the
+    /// introduction and derives the key the two then share. Every card a
+    /// wallet makes carries one, and a wallet takes no card without it
+    /// (`WalletService::card_refused`); a card kept from before cards
+    /// carried one still reads, so the keyfile that holds it opens.
+    pub kem: Option<Vec<u8>>,
     /// The payee's account identity, which opts the request in to
     /// note-derived coins: a coin paid to it with a note
     /// ([`crate::service::Recipient::note`]) pays
@@ -144,7 +160,7 @@ pub enum RequestError {
     Malformed(&'static str),
     /// The signature is not the mailbox key's over the request.
     BadSignature,
-    /// Too long for bech32m.
+    /// Longer than a request may be.
     TooLong,
     /// The request names no amount and the payer gave none.
     NoAmount,
@@ -197,7 +213,30 @@ const TYPE_NONCE: u64 = 8;
 const TYPE_CARD: u64 = 9;
 const TYPE_SIGNATURE: u64 = 10;
 const TYPE_NETWORK: u64 = 12;
+const TYPE_KEM: u64 = 14;
 const TYPE_IDENTITY: u64 = 15;
+
+/// The longest request without an ML-KEM key: bech32m's own limit.
+const MAX_CHARS: usize = 1023;
+/// What the ML-KEM key's record adds to a request: its type, its three-byte
+/// length and the key, at five bits a character.
+const KEM_CHARS: usize = ((4 + KEM_PUBLIC_BYTES) * 8).div_ceil(5);
+
+/// Bech32m over a string as long as a card with its ML-KEM key.
+enum LongBech32m {}
+
+impl Checksum for LongBech32m {
+    type MidstateRepr = <Bech32m as Checksum>::MidstateRepr;
+    const CODE_LENGTH: usize = MAX_CHARS + KEM_CHARS;
+    const CHECKSUM_LENGTH: usize = Bech32m::CHECKSUM_LENGTH;
+    const GENERATOR_SH: [Self::MidstateRepr; 5] = Bech32m::GENERATOR_SH;
+    const TARGET_RESIDUE: Self::MidstateRepr = Bech32m::TARGET_RESIDUE;
+}
+
+/// The longest encoding of a request, with an ML-KEM key or without.
+fn max_chars(keyed: bool) -> usize {
+    MAX_CHARS + if keyed { KEM_CHARS } else { 0 }
+}
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -339,6 +378,7 @@ impl PaymentRequest {
             memo: None,
             nonce,
             card: false,
+            kem: None,
             identity: None,
             signature: None,
             unknown: Vec::new(),
@@ -403,6 +443,12 @@ impl PaymentRequest {
             }
             records.push((TYPE_CARD, Vec::new()));
         }
+        if let Some(kem) = &self.kem {
+            if kem.len() != KEM_PUBLIC_BYTES {
+                return Err(RequestError::Malformed("ML-KEM key is not 1184 bytes"));
+            }
+            records.push((TYPE_KEM, kem.clone()));
+        }
         if let Some(identity) = &self.identity {
             records.push((TYPE_IDENTITY, identity.to_vec()));
         }
@@ -443,7 +489,10 @@ impl PaymentRequest {
     pub fn encode(&self) -> Result<String, RequestError> {
         let data = self.records(true)?;
         let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
-        bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
+        bech32::encode::<LongBech32m>(hrp, &data)
+            .ok()
+            .filter(|text| text.len() <= max_chars(self.kem.is_some()))
+            .ok_or(RequestError::TooLong)
     }
 
     /// Read a bech32m request, of any network, checking its signature and
@@ -462,7 +511,7 @@ impl PaymentRequest {
     /// open; `Wallet::build` drops such requests
     /// ([`crate::contacts::Contacts::drop_unpayable_requests`]).
     pub(crate) fn decode_saved(s: &str) -> Result<Self, RequestError> {
-        let checked = CheckedHrpstring::new::<Bech32m>(s).map_err(|_| RequestError::Bech32)?;
+        let checked = CheckedHrpstring::new::<LongBech32m>(s).map_err(|_| RequestError::Bech32)?;
         let chain =
             Chain::from_hrp(&checked.hrp().to_lowercase()).ok_or(RequestError::UnknownNetwork)?;
         // The characters carry five bits each and the request is whole
@@ -483,6 +532,7 @@ impl PaymentRequest {
         let mut network = None;
         let (mut courier, mut amount, mut memo) = (None, None, None);
         let mut card = false;
+        let mut kem = None;
         let mut identity = None;
         let mut unknown = Vec::new();
         while !rest.is_empty() {
@@ -557,6 +607,12 @@ impl PaymentRequest {
                             .map_err(|_| RequestError::Malformed("identity is not 32 bytes"))?,
                     );
                 }
+                TYPE_KEM => {
+                    if value.len() != KEM_PUBLIC_BYTES {
+                        return Err(RequestError::Malformed("ML-KEM key is not 1184 bytes"));
+                    }
+                    kem = Some(value.to_vec());
+                }
                 TYPE_NETWORK => {
                     network =
                         Some(NetworkId(value.try_into().map_err(|_| {
@@ -572,6 +628,9 @@ impl PaymentRequest {
         let nonce = nonce.ok_or(RequestError::Malformed("no nonce"))?;
         let signature = signature.ok_or(RequestError::Malformed("no signature"))?;
         let network = network.ok_or(RequestError::Malformed("no network ID"))?;
+        if s.len() > max_chars(kem.is_some()) {
+            return Err(RequestError::TooLong);
+        }
         if card && (amount.is_some() || memo.is_some()) {
             return Err(RequestError::Malformed("a card names no amount or memo"));
         }
@@ -587,6 +646,7 @@ impl PaymentRequest {
             memo,
             nonce,
             card,
+            kem,
             identity,
             signature: Some(signature),
             unknown,
@@ -681,7 +741,7 @@ mod tests {
     /// Re-encode `data` under `hrp` without any checks, to build invalid
     /// streams behind a valid checksum.
     fn raw(hrp: &str, data: &[u8]) -> String {
-        bech32::encode::<Bech32m>(Hrp::parse(hrp).unwrap(), data).unwrap()
+        bech32::encode::<LongBech32m>(Hrp::parse(hrp).unwrap(), data).unwrap()
     }
 
     fn records(records: &[(u64, &[u8])]) -> Vec<u8> {
@@ -1106,12 +1166,14 @@ mod tests {
 
     /// A card is marked by an empty type 9 record under the signature, so an
     /// any-amount request with no memo is not one, and a card names nothing
-    /// to pay.
+    /// to pay. It carries an ML-KEM key in a type 14 record, also under the
+    /// signature.
     #[test]
     fn a_card_is_marked_and_names_no_amount_or_memo() {
         let card = PaymentRequest {
             courier: Some("https://89.167.40.38/courier".into()),
             card: true,
+            kem: Some(vec![0x4b; KEM_PUBLIC_BYTES]),
             ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0x33; 16])
         }
         .signed(&key(7))
@@ -1119,6 +1181,28 @@ mod tests {
         let decoded = PaymentRequest::decode(&card.encode().unwrap()).unwrap();
         assert_eq!(decoded, card);
         assert!(decoded.card);
+        assert_eq!(decoded.kem, Some(vec![0x4b; KEM_PUBLIC_BYTES]));
+
+        // A card from before cards carried a key still reads, as the
+        // keyfile that kept it must (a wallet takes none as a contact's:
+        // `WalletService::card_refused`), and nobody changes the key a card
+        // carries without the address key.
+        let unkeyed = PaymentRequest {
+            kem: None,
+            ..card.clone()
+        }
+        .signed(&key(7))
+        .unwrap();
+        let read = PaymentRequest::decode(&unkeyed.encode().unwrap()).unwrap();
+        assert!(read.card && read.kem.is_none());
+        let other = PaymentRequest {
+            kem: Some(vec![0x4c; KEM_PUBLIC_BYTES]),
+            ..card.clone()
+        };
+        assert_eq!(
+            PaymentRequest::decode(&other.encode().unwrap()),
+            Err(RequestError::BadSignature)
+        );
         assert!(
             !PaymentRequest::decode(&bare().encode().unwrap())
                 .unwrap()
@@ -1134,6 +1218,7 @@ mod tests {
             },
             PaymentRequest {
                 card: true,
+                kem: Some(vec![0x4b; KEM_PUBLIC_BYTES]),
                 ..bare()
             },
         ] {
@@ -1178,6 +1263,66 @@ mod tests {
         assert_eq!(
             hidden.encode(),
             Err(RequestError::Malformed("known type in unknown records"))
+        );
+    }
+
+    /// The key is a whole ML-KEM-768 key, and only a request that carries
+    /// one outgrows bech32m's 1023 characters, by that record alone.
+    #[test]
+    fn only_a_request_with_an_ml_kem_key_outgrows_bech32m() {
+        let card = |path: usize, kem: Option<Vec<u8>>| {
+            PaymentRequest {
+                courier: Some(format!("https://courier.test/{}", "c".repeat(path))),
+                card: true,
+                kem,
+                ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0x33; 16])
+            }
+            .signed(&key(7))
+            .unwrap()
+        };
+        let kem = || Some(vec![0x4b; KEM_PUBLIC_BYTES]);
+        // The longest courier path a card still encodes with.
+        let longest = |kem: Option<Vec<u8>>| {
+            (1..700)
+                .rev()
+                .find(|path| card(*path, kem.clone()).encode().is_ok())
+                .unwrap()
+        };
+        let (unkeyed, keyed) = (longest(None), longest(kem()));
+        assert!(card(unkeyed, None).encode().unwrap().len() <= 1023);
+        assert_eq!(card(unkeyed + 1, None).encode(), Err(RequestError::TooLong));
+        let text = card(keyed, kem()).encode().unwrap();
+        assert!(text.len() > 2900 && text.len() <= 1023 + 1901);
+        assert_eq!(card(keyed + 1, kem()).encode(), Err(RequestError::TooLong));
+        assert_eq!(PaymentRequest::decode(&text), Ok(card(keyed, kem())));
+        assert_eq!(
+            PaymentRequest::decode(&text.to_uppercase()),
+            Ok(card(keyed, kem()))
+        );
+
+        // One without the key is refused past 1023 characters when read,
+        // whatever checksum it was written under.
+        let address = opening_bytes(7);
+        let nonce = [0x33; 16];
+        let courier = format!("https://courier.test/{}", "c".repeat(unkeyed + 1));
+        let mut unsigned = required(&address, &nonce);
+        unsigned.extend([(TYPE_COURIER, courier.as_bytes()), (TYPE_CARD, &[][..])]);
+        let long = sealed(Chain::Test, &unsigned, &key(7));
+        assert!(long.len() > 1023);
+        assert_eq!(PaymentRequest::decode(&long), Err(RequestError::TooLong));
+
+        // A key of another length is none.
+        let error = RequestError::Malformed("ML-KEM key is not 1184 bytes");
+        let short = PaymentRequest {
+            kem: Some(vec![0x4b; 32]),
+            ..card(1, None)
+        };
+        assert_eq!(short.signed(&key(7)), Err(error.clone()));
+        let mut unsigned = required(&address, &nonce);
+        unsigned.extend([(TYPE_CARD, &[][..]), (TYPE_KEM, &[0x4b; 32][..])]);
+        assert_eq!(
+            PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
+            Err(error)
         );
     }
 

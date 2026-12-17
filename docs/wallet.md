@@ -1377,8 +1377,10 @@ any-amount request marked as a card (the request's type 9 record, see
 [payment requests](protocol.md)), persisted as its bech32m text, and names no amount
 or memo: a request that is not marked is refused as a card (`Error::NotACard`), in
 an introduction, an update, a card carried with a payment or `add_contact`, by one
-check (`card_refused`: this network, marked as a card, not a mailbox of the
-wallet's own) wherever a contact is given or moves to a card. An any-amount
+check (`card_refused`: this network, marked as a card, carrying an ML-KEM
+key, not a mailbox of the wallet's own; a card from before cards carried that
+key is refused with `Error::CardWithoutKey`, though one a keyfile already
+holds still reads) wherever a contact is given or moves to a card. An any-amount
 request with no memo names no more than a card, so without the mark a payer could
 add a payee's request as a contact, and its requests, posted as introductions to
 a mailbox that is not the payee's public card's, would never be read.
@@ -1400,13 +1402,17 @@ public card too.
 
 **Introduction.** `add_contact(name, card)` issues a fresh address as this
 wallet's card for the owner of a public card and records the contact, `pending`,
-and sends nothing: a contact need not know it was added, and paying its card works
+with one encapsulation to the ML-KEM key the public card carries and the
+introduction key it gives (`Contact::introduction`, **The pair's key**), and
+sends nothing: a contact need not know it was added, and paying its card works
 at once, as for any card (a pending contact's card takes anonymous payments, so no
 attribution is sent). Alice makes herself known by asking: `send_contact_request`
 to a pending contact posts an `Introduction { card, request, attribution }` to the
-public card's mailbox, where `card` is her card for it, `request` the signed
-request, and `attribution` her proof that she sent exactly these (below). Each
-request made while the contact is still pending is posted so, and is recorded in
+public card's mailbox, behind that encapsulation and sealed under that key,
+where `card` is her card for it, `request` the signed request, and
+`attribution` her proof that she sent exactly these (below). Each
+request made while the contact is still pending is posted so, behind the same
+encapsulation, and is recorded in
 the contact's `requests` as for an accepted contact, so that its payment is found
 and shown. The card and the request name the courier the cards for the contact name
 then, recorded as the contact's `told`, so the acceptance and the payment posted
@@ -1420,18 +1426,26 @@ the public card takes introductions only, so the introduction cannot be withdraw
 the user may cancel once the contact has accepted, and a late payment is still
 collected.
 
-**Introductions are encrypted and authenticated.** The message is sealed in base
-mode to the public card, like any message on it, and `attribution` is an
-HPKE-authenticated seal (purpose `2`, as handoff attribution) of the hash of the
-wire-encoded card and request, made under the key of the card the introduction
-carries. A pull opens it in base mode, then accepts the introduction only if the
-attribution opens under that card's key, so nobody can post a request that carries
+**Introductions are encrypted and authenticated.** The message is sealed to the
+public card in base mode under the introduction key (HPKE's PSK mode), behind
+the ML-KEM ciphertext that key derives from (`glass_core::courier::introduction_key`),
+and `attribution` is an HPKE-authenticated seal (purpose `2`, as handoff
+attribution) of the hash of the wire-encoded card and request, made under the key
+of the card the introduction carries and the introduction key. A pull takes an
+entry of any of its mailboxes that opens in no other way, and is at least an
+ML-KEM ciphertext long (1,088 bytes), as a ciphertext and an envelope: it
+decapsulates with the ML-KEM key of that mailbox's address, derives the
+introduction key and opens the envelope under it, which must hold an
+`Introduction` (`open_introduction_for`), then accepts the introduction only if the
+attribution opens under that card's key and the introduction key
+(`verifies_introduction`), so nobody can post a request that carries
 someone else's card, and replaying an observed envelope adds nothing (the
 attribution is sealed to this wallet and inside the envelope). One that fails, is
-unsigned, carries no card (a request not marked as one) or names no courier is
-deleted unlisted as malformed. What the wallet can
-conclude: the request comes from whoever holds the card it carries, and that the
-card's holder chose to send it to this public card. It does not tell who that is: the card
+unsigned, carries no card (a request not marked as one), names no courier, or
+is sealed in base mode without the key is deleted unlisted as malformed. What
+the wallet can conclude: the request comes from whoever holds the card it
+carries, and that the card's holder chose to send it to this public card, and
+only the holder of the public card's ML-KEM key reads it. It does not tell who that is: the card
 is a bearer identity, not a name, and a user who accepts is choosing to trust that
 card. The courier sees only the envelope.
 
@@ -1460,9 +1474,12 @@ authenticated; a carried request already settled is not the contact's, and its e
 are deleted once the contact is saved, but if this wallet paid it, it is recorded as
 paid from the introduction (`Contacts::paid_introduced`, below) in that same save, so its
 history outlives the entries. It seals the acceptance: a `ContactUpdate` to the card the
-introduction carried, with the current time, authenticated under the key of the
+introduction carried, with the current time, behind one encapsulation to the
+ML-KEM key that card carries, authenticated under the key of the
 card it was sent to (the public card's, or a shared card's), once for each mailbox
-its entries were found in (a **variant** per mailbox). The introducer opens it only
+its entries were found in (a **variant** per mailbox), each under the pair's key
+as derived from the introduction key of that mailbox's newest entry
+(`ReplyVariant::key`, **The pair's key**). The introducer opens it only
 under the card of this wallet's it holds, which its own introductions are posted to,
 so the acceptance reaches it whichever mailbox a pull found first; a copy under
 another card is left unopened at the introducer's courier until it expires. The
@@ -1486,17 +1503,18 @@ for it (below). If the courier does not take it,
 `send_replies` (run at the start of every courier pull) posts the same envelope
 again until it does, which the introducer applies once (`reply_pending`: a variant
 waits to be posted). The contact **confirms** the acceptance with any message
-authenticated under its card that reaches a mailbox kept for it: a card of this
-wallet's for it, or the mailbox of a request this wallet sent it, which it
-learnt only from the acceptance or from a message authenticated under the card
-the acceptance gave. Its first update, which accepting makes it owe, is one; a
-request, a cancellation, a decline or a payment told who paid is another, so an
-update that expired unread at the courier leaves the acceptance confirmed by
-whatever the contact sends next. Taking such a message ends the owed acceptance,
+authenticated under its card and the pair's key that reaches a mailbox kept for
+it: a card of this wallet's for it, or the mailbox of a request this wallet sent
+it, which it learnt only from the acceptance or from a message authenticated
+under the card the acceptance gave. Its first update, which accepting makes it
+owe, is one; a request, a cancellation, a decline or a payment told who paid is
+another, so an update that expired unread at the courier leaves the acceptance
+confirmed by whatever the contact sends next. Taking such a message ends the owed acceptance,
 every variant with it (`Contacts::heard_from`), whether or not the wallet knew a
 post had succeeded, since a courier can store a post whose response is lost.
 Until then every variant is kept, since the introducer may hold any of those
-cards, and `acceptance_unconfirmed` is true: a payment names nobody to it
+cards, the contact's messages open under the key of any variant (**The pair's
+key**), and `acceptance_unconfirmed` is true: a payment names nobody to it
 (**Names**). The introducer collects its card for this wallet at every courier it
 named in an introduction while it waits (a later introduction can ask for a
 variant again, below).
@@ -1590,7 +1608,7 @@ card refused, its signature or scope wrong) is deleted unrecorded, even where an
 session listed it and this wallet paid its request: recording from it would trust a card
 the wallet has just refused.
 Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
-as the contact's first update, which ends `pending`. The sender's card in an
+as the contact's first update, which ends `pending` (**The pair's key**). The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
 a courier, since they are posted there: `add_contact` and `accept_introduction`
@@ -1613,8 +1631,10 @@ under the same card. So a fresh introduction (its entry not taken before) from
 the card a contact was accepted from and still holds, while the acceptance is
 unconfirmed, asks for the variant of the mailbox it was found in again: that
 variant is sealed afresh, as an update carrying this wallet's current card for
-the contact at a time later than any sent it, under the key of the card the
-introduction was posted to, which is the one its sender opens, and posted again
+the contact at a time later than any sent it, behind the same encapsulation as
+the first, under the pair's key as derived from that introduction's key and
+under the key of the card the introduction was posted to, which is the one its
+sender opens, and posted again
 at the courier that introduction names. Only that mailbox's variant is replaced,
 or added if it had none: the others stay as they are, so an introduction at a
 card given with a payment never discards the variant under the public card an
@@ -1643,6 +1663,83 @@ nor does an entry found again in a later session (its deletion failed), which
 its variant answers already. The contact's card stays the one accepted: an introduction
 never sets it, and the contact's first update, which accepting makes it owe,
 carries the courier it names now.
+
+**The pair's key.** A contact pair shares one 32-byte key
+(`Contact::key`), agreed with ML-KEM-768 in the introduction and its
+acceptance, and every authenticated message between them is sealed under it as
+well as under the sender's card key (HPKE's AuthPSK mode): the acceptance, a
+request, a cancellation, a decline, an update, a rotation and its
+acknowledgement, and the attribution of a payment told who paid. Neither side
+takes such a message without the key, so breaking the card keys, which are
+secp256k1 keys, neither forges nor reads one. Each address has an ML-KEM key
+derived from the seed (`IDSeed::contact_kem_seed`, `Wallet::contact_kem_key`),
+and each card carries its address's 1,184-byte encapsulation key
+(`PaymentRequest::kem`, record 14): that record is 1,901 of a card's about
+2,260 characters, so each contact's card adds about 2.3 KB to the keyfile and
+the backup (the courier takes backups up to 1 MiB). The exchange takes no
+message beyond the introduction and its acceptance:
+
+1. `add_contact` encapsulates once to the ML-KEM key of the card added and
+   keeps the ciphertext and the introduction key it gives
+   (`glass_core::courier::introduction_key`, over that card's mailbox and key,
+   the ciphertext and the secret) with the pending contact
+   (`Contact::introduction`). Every introduction to the contact goes behind
+   that ciphertext, under that key (**Introduction**). Only the holder of the
+   secret key of the card's ML-KEM key derives it, so only the card's owner
+   reads an introduction.
+2. `accept_introduction` encapsulates once to the ML-KEM key of the
+   introducer's card and keeps the ciphertext and secret with the owed
+   acceptance (`PendingReply::ct`, `secret`). Each variant goes behind that
+   ciphertext, under the pair's key as derived from the introduction key of
+   its mailbox (`glass_core::courier::contact_key`, over that key, the
+   introducer card's mailbox and ML-KEM key, the ciphertext and the secret;
+   `ReplyVariant::key`). The acceptor takes the first variant's key as the
+   pair's at once, so it can send the contact requests, cancellations,
+   updates and a new card from then on.
+3. The introducer, its contact pending, takes an entry behind a ciphertext in
+   the mailbox of its card for the contact as the acceptance: it decapsulates
+   with that card's ML-KEM key, derives the pair's key from the introduction
+   key it kept, and opens the entry under the card it added and that key,
+   which must hold a `ContactUpdate`. The acceptance opening shows that its
+   sender derived the introduction key, so holds the ML-KEM key of the card
+   added: the introducer applies it at once as the contact's first update,
+   which ends `pending` and makes the card it carries the contact's, keeps the
+   key, drops the encapsulation, and owes the contact an update, which
+   `send_contact_updates` sends at the start of the next pull. That update, or
+   any message from the introducer under the key, confirms the acceptance
+   (**Delivery state**) and shows that the introducer holds the ML-KEM key of
+   its own card, since only that key's holder derives the pair's key from the
+   acceptance.
+
+Until the acceptance opens the introducer pays the public card, as for any
+pending contact, and its requests still travel in introductions. Where
+introductions from one card were found at several of its cards, the acceptor
+does not know which the introducer holds: while its acceptance is unconfirmed
+it opens the contact's messages under the key of any variant, and the key one
+opens under is the pair's from then on (`Contacts::agreed`). Someone who
+breaks the card's secp256k1 key but not its ML-KEM key reads no introduction
+and forges no acceptance and no contact message; deleting the mailbox's
+entries can still delay the exchange. The key is kept in the keyfile and the
+backup and does not change when a card is rotated. `Contact`'s debug output
+shows neither the key nor the secrets it derives from.
+
+A contact read from a keyfile of format 49 or older (the faucet's readers)
+shares no key and, if pending, holds no encapsulation, so it can be sent
+nothing authenticated, nor an introduction: a request (`send_contact_request`,
+before issuing an address) fails with `Error::ContactWithoutKey`, as do a
+cancellation, a decline, an update and a new card to one that is not pending,
+and the user removes it and adds it again.
+
+What this does not cover: a payment's handoff, and the attribution of a card
+given with a payment, are sealed under secp256k1 keys alone, as are mailbox
+access, backups and the signatures of requests and cards. The attribution of an
+introduction is sealed under the introduction key as well, which anyone can
+make by encapsulating to a card's ML-KEM key, so it rests on the secp256k1 key
+of the card it carries; and a card's ML-KEM key is as authentic as the card's
+signature. Someone who records courier traffic and later breaks those keys
+reads handoffs, and not introductions or what a contact pair sent each other;
+someone who breaks them can introduce itself under another's card, but derives
+no key of the pair the acceptor then shares with that card's owner.
 
 **Sharing a card with payments.** `set_share_card(true)` (off by default, kept
 in the keyfile with the contacts) makes a payment to a payee that is no contact
@@ -1764,16 +1861,21 @@ every pull, a continuing one included.
 A pull tries base mode first. A handoff always opens with the receiving address
 key. With opt-in attribution (`Recipient::tell_sender`, `glass wallet pay --tell`),
 the base envelope also carries a separate HPKE-authenticated commitment to the
-handoff. The receiving wallet checks it under the card keys of the one contact
-this mailbox is kept for, current first. While a rotation is pending, payments
+handoff, sealed under the pair's key too. The receiving wallet checks it under the card keys of the one contact
+this mailbox is kept for, current first, and the key it shares with that
+contact. While a rotation is pending, payments
 use the last card the peer acknowledged. The sender's card index is recorded
 on the payment (`Transfer::sender_card`) for delivery retries. Missing or unverifiable
 attribution leaves the handoff anonymous, and it still has to pass the coin
 checks.
 
-Introductions arrive in base mode on the public card, with their own attribution (above). Requests, cancellations,
+Introductions arrive in base mode on the public card, behind an ML-KEM
+ciphertext and under the introduction key it gives, with their own attribution
+(above). Requests, cancellations,
 declines, updates and rotation acknowledgements arrive in authenticated mode under the
-contact's current key. The previous key may authenticate an exact replay of the
+contact's current key and the pair's key; an acceptance arrives so too, under
+the key of the card the introduction went to, behind an ML-KEM ciphertext
+(**The pair's key**). The previous key may authenticate an exact replay of the
 last applied rotation, solely to get another acknowledgement. Other unopenable
 messages on contact mailboxes are kept for another pull, since a newer key may
 still be learned. Unsupported and unopenable entries on other mailboxes are
@@ -1936,6 +2038,7 @@ contacts is kept with them, so a card sent while the wallet collects at another
 courier (`set_collect_couriers`, as the web app does for each courier it uses) still
 names it, and so does a request sent to a contact. `new_contact_card(contact)`
 issues a fresh address for it on the user's request. Both parties need a courier.
+The pair's key stays as it is.
 Before posting, the wallet durably saves the new mailbox and the exact update
 encrypted under the previous card key. A pull retries that envelope until the
 new mailbox receives a matching acknowledgement or any other message authenticated
@@ -2125,6 +2228,8 @@ alone, which anyone can pair with a mailbox of their own); none, so the payment 
 anonymously, when that contact has not accepted, or when it has not confirmed this
 wallet's acceptance (`acceptance_unconfirmed`: it may not hold this wallet's card
 yet, whether or not a courier took the acceptance; **Delivery state**), or when
+it shares no key with this wallet to seal the attribution under (a contact read
+from a keyfile before format 50), or when
 several contacts sent requests to that mailbox, since a request says where
 the money goes and who asked, not whose mailbox it is, and only that mailbox's
 holder can recognise this wallet's card. That several did is kept with the records
@@ -4175,6 +4280,8 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 50, which keeps the key each contact pair shares and what an exchange
+of it under way holds (**The pair's key**), on
 format 49, which keeps the requests introductions carried that it paid once
 their introduction is dismissed as settled, the payment that paid each
 signed request, and the contact who told it it paid each coin, on
@@ -4666,10 +4773,12 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. Its format 47 and 48 readers preserve the
-wallet's seed, instance, balances and pending signed state. Its next normal
-wallet save uses format 49. An older binary needs its original reader until
-that save, and further operation after the save requires a format 49 reader.
+wallet and keeps its data in place. Its format 47, 48 and 49 readers preserve the
+wallet's seed, instance, balances and pending signed state. A contact they
+read shares no key, so nothing authenticated passes between the two until
+they are introduced again. Its next normal
+wallet save uses format 50. An older binary needs its original reader until
+that save, and further operation after the save requires a format 50 reader.
 A faucet configured without a genesis deposit can set an older wallet's
 directory aside and start empty, under its `faucet.lock`.
 Only the keyfile's leading format tells older from corrupt: corruption that
@@ -5423,6 +5532,15 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 50 keeps, with each contact, the key the
+pair shares, a pending contact's encapsulation and the introduction key it
+gives, and, with an acceptance owed, its ciphertext and secret and each
+variant's key (see Contacts, **The pair's key**). Ordinary wallet opens and encrypted backup
+restores refuse format 49; the faucet's address check and genesis-backed
+startup read it, as they read formats 47 and 48. Cards are kept as their
+text, so a card such a keyfile holds, made before cards carried an
+ML-KEM key, is read and kept as it is.
+
 Wallet keyfile and backup format 49 keeps the requests introductions carried
 that the wallet paid, recorded as each introduction is dismissed as settled,
 the history id of the payment that paid each signed request, and, by coin
@@ -5515,7 +5633,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 49, which keeps the paid introduced requests.
+record and require format 50, which keeps the key each contact pair shares.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

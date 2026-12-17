@@ -656,6 +656,7 @@ impl Courier {
         seal(
             &opening.key,
             None,
+            None,
             &envelope_info(self.hrp, Purpose::List, &opening.mailbox()),
             &json,
             &mut rand::rng(),
@@ -1684,7 +1685,7 @@ mod tests {
     ) -> Option<Vec<serde_json::Value>> {
         let info = envelope_info(HRP, Purpose::List, address);
         let json: serde_json::Value =
-            serde_json::from_slice(&open(key, None, &info, envelope)?).ok()?;
+            serde_json::from_slice(&open(key, None, None, &info, envelope)?).ok()?;
         Some(json["entries"].as_array().unwrap().clone())
     }
 

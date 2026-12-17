@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::message::{CourierMessage, seal_message_for};
+use crate::message::{CourierMessage, Sender, seal_message_for};
 use crate::transport::{Response, SharedTransport, TransportError};
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{
@@ -249,7 +249,7 @@ impl CourierClient {
     pub async fn send<P: AccountProver>(
         &self,
         to: &MailboxOpening,
-        sender: Option<&PrivateKey>,
+        sender: Option<&Sender>,
         message: &CourierMessage<P>,
     ) -> Result<Delivered, ClientError> {
         let envelope =
@@ -349,7 +349,7 @@ impl CourierClient {
         let info = envelope_info(self.hrp, Purpose::List, &mailbox.mailbox());
         let listed: Listed = hex::decode(sealed)
             .ok()
-            .and_then(|envelope| open(&mailbox.key, None, &info, &envelope))
+            .and_then(|envelope| open(&mailbox.key, None, None, &info, &envelope))
             .and_then(|json| serde_json::from_slice(&json).ok())
             .ok_or(ClientError::Malformed)?;
         listed

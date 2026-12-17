@@ -47,6 +47,9 @@ bech32 = "0.11"
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"
 bitcoin-hpke = "0.20"
+# The post-quantum contact handshake (spec: Courier messages): a contact
+# pair agrees its key under each side's ML-KEM-768 key. Not audited.
+ml-kem = "0.3.8"
 # The faucet keys its nullifiers and derives its day keys with HMAC-SHA256.
 hmac = "0.12"
 async-trait = "0.1"

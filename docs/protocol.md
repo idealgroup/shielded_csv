@@ -510,6 +510,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 9 | card | empty: the request is a contact card, which names no amount or memo |
 | 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
 | 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
+| 14 | kem | 1184 bytes: the ML-KEM-768 encapsulation key of the address, which a contact pair agrees its key under; every card a wallet makes carries it, and a wallet takes no card without it |
 | 15 | identity | 32 bytes: the payee's account identity, which opts the request in to [note-derived coins](#note-derived-addresses) |
 
 Types appear in strictly increasing order, once each; an unknown even type is
@@ -523,7 +524,11 @@ up to letter case — non-minimal BigSize, out-of-order or repeated types,
 trailing bytes, and bech32 padding that is not zero or runs to a whole
 character are refused; all-uppercase reads as the same request, as bech32
 allows for QR codes — and may run to
-bech32m's 1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
+bech32m's 1023 characters (no 90-character limit, as in BOLT 11), and one
+that carries an ML-KEM key (type 14) to 1901 more, that record's length, 2924
+in all; a card with its key is about 2260. Past 1023 characters the checksum
+no longer guarantees to detect any given number of errors; the signature
+covers every record, so a damaged request is refused all the same. Links carry it as
 `scsv:<request>`, or `web+scsv:<request>`, the only form a browser lets a site
 register a handler for, and a payer reads either prefix. The web app's copied
 and shared links and QR codes are `https://<site>/#pay=<request>` instead,
@@ -559,7 +564,8 @@ sender. It does not show who owns the paid address `b`: anyone can pair `b`
 with a key of their own and sign a valid request whose handoff goes to their
 mailbox, so a payer trusts a request for who sent it, not for its signature. A wallet signs requests for its own issued addresses only
 (`Wallet::signed_request`); a contact card is such a request for any amount,
-marked by the signed type 9 record (`Wallet::signed_card`). Only a marked
+marked by the signed type 9 record and carrying its address's ML-KEM key
+(`Wallet::contact_kem_key`) in the type 14 record (`Wallet::signed_card`). Only a marked
 request is taken as a card: an any-amount request with no memo names no more
 than a card, and without the mark a payer could add it as a contact whose
 introductions the payee never reads (a wallet takes introductions on its public
@@ -784,7 +790,7 @@ the same values.
   request message, moved to the courier's tagged hashes and per-address keys),
   `0x0d` (the history's root, now `H_LEDGER`), `0x12` (the Lightning
   withdrawal commitment, removed in consensus version 22) and `0x14` (the
-  address binding, now `H_ADDRESS`). `0x17` through `0x1a` label escrow secrets, names signatures, name keys and payout hints. `0x1b` to `0x1f` are unassigned. The ledger-side labels
+  address binding, now `H_ADDRESS`). `0x17` through `0x1b` label escrow secrets, names signatures, name keys, payout hints and the seeds of the per-address ML-KEM keys contact pairs agree their keys under. `0x1c` to `0x1f` are unassigned. The ledger-side labels
   start at `0x20`:
 
   | Label | Preimage after the label | Function |

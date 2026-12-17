@@ -63,13 +63,27 @@ test("a payment link's QR reads back, and its request parses", async () => {
       assert.equal(GlassWallet.parse_request(network, scanned).address, address);
       assert.deepEqual(GlassWallet.parse_request(network, scanned), GlassWallet.parse_request(network, text));
     }
-    // A contact's card, a bare request, reads back the same way.
+    // A contact's card, a bare request, reads back the same way. With its
+    // ML-KEM key it is about 2,260 characters, and its code about 155
+    // modules a side with the quiet zone: drawn here at eight pixels each.
     const card = await wallet.public_card();
+    assert.ok(card.length > 2000 && card.length <= 2924, `${card.length} characters`);
     const cardPlan = qrPlan(card);
     assert.equal(cardPlan.ecLevel, "M");
-    const cardRead = jsQR(rasterize(cardPlan, 800), 800, 800, { inversionAttempts: "dontInvert" });
+    const cardRead = jsQR(rasterize(cardPlan, 1240), 1240, 1240, { inversionAttempts: "dontInvert" });
+    assert.ok(cardRead, "the card's code reads");
     assert.equal(cardRead.data, card.toUpperCase());
     assert.equal(GlassWallet.parse_request(network, cardRead.data).address, GlassWallet.parse_request(network, card).address);
+    // So does the link My contact hands out, where bytes at level H would
+    // fit no code.
+    const cardLink = `https://wallet.test/#contact=${card}`;
+    const linkPlan = qrPlan(cardLink);
+    assert.equal(linkPlan.ecLevel, "M");
+    const linkRead = jsQR(rasterize(linkPlan, 1240), 1240, 1240, { inversionAttempts: "dontInvert" });
+    assert.ok(linkRead, "the contact link's code reads");
+    assert.equal(linkRead.data, `https://wallet.test/#contact=${card.toUpperCase()}`);
+    const scannedCard = new URLSearchParams(new URL(linkRead.data).hash.slice(1)).get("contact");
+    assert.equal(GlassWallet.parse_request(network, scannedCard).address, GlassWallet.parse_request(network, card).address);
     // Anything else stays bytes at level H.
     assert.deepEqual(qrPlan("https://wallet.test/#gift=abc"), { text: "https://wallet.test/#gift=abc", ecLevel: "H" });
   } finally {

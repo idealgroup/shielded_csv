@@ -29,7 +29,7 @@ use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
 use glass_node::validator::{Attestations, ValidatorLedger};
 use glass_wallet::contacts::RequestState;
-use glass_wallet::message::CourierMessage;
+use glass_wallet::message::{CourierMessage, Sender};
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
@@ -609,31 +609,83 @@ fn sealed_message(to: &MailboxOpening, message: &CourierMessage) -> Vec<u8> {
 }
 
 /// `from`'s contact card on its address `index`: a request for any amount,
-/// marked as a card.
+/// marked as a card, carrying the address's ML-KEM key.
 fn card_at(from: &WalletService, index: u32) -> PaymentRequest {
     PaymentRequest {
         card: true,
+        kem: Some(from.wallet().contact_kem_key(index).public()),
         ..from.request_at(index, None, None).unwrap()
     }
     .signed(&from.wallet().mailbox_key(index))
     .unwrap()
 }
 
+/// The ML-KEM key of `owner`'s address that `opening` opens, as its card
+/// carries it.
+fn kem_at(owner: &WalletService, opening: &MailboxOpening) -> Vec<u8> {
+    let index = owner.wallet().index_of_mailbox(opening.mailbox()).unwrap();
+    owner.wallet().contact_kem_key(index).public()
+}
+
+/// `from`'s card for contact `id`, with the key the two share: who a
+/// message from `from` to that contact is sealed as sent by.
+fn sender_to(from: &WalletService, id: u32) -> Sender {
+    let contact = from.contact(id).unwrap();
+    Sender {
+        key: from.wallet().mailbox_key(contact.my_card()),
+        shared: Some(*contact.shared().expect("a key agreed with the contact")),
+    }
+}
+
+/// `introduction` as `from` posts it to the address `to` opens, whose
+/// ML-KEM key is `kem`: authenticated under the key of `from`'s address
+/// `index`, and sealed under the key of an encapsulation to `kem`, which it
+/// goes behind. The encapsulation is the one `from` made on adding a contact
+/// by that address, still pending, so that the contact's acceptance opens
+/// for it; with no such contact, a fresh one.
+fn introduction_to(
+    to: &MailboxOpening,
+    kem: &[u8],
+    from: &WalletService,
+    index: u32,
+    introduction: &CourierMessage,
+) -> Vec<u8> {
+    let kept = from
+        .contacts()
+        .iter()
+        .find(|contact| contact.pending && contact.card.0.mailbox() == to.mailbox())
+        .and_then(|contact| contact.introduction())
+        .map(|(ct, first)| (ct.to_vec(), *first));
+    let (ct, first) = kept.unwrap_or_else(|| {
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let (ct, secret) = glass_core::courier::encapsulate(kem, &mut rng).unwrap();
+        let first = glass_core::courier::introduction_key(&to.mailbox(), kem, &ct, &secret);
+        (ct, first)
+    });
+    let sender = Sender {
+        key: from.wallet().mailbox_key(index),
+        shared: Some(first),
+    };
+    let envelope =
+        glass_wallet::message::seal_message(Chain::Local.hrp(), to, Some(&sender), introduction)
+            .unwrap();
+    glass_wallet::message::keyed(&ct, &envelope)
+}
+
 /// A plain introduction of `from`'s address `index`, carrying its card and no
-/// request, sealed to the public card `to` and authenticated under the card's
-/// key.
-fn sealed_introduction(from: &WalletService, index: u32, to: &MailboxOpening) -> Vec<u8> {
-    glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
-        to,
-        Some(&from.wallet().mailbox_key(index)),
+/// request, to the card `to`.
+fn sealed_introduction(from: &WalletService, index: u32, to: &PaymentRequest) -> Vec<u8> {
+    introduction_to(
+        &to.opening,
+        to.kem.as_deref().unwrap(),
+        from,
+        index,
         &CourierMessage::Introduction {
             card: card_at(from, index),
             request: None,
             attribution: Vec::new(),
         },
     )
-    .unwrap()
 }
 
 /// Introduce `alice` to contact `id`, still pending: a plain introduction
@@ -649,7 +701,7 @@ async fn introduce(alice: &WalletService, id: u32) {
     .unwrap()
     .post(
         &public.opening,
-        &sealed_introduction(alice, contact.my_card(), &public.opening),
+        &sealed_introduction(alice, contact.my_card(), public),
     )
     .await
     .unwrap();
@@ -6104,7 +6156,7 @@ async fn an_attached_card_never_names_a_payer() {
     let carded = glass_wallet::message::seal_message(
         hrp,
         &to.opening,
-        Some(&carol.wallet().mailbox_key(0)),
+        Some(&Sender::card(carol.wallet().mailbox_key(0))),
         &CourierMessage::CardedHandoff {
             handoff,
             card: Box::new(card.clone()),
@@ -6199,14 +6251,24 @@ async fn contacts_introduce_each_other_request_and_pay() {
     else {
         panic!("a recoverable handoff with attribution");
     };
-    assert!(glass_wallet::message::verifies_attribution(
-        hrp,
-        request.mailbox(),
-        &key,
-        &alices_card_key,
-        &handoff,
-        &attribution,
-    ));
+    let shared = *alice.contact(alices_id).unwrap().shared().unwrap();
+    let verifies = |shared: &[u8; 32]| {
+        let from = glass_wallet::message::Peer {
+            key: &alices_card_key,
+            shared: Some(shared),
+        };
+        glass_wallet::message::verifies_attribution(
+            hrp,
+            request.mailbox(),
+            &key,
+            from,
+            &handoff,
+            &attribution,
+        )
+    };
+    assert!(verifies(&shared));
+    // Not under her card key with any other key than the one they share.
+    assert!(!verifies(&[0; 32]));
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (1, 0));
     nodes.flush_and_scan().await;
@@ -6239,7 +6301,10 @@ async fn contacts_introduce_each_other_request_and_pay() {
             hrp,
             &second.opening,
             &key,
-            Some(&alices_card_key),
+            Some(glass_wallet::message::Peer {
+                key: &alices_card_key,
+                shared: Some(&shared),
+            }),
             envelope
         )
         .is_none()
@@ -6293,7 +6358,17 @@ async fn a_payment_request_pasted_as_a_card_is_refused_so_no_request_is_lost() {
     .unwrap()
     .post(
         &shown.opening,
-        &sealed_introduction(&bob, index, &shown.opening),
+        &introduction_to(
+            &shown.opening,
+            &kem_at(&alice, &shown.opening),
+            &bob,
+            index,
+            &CourierMessage::Introduction {
+                card: card_at(&bob, index),
+                request: None,
+                attribution: Vec::new(),
+            },
+        ),
     )
     .await
     .unwrap();
@@ -6896,17 +6971,17 @@ async fn a_request_forwarded_by_another_contact_is_not_the_first_contacts() {
     let (public, request, alices) = accept_a_request(&mut alice, &mut bob).await;
     let (carols_id, carols) = befriend(&mut carol, &mut bob).await;
     let mine = carol.contact(carols_id).unwrap().mine[0];
-    let envelope = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let envelope = introduction_to(
         &public.opening,
-        Some(&carol.wallet().mailbox_key(mine)),
+        public.kem.as_deref().unwrap(),
+        &carol,
+        mine,
         &CourierMessage::Introduction {
             card: card_at(&carol, mine),
             request: Some(Box::new(request.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.mailbox(), &envelope, unix_now())
         .unwrap();
@@ -7144,17 +7219,17 @@ async fn a_fresh_request_under_a_replaced_card_is_refused() {
     // posted to Bob's public card.
     let public = bob.public_card().await.unwrap();
     let asking = alice.new_request(Some(Value(3)), None).await.unwrap();
-    let envelope = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let envelope = introduction_to(
         &public.opening,
-        Some(&alice.wallet().mailbox_key(first)),
+        public.kem.as_deref().unwrap(),
+        &alice,
+        first,
         &CourierMessage::Introduction {
             card: replaced,
             request: Some(Box::new(asking.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.mailbox(), &envelope, unix_now())
         .unwrap();
@@ -7647,17 +7722,17 @@ async fn each_introduction_entry_is_collected_at_its_own_mailbox() {
             .unwrap();
         let mine = alice.contact(id).unwrap().mine[0];
         let second = alice.new_request(Some(Value(3)), None).await.unwrap();
-        let envelope = glass_wallet::message::seal_message(
-            Chain::Local.hrp(),
+        let envelope = introduction_to(
             &other,
-            Some(&alice.wallet().mailbox_key(mine)),
+            &kem_at(&bob, &other),
+            &alice,
+            mine,
             &CourierMessage::Introduction {
                 card: card_at(&alice, mine),
                 request: Some(Box::new(second.clone())),
                 attribution: Vec::new(),
             },
-        )
-        .unwrap();
+        );
         courier
             .post(&other.mailbox(), &envelope, unix_now())
             .unwrap();
@@ -7685,6 +7760,17 @@ async fn each_introduction_entry_is_collected_at_its_own_mailbox() {
         assert!(
             !alice.contact(id).unwrap().pending,
             "holds the card given: {holds_given}"
+        );
+        // Bob's key for her is that of the card pulled first until he hears
+        // from her under the card she holds: her update, which her next
+        // pull sends, leaves the two with one key.
+        alice.receive(Origin::Courier).await.unwrap();
+        bob.receive(Origin::Courier).await.unwrap();
+        assert!(!bob.contact(alices).unwrap().acceptance_unconfirmed());
+        assert!(alice.contact(id).unwrap().shared().is_some());
+        assert_eq!(
+            bob.contact(alices).unwrap().shared(),
+            alice.contact(id).unwrap().shared()
         );
         // A later session lists both from the entries in their mailboxes.
         let mut bob = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
@@ -7754,17 +7840,17 @@ async fn rotating_the_public_card_keeps_introduction_entries_found_elsewhere() {
         .unwrap();
     let mine = alice.contact(id).unwrap().mine[0];
     let second = alice.new_request(Some(Value(3)), None).await.unwrap();
-    let envelope = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let envelope = introduction_to(
         &shared,
-        Some(&alice.wallet().mailbox_key(mine)),
+        &kem_at(&bob, &shared),
+        &alice,
+        mine,
         &CourierMessage::Introduction {
             card: card_at(&alice, mine),
             request: Some(Box::new(second.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&shared.mailbox(), &envelope, unix_now())
         .unwrap();
@@ -7832,17 +7918,17 @@ async fn a_payment_tells_only_the_one_contact_that_can_recognise_it() {
     let mut dave = fresh_wallet(&network).await;
     let (daves_id, daves) = befriend(&mut dave, &mut bob).await;
     let mine = dave.contact(daves_id).unwrap().mine[0];
-    let envelope = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let envelope = introduction_to(
         &public.opening,
-        Some(&dave.wallet().mailbox_key(mine)),
+        public.kem.as_deref().unwrap(),
+        &dave,
+        mine,
         &CourierMessage::Introduction {
             card: card_at(&dave, mine),
             request: Some(Box::new(request.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.mailbox(), &envelope, unix_now())
         .unwrap();
@@ -7913,11 +7999,7 @@ async fn attribution_stays_withheld_once_two_contacts_asked_for_an_address() {
     let envelope = glass_wallet::message::seal_message(
         Chain::Local.hrp(),
         &bobs_card.opening,
-        Some(
-            &carol
-                .wallet()
-                .mailbox_key(carol.contact(carols_id).unwrap().my_card()),
-        ),
+        Some(&sender_to(&carol, carols_id)),
         &CourierMessage::Request {
             request: request.clone(),
         },
@@ -7998,11 +8080,10 @@ async fn a_payment_records_the_contact_it_went_to() {
     // Carol passes `request` on to Bob as her own.
     let forward = |carol: &WalletService, request: &PaymentRequest| {
         let bobs_card = carol.contact_card(carols_id).unwrap();
-        let mine = carol.contact(carols_id).unwrap().my_card();
         let envelope = glass_wallet::message::seal_message(
             Chain::Local.hrp(),
             &bobs_card.opening,
-            Some(&carol.wallet().mailbox_key(mine)),
+            Some(&sender_to(carol, carols_id)),
             &CourierMessage::Request {
                 request: request.clone(),
             },
@@ -8097,11 +8178,10 @@ async fn a_payment_is_paid_again_only_to_the_contact_whose_card_it_paid() {
     // A contact passes `request` on to Bob as its own.
     let forward = |from: &WalletService, id: u32, request: &PaymentRequest| {
         let bobs_card = from.contact_card(id).unwrap();
-        let mine = from.contact(id).unwrap().my_card();
         let envelope = glass_wallet::message::seal_message(
             Chain::Local.hrp(),
             &bobs_card.opening,
-            Some(&from.wallet().mailbox_key(mine)),
+            Some(&sender_to(from, id)),
             &CourierMessage::Request {
                 request: request.clone(),
             },
@@ -8687,7 +8767,7 @@ async fn an_introduction_is_answered_by_its_entry_not_its_time() {
 
     // Alice introduces herself again in that second: the mailbox empty, the
     // courier lists it under the time it listed the first under.
-    let again = sealed_introduction(&alice, index, &public.opening);
+    let again = sealed_introduction(&alice, index, &public);
     courier.post(&public.mailbox(), &again, posted_at).unwrap();
     assert_eq!(
         courier.list(&public.mailbox(), 0).unwrap()[0].posted_at,
@@ -9290,17 +9370,17 @@ async fn dismissing_a_forwarded_request_leaves_the_contacts_own_open() {
     let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
     let hash = asked.request_hash().unwrap();
     // Carol, no contact, forwards Alice's request to Bob in an introduction.
-    let forwarded = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let forwarded = introduction_to(
         &public.opening,
-        Some(&carol.wallet().mailbox_key(0)),
+        public.kem.as_deref().unwrap(),
+        &carol,
+        0,
         &CourierMessage::Introduction {
             card: card_at(&carol, 0),
             request: Some(Box::new(asked.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.opening.mailbox(), &forwarded, unix_now())
         .unwrap();
@@ -9405,24 +9485,24 @@ async fn a_request_dismissed_with_an_introduction_stays_dismissed_once_its_sende
     courier
         .post(
             &public.opening.mailbox(),
-            &sealed_introduction(&carol, index, &public.opening),
+            &sealed_introduction(&carol, index, &public),
             unix_now(),
         )
         .unwrap();
     bob.receive(Origin::Courier).await.unwrap();
     let carols = bob.accept_introduction(card, "carol".into()).await.unwrap();
     // Then the dismissed request arrives again from her card.
-    let again = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let again = introduction_to(
         &public.opening,
-        Some(&carol.wallet().mailbox_key(index)),
+        public.kem.as_deref().unwrap(),
+        &carol,
+        index,
         &CourierMessage::Introduction {
             card: card_at(&carol, index),
             request: Some(Box::new(asked.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.opening.mailbox(), &again, unix_now())
         .unwrap();
@@ -9453,11 +9533,10 @@ async fn a_request_dismissed_with_an_introduction_stays_dismissed_once_its_sende
         "the card she was accepted from is no longer kept"
     );
     let bobs = carol.contact(id).unwrap().card.0.clone();
-    let current = carol.contact(id).unwrap().my_card();
     let direct = glass_wallet::message::seal_message(
         Chain::Local.hrp(),
         &bobs.opening,
-        Some(&carol.wallet().mailbox_key(current)),
+        Some(&sender_to(&carol, id)),
         &CourierMessage::Request {
             request: asked.clone(),
         },
@@ -9583,10 +9662,11 @@ async fn each_acceptance_variant_is_ordered_within_its_own_mailbox() {
         .send_contact_request(id, Some(Value(2)), None)
         .await
         .unwrap();
-    let at_shared = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let at_shared = introduction_to(
         &shared,
-        Some(&alice.wallet().mailbox_key(index)),
+        &kem_at(&bob, &shared),
+        &alice,
+        index,
         &CourierMessage::Introduction {
             card: alice
                 .wallet()
@@ -9595,8 +9675,7 @@ async fn each_acceptance_variant_is_ordered_within_its_own_mailbox() {
             request: None,
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&shared.mailbox(), &at_shared, unix_now() + 60)
         .unwrap();
@@ -9787,11 +9866,13 @@ async fn answering_again_keeps_the_acceptance_under_each_card() {
         .await
         .unwrap();
     let mine = alice.contact(id).unwrap().mine[0];
+    let shared_kem = kem_at(&bob, &shared);
     let at_shared = |alice: &WalletService| {
-        glass_wallet::message::seal_message(
-            Chain::Local.hrp(),
+        introduction_to(
             &shared,
-            Some(&alice.wallet().mailbox_key(mine)),
+            &shared_kem,
+            alice,
+            mine,
             &CourierMessage::Introduction {
                 card: alice
                     .wallet()
@@ -9801,7 +9882,6 @@ async fn answering_again_keeps_the_acceptance_under_each_card() {
                 attribution: Vec::new(),
             },
         )
-        .unwrap()
     };
     courier
         .post(&shared.mailbox(), &at_shared(&alice), unix_now())
@@ -9852,10 +9932,11 @@ async fn an_acceptance_goes_where_the_later_introduction_of_one_second_names() {
         .unwrap();
     let mine = alice.contact(id).unwrap().mine[0];
     let introduction = |named: &str| {
-        glass_wallet::message::seal_message(
-            Chain::Local.hrp(),
+        introduction_to(
             &public.opening,
-            Some(&alice.wallet().mailbox_key(mine)),
+            public.kem.as_deref().unwrap(),
+            &alice,
+            mine,
             &CourierMessage::Introduction {
                 card: alice
                     .wallet()
@@ -9865,7 +9946,6 @@ async fn an_acceptance_goes_where_the_later_introduction_of_one_second_names() {
                 attribution: Vec::new(),
             },
         )
-        .unwrap()
     };
     // The one naming the courier that is down is posted first, and has the
     // greater digest.
@@ -9936,17 +10016,17 @@ async fn an_introduction_never_makes_a_request_the_contacts_card() {
             Some("rent".into()),
         )
         .unwrap();
-    let envelope = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let envelope = introduction_to(
         &public.opening,
-        Some(&alice.wallet().mailbox_key(mine)),
+        public.kem.as_deref().unwrap(),
+        &alice,
+        mine,
         &CourierMessage::Introduction {
             card: asking,
             request: None,
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.mailbox(), &envelope, unix_now() + 1)
         .unwrap();
@@ -10021,7 +10101,7 @@ async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
     let from_alice = glass_wallet::message::seal_message(
         hrp,
         &contact.card.0.opening,
-        Some(&alice.wallet().mailbox_key(mine)),
+        Some(&sender_to(&alice, alices_id)),
         &CourierMessage::Request {
             request: over(&alice, mine),
         },
@@ -10032,24 +10112,24 @@ async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
         .unwrap();
     // From Carol, in an introduction, beside one that carries no request.
     let public = bob.public_card().await.unwrap();
-    let from_carol = glass_wallet::message::seal_message(
-        hrp,
+    let from_carol = introduction_to(
         &public.opening,
-        Some(&carol.wallet().mailbox_key(0)),
+        public.kem.as_deref().unwrap(),
+        &carol,
+        0,
         &CourierMessage::Introduction {
             card: card_at(&carol, 0),
             request: Some(Box::new(over(&carol, 0))),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.mailbox(), &from_carol, unix_now())
         .unwrap();
     courier
         .post(
             &public.mailbox(),
-            &sealed_introduction(&carol, 0, &public.opening),
+            &sealed_introduction(&carol, 0, &public),
             unix_now() + 1,
         )
         .unwrap();
@@ -10208,21 +10288,31 @@ async fn an_introduction_not_authenticated_under_its_card_is_refused() {
     let hers = card_at(&alice, alice.contact(id).unwrap().mine[0]);
     let asking = carol.new_request(Some(Value(9)), None).await.unwrap();
     let hrp = Chain::Local.hrp();
-    let carols_key = carol.wallet().mailbox_key(0);
-    let alices_key = alice
-        .wallet()
-        .mailbox_key(alice.contact(id).unwrap().mine[0]);
-    let introduce = |sender: Option<&glass_core::resource::id::PrivateKey>, request| {
+    let mine = alice.contact(id).unwrap().mine[0];
+    // Sealed as its sender's wallet seals one, or, with no sender, to the
+    // public card's own key alone, with no attribution.
+    let introduce = |sender: Option<(&WalletService, u32)>, request| {
         let message = CourierMessage::Introduction {
             card: hers.clone(),
             request,
             attribution: Vec::new(),
         };
-        glass_wallet::message::seal_message(hrp, &public.opening, sender, &message).unwrap()
+        match sender {
+            Some((from, index)) => introduction_to(
+                &public.opening,
+                public.kem.as_deref().unwrap(),
+                from,
+                index,
+                &message,
+            ),
+            None => {
+                glass_wallet::message::seal_message(hrp, &public.opening, None, &message).unwrap()
+            }
+        }
     };
     for envelope in [
         // Carol's request under Alice's card, authenticated as Carol.
-        introduce(Some(&carols_key), Some(Box::new(asking.clone()))),
+        introduce(Some((&carol, 0)), Some(Box::new(asking.clone()))),
         // Unauthenticated.
         introduce(None, Some(Box::new(asking.clone()))),
     ] {
@@ -10238,7 +10328,7 @@ async fn an_introduction_not_authenticated_under_its_card_is_refused() {
     courier
         .post(
             &public.mailbox(),
-            &introduce(Some(&alices_key), Some(Box::new(asking))),
+            &introduce(Some((&alice, mine)), Some(Box::new(asking))),
             unix_now(),
         )
         .unwrap();
@@ -10306,7 +10396,7 @@ async fn a_payment_carries_the_payers_card_only_when_sharing_is_on() {
         glass_wallet::message::seal_message(
             hrp,
             &first.opening,
-            Some(sender),
+            Some(&Sender::card(*sender)),
             &CourierMessage::CardedHandoff {
                 handoff: handoff.clone(),
                 card: Box::new(card.clone()),
@@ -11598,17 +11688,17 @@ async fn a_copy_that_recorded_a_forwarded_paid_request_replaces_the_backup() {
     // Carol forwards the same signed request; the newer copy meets only her
     // entry, and records the request from her card.
     let carol = fresh_wallet(&network).await;
-    let forwarded = glass_wallet::message::seal_message(
-        Chain::Local.hrp(),
+    let forwarded = introduction_to(
         &public.opening,
-        Some(&carol.wallet().mailbox_key(0)),
+        public.kem.as_deref().unwrap(),
+        &carol,
+        0,
         &CourierMessage::Introduction {
             card: card_at(&carol, 0),
             request: Some(Box::new(tickets.clone())),
             attribution: Vec::new(),
         },
-    )
-    .unwrap();
+    );
     courier
         .post(&public.opening.mailbox(), &forwarded, unix_now())
         .unwrap();
@@ -11827,9 +11917,7 @@ async fn an_authenticated_message_on_another_contacts_mailbox_is_refused() {
     let for_carol = carol.contact_card(carols_id).unwrap();
     assert_ne!(for_bob.mailbox(), for_carol.mailbox());
     let request = bob.new_request(Some(Value(1)), None).await.unwrap();
-    let bobs_key = bob
-        .wallet()
-        .mailbox_key(bob.contact(bobs_id).unwrap().my_card());
+    let bobs_key = sender_to(&bob, bobs_id);
     let hrp = Chain::Local.hrp();
     let message = CourierMessage::Request {
         request: request.clone(),
@@ -11857,10 +11945,21 @@ async fn an_authenticated_message_on_another_contacts_mailbox_is_refused() {
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.requests().len(), 1);
     // An anonymous request, or one on the public card or another address, is
-    // refused too.
+    // refused too, and so is one under Bob's card key without the key the
+    // two share.
     let anonymous = sealed_message(&for_bob.opening, &message);
     courier
         .post(&for_bob.mailbox(), &anonymous, unix_now())
+        .unwrap();
+    let card_only = glass_wallet::message::seal_message(
+        hrp,
+        &for_bob.opening,
+        Some(&Sender::card(bobs_key.key)),
+        &message,
+    )
+    .unwrap();
+    courier
+        .post(&for_bob.mailbox(), &card_only, unix_now())
         .unwrap();
     let public = alice.public_card().await.unwrap();
     courier
@@ -11872,11 +11971,13 @@ async fn an_authenticated_message_on_another_contacts_mailbox_is_refused() {
         )
         .unwrap();
     // The anonymous request and the one on the public card are refused and
-    // deleted; an entry that does not open on a mailbox kept for a contact is
-    // left to expire (see `unopenable_entries_stay_on_contact_mailboxes_only`).
+    // deleted; an entry that does not open on a mailbox kept for a contact,
+    // as the one under the card key alone, is left to expire (see
+    // `unopenable_entries_stay_on_contact_mailboxes_only`).
     let receipts = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.rejected, 2);
     assert_eq!(alice.requests().len(), 1);
+    assert!(envelopes(&courier, &for_bob.mailbox()).contains(&card_only));
     assert!(courier.list(&public.mailbox(), 0).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -11953,9 +12054,7 @@ async fn a_reposted_request_is_ignored_after_pay_dismiss_and_cancel() {
         again.request_hash().unwrap(),
         sent[0].request_hash().unwrap()
     );
-    let bobs_key = bob
-        .wallet()
-        .mailbox_key(bob.contact(bobs_id).unwrap().my_card());
+    let bobs_key = sender_to(&bob, bobs_id);
     courier
         .post(
             &card.mailbox(),
@@ -12167,23 +12266,17 @@ async fn a_dismissed_request_is_declined_and_only_a_genuine_decline_counts() {
     bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(sent_state(&bob, hash(&first)), RequestState::Declined);
     assert_eq!(sent_state(&bob, hash(&second)), RequestState::Open);
-    // Declines that are not genuine: under another key, for a request
-    // never sent, for a request sent to another contact, and from another
-    // contact, all of which leave the requests open.
+    // Declines that are not genuine: under another key, under Alice's card
+    // key without the key she shares with Bob, for a request never sent,
+    // for a request sent to another contact, and from another contact, all
+    // of which leave the requests open.
     let mailbox_of = |wallet: &WalletService, id| {
         wallet
             .wallet()
             .opening_at(wallet.contact(id).unwrap().my_card())
     };
-    let key_for = |wallet: &WalletService, id| {
-        wallet
-            .wallet()
-            .mailbox_key(wallet.contact(id).unwrap().my_card())
-    };
     let hrp = Chain::Local.hrp();
-    let post = |opening: &MailboxOpening,
-                key: &glass_core::resource::id::PrivateKey,
-                request_hash: [u8; 32]| {
+    let post = |opening: &MailboxOpening, key: &Sender, request_hash: [u8; 32]| {
         let envelope = glass_wallet::message::seal_message(
             hrp,
             opening,
@@ -12196,13 +12289,18 @@ async fn a_dismissed_request_is_declined_and_only_a_genuine_decline_counts() {
             .unwrap();
     };
     let bobs_card = mailbox_of(&bob, bobs_id);
-    let alices_key = key_for(&alice, alices_id);
-    post(&bobs_card, &carol.wallet().mailbox_key(0), hash(&second));
+    let alices_key = sender_to(&alice, alices_id);
+    post(
+        &bobs_card,
+        &Sender::card(carol.wallet().mailbox_key(0)),
+        hash(&second),
+    );
+    post(&bobs_card, &Sender::card(alices_key.key), hash(&second));
     post(&bobs_card, &alices_key, [7; 32]);
     post(&bobs_card, &alices_key, hash(&to_carol));
     post(
         &mailbox_of(&bob, bobs_id_of_carol),
-        &key_for(&carol, carols_id),
+        &sender_to(&carol, carols_id),
         hash(&second),
     );
     bob.receive(Origin::Courier).await.unwrap();
@@ -12578,7 +12676,7 @@ async fn a_payer_card_whose_save_fails(unreadable: bool) {
     let carded = glass_wallet::message::seal_message(
         hrp,
         &request.opening,
-        Some(&carol.wallet().mailbox_key(0)),
+        Some(&Sender::card(carol.wallet().mailbox_key(0))),
         &CourierMessage::CardedHandoff {
             handoff,
             card: Box::new(card.clone()),
@@ -13941,10 +14039,9 @@ async fn an_earlier_card_key_opens_handoffs_but_not_updates() {
         .unwrap();
     alice.receive(Origin::Courier).await.unwrap();
     // Alice pays it, authenticated under her card for Bob, then replaces
-    // that card before Bob collects. Her old key is as if leaked.
-    let old_key = alice
-        .wallet()
-        .mailbox_key(alice.contact(alices_id).unwrap().my_card());
+    // that card before Bob collects. Her old key is as if leaked, with the
+    // key the two share.
+    let old_key = sender_to(&alice, alices_id);
     alice
         .pay(vec![tell(&request, None)], Duration::ZERO, |_| async {})
         .await
@@ -14094,9 +14191,7 @@ async fn accepting_an_introduction_makes_the_contact_due_an_update() {
     // The request is posted after the acceptance, so it opens under the card
     // the acceptance brings.
     let for_alice = bob.contact_card(bobs_id).unwrap();
-    let bobs_key = bob
-        .wallet()
-        .mailbox_key(bob.contact(bobs_id).unwrap().my_card());
+    let bobs_key = sender_to(&bob, bobs_id);
     let request = bob.new_request(Some(Value(1)), None).await.unwrap();
     courier
         .post(
@@ -14310,17 +14405,17 @@ async fn an_introduction_must_name_a_courier() {
     courier
         .post(
             &public.mailbox(),
-            &glass_wallet::message::seal_message(
-                Chain::Local.hrp(),
+            &introduction_to(
                 &public.opening,
-                Some(&carol.wallet().mailbox_key(0)),
+                public.kem.as_deref().unwrap(),
+                &carol,
+                0,
                 &CourierMessage::Introduction {
                     card,
                     request: None,
                     attribution: Vec::new(),
                 },
-            )
-            .unwrap(),
+            ),
             unix_now(),
         )
         .unwrap();
@@ -14401,9 +14496,7 @@ async fn cards_are_checked_and_requests_are_listed_per_sender() {
     let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
     // An update that carries one is not applied.
     let before = bob.contact_card(bobs_id).unwrap();
-    let alices_card_key = alice
-        .wallet()
-        .mailbox_key(alice.contact(alices_id).unwrap().my_card());
+    let alices_card_key = sender_to(&alice, alices_id);
     let card = alice.contact_card(alices_id).unwrap();
     let update = glass_wallet::message::seal_message(
         Chain::Local.hrp(),
@@ -14426,9 +14519,7 @@ async fn cards_are_checked_and_requests_are_listed_per_sender() {
         .await
         .unwrap();
     let for_carol = carol.contact_card(carols_id).unwrap();
-    let carols_key = carol
-        .wallet()
-        .mailbox_key(carol.contact(carols_id).unwrap().my_card());
+    let carols_key = sender_to(&carol, carols_id);
     courier
         .post(
             &for_carol.mailbox(),
@@ -20702,7 +20793,7 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
     courier
         .post(
             &other.mailbox(),
-            &sealed_introduction(&alice, 0, &other.opening),
+            &sealed_introduction(&alice, 0, &other),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

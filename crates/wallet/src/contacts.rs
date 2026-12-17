@@ -272,22 +272,53 @@ impl PendingRotation {
     }
 }
 
+/// A key this wallet shares with a contact
+/// ([`glass_core::courier::introduction_key`],
+/// [`glass_core::courier::contact_key`]), or an ML-KEM secret one derives
+/// from. Its `Debug` shows none of it.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SharedKey(pub [u8; 32]);
+
+impl std::fmt::Debug for SharedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedKey(..)")
+    }
+}
+
+/// This wallet's encapsulation to the ML-KEM key of the card it added a
+/// contact from, made once as the contact is added and saved with it, while
+/// the contact is pending: every introduction sent it goes behind `ct` under
+/// `key` ([`glass_core::courier::introduction_key`]), and the key the two
+/// come to share derives from `key`, so the contact's acceptance opens
+/// whichever introduction it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Introduced {
+    pub ct: Vec<u8>,
+    pub key: SharedKey,
+}
+
 /// This wallet's acceptance of a contact's introduction, from accepting it
 /// until the contact confirms it, saved with the contact: a `ContactUpdate`
 /// sealed to the card the introduction carried, once for each mailbox of this
 /// wallet's an introduction from that card was found in, authenticated under
 /// that mailbox's card, since the introducer opens it only under the card of
-/// this wallet's it holds. Each variant is posted, unchanged on every retry,
+/// this wallet's it holds, and under the key the two share if it does
+/// ([`ReplyVariant::key`]). Each variant is posted, unchanged on every retry,
 /// until a courier takes it, and not again unless a fresh introduction in its
 /// mailbox asks for it (`WalletService::answer_introduction`). The contact
-/// confirms the acceptance with any message authenticated under its card to a
-/// card of this wallet's for it, which only one that read the acceptance can
-/// send: taking one ends it, every variant with it
+/// confirms the acceptance with any message authenticated under its card and
+/// a variant's key to a card of this wallet's for it, which only one that
+/// read the acceptance can send: taking one ends it, every variant with it
 /// ([`Contacts::heard_from`]), whatever this wallet knows of the posts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingReply {
     pub recipient: MailboxOpening,
     pub variants: Vec<ReplyVariant>,
+    /// This wallet's encapsulation to the ML-KEM key of the introducer's
+    /// card, which every variant goes behind, and the secret it holds: a
+    /// variant's key derives from them and the introduction it answers.
+    pub ct: Vec<u8>,
+    pub secret: SharedKey,
 }
 
 /// The acceptance as sealed under one card of this wallet's.
@@ -314,6 +345,11 @@ pub(crate) struct ReplyVariant {
     /// Whether a courier took this envelope: it is not posted again unless a
     /// fresh introduction asks for it.
     pub posted: bool,
+    /// The key this variant is sealed under
+    /// ([`glass_core::courier::contact_key`]), from the key the newest
+    /// introduction in its mailbox was sealed under: the pair's key if the
+    /// introducer holds this card.
+    pub key: SharedKey,
 }
 
 /// An applied incoming rotation that may need another acknowledgement.
@@ -380,6 +416,15 @@ pub struct Contact {
     /// never changes, so it tells this peer from another that a diverged
     /// copy of the wallet gave the same id and card index.
     pub(crate) origin: MailboxId,
+    /// The key the two seal their messages to each other under, which
+    /// takes the ML-KEM key of each side's card to derive: the acceptor has
+    /// it from accepting the introduction, the introducer from the
+    /// acceptance. Without it nothing authenticated is sent to the contact
+    /// or taken from it.
+    pub(crate) key: Option<SharedKey>,
+    /// This wallet's encapsulation to the card the contact was added from,
+    /// while it is pending.
+    pub(crate) introduced: Option<Introduced>,
 }
 
 impl Contact {
@@ -403,6 +448,21 @@ impl Contact {
     /// one does, it may not hold this wallet's card for it.
     pub fn acceptance_unconfirmed(&self) -> bool {
         self.reply.is_some()
+    }
+
+    /// The key shared with the contact, once the two have agreed it: what
+    /// every message between them is sealed under, beside a card's key.
+    pub fn shared(&self) -> Option<&[u8; 32]> {
+        self.key.as_ref().map(|key| &key.0)
+    }
+
+    /// While the contact is pending, this wallet's encapsulation to the
+    /// ML-KEM key of its card, and the key that gives: what an introduction
+    /// to it goes behind, and is sealed under.
+    pub fn introduction(&self) -> Option<(&[u8], &[u8; 32])> {
+        self.introduced
+            .as_ref()
+            .map(|introduced| (introduced.ct.as_slice(), &introduced.key.0))
     }
 
     /// The last card this wallet knows the peer has learned.
@@ -668,6 +728,118 @@ pub struct Contacts {
     payers: Vec<(Digest, ContactId)>,
 }
 
+/// A contact as keyfile formats up to 49 held it, before a contact pair
+/// shared a key. Bincode encodes fields positionally, so the new fields must
+/// be absent from the decoder.
+#[derive(Deserialize)]
+struct Contact49 {
+    id: ContactId,
+    name: String,
+    card: Card,
+    earlier: Vec<Card>,
+    pending: bool,
+    mine: Vec<u32>,
+    courier: Option<String>,
+    told: Option<String>,
+    requests: Vec<SentRequest>,
+    applied_at: u64,
+    sent_at: u64,
+    due: bool,
+    cancelled: Vec<Digest>,
+    declined: Vec<Digest>,
+    pending_rotation: Option<PendingRotation>,
+    applied_rotation: Option<AppliedRotation>,
+    _reply: Option<PendingReply49>,
+    origin: MailboxId,
+}
+
+#[derive(Deserialize)]
+struct PendingReply49 {
+    _recipient: MailboxOpening,
+    _variants: Vec<ReplyVariant49>,
+}
+
+#[derive(Deserialize)]
+struct ReplyVariant49 {
+    _mailbox: u32,
+    _envelope: Vec<u8>,
+    _courier: String,
+    _answers: Vec<(String, Digest)>,
+    _posted: bool,
+}
+
+/// The contact with no shared key: nothing authenticated passes between the
+/// two until they are introduced again. An acceptance it was owed, sealed as
+/// its peer no longer opens it, is dropped.
+impl From<Contact49> for Contact {
+    fn from(saved: Contact49) -> Self {
+        Self {
+            id: saved.id,
+            name: saved.name,
+            card: saved.card,
+            earlier: saved.earlier,
+            pending: saved.pending,
+            mine: saved.mine,
+            courier: saved.courier,
+            told: saved.told,
+            requests: saved.requests,
+            applied_at: saved.applied_at,
+            sent_at: saved.sent_at,
+            due: saved.due,
+            cancelled: saved.cancelled,
+            declined: saved.declined,
+            pending_rotation: saved.pending_rotation,
+            applied_rotation: saved.applied_rotation,
+            reply: None,
+            origin: saved.origin,
+            key: None,
+            introduced: None,
+        }
+    }
+}
+
+fn contacts49(saved: Vec<Contact49>) -> Vec<Contact> {
+    saved.into_iter().map(Contact::from).collect()
+}
+
+/// Keyfile format 49, before a contact pair shared a key.
+#[derive(Deserialize)]
+pub(crate) struct Contacts49 {
+    public: Option<u32>,
+    contacts: Vec<Contact49>,
+    next_id: ContactId,
+    tombstones: Vec<Digest>,
+    courier: Option<String>,
+    received: Vec<ReceivedRequest>,
+    share_card: bool,
+    shared: Vec<SharedCard>,
+    dismissed_introduced: Vec<(MailboxId, Digest)>,
+    removed: Vec<Removed>,
+    paid_introduced: Vec<PaidIntroduced>,
+    paid_requests: Vec<(Digest, u64)>,
+    payers: Vec<(Digest, ContactId)>,
+}
+
+impl From<Contacts49> for Contacts {
+    fn from(saved: Contacts49) -> Self {
+        Self {
+            public: saved.public,
+            contacts: contacts49(saved.contacts),
+            next_id: saved.next_id,
+            tombstones: saved.tombstones,
+            courier: saved.courier,
+            received: saved.received,
+            share_card: saved.share_card,
+            shared: saved.shared,
+            dismissed_introduced: saved.dismissed_introduced,
+            removed: saved.removed,
+            paid_introduced: saved.paid_introduced,
+            paid_requests: saved.paid_requests,
+            payers: saved.payers,
+        }
+    }
+}
+
 /// Keyfile format 48, before paid introduced requests, the payments to
 /// signed requests and the payers of told coins were recorded. Bincode
 /// encodes fields positionally, so the new fields must be absent from the
@@ -675,7 +847,7 @@ pub struct Contacts {
 #[derive(Deserialize)]
 pub(crate) struct Contacts48 {
     public: Option<u32>,
-    contacts: Vec<Contact>,
+    contacts: Vec<Contact49>,
     next_id: ContactId,
     tombstones: Vec<Digest>,
     courier: Option<String>,
@@ -690,7 +862,7 @@ impl From<Contacts48> for Contacts {
     fn from(saved: Contacts48) -> Self {
         Self {
             public: saved.public,
-            contacts: saved.contacts,
+            contacts: contacts49(saved.contacts),
             next_id: saved.next_id,
             tombstones: saved.tombstones,
             courier: saved.courier,
@@ -711,7 +883,7 @@ impl From<Contacts48> for Contacts {
 #[derive(Deserialize)]
 pub(crate) struct Contacts47 {
     public: Option<u32>,
-    contacts: Vec<Contact>,
+    contacts: Vec<Contact49>,
     next_id: ContactId,
     tombstones: Vec<Digest>,
     courier: Option<String>,
@@ -739,7 +911,7 @@ impl From<Contacts47> for Contacts {
     fn from(saved: Contacts47) -> Self {
         Self {
             public: saved.public,
-            contacts: saved.contacts,
+            contacts: contacts49(saved.contacts),
             next_id: saved.next_id,
             tombstones: saved.tombstones,
             courier: saved.courier,
@@ -1060,6 +1232,8 @@ impl Contacts {
             pending_rotation: None,
             applied_rotation: None,
             reply: None,
+            key: None,
+            introduced: None,
         });
         id
     }
@@ -1125,17 +1299,35 @@ impl Contacts {
         }
     }
 
-    /// A message from contact `id`, authenticated under its card, reached a
-    /// mailbox kept for it: a card of this wallet's for it, or the mailbox of
-    /// a request sent it, each of which it learnt only from the acceptance
-    /// or from a message authenticated under the card the acceptance gave.
-    /// So it read the acceptance, whichever variant it found and whatever
-    /// this wallet knows of the posts: the acceptance owed it, if any, is
-    /// confirmed and ends, every variant with it. Whatever kind of message it
-    /// is: an update, a request, a cancellation, a payment told who paid.
+    /// A message from contact `id`, authenticated under its card and a key
+    /// the two share, reached a mailbox kept for it: a card of this wallet's
+    /// for it, or the mailbox of a request sent it, each of which it learnt
+    /// only from the acceptance or from a message authenticated under the
+    /// card the acceptance gave. So it read the acceptance, whichever variant
+    /// it found and whatever this wallet knows of the posts: the acceptance
+    /// owed it, if any, is confirmed and ends, every variant with it.
+    /// Whatever kind of message it is: an update, a request, a cancellation,
+    /// a payment told who paid.
     pub(crate) fn heard_from(&mut self, id: ContactId) {
         if let Some(contact) = self.get_mut(id) {
             contact.reply = None;
+        }
+    }
+
+    /// `key` is the key this wallet and contact `id` share: the one its
+    /// acceptance of this wallet's introduction opened under, or that of the
+    /// acceptance variant it was heard from under.
+    pub(crate) fn agreed(&mut self, id: ContactId, key: [u8; 32]) {
+        if let Some(contact) = self.get_mut(id) {
+            contact.key = Some(SharedKey(key));
+        }
+    }
+
+    /// Keep this wallet's encapsulation to the card pending contact `id`
+    /// was added from.
+    pub(crate) fn introduced(&mut self, id: ContactId, introduced: Introduced) {
+        if let Some(contact) = self.get_mut(id) {
+            contact.introduced = Some(introduced);
         }
     }
 
@@ -1156,6 +1348,7 @@ impl Contacts {
         // which may have changed while it was pending.
         contact.due |= contact.pending;
         contact.pending = false;
+        contact.introduced = None;
         if card.mailbox() != contact.card.0.mailbox() {
             let old = std::mem::replace(&mut contact.card, Card(card));
             let (new, old_mailbox) = (contact.card.0.mailbox(), old.0.mailbox());
@@ -2163,6 +2356,7 @@ mod tests {
             courier: "http://a.test".into(),
             answers: answers.iter().map(|&(c, e)| (c.into(), [e; 32])).collect(),
             posted: true,
+            key: SharedKey([0; 32]),
         };
         contacts.owe_reply(
             id,
@@ -2179,6 +2373,8 @@ mod tests {
                     ),
                     variant(4, &[("http://a.test", 1)]),
                 ],
+                ct: Vec::new(),
+                secret: SharedKey([0; 32]),
             },
         );
         contacts.keep_answered("http://a.test", 3, &[[2; 32], [5; 32]]);
