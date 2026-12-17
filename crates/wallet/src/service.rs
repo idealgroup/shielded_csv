@@ -324,6 +324,37 @@ impl Network {
         Ok(())
     }
 
+    /// Check the signed standing request of a Lightning payout service and
+    /// the courier it advertises. A deployment can make the same checks as
+    /// [`WalletService::pay_lightning`] before any user opens a wallet.
+    pub fn parse_lightning_request(
+        &self,
+        encoded: &str,
+        courier: &str,
+    ) -> Result<PaymentRequest, Error> {
+        self.require_identity()?;
+        self.consensus.check_bounds()?;
+        let request = PaymentRequest::parse(encoded, self.chain, self.id())?;
+        if self.courier.as_deref() != Some(courier)
+            || request.courier.as_deref() != Some(courier)
+            || request.amount.is_some()
+        {
+            return Err(Error::Lightning(
+                "the Lightning payout service takes payments through another courier than this wallet's".into(),
+            ));
+        }
+        // The coin is bound to its payout instructions only where the
+        // service's request carries its identity, and a service takes only
+        // a coin so bound as a payout: one paid to a request without it
+        // would only come back.
+        if request.identity.is_none() {
+            return Err(Error::Lightning(
+                "the Lightning payout service's request does not bind a coin to its payout instructions".into(),
+            ));
+        }
+        Ok(request)
+    }
+
     /// Require `wallet` to have been made on this network. A keyfile or a
     /// backup can be from a different network. Opened here it would
     /// issue addresses and take payments it can never spend, since no root
@@ -4733,24 +4764,9 @@ impl<P: AccountProver> WalletService<P> {
         let network = terms.network().ok_or_else(|| {
             Error::Lightning("the Lightning payout service pays on an unknown network".into())
         })?;
-        let request = self.parse_request(&terms.request)?;
-        if self.network.courier.as_deref() != Some(terms.courier.as_str())
-            || request.courier.as_deref() != Some(terms.courier.as_str())
-            || request.amount.is_some()
-        {
-            return Err(Error::Lightning(
-                "the Lightning payout service takes payments through another courier than this wallet's".into(),
-            ));
-        }
-        // The coin is bound to its payout instructions only where the
-        // service's request carries its identity, and a service takes only
-        // a coin so bound as a payout: one paid to a request without it
-        // would only come back.
-        if request.identity.is_none() {
-            return Err(Error::Lightning(
-                "the Lightning payout service's request does not bind a coin to its payout instructions".into(),
-            ));
-        }
+        let request = self
+            .network
+            .parse_lightning_request(&terms.request, &terms.courier)?;
         if fee_cap_sats > terms.fee_limit_sats {
             return Err(Error::Lightning(
                 "Routing fee policy changed. Review the payment again.".into(),
@@ -10381,6 +10397,56 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn a_lightning_request_must_bind_the_payout_on_this_network_and_courier() {
+        let courier = "https://wallet.test/courier";
+        let fixture = service();
+        let network = Network {
+            unbound_for_testing: false,
+            publisher_key: Some(fixture.opening().key.0),
+            chain: Chain::Main,
+            courier: Some(courier.into()),
+            ..fixture.network.clone()
+        };
+        let (mut payee, _) = WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        let standing = payee.new_noted_request(None, None).await.unwrap();
+        let encoded = standing.encode().unwrap();
+        let check = |n: &Network, text: &str| n.parse_lightning_request(text, courier).is_ok();
+        assert!(check(&network, &encoded));
+        let mut other = network.clone();
+        other.chain = Chain::Test;
+        assert!(!check(&other, &encoded));
+        other = network.clone();
+        other.marker = "ab".into();
+        assert!(!check(&other, &encoded));
+        other = network.clone();
+        other.courier = None;
+        assert!(!check(&other, &encoded));
+        assert!(
+            network
+                .parse_lightning_request(&encoded, "https://other.test")
+                .is_err()
+        );
+        let mut altered = standing;
+        altered.memo = Some("unsigned change".into());
+        assert!(!check(&network, &altered.encode().unwrap()));
+        let ordinary = payee.new_request(None, None).await.unwrap();
+        assert!(!check(&network, &ordinary.encode().unwrap()));
+        let priced = payee.new_noted_request(Some(Value(1)), None).await.unwrap();
+        assert!(!check(&network, &priced.encode().unwrap()));
+        for other in [Some("https://other.test".into()), None] {
+            payee.set_courier(other).unwrap();
+            let moved = payee.new_noted_request(None, None).await.unwrap();
+            assert!(!check(&network, &moved.encode().unwrap()));
+        }
     }
 
     #[tokio::test]

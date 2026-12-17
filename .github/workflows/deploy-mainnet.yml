@@ -1,0 +1,155 @@
+# Only the protected bitcoin-mainnet Environment can start the public network.
+# This job never invokes the Mutinynet demo, staging, or a payout signer.
+name: Deploy the Bitcoin mainnet network
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_start:
+        description: Authorize first ledger creation on a new mainnet host
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-mainnet
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, zerosync]
+    environment: bitcoin-mainnet
+    env:
+      MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
+      MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Require the publication baseline before connecting to the host
+        run: python3 deploy/mainnet/check-baseline.py
+
+      - name: Render the public wallet, node and site
+        env:
+          MAINNET_VALIDATOR_PUBKEY: ${{ vars.MAINNET_VALIDATOR_PUBKEY }}
+          MAINNET_SCAN_START_HEIGHT: ${{ vars.MAINNET_SCAN_START_HEIGHT }}
+          MAINNET_GITHUB_CLIENT_ID: ${{ vars.MAINNET_GITHUB_CLIENT_ID }}
+          MAINNET_X_CLIENT_ID: ${{ vars.MAINNET_X_CLIENT_ID }}
+        run: |
+          stage=$(mktemp -d "$RUNNER_TEMP/mainnet.XXXXXXXXXX")
+          echo "INPUTS=$stage" >> "$GITHUB_ENV"
+          python3 deploy/mainnet/render.py "$stage" web/client/network.json "${GITHUB_SHA::7}"
+
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo build --locked --release -p glass-cli
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Verify the release identity and package the web app
+        working-directory: web
+        run: |
+          set -euo pipefail
+          ../target/release/glass faucet --config "$INPUTS/glass_coins_mainnet.toml" network > "$INPUTS/network-id"
+          node ../deploy/mainnet/verify-wallet.mjs "$INPUTS/network-id"
+          npm ci
+          WALLET_TEST_GUIDE=0 npm run build
+          cmp client/network.json dist/network.json
+          npm prune --omit=dev
+          tar czf "$INPUTS/app.tar.gz" dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
+
+      - name: Set up ssh
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.MAINNET_DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ vars.MAINNET_DEPLOY_HOST_KEY }}
+          DEPLOY_HOST: ${{ vars.MAINNET_DEPLOY_HOST }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_HOST_KEY" ]] || exit 1
+          umask 077
+          d="$INPUTS/ssh"
+          mkdir "$d"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$d/key"
+          printf '%s\n' "$DEPLOY_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<CFG
+          Host deploy
+            HostName $DEPLOY_HOST
+            User root
+            BatchMode yes
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+          CFG
+
+      - name: Stage the release on the mainnet host
+        env:
+          GLASS_DA_SECRET: ${{ secrets.GLASS_MAINNET_DA_SECRET }}
+          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_MAINNET_VALIDATOR_SECRET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GLASS_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ && "$GLASS_VALIDATOR_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
+          [[ "${GLASS_DA_SECRET,,}" != "${GLASS_VALIDATOR_SECRET,,}" ]] || exit 1
+          printf 'GLASS_DA_SECRET=%s\nGLASS_VALIDATOR_SECRET=%s\n' "$GLASS_DA_SECRET" "$GLASS_VALIDATOR_SECRET" > "$INPUTS/node-mainnet.env"
+          stage=$(ssh -F "$INPUTS/ssh/config" deploy 'mktemp -d /tmp/glass-mainnet.XXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/glass-mainnet\.[a-zA-Z0-9]{10}$ ]] || exit 1
+          echo "MAINNET_STAGE=$stage" >> "$GITHUB_ENV"
+          scp -F "$INPUTS/ssh/config" target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
+            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py} \
+            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py,check-discovery.py} "deploy:$stage/"
+
+      - name: Install one release and verify the public origins
+        env:
+          FIRST_START: ${{ inputs.first_start }}
+        run: |
+          set -euo pipefail
+          ssh -F "$INPUTS/ssh/config" deploy "bash '$MAINNET_STAGE/install-mainnet-node.sh' '$MAINNET_STAGE' '$FIRST_START'"
+          wallet="https://$MAINNET_WALLET_HOST"
+          faucet="https://$MAINNET_FAUCET_HOST"
+          check() { curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$1"; }
+          check "$wallet/network.json" | cmp - web/client/network.json
+          for path in publisher vrpc archive validator courier explorer-api; do
+            check "$wallet/$path/health" > /dev/null
+          done
+          check "$faucet/" > /dev/null
+          check "$faucet/faucet/status" | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github", "x"})'
+          check "$faucet/faucet/names/status" | python3 -c '
+          import json, sys
+          status = json.load(sys.stdin)
+          sys.exit((status["network"], status["courier"], status["login"]) != (sys.argv[1], sys.argv[2], "login/x"))
+          ' "$(cat "$INPUTS/network-id")" "$wallet/courier"
+          discovery() {
+            local bridge code
+            bridge=$(check "$wallet/bridge/status") || return 1
+            code=$(curl --silent --show-error --retry 3 --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/lightning/status") || return 1
+            python3 -I deploy/mainnet/check-discovery.py "$bridge" "$code" "$FIRST_START" "$(date -u +%FT%T+00:00)" "$wallet/lightning"
+          }
+          # Probes that straddle the withdrawal opening describe different
+          # sides of it, so refetch both together before failing.
+          for attempt in 1 2 3; do
+            discovery && break
+            (( attempt < 3 )) || exit 1
+            sleep 5
+          done
+
+      - name: Remove the remote staging directory
+        if: always() && env.MAINNET_STAGE != ''
+        run: ssh -F "$INPUTS/ssh/config" deploy "rm -rf -- '$MAINNET_STAGE'"
+
+      - name: Remove the local SSH key and release inputs
+        if: always() && env.INPUTS != ''
+        run: rm -rf -- "$INPUTS"

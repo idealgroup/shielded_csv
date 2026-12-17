@@ -66,6 +66,7 @@ jobs:
         run: |
           npm ci
           node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
+          node --test ../deploy/mainnet/payouts.test.mjs
           npm run build
 
       # The SDK other sites and servers load the wallet with, run in Node.js

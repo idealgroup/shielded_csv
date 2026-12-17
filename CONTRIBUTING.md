@@ -129,7 +129,8 @@ Every bump:
    suggested replacement can be newer, such as `try_update` in place of
    `fetch_update`. Clippy's `incompatible_msrv` catches that outside tests
    only, so check fixes with `cargo +1.89.0 check --all-targets --locked`.
-3. When CI passes, merge by hand. Merging deploys `main`.
+3. When CI passes, merge by hand. Merging deploys nothing: `Deploy` and
+   `Deploy staging` run only when dispatched.
 
 Once anyone else has pushed to the branch, Dependabot stops rebasing it; if
 `main` moves on, rebase it yourself (`@dependabot recreate` would drop those
@@ -268,6 +269,10 @@ needs a migration and cannot be deployed as a new network. Staging checks
 upgrades against its independent network identity and requires an explicit
 `Deploy staging` dispatch with `reset_staging_network=true` to replace it
 under a fresh DA marker.
+
+The [Bitcoin mainnet runbook](deploy/mainnet/README.md) covers the separate
+host, network, approval and manual workflow. Demo and staging resets apply
+only to Mutinynet.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).

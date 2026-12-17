@@ -992,11 +992,12 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
     assert_eq!(status["token_keys"].as_array().unwrap().len(), 14);
     assert_eq!(closed(browser).await, "https://app.test/?faucet=closed");
 
-    // A campaign under way keeps its secret and records on disk.
+    // A campaign under way keeps its secret and records on disk, all made
+    // when it opens.
     let faucet = Faucet::open(nodes.network.clone(), &section("faucet", today()), None)
         .await
         .unwrap();
-    assert!(files[0].exists());
+    assert!(files.iter().all(|file| file.exists()));
     drop(faucet);
     std::fs::write(&files[1], br#"{"accounts":{}}"#).unwrap();
     std::fs::write(&files[2], br#"{"day":0,"nonces":[]}"#).unwrap();
@@ -1104,6 +1105,15 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
         std::fs::write(&spent, br#"{"day":0,"nonces":[]}"#).unwrap();
     };
     let key = || std::fs::read(&secret).unwrap();
+    // A window's records, written empty when it opens: none of an earlier
+    // window's accounts or spent tokens.
+    let fresh = || {
+        let read = |file: &std::path::Path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap()
+        };
+        read(&issued)["accounts"].as_object().unwrap().is_empty()
+            && read(&spent)["nonces"].as_array().unwrap().is_empty()
+    };
     // The window `window.json` names.
     let named =
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&window).unwrap()).unwrap();
@@ -1141,7 +1151,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     std::fs::write(&window, window_of(today() - 4, 3).to_string()).unwrap();
     open(repeating()).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists());
+    assert!(fresh());
     assert_eq!(named(), window_of(today() - 1, 3));
 
     // A window of other days from the same first day (`campaign_days`
@@ -1155,14 +1165,14 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     };
     open(longer()).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists());
+    assert!(fresh());
     assert_eq!(named(), window_of(today() - 1, 4));
     // And back.
     let made = key();
     records();
     open(repeating()).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists());
+    assert!(fresh());
     assert_eq!(named(), window_of(today() - 1, 3));
     // A record that cannot be read names no window this one could be.
     let made = key();
@@ -1170,7 +1180,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     std::fs::write(&window, (today() - 1).to_string()).unwrap();
     open(repeating()).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists());
+    assert!(fresh());
     assert_eq!(named(), window_of(today() - 1, 3));
 
     // A secret with no window named (the campaign before it repeated) is
@@ -1180,7 +1190,7 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     std::fs::remove_file(&window).unwrap();
     open(repeating()).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists());
+    assert!(fresh());
     // A stop after an ended window's files were deleted and before the new
     // window was written: the next start makes this window's.
     std::fs::write(&window, window_of(today() - 4, 3).to_string()).unwrap();
@@ -1190,13 +1200,19 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
     open(repeating()).await;
     assert!(secret.exists());
     assert_eq!(named(), window_of(today() - 1, 3));
+    // A stop between a new window's records, made first, and its secret:
+    // the records are empty, and the next start makes the secret.
+    std::fs::remove_file(&secret).unwrap();
+    assert!(fresh());
+    open(repeating()).await;
+    assert!(secret.exists() && fresh());
 
     // Back to one campaign: a repeating window's files are not its own.
     let made = key();
     records();
     open(section("faucet", today(), None)).await;
     assert_ne!(key(), made);
-    assert!(!issued.exists() && !spent.exists() && !window.exists());
+    assert!(fresh() && !window.exists());
 
     // Repeating needs a campaign to repeat.
     let none = FaucetSection {
@@ -2962,8 +2978,55 @@ async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() 
         1
     );
     assert_eq!(alice.balance(), Value(AMOUNT));
-
     drop(faucet);
+
+    // A secret without one of its records, as earlier releases left a
+    // window until its first sign-in or claim: a start makes the record,
+    // empty. It cannot tell that from a restore that lost the record, which
+    // the mainnet faucet's unit refuses before it starts
+    // (deploy/mainnet/check-faucet-records.py).
+    let wallet_dir = dir.join("faucet/wallet");
+    let [key, issued, spent_file] =
+        ["tokens.key", "issued.json", "spent.json"].map(|name| wallet_dir.join(name));
+    let open = || Faucet::open(nodes.network.clone(), &section, Some(deposit));
+    for lost in [&spent_file, &issued] {
+        let kept = std::fs::read(lost).unwrap();
+        std::fs::remove_file(lost).unwrap();
+        drop(open().await.unwrap());
+        assert!(lost.exists());
+        assert_ne!(std::fs::read(lost).unwrap(), kept);
+        std::fs::write(lost, kept).unwrap();
+    }
+    // The records without the secret they were made under: a new secret
+    // would let the account enrol again.
+    let secret = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let refused = open()
+        .await
+        .err()
+        .expect("a start refuses records without their secret");
+    assert!(
+        format!("{refused:#}").contains("restore tokens.key, issued.json and spent.json"),
+        "{refused:#}"
+    );
+    assert!(!key.exists());
+    std::fs::write(&key, &secret).unwrap();
+    // Restored together, the faucet starts and the token stays spent.
+    let faucet = open().await.unwrap();
+    assert_eq!(faucet.redeem(&token, &to).await, Redeemed::Spent);
+    drop(faucet);
+
+    // A lost welcome record counts all the wallet has paid as welcomes:
+    // never less than they paid.
+    let welcomed = wallet_dir.join("welcomed.json");
+    assert_eq!(std::fs::read_to_string(&welcomed).unwrap(), "0");
+    std::fs::remove_file(&welcomed).unwrap();
+    drop(open().await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&welcomed).unwrap(),
+        AMOUNT.to_string()
+    );
+
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }

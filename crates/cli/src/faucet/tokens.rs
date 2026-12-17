@@ -48,7 +48,7 @@ use glass_wallet::faucet_tokens::{
 };
 use glass_wallet::storage::{FileStorage, Storage};
 
-/// The day `now` (Unix seconds) falls on: days since the epoch, in UTC.
+/// Day number from Unix seconds adjusted for the campaign start hour.
 pub fn day_of(now: u64) -> u32 {
     (now / DAY) as u32
 }
@@ -159,7 +159,7 @@ impl PrivateKeyStore for OneKey {
 pub const FIRST: u32 = 0;
 
 /// The days the faucet pays claims on: `days` of them from `start` (days
-/// since the Unix epoch, UTC).
+/// since the Unix epoch, labelled by the UTC date each day starts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Campaign {
     pub start: u32,
@@ -373,17 +373,33 @@ pub struct Issuer {
 }
 
 impl Issuer {
+    /// The record `file` holds, or an empty one written to it at once: a
+    /// window's records exist from when it opens, so a check before the
+    /// faucet starts (the mainnet unit's) can tell a restore that lost one
+    /// from a window nobody has signed in to yet.
     pub async fn open(file: FileStorage) -> anyhow::Result<Self> {
         let issued = match file.load().await.map_err(|e| anyhow::anyhow!(e))? {
             Some(bytes) => {
                 serde_json::from_slice(&bytes).context("reading the faucet's record of issuance")?
             }
-            None => Issued::default(),
+            None => {
+                let issued = Issued::default();
+                file.save(&serde_json::to_vec(&issued)?)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+                    .context("writing the faucet's record of issuance")?;
+                issued
+            }
         };
         Ok(Issuer {
             issued: tokio::sync::Mutex::new(issued),
             file: tokio::sync::Mutex::new(Some(file)),
         })
+    }
+
+    /// Whether no account is on record.
+    pub async fn is_empty(&self) -> bool {
+        self.issued.lock().await.is_empty()
     }
 
     /// Put `requests`, of a sign-in on `start`, on record for the account
@@ -699,12 +715,21 @@ pub struct Redeemer {
 }
 
 impl Redeemer {
+    /// The spent tokens `file` holds, or an empty record written to it at
+    /// once, as [`Issuer::open`] does.
     pub async fn open(file: FileStorage, issuer: &str) -> anyhow::Result<Self> {
         let spent = match file.load().await.map_err(|e| anyhow::anyhow!(e))? {
             Some(bytes) => {
                 serde_json::from_slice(&bytes).context("reading the faucet's spent tokens")?
             }
-            None => Spent::default(),
+            None => {
+                let spent = Spent::default();
+                file.save(&serde_json::to_vec(&spent)?)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+                    .context("writing the faucet's spent tokens")?;
+                spent
+            }
         };
         Ok(Redeemer {
             challenge: challenge(issuer)
@@ -713,6 +738,12 @@ impl Redeemer {
             spent: std::sync::Mutex::new(spent),
             saving: tokio::sync::Mutex::new(Some(file)),
         })
+    }
+
+    /// Whether no token is on record as spent or being paid.
+    pub fn is_empty(&self) -> bool {
+        let spent = self.spent.lock().unwrap();
+        spent.nonces.is_empty() && spent.first.is_empty() && spent.paying.is_empty()
     }
 
     /// Check `token` on `day` of the campaign and hold its nonce: a first

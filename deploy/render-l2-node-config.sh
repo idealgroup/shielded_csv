@@ -10,8 +10,12 @@
 # A deploy renders its config once and builds both the app's network.json
 # (network-identity.py) and the node's installed config from <output>:
 # whatever the substitution does, the app and its node are built from the
-# same text. The output holds public values only; it is still written
-# private (umask 077), and a partial file is never left at <output>.
+# same text. .github/workflows/deploy-mainnet.yml renders
+# deploy/glass_coins_mainnet.toml with it, from that Environment's MAINNET_*
+# settings under these names; DEPLOY_HOST there names the public wallet,
+# independent of the SSH target. The output holds public values only; it is
+# still written private (umask 077), and a partial file is never left at
+# <output>.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: render-l2-node-config.sh <template> <output>" >&2; exit 2; }
 template=$1

@@ -1,0 +1,30 @@
+[Unit]
+Description=Glass Coins public wallet and faucet page
+After=network-online.target glass-mainnet-faucet.service
+Wants=network-online.target
+
+[Service]
+User=glass-mainnet-app
+WorkingDirectory=/opt/glass-mainnet/app
+Environment=HOST=127.0.0.3 PORT=9550 TRUST_PROXY=loopback
+Environment=FAUCET_WELCOME_URL=http://127.0.0.3:9541/welcome
+Environment=METRICS_FILE=/var/lib/glass-mainnet-app/metrics.json
+Environment=IP_INTEL_FILE=/var/lib/glass-mainnet-app/ip-intel.txt
+Environment=REPORT_CONTACTS_FILE=/var/lib/glass-mainnet-app/report-contacts.jsonl
+EnvironmentFile=-/etc/glasscoins/app-mainnet.env
+ExecStart=/usr/bin/node server.js
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+StateDirectory=glass-mainnet-app
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

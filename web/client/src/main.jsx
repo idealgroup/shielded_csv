@@ -11738,6 +11738,7 @@ export function App() {
         ) : screen === "login" ? (
           <Fade key="login">
             <Login
+              mainnet={wallet.withdrawals?.l1 === "mainnet"}
               error={loginError.message}
               errorKey={loginError.key}
               restoring={loginTap === "I already have a wallet"}

@@ -460,6 +460,8 @@ pub struct FaucetSection {
     /// are taken on the `campaign_days` from it. Required with a login
     /// provider, unless `[names]` is enabled, whose sign-ins need none.
     pub campaign_start: Option<String>,
+    /// UTC hour when each campaign day begins (0..=23, default midnight).
+    pub campaign_start_hour_utc: Option<u8>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
     /// Run the campaign again and again: window `k` is the `campaign_days`
@@ -780,6 +782,56 @@ mod tests {
             config.wallet_archive().as_deref(),
             Some("http://127.0.0.1:8100")
         );
+    }
+
+    /// The Bitcoin mainnet network's config (`deploy/glass_coins_mainnet.toml`):
+    /// it parses, publishes batches in witness envelopes through a local
+    /// bitcoind by its cookie, under a marker and nonce of its own, with the
+    /// mainnet fee settings, and carries placeholders, never a key.
+    #[test]
+    fn the_mainnet_config_publishes_witness_batches_with_its_own_identity() {
+        let read = |name: &str| -> Config {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy")
+                .join(name);
+            toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let config = read("glass_coins_mainnet.toml");
+        assert_eq!(config.da.as_deref(), Some("bitcoin"));
+        assert_eq!(config.da_publish.as_deref(), Some("witness"));
+        assert_eq!(config.sequencing.as_deref(), Some("validator"));
+        assert_eq!(config.scan_start_height, Some(0), "the deploy sets it");
+        for other in ["glass_coins.toml", "staging/glass_coins.toml"] {
+            let other = read(other);
+            assert_ne!(config.marker, other.marker);
+            assert_ne!(config.nonce, other.nonce);
+        }
+        assert_eq!(
+            config.bitcoind.url.as_deref(),
+            Some("http://127.0.0.1:8332")
+        );
+        assert!(config.bitcoind.cookie.is_some());
+        assert!(config.bitcoind.user.is_none() && config.bitcoind.password.is_none());
+        assert!(config.bitcoind.rescan_since.is_none());
+        assert_eq!(config.publisher.fee_floor, Some(2.0));
+        assert_eq!(config.publisher.fee_cap, Some(20.0));
+        assert_eq!(config.publisher.fee_target_blocks, Some(3));
+        assert_eq!(config.publisher.fee_bump_blocks, Some(3));
+        assert!(config.secret.is_none() && config.validator.secret.is_none());
+        assert!(config.publisher.secret.is_none() && config.publisher.pubkey.is_none());
+        assert_eq!(
+            config.validator.pubkey.as_deref(),
+            Some("L2_VALIDATOR_PUBKEY")
+        );
+        for addr in [
+            config.publisher.addr.as_deref(),
+            config.vrpc.addr.as_deref(),
+            config.archive.addr.as_deref(),
+            config.validator.addr.as_deref(),
+            config.explorer.addr.as_deref(),
+        ] {
+            assert!(addr.unwrap().starts_with("127.0.0.3:9"), "{addr:?}");
+        }
     }
 
     /// The staging site's config (`deploy/staging/glass_coins.toml`), which

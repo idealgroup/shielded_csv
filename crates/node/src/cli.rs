@@ -3897,6 +3897,39 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             reached.starts_with("asking bitcoind which chain it follows"),
             "{reached}"
         );
+
+        // The deployed config, with keys of its own in place of the
+        // environment and an unreachable bitcoind, passes every refusal and
+        // the fee settings' checks, and stops at the chain question.
+        let dir = std::env::temp_dir().join(format!("glass-node-mainnet-{}", std::process::id()));
+        let deployed = include_str!("../../../deploy/glass_coins_mainnet.toml")
+            .replace(
+                "da = \"bitcoin\"\n",
+                &format!("da = \"bitcoin\"\nsecret = \"{}\"\n", "5a".repeat(32)),
+            )
+            .replace(
+                "pubkey = \"L2_VALIDATOR_PUBKEY\"",
+                &format!("secret = \"{}\"", "5b".repeat(32)),
+            )
+            .replace("FAUCET_ADDRESS", &"ab".repeat(32))
+            .replace("DEPLOY_HOST", "wallet.example")
+            .replace("127.0.0.1:8332", "127.0.0.1:1")
+            .replace(
+                "cookie = \"/var/lib/bitcoind/.cookie\"",
+                "user = \"u\"\npassword = \"p\"",
+            )
+            .replace("/var/lib/glasscoins/node-mainnet", dir.to_str().unwrap());
+        // Give the candidate the same one-use permit as an authorized
+        // first install. It must reach the chain check without any reset.
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate: Config = toml::from_str(&deployed).unwrap();
+        std::fs::write(dir.join("first-start"), candidate.nonce.unwrap()).unwrap();
+        let reached = run_with(deployed, "deployed").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            reached.starts_with("asking bitcoind which chain it follows"),
+            "{reached}"
+        );
     }
 
     /// The fee settings default to 1 sat/vB up to 10, estimated for six

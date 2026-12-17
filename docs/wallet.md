@@ -4677,8 +4677,12 @@ leaves it intact stops the faucet, corruption of that one integer cannot be
 told from an older version, and either way nothing is deleted.
 
 It then pays social logins — GitHub or X, whichever have their OAuth client
-id and secret configured — at most once a day (UTC), during one **campaign**:
-`campaign_days` days (fourteen by default) from `campaign_start`. The limit
+id and secret configured — at most once per day during one **campaign**
+of `campaign_days` days (fourteen by default) from `campaign_start`.
+Each day starts at `campaign_start_hour_utc` (0 to 23, default 0 UTC).
+Clients use the faucet's `today` for the token day. Sign-in grace, claims,
+enrolment and welcome allowances all follow that boundary. The account
+creation cutoff remains a UTC date. The limit
 is on the login (the provider and the account's id there), not on the wallet
 paid, and it is kept without the faucet learning which login a claim is.
 Outside the campaign no sign-in is taken and no claim paid, and a faucet
@@ -4804,7 +4808,11 @@ and is the whole pool.
 `welcome_budget` is the most welcomes may pay out of it, an even share
 released each day of the campaign (what a day leaves is there the next; all
 of it once the campaign is over), and the faucet keeps what they have paid
-in `<data_dir>/wallet/welcomed.json`. A repeating campaign releases the
+in `<data_dir>/wallet/welcomed.json`, written at its first start. A start
+that finds no `welcomed.json` (a restore that lost it) counts everything
+the wallet's history has paid, claims too, as paid in welcomes: never less
+than they paid, so a lost count holds welcomes back instead of releasing
+their budget again; a new wallet has paid nothing and counts from 0. A repeating campaign releases the
 whole budget again in each window, with no carry-over: when a window opens
 the faucet records in `window.json` (`welcomed`) what welcomes had paid in
 all by then, and by a day in the window they may have paid that much plus
@@ -4834,6 +4842,19 @@ is what one window can pay: a deposit of `n` times it lasts `n` windows, and
 after that claims and welcomes are paid only while what is left lasts.
 Nothing checks either inequality: it is the operator's to set, before the
 network starts.
+
+**Restores.** A window's records (`issued.json`, then `spent.json`) are
+made, empty, before its token secret (`tokens.key`). A start that finds
+records holding entries and no secret refuses to run, since a new secret
+would let every account enrol again; records that are empty and have no
+secret (a stop between the two) are taken up and the secret made. A start
+that finds the secret without a record makes the record, empty, as earlier
+releases left a window until its first sign-in or claim: the faucet cannot
+tell that from a restore that lost the record, whose empty replacement
+would pay redeemed tokens again and let enrolled accounts enrol again, nor
+a restore that lost all three from a window not yet opened. Restore the
+three together. The Bitcoin mainnet faucet's unit checks for both before
+every start ([mainnet runbook](../deploy/mainnet/README.md#recovery-and-verification)).
 
 **The end.** When the campaign is over the faucet deletes the token secret,
 `issued.json` and `spent.json`, from memory and from disk, and never makes
@@ -4892,8 +4913,8 @@ rest on are unaudited pre-releases or carry no audit this project knows of.
 **Sign-in.** A sign-in is the OAuth 2.0 authorization-code flow with PKCE and
 a `state` (the `oauth2` crate), started from the app with the wallet's token
 requests, the first token's and one for each day left after today (`GET /login/{provider}?tokens=&first=`).
-`first` is the day the requests were made on, which must be today (UTC). In
-the ten minutes after midnight it may also be the day before, for requests
+`first` is the day the requests were made on, which must be the faucet's `today`. In
+the ten minutes after the campaign day changes it may also be the day before, for requests
 made just before it: that is as long as a login lasts. Any later, a sign-in
 naming yesterday would be signed today's token along with the first, a day's
 amount more than a sign-in today is owed, so it starts no login

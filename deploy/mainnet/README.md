@@ -1,0 +1,325 @@
+# Public Bitcoin mainnet launch
+
+The [mainnet workflow](../../.github/workflows/deploy-mainnet.yml) installs
+one validator network, its wallet and SDK, courier and encrypted backups,
+faucet with GitHub and X sign-in, X names and tips, and a read-only check
+of two independent payout services. The DA node publishes witness batches
+through Bitcoin Core. **Recursive proofs are stubs. Demo issuance has no
+BTC backing. This software is unaudited and for test funds only.** A network
+check or a post on X cannot secure a real payout pool against unbacked
+issuance. Operators must accept and bound that risk independently.
+
+## One cutover
+
+1. Land the Bitcoin Core backend and launch services on `main`. Complete any
+   in-place staging rehearsal on a compatible build before landing the
+   version-1 reset. The reset changes network identity even with the same
+   staging configuration. Start mainnet with fresh wallets and data directories.
+   Before any SSH step, the workflow checks consensus, wallet/backup,
+   ledger sidecar, publisher index, bridge store and Lightning log versions.
+   A future format bump needs explicit compatibility review and an updated
+   release check. A matching number alone cannot identify a network.
+2. Mainnet takes over `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`,
+   which today name the Mutinynet wallet's host, 89.167.40.38. Its `Deploy`
+   job runs only by hand, so no merge redeploys it, and it is not
+   dispatched once the names move. Leave `DEPLOY_HOST` and
+   `DEPLOY_HOST_KEY` as they are: a stray dispatch would reach the mainnet
+   host by name, but ssh refuses its key, which is not the pinned
+   `DEPLOY_HOST_KEY`, and the job's first remote step stops at the mainnet
+   files. **Skip both `Deploy/reset_network` and `Deploy
+   staging/reset_staging_network`.** Neither starts the Bitcoin network. No
+   push runs the mainnet job.
+3. Prepare the host and both payout services below. Verify the public values
+   from the exact release offline. Separately approve the runner, launch,
+   operator budgets and funding. Lower both names' DNS TTL a day ahead.
+4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
+   from `main` with `first_start=true` once, while the names still point at
+   the Mutinynet host. The installer starts and checks every service on
+   loopback, then the job's last step, which checks the public origins by
+   name over HTTPS, fails: they still answer from the Mutinynet host, and
+   Caddy cannot get the new host's certificates before DNS points at it.
+   Confirm the installer reached `Public services checked`. Users still
+   see the Mutinynet wallet.
+5. Point both names' A/AAAA records at the new host. Until cached records
+   expire some visitors still reach the Mutinynet wallet; the new host's
+   first requests wait for certificates. Then dispatch again with
+   `first_start=false` (routine upgrades always do): its public checks must
+   pass. Before Dec 25 at 08:00 UTC, confirm the log reports both
+   providers ready and withdrawals scheduled. A provider outage during
+   a routine upgrade produces a warning and needs investigation. Once
+   the window opens, verify both withdrawal routes. No job resets data.
+6. The Mutinynet demo networks shut down after launch. Their coins are
+   unbacked test coins and do not carry over: no Mutinynet balance appears
+   in the mainnet wallet. Announce the shutdown before step 5's DNS change.
+   Browser storage stays with the origin, the mainnet app cannot read a
+   Mutinynet keyfile, and a wallet created there can replace the stored
+   copy, so ask anyone who wants to keep their test wallet to save its file
+   first (Hold to backup, then Save wallet file). Do not promise that the
+   file or the words restore it at another origin: that needs the
+   Mutinynet network still running, its encrypted backups and a compatible
+   build. Stop the Mutinynet wallet's services on 89.167.40.38 after the
+   DNS change. The staging rehearsal (`dev-wallet.shieldedcsv.com` and
+   `dev-faucet.shieldedcsv.com`, on its own host) is not part of this
+   shutdown and keeps running; upgrade it with a `Deploy staging` dispatch
+   alone.
+7. Check the current invocation of `glasscoins-node-mainnet` on the host.
+   Confirm the publisher address against the independently controlled DA
+   key. The watch-only wallet imports it without a rescan. Only payments
+   arriving after import are seen. DA fee funding requires its own approval.
+   Confirm publication and subsequent confirmations separately. HTTPS and
+   readiness checks establish neither publication nor payment.
+
+The launch uses marker `5c08`, its own fixed nonce, validator sequencing
+and 2-second blocks. Witness carriage, the 2–20 sat/vB fee range, target
+of three blocks and bump after three blocks are deliberate. Check the
+[fee and pruning assumptions](../../docs/architecture.md) before launch.
+The validator is also the publisher identity. Wallets derive their identity
+from the same [rendered TOML](../glass_coins_mainnet.toml) as the backend
+and pin its validator. The workflow checks the native and WASM identities
+and the main-chain request family (`scsv1…`) before packaging.
+
+## Campaign and wallet
+
+The campaign launches **December 18, 2026 at 00:00 PT (08:00 UTC)**.
+Claims, enrolment capacity and the daily welcome allowance reset at
+midnight Pacific each day. The seventh day ends **December 25 at 00:00 PT
+(08:00 UTC)**, when Bitcoin and Lightning withdrawals may open.
+Pacific time is PST (UTC−8) throughout this one-time window.
+The faucet uses `campaign_start_hour_utc = 8`. Check the host and provider
+clocks against UTC before launch. First start is a separate manual action.
+
+The campaign does not repeat. The cutoff for account creation is February 1,
+2026. The first token pays 800 demo units and subsequent days pay 230.
+The inherited enrolment limits allow 300 places on day one and 100 more
+each day, so at most 900 of the 1,000 places open in seven days.
+The 2-unit welcomes have a 210,000-unit budget. Unused welcome budget
+remains available after this one-time campaign. The genesis allocation
+of 2,390,000 is a conservative ceiling of 1,000 full weeks plus welcomes.
+Late enrolment reduces actual issuance. This allocation sets no BTC budget.
+
+Wallets sign courier requests for the exact HTTPS `/courier` origin and path.
+The courier keeps 64-entry mailboxes for seven days in a 1,024 MiB store.
+Encrypted backups have a separate 256 MiB cap and a 365-day TTL from upload.
+Users need the backup as well as the words. The faucet origin serves
+`/faucet`, its two provider callbacks, `/faucet/names`, and the faucet page.
+The wallet keeps its own browser origin. The app alone calls the loopback
+welcome listener. The faucet holds escrowed X tips in custody.
+If the wallet has a different domain from the SDK default, clients must
+select the deployed `https://<wallet>/sdk/` source explicitly.
+
+## Environment and host
+
+Restrict the `bitcoin-mainnet` GitHub Environment to reviewed deployments
+from `main`. The current self-hosted `zerosync` runner needs Linux, Nix,
+Node.js 22, Python 3.9+, Rust, the WASM toolchain and SSH connectivity.
+Confirm its isolation and custody before allowing it to handle secrets.
+Supply independent values for every role. Never reuse staging, demo or
+public test credentials.
+
+| Environment input | Meaning |
+| --- | --- |
+| `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
+| `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
+| `MAINNET_VALIDATOR_PUBKEY` | X-only public key matching the new validator secret |
+| `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
+| `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
+| Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_VALIDATOR_SECRET`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and separate validator and DA keys. Only the node gets the latter two, via a root-only systemd environment file. |
+
+Use a dedicated Linux host. Install and sync Bitcoin Core 28+ as
+`bitcoind.service` using [mainnet-bitcoin.conf](../mainnet-bitcoin.conf).
+Check the chain, end of initial sync, pruned height and cookie access for
+group `bitcoin`. Retain every block from the scan start for the network's
+lifetime. Install systemd, Python 3.9+, Bash, iproute2, curl, Node.js 22 at
+`/usr/bin/node`, and Caddy on PATH. Its active `/etc/caddy/Caddyfile` must
+import `/etc/caddy/conf.d/*.caddy`. Provide the directory and open the
+public HTTPS sites. Keep Core RPC and service listeners private. Check that
+`systemctl show caddy -p LimitNOFILE` is at least 65536, as the node, app,
+faucet and payout status units set: at 1024, bursts of new wallets ran out.
+
+Provision system users with matching private groups and no interactive
+login for `glass-mainnet-node`, `glass-mainnet-faucet`, `glass-mainnet-app`
+and `glass-mainnet-status`. Keep `/etc/glasscoins` root-owned and traversable.
+Install these host-only files there before the first dispatch.
+
+- `faucet-mainnet.env` (root, 0600) contains nonempty
+  `GLASS_FAUCET_GITHUB_SECRET` and `GLASS_FAUCET_X_SECRET` assignments.
+  Use one assignment per line. Both providers must be available.
+- Optional `app-mainnet.env` (root, 0600) holds dedicated [reporting
+  credentials](../../web/README.md#report-an-issue). Without these, reports
+  are off. The captcha and its IP list timer are independent.
+- `payouts-mainnet.json` (root, 0644) holds public pins and limits only.
+  Establish them independently with each operator as described below.
+  No payout key, LND credential or OAuth secret belongs in Git or this file.
+
+To derive the identity offline, set the public rendering variables in a
+clean build of the combined release. Use a temporary copy of the wallet
+settings. Compare the resulting ID privately with both operators.
+
+```sh
+python3 deploy/mainnet/check-baseline.py
+cargo build --release --locked -p glass-cli
+stage=$(mktemp -d)
+cp web/client/network.json "$stage/network.json"
+python3 deploy/mainnet/render.py "$stage" "$stage/network.json" "$(git rev-parse --short HEAD)"
+target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network > "$stage/network-id"
+```
+
+## Payout services
+
+The DA node keeps `[bridge] enable = false`. It refuses a funded
+`payout_secret`, and recording-only mode could consume a coin without
+paying BTC. The bundled `glass lightning` refuses mainnet too. **This
+release includes no mainnet payout signer.** Operators must independently
+supply both compatible services, including their own dedicated funds,
+persistent state and recovery. A staging binary or recording bridge cannot
+satisfy the checks. Without both, deployment stops before ledger creation.
+
+Expose only the following private HTTP listeners on the launch host, via
+authenticated private forwarding if operators run elsewhere. Each must
+support `GET /health` returning `200 OK` with body `OK` and `GET /status`
+before launch, including before the withdrawal window. Provision the
+standing request offline against the agreed network. Health before opening
+means ready for the agreed schedule. Providers must enforce dates, limits,
+independent admission and available funds themselves, including when a
+caller bypasses the wallet or reuses a previous status.
+
+- **Bitcoin bridge, `127.0.0.3:9560`.** Implement the [bridge
+  API](../../API.md#bridge) including signed acknowledgements, claim
+  recovery, post tokens and broadcast payouts. Verify against this ledger
+  and its validator, including the carrier's Bitcoin confirmations. Keep
+  claims, issuance records and the gate signing key together across restarts.
+  The launch policy uses depth 1, native P2WPKH/P2WSH/P2TR, positive fees
+  and 800–20,000 sats. Check posts directly at
+  `https://publish.x.com/oembed`, requiring the wallet code and
+  `@ShieldedCSV`. Issue eight tokens per qualifying post under the
+  `mainnet-1` epoch and `https://<wallet>/bridge` issuer. No stand-in is
+  deployed. In addition to the normal status fields require
+  `network_id`, `budget_sats`, `payouts = "broadcast"`, the pinned
+  mainnet funding `address`, `gate.oembed` and the public
+  `https://<wallet>/lightning` URL.
+- **Lightning service, `127.0.0.3:9575`.** Implement the [Lightning
+  API](../../API.md#lightning-payout-service) with a separate payout wallet,
+  log, refunds and dedicated synced mainnet LND. Verify outbound liquidity,
+  retained payment history, restricted macaroon and TLS trust on its host.
+  The service accepts 100–20,000 sats, with a routing cap of 10 sats and
+  a 600-second retry window. Require `network = "bitcoin"`,
+  `daily_sats = 500000` and `budget_sats` in its status. Check the
+  amountless, signed, identity-bearing `scsv1…` request against this
+  network and its public courier. Pin its address, mailbox and signed
+  account `identity` from `GlassWallet.parse_request`: a payout coin pays
+  an address derived from that identity and the payment's note, so a
+  request re-signed under another identity is refused. The service may
+  re-sign the same request.
+  Lightning uses an ordinary Glass payment and no post token. Operator
+  policy must account for preconfirmation risk.
+
+Both providers must report `opens = "2026-12-25"` for date-based clients
+and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
+Set the same values in `/etc/glasscoins/payouts-mainnet.json`. First start
+rejects missing or mismatched times. Verify that each provider independently
+rejects new withdrawals before that instant, including direct requests.
+Before opening, healthy providers give a public bridge response with
+only `bridge`, `gate` and `opens_at`, and Lightning returns HTTP 503.
+This allows claim recovery while withholding new withdrawal terms.
+Only a healthy pair advertises the scheduled opening. If either provider
+fails its checks, the schedule disappears and first-start readiness fails.
+Test both sides of the boundary with a simulated clock before launch.
+
+Use the following shape for the host policy. Replace every placeholder,
+including the two positive integer **total** budgets in sats. Do not infer
+them from the faucet. The optional `closes` is an inclusive UTC day and
+must match both services. Omitting it leaves no scheduled end. The operator
+must decide how to close admission and finish outstanding claims and refunds
+when funds run low.
+
+```json
+{
+  "network_id": "<native network ID>",
+  "bridge": "<x-only acknowledgement public key>",
+  "gate_key": "<compressed P-384 X post gate public key>",
+  "address": "<dedicated bc1 payout funding address>",
+  "lightning_recipient": "<standing request address>",
+  "lightning_mailbox": "<standing request mailbox>",
+  "lightning_identity": "<standing request identity>",
+  "bitcoin_budget_sats": 0,
+  "lightning_budget_sats": 0,
+  "opens": "2026-12-25",
+  "opens_at": "2026-12-25T08:00:00Z",
+  "epoch": "mainnet-1"
+}
+```
+
+The zero placeholders are refused. IDs and key pins are lowercase hex.
+The [status service](payouts.mjs) checks the installed SDK, both providers
+and their reported policies before first start and on each discovery.
+First start requires both providers. A routine upgrade checks the SDK and
+policy, and proceeds while a provider is down or paused: discovery then
+answers Lightning with 503 and the bridge with `{}`, or with only its key
+and post gate while those still match the pins, so a spent coin can
+recover its gate tokens. The public site routes only the wallet API paths.
+A bad provider closes both routes to new spending. Existing claim, token
+and payout lookups stay routed independently. Health and status are operator assertions. They
+cannot prove reserves, gate enforcement, signing or settlement.
+
+## External monitoring
+
+The [Caddy site](site.caddy) exposes the public health checks and explorer
+API over HTTPS while the node listens on loopback. Once the wallet origin is
+reachable, follow the [monitor installation and alert checks][monitor-guide]
+on the staging host. The monitor is installed separately from the staging
+network. Its commands copy files from `deploy/mainnet-monitor/`, which this
+checkout does not contain, so run them from a checkout of the linked monitor
+revision or any checkout that includes that directory.
+
+When the monitor is present, the [wallet build tests](../tests/test_mainnet_wallet.py)
+check its example settings against the rendered wallet and Caddy routes.
+
+[monitor-guide]: https://github.com/idealgroup/shielded_csv/blob/5cf28c2843e14d2120d1604bd6eff9c0bb96978e/deploy/mainnet-monitor/README.md
+
+## Recovery and verification
+
+The node lives under `/var/lib/glasscoins/node-mainnet`, including its
+signed publisher log, ledger and courier. The faucet and names data live
+under `/var/lib/glass-mainnet-faucet`. Keep the wallet, ledger, queues,
+backups, and each names registry's `names.json`, `used.bin` and `escrow/`
+together. Retain the installed configuration, node credentials and root
+record `/etc/glasscoins/network-mainnet` of the network ID, genesis amount
+and faucet address. Block 1 binds that address to its issuance. Keep the
+faucet wallet directory's `welcomed.json` and, until the campaign ends,
+its `tokens.key`, `issued.json` and `spent.json` with the wallet: an empty
+spent or issuance record would pay redeemed tokens or enrol accounts
+again. The faucet writes `welcomed.json` at its first start and the
+window's records, then `tokens.key`, when the window opens. The faucet
+itself refuses only records holding entries without `tokens.key`; it makes
+any other missing file afresh, as the shared faucet must for earlier
+staging layouts. So the faucet's unit runs
+[check-faucet-records.py](check-faucet-records.py) as root before every
+start, a plain restart included, and the installer runs it before an
+upgrade. Until the campaign ends it refuses `tokens.key` without both
+records, `spent.json` without `issued.json`, and, once the root marker
+`/etc/glasscoins/faucet-mainnet-campaign` exists, any of the three missing
+or a missing `welcomed.json`. The check writes that marker when it first
+sees all three. It outlives a restore of the faucet's directory, so a
+restore that lost all three is refused too. A window that opened at the
+campaign's start day while the faucet ran, before any later start or
+install saw its records, has no marker yet: after a restore, check that all
+three are there before starting the faucet. The node
+consumes its one-use permit when its first checkpoint is durable. An
+upgrade verifies the original wallet,
+identity, directories, deposit, scan origin and keys before replacement.
+The faucet's campaign schedule (`campaign_start`, `campaign_start_hour_utc`,
+`campaign_days`, `campaign_repeat`) is fixed once installed: the faucet deletes records that
+are not for the window the schedule gives, so an upgrade that changes it is
+refused.
+A partial install or exit 65, 66, 77 or 78 needs operator inspection.
+Preserve pending signed state. Never reissue a permit, start with an empty
+directory, or roll back a signed log. If an upgrade fails after activation,
+inspect the installed release and journal before retrying. The job restores
+a rejected Caddy file but does not automatically roll back service state.
+
+Test the release locally with `python3 -m unittest discover -s deploy/tests`,
+`scripts/build-wasm.sh web/client/pkg` and
+`node --test deploy/mainnet/payouts.test.mjs`. After separately authorized
+deployment, verify both public origins, the names login return, a fresh
+wallet, welcome, backup and restore, gate, confirmation and payout/refund
+reconciliation with the operators. Live spending needs separate approval.

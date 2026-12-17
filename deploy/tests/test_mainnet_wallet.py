@@ -1,0 +1,185 @@
+"""The public build and its wallet-facing policy, without keys or live services."""
+from datetime import date, timedelta
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from urllib.parse import urlsplit
+
+from deploy_test_support import ROOT
+
+DEPLOY = ROOT / "deploy"
+sys.path.insert(0, str(DEPLOY))
+import node_config  # noqa: E402
+
+PUBLIC = DEPLOY / "mainnet"
+MONITOR = DEPLOY / "mainnet-monitor"
+WORKFLOW = (ROOT / ".github/workflows/deploy-mainnet.yml").read_text()
+STAGING = (DEPLOY / "staging/glass_coins.toml").read_text()
+ENV = {
+    "MAINNET_WALLET_HOST": "wallet.example",
+    "MAINNET_FAUCET_HOST": "claims.example",
+    "MAINNET_GITHUB_CLIENT_ID": "public-github",
+    "MAINNET_X_CLIENT_ID": "public-x",
+    "MAINNET_SCAN_START_HEIGHT": "880000",
+    "MAINNET_VALIDATOR_PUBKEY": "b0" * 32,
+}
+
+
+class PublicWallet(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.stage = Path(temp.name)
+        self.network = self.stage / "network.json"
+        self.local = ROOT / "web/client/network.json"
+
+    def build(self, **changes):
+        shutil.copyfile(self.local, self.network)
+        result = subprocess.run([sys.executable, PUBLIC / "render.py", self.stage, self.network, "ae03bf1"],
+                                env={**os.environ, **ENV, **changes}, capture_output=True, text=True)
+        if changes:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.network.read_bytes(), self.local.read_bytes())
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.config = (self.stage / "glass_coins_mainnet.toml").read_text()
+        self.site = (self.stage / "site.caddy").read_text()
+        self.wallet = json.loads(self.network.read_text())
+
+    def test_one_source_for_identity_courier_and_browser_routes(self):
+        self.build()
+        config, wallet = self.config, self.wallet
+        self.assertEqual(wallet["chain"], "main")
+        self.assertEqual(wallet["network"], "main")
+        self.assertEqual(wallet["build"], "ae03bf1")
+        self.assertEqual(wallet["validator"], ENV["MAINNET_VALIDATOR_PUBKEY"])
+        self.assertEqual(wallet["sequencing"], "validator")
+        self.assertNotIn("publisher_key", wallet)
+        self.assertTrue(wallet["nonce"] == node_config.setting(config, "", "nonce"))
+        for key in ["max_anchor_age", "uniqueness_window"]:
+            self.assertEqual(wallet[key], node_config.integer(config, "", key))
+        self.assertEqual(wallet["marker"], "5c08")
+        self.assertEqual(wallet["explorer"], "https://mempool.space")
+        for key, path in [("publisher", "publisher"), ("vrpc", "vrpc"), ("archive", "archive"),
+                          ("courier", "courier"), ("validator_url", "validator"),
+                          ("explorer_api", "explorer-api"), ("withdraw", "bridge"),
+                          ("captcha", "create"), ("report", "report"), ("metrics", "metrics")]:
+            self.assertEqual(wallet[key], f"https://wallet.example/{path}")
+        self.assertEqual(wallet["faucet"], "https://claims.example/faucet")
+        self.assertEqual(wallet["faucet_page"], "https://claims.example/")
+        self.assertEqual(wallet["names"], "https://claims.example/faucet/names")
+        self.assertEqual(wallet["faucet_wallet_origin"], "https://wallet.example")
+        for section, key in [("courier", "url"), ("wallet", "courier"), ("faucet", "courier")]:
+            self.assertEqual(node_config.setting(config, section, key), wallet["courier"])
+        for key in ["mailbox_cap", "store_cap_mb", "ttl_hours", "backup_cap_mb", "backup_ttl_days"]:
+            self.assertEqual(node_config.integer(config, "courier", key), node_config.integer(STAGING, "courier", key))
+        for section in ["publisher", "vrpc", "archive", "courier", "validator", "explorer", "faucet"]:
+            self.assertIn("reverse_proxy " + node_config.setting(config, section, "addr"), self.site)
+        for bad in ["glass-faucet-test", "x-standin", "mutinynet.com", "DEPLOY_HOST", "FAUCET_HOST"]:
+            self.assertTrue(bad not in self.site + self.config + self.network.read_text(), bad)
+        self.assertNotIn("127.0.0.", self.network.read_text())
+
+    def test_monitor_example_uses_public_wallet_routes(self):
+        if not MONITOR.exists():
+            self.skipTest("mainnet monitor has not landed")
+        self.build()
+        host = ENV["MAINNET_WALLET_HOST"]
+        example = (MONITOR / "monitor.env.example").read_text().replace("MAINNET_HOST", host)
+        settings = dict(item.split("=", 1) for item in shlex.split(example, comments=True))
+        self.assertEqual(settings["MONITOR_EXPLORER_URL"], self.wallet["explorer_api"])
+        services = ["publisher", "vrpc", "archive", "validator_url", "explorer_api"]
+        self.assertCountEqual(settings["MONITOR_HEALTH_URLS"].split(),
+                              [self.wallet[key] + "/health" for key in services])
+        # Check the wallet host's proxy routes independently of network.json.
+        wallet_site = self.site.split(host + " {", 1)[1].split("\n}", 1)[0]
+        for key in services:
+            self.assertIn(f'handle_path {urlsplit(self.wallet[key]).path}/* {{', wallet_site)
+
+    def test_one_week_at_staging_rates_with_separate_sign_ins(self):
+        self.build()
+        config = self.config
+        def amount(key):
+            return node_config.integer(config, "faucet", key)
+        start = date.fromisoformat(node_config.setting(config, "faucet", "campaign_start"))
+        self.assertEqual(start, date(2026, 12, 18))
+        self.assertEqual(amount("campaign_start_hour_utc"), 8)
+        self.assertEqual(start + timedelta(days=amount("campaign_days")), date(2026, 12, 25))
+        self.assertIs(node_config.boolean(config, "faucet", "campaign_repeat"), False)
+        for key in ["amount", "first_amount", "enrolment_cap", "enrolments_first_day",
+                    "enrolments_per_day", "welcome_budget", "welcome_amount"]:
+            self.assertEqual(amount(key), node_config.integer(STAGING, "faucet", key))
+        allocation = amount("enrolment_cap") * (amount("first_amount") + 6 * amount("amount"))
+        self.assertEqual(node_config.integer(config, "genesis_deposit", "amount"),
+                         allocation + amount("welcome_budget"))
+        for name in ["github", "x"]:
+            self.assertEqual(node_config.setting(config, "faucet." + name, "client_id"), "public-" + name)
+        self.assertEqual(node_config.setting(config, "names", "profiles"), "https://x.com")
+        self.assertEqual(node_config.setting(config, "names", "app"), "https://wallet.example/")
+        self.assertEqual(node_config.setting(config, "faucet", "issuer"), "https://wallet.example/faucet")
+
+    def test_rejects_bad_origins_and_shared_staging_inputs(self):
+        for key, value in [
+            ("WALLET_HOST", "dev-wallet.shieldedcsv.com"), ("WALLET_HOST", "bad host"),
+            ("FAUCET_HOST", "wallet.example"), ("FAUCET_HOST", "127.0.0.1"),
+            ("FAUCET_HOST", "claims.example/path"), ("X_CLIENT_ID", 'x"\nsecret = "value'),
+            ("GITHUB_CLIENT_ID", ""), ("VALIDATOR_PUBKEY", "00" * 32),
+            ("VALIDATOR_PUBKEY", node_config.setting(STAGING, "validator", "pubkey")),
+            ("GITHUB_CLIENT_ID", node_config.setting(STAGING, "faucet.github", "client_id")),
+            ("SCAN_START_HEIGHT", "0"), ("SCAN_START_HEIGHT", "4294967296"),
+        ]:
+            with self.subTest(key=key):
+                self.build(**{"MAINNET_" + key: value})
+
+    def test_only_the_checked_status_advertises_payouts(self):
+        self.build()
+        self.assertIs(node_config.boolean(self.config, "bridge", "enable"), False)
+        self.assertNotIn(("bridge", "addr"), node_config.read(self.config))
+        self.assertNotIn("GLASS_BRIDGE_PAYOUT_SECRET", WORKFLOW)
+        self.assertNotIn("9541", self.site)
+        self.assertNotIn("9570", self.site)
+        self.assertNotIn("8332", self.site)
+        for path in ["bridge", "lightning"]:
+            self.assertRegex(self.site, rf"handle /{path}/status \{{\s+reverse_proxy 127\.0\.0\.3:9561")
+        for route in ["bridge/gated-claims", "bridge/tokens/check", "lightning/payouts/*", "lightning/fee-quote"]:
+            self.assertIn("/" + route, self.site)
+        self.assertNotIn("node-mainnet.env", (PUBLIC / "glass-mainnet-faucet.service").read_text())
+        self.assertIn("FAUCET_WELCOME_URL=http://127.0.0.3:9541/welcome",
+                      (PUBLIC / "glass-mainnet-app.service").read_text())
+
+    def test_every_unit_that_holds_connections_raises_its_descriptor_limit(self):
+        units = [DEPLOY / "glasscoins-node-mainnet.service"] + [
+            PUBLIC / f"glass-mainnet-{name}.service" for name in ["app", "faucet", "payouts"]]
+        for unit in units:
+            with self.subTest(unit=unit.name):
+                self.assertRegex(unit.read_text(), r"(?m)^LimitNOFILE=65536$")
+
+    def test_only_a_version_one_main_release_may_start(self):
+        self.assertIn("if: github.ref == 'refs/heads/main'", WORKFLOW)
+        self.assertIn("environment: bitcoin-mainnet", WORKFLOW)
+        self.assertNotRegex(WORKFLOW, r"deploy-staging|reset_network|reset_staging_network|WALLET_TEST_GUIDE=1")
+        self.assertLess(WORKFLOW.index("check-baseline.py"), WORKFLOW.index("Set up ssh"))
+        self.assertLess(WORKFLOW.index("verify-wallet.mjs"), WORKFLOW.index("Set up ssh"))
+        self.assertRegex(WORKFLOW, r"first_start:\s+description: [^\n]+\s+type: boolean\s+default: false")
+        files = {"core/src/parameters.rs": "CONSENSUS_VERSION", "wallet/src/wallet.rs": "KEYFILE_FORMAT",
+                 "core/src/ledger/mod.rs": "SIDECAR_FORMAT", "node/src/publisher/index.rs": "INDEX_FORMAT",
+                 "node/src/bridge.rs": "STORE_FORMAT", "cli/src/lightning/mod.rs": "LOG_FORMAT"}
+        check = [sys.executable, PUBLIC / "check-baseline.py", self.stage]
+        for path, name in files.items():
+            src = self.stage / "crates" / path
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(f"const {name}: u32 = 1;\n")
+        subprocess.run(check, check=True)
+        for path, name in files.items():
+            src = self.stage / "crates" / path
+            src.write_text(f"const {name}: u32 = 2;\n")
+            result = subprocess.run(check, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(name, result.stderr)
+            src.write_text(f"const {name}: u32 = 1;\n")

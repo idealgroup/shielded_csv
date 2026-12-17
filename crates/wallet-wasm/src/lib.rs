@@ -2614,10 +2614,12 @@ impl GlassWallet {
     }
 
     /// Read a payment request for `network`, checking its signature:
-    /// `{ address, mailbox, courier, amount, memo, card }`, `address` the
-    /// blinded ID `b` a coin pays, `mailbox` where its handoff goes and `card`
-    /// whether it is marked as a contact card. Static, so reading one never
-    /// waits for the wallet's own calls.
+    /// `{ address, mailbox, courier, amount, memo, card, identity }`,
+    /// `address` the blinded ID `b` a coin pays, `mailbox` where its handoff
+    /// goes, `card` whether it is marked as a contact card and `identity`
+    /// the signed account identity a coin paid with a note is derived under
+    /// in place of `address` (`null` when the request carries none). Static,
+    /// so reading one never waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
         network.require_identity().map_err(error)?;
@@ -2631,6 +2633,7 @@ impl GlassWallet {
             amount: Option<u64>,
             memo: Option<String>,
             card: bool,
+            identity: Option<String>,
         }
         to_js(&View {
             address: hex::encode(request.opening.address().to_bytes()),
@@ -2639,6 +2642,7 @@ impl GlassWallet {
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
             card: request.card,
+            identity: request.identity.map(hex::encode),
         })
     }
 
@@ -3791,6 +3795,18 @@ impl GlassWallet {
     /// for a status this accepts. Static.
     pub fn usable_bridge_status(body: String) -> bool {
         glass_wallet::bridge::parse_status(body.as_bytes()).is_ok()
+    }
+
+    /// Whether a Lightning service's standing request is signed for this
+    /// network, names its courier and binds a payment of any amount to its
+    /// payout instructions. Static, so this needs no wallet or storage.
+    pub fn usable_lightning_request(network: JsValue, request: String) -> bool {
+        parse_network(network).is_ok_and(|network| {
+            network
+                .courier
+                .as_deref()
+                .is_some_and(|courier| network.parse_lightning_request(&request, courier).is_ok())
+        })
     }
 
     /// Claim the post on X at `post` for the withdrawal tokens of `gate`

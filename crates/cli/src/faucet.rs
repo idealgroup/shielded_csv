@@ -179,7 +179,7 @@ const REDEEM_TIMEOUT: Duration = Duration::from_secs(WAIT.as_secs() + 60);
 const POLL: Duration = Duration::from_secs(5);
 /// How long a started login stays valid.
 const LOGIN_TTL: Duration = Duration::from_secs(600);
-/// How long after midnight UTC a sign-in may still name the day before as
+/// How long after the campaign day changes a sign-in may still name the day before as
 /// its first: as long as one begun before midnight can be under way.
 const FIRST_GRACE: Duration = LOGIN_TTL;
 /// The most logins under way at once; a new one beyond it drops the oldest.
@@ -784,6 +784,7 @@ pub struct Faucet {
     /// The days claims are paid on, if a campaign is configured: one
     /// campaign, or windows of it repeating.
     schedule: Option<Schedule>,
+    clock: CampaignClock,
     /// The campaign or window under way, or about to start: its token
     /// secret, the keys it publishes and its records of issued and spent
     /// tokens, for requests to read without waiting. Emptied at once when
@@ -900,8 +901,9 @@ struct WindowRecord {
     welcomed: Option<u64>,
 }
 
-/// Open `window`'s token secret and records in `files`, making a secret
-/// if there is none. With a repeating schedule `window_file` is written
+/// Open `window`'s token secret and records in `files`, making what is
+/// missing (the records before the secret), and refusing records with
+/// entries and no secret. With a repeating schedule `window_file` is written
 /// first, naming the window and `welcomed`, what welcomes had paid when it
 /// opened, so a secret made after it is known to be this window's.
 async fn open_window(
@@ -922,9 +924,29 @@ async fn open_window(
             .map_err(|e| anyhow::anyhow!(e))
             .context("recording the campaign window")?;
     }
-    let secret = Secret::open(&FileStorage::open(&files[0])?).await?;
-    let issuer = Issuer::open(FileStorage::open(&files[1])?).await?;
-    let redeemer = Redeemer::open(FileStorage::open(&files[2])?, issuer_name).await?;
+    // The records are made before the secret they are keyed by, so a stop
+    // between the two leaves them empty with no secret, and the next start
+    // goes on. Records with entries and no secret are a restore that lost
+    // it: a new secret would let every account enrol again. (Deleting a
+    // window's files can leave that too, but they are deleted again before
+    // any window opens.) A secret without a record is opened with an empty
+    // one, as earlier releases left a window until its first sign-in or
+    // claim; the mainnet faucet's unit refuses that layout before it starts
+    // (deploy/mainnet/check-faucet-records.py).
+    let [key, issued, spent] = files;
+    let made_before = key
+        .try_exists()
+        .with_context(|| format!("reading {}", key.display()))?;
+    let issuer = Issuer::open(FileStorage::open(issued)?).await?;
+    let redeemer = Redeemer::open(FileStorage::open(spent)?, issuer_name).await?;
+    anyhow::ensure!(
+        made_before || (issuer.is_empty().await && redeemer.is_empty()),
+        "the faucet's records of issuance and spent tokens hold entries without the token \
+         secret {} they were made under, so a restore lost it: restore tokens.key, issued.json \
+         and spent.json together",
+        key.display()
+    );
+    let secret = Secret::open(&FileStorage::open(key)?).await?;
     Ok(Live {
         keys: tokens::keys(&secret, &window),
         window,
@@ -1101,7 +1123,7 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
                 _ = poll.tick() => {},
                 () = settling.welcomed.notified() => {}
             }
-            settling.live(tokens::day_of(now())).await;
+            settling.live(settling.clock.today()).await;
             settling.settle_account().await;
             settling.pay_welcomes().await;
         }
@@ -1232,6 +1254,38 @@ pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Resul
     Ok(wallet.wallet.address())
 }
 
+/// Shift only campaign time. Token day numbers still label the date on
+/// which each day starts. Provider account dates and OAuth TTLs are unchanged.
+#[derive(Clone, Copy)]
+struct CampaignClock {
+    offset: u64,
+}
+
+impl CampaignClock {
+    fn new(section: &FaucetSection) -> anyhow::Result<Self> {
+        let hour = section.campaign_start_hour_utc.unwrap_or(0);
+        anyhow::ensure!(
+            hour < 24,
+            "[faucet] campaign_start_hour_utc must be 0 to 23"
+        );
+        anyhow::ensure!(
+            hour == 0 || section.campaign_start.is_some(),
+            "[faucet] campaign_start_hour_utc needs campaign_start"
+        );
+        Ok(Self {
+            offset: u64::from(hour) * 3600,
+        })
+    }
+
+    fn at(self, unix_seconds: u64) -> u64 {
+        unix_seconds.saturating_sub(self.offset)
+    }
+
+    fn today(self) -> u32 {
+        tokens::day_of(self.at(now()))
+    }
+}
+
 impl Faucet {
     /// Open the faucet's wallet in `[faucet] data_dir` and the providers
     /// whose client id and secret are set. When configured, the genesis
@@ -1254,6 +1308,7 @@ impl Faucet {
         names: Option<&NamesSection>,
         reserved: &[(&str, &std::path::Path)],
     ) -> anyhow::Result<Self> {
+        let clock = CampaignClock::new(section)?;
         let url = section
             .url
             .as_deref()
@@ -1391,13 +1446,37 @@ impl Faucet {
         };
         let token_files = ["tokens.key", "issued.json", "spent.json"].map(|name| dir.join(name));
         let window_file = dir.join("window.json");
-        let today = tokens::day_of(now());
+        let today = clock.today();
         let window = schedule.and_then(|schedule| schedule.window(today));
         let welcomed_file = FileStorage::open(dir.join("welcomed.json"))?;
+        // Written at the first start, so a restore that lost it can be
+        // told from a faucet that has paid no welcome. Without it the
+        // count starts from everything the wallet has paid, welcomes and
+        // claims: never less than the welcomes paid, so a lost record
+        // holds welcomes back rather than paying their budget again. A
+        // new wallet has paid nothing and starts from 0.
         let welcome_spent = match welcomed_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
             Some(bytes) => serde_json::from_slice::<u64>(&bytes)
                 .context("reading what the faucet's welcomes have paid")?,
-            None => 0,
+            None => {
+                let paid = wallet
+                    .history()
+                    .iter()
+                    .filter(|t| t.direction == Direction::Sent)
+                    .fold(0u64, |paid, t| paid.saturating_add(t.amount.0));
+                if paid != 0 {
+                    println!(
+                        "faucet: welcomed.json is missing; welcomes count as having paid all \
+                         {paid} the wallet has paid"
+                    );
+                }
+                welcomed_file
+                    .save(paid.to_string().as_bytes())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+                    .context("recording what the faucet's welcomes have paid")?;
+                paid
+            }
         };
         // What welcomes had paid when the window under way opened: as its
         // record says when the files on disk are its own, and otherwise
@@ -1516,6 +1595,7 @@ impl Faucet {
             balance: AtomicU64::new(wallet.committed_balance().map_or(0, |balance| balance.0)),
             wallet: Mutex::new(wallet),
             schedule,
+            clock,
             live: std::sync::RwLock::new(live.clone()),
             open: Mutex::new(Opened {
                 live,
@@ -1700,9 +1780,9 @@ impl Faucet {
     /// [`Self::live`] now, and the day it is for: read again if the day
     /// turned while the first read waited and found a later window open.
     async fn live_now(&self) -> (u32, Option<Arc<Live>>) {
-        let today = tokens::day_of(now());
+        let today = self.clock.today();
         let live = self.live(today).await;
-        let again = tokens::day_of(now());
+        let again = self.clock.today();
         if live.is_none() && again != today {
             return (again, self.live(again).await);
         }
@@ -1717,9 +1797,9 @@ impl Faucet {
     }
 
     /// The token requests `tokens` (hex) of a sign-in on `first`, begun at
-    /// `now` (Unix seconds): the first token's and one for each campaign
+    /// `now` (campaign-adjusted seconds): the first token's and one for each campaign
     /// day after it, and `first` today, or yesterday within [`FIRST_GRACE`]
-    /// of midnight UTC, for a sign-in whose requests were made just before
+    /// of the day boundary, for a sign-in whose requests were made just before
     /// it. Later in the day, naming yesterday would have today's token
     /// signed along with the first: a day's amount more than a sign-in
     /// today is owed.
@@ -1774,7 +1854,7 @@ impl Faucet {
 
     /// Whether `count` more welcomes fit the budget today.
     fn welcomes_fit(&self, count: u64) -> bool {
-        self.welcome_allowed(tokens::day_of(now()))
+        self.welcome_allowed(self.clock.today())
             .is_none_or(|allowed| {
                 self.welcome_spent
                     .load(Ordering::Relaxed)
@@ -2070,7 +2150,7 @@ impl Faucet {
         requests: &[u8],
         first: u32,
     ) -> Outcome {
-        self.admit_on(tokens::day_of(now()), provider, user, requests, first)
+        self.admit_on(self.clock.today(), provider, user, requests, first)
             .await
     }
 
@@ -2178,7 +2258,7 @@ impl Faucet {
         let Ok(token) = hex::decode(token) else {
             return Redeemed::Token;
         };
-        let today = tokens::day_of(now());
+        let today = self.clock.today();
         let Some(live) = self.live(today).await else {
             return Redeemed::Token;
         };
@@ -2445,7 +2525,7 @@ impl Faucet {
     /// before any coin was made), and all of them once the faucet cannot pay
     /// one (claims took what they had reserved).
     pub async fn pay_welcomes(&self) {
-        self.pay_welcomes_by(|| tokens::day_of(now())).await;
+        self.pay_welcomes_by(|| self.clock.today()).await;
     }
 
     /// [`Self::pay_welcomes`], reading the day from `day`.
@@ -2971,7 +3051,7 @@ async fn login(
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
-    let now = now();
+    let now = faucet.clock.at(now());
     let Some(campaign) = faucet.running(tokens::day_of(now)) else {
         return faucet.back(Outcome::Closed).into_response();
     };
@@ -3041,7 +3121,7 @@ async fn names_login(
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
     // Today's window open first: with a repeating schedule welcomes are
     // admitted only against an open window's budget.
-    faucet.live(tokens::day_of(now())).await;
+    faucet.live(faucet.clock.today()).await;
     let (status, error) = match faucet.queue_welcome_receipt(&body.request, body.level) {
         Ok(receipt) => {
             return (StatusCode::ACCEPTED, Json(receipt)).into_response();
@@ -4448,6 +4528,36 @@ mod tests {
         );
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_days_and_sign_in_grace_follow_the_configured_hour() {
+        use glass_wallet::faucet_tokens::REQUEST_LEN;
+        let mut section = FaucetSection {
+            campaign_start: Some("2026-12-18".into()),
+            ..Default::default()
+        };
+        let start = day_of_date("2026-12-18").unwrap();
+        let midnight = u64::from(start) * DAY;
+        assert_eq!(CampaignClock::new(&section).unwrap().at(midnight), midnight);
+        section.campaign_start_hour_utc = Some(8);
+        let clock = CampaignClock::new(&section).unwrap();
+        let campaign = Campaign { start, days: 7 };
+        for day in 0..=7 {
+            let boundary = midnight + 8 * 3600 + u64::from(day) * DAY;
+            let before = tokens::day_of(clock.at(boundary - 1));
+            let after = tokens::day_of(clock.at(boundary));
+            assert_eq!((before, after), (start + day - 1, start + day));
+            assert_eq!(campaign.runs(before), day != 0);
+            assert_eq!(campaign.runs(after), day != 7);
+        }
+        let second = midnight + DAY + 8 * 3600;
+        let requests = hex::encode(vec![0; 7 * REQUEST_LEN]);
+        let sign_in = |time| Faucet::sign_in(&requests, start, clock.at(time), &campaign);
+        assert!(sign_in(second + FIRST_GRACE.as_secs() - 1).is_some());
+        assert!(sign_in(second + FIRST_GRACE.as_secs()).is_none());
+        section.campaign_start_hour_utc = Some(24);
+        assert!(CampaignClock::new(&section).is_err());
     }
 
     #[test]
