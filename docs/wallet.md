@@ -5302,17 +5302,21 @@ a welcome retry always requires a proof-of-work challenge, and one the faucet
 answers with a new payout counts like a creation. These raise the cost of
 many welcomes; they do not stop a script. The queue holds at most 1,000; beyond that it refuses, and also when
 the faucet holds less than this welcome and every one queued before it, so
-a `202` reserves its coins. The background step pays the queue, up to 100
-payees on one sigil and no more than the faucet holds (`pay_deferred` takes many
-recipients; each gets its own coin, whose finalised proof the delivery worker
-uploads after the sigil lands), whenever no payout is
-landing and no claim is waiting (claims go first): at once when a welcome
-arrives while none is, else as the last payout lands. So a burst of sign-ups
-costs one sigil per landing, not one each. Claims are not reserved for: if
-they leave the faucet unable to pay one welcome, the queue is dropped
-unpaid, as is a batch whose payment failed before it made a coin; and the
-queue is in memory only, so a restart drops what it held. Each welcome grows
-the faucet's keyfile as a claim does (a coin and a history row, and a
+a `202` reserves its coins against other welcomes. A payout sigil holds
+up to 100 payees. A claim takes the first slot so its durable token record
+still names the next transfer. Queued welcomes can share the remaining
+slots and their own daily allowance. The faucet sets aside the amounts
+of all waiting claims and skips their mailboxes when selecting welcomes.
+Each recipient gets its own coin and proof. With no claim waiting, the
+background worker pays a standalone welcome batch when the wallet is free.
+A confirmed payout wakes waiting claims immediately; polling remains the
+fallback. With a local courier, settlement checks once a second for 15 seconds
+after the last welcome arrives so the trailing batches can land and deliver
+without another arrival. It then resumes its five-second poll. If claims leave
+too little for even one welcome, the queue is dropped unpaid. A standalone welcome batch that fails before making a coin is dropped.
+If a mixed batch fails before making a coin, the faucet retries the claim
+alone and leaves the welcomes queued. A restart clears the in-memory queue.
+Each welcome grows the faucet's keyfile as a claim does (a coin and a history row, and a
 ratchet per sigil), so a courier backup of it, which the faucet does not
 keep, would pass the courier's 1 MiB within some 4,000 payouts, welcomes
 and claims alike. A faucet with welcomes needs no login provider.

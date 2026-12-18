@@ -82,9 +82,10 @@
 //! cannot eat into what claims are owed. It pays at most one welcome per recipient
 //! address (a previous claim's payout to that address also counts), and bounds
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
-//! time no payout is landing and no claim is waiting, those asked the lowest
-//! level first, levels 1 to 3 counting as one, and in the order they came
-//! among those. A welcome a batch passes over moves up one level, down to 0,
+//! time the wallet can publish. A claim takes the first slot when present;
+//! the balance reserved for other waiting claims stays available. Welcomes at
+//! lower levels go first, with levels 1 to 3 treated equally. Within each
+//! rank, earlier arrivals go first. A welcome passed over moves up one level, down to 0,
 //! so it reaches level 0 after at most as many batches as its level (10 at
 //! most), and from then on waits only behind welcomes that came before it:
 //! with at most 1,000 queued and 100 a batch, about 10 more batches. The
@@ -99,7 +100,7 @@ pub mod tokens;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -575,6 +576,10 @@ struct Welcomes {
     /// Counts the welcomes queued, to say when each came.
     arrivals: u64,
     queued: HashSet<MailboxDigest>,
+    /// A claim has first call on both its amount and its mailbox, even
+    /// when another claim is about to publish a mixed batch.
+    claims: HashMap<MailboxDigest, usize>,
+    claim_value: u128,
     paid: HashSet<MailboxDigest>,
     /// All sent coin identities per paid address, rebuilt from saved history.
     payment_coins: HashMap<MailboxDigest, HashSet<[u8; 32]>>,
@@ -588,6 +593,46 @@ struct Welcomes {
     recovery_started: HashMap<MailboxDigest, RecoveryInstant>,
     recovery_due: HashMap<MailboxDigest, RecoveryInstant>,
     recovery_progress: HashMap<MailboxDigest, RecoveryProgress>,
+}
+
+/// Keeps the claim's share unavailable to welcomes until this payment
+/// returns, including if its future is dropped while waiting for a lock.
+struct ClaimReservation<'a> {
+    welcomes: &'a std::sync::Mutex<Welcomes>,
+    address: MailboxDigest,
+    amount: Value,
+}
+
+impl<'a> ClaimReservation<'a> {
+    fn new(
+        welcomes: &'a std::sync::Mutex<Welcomes>,
+        address: MailboxDigest,
+        amount: Value,
+    ) -> Self {
+        let mut queue = welcomes.lock().unwrap();
+        *queue.claims.entry(address).or_default() += 1;
+        queue.claim_value += u128::from(amount.0);
+        Self {
+            welcomes,
+            address,
+            amount,
+        }
+    }
+}
+
+impl Drop for ClaimReservation<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.welcomes.lock().unwrap();
+        queue.claim_value -= u128::from(self.amount.0);
+        let count = queue
+            .claims
+            .get_mut(&self.address)
+            .expect("registered claim");
+        *count -= 1;
+        if *count == 0 {
+            queue.claims.remove(&self.address);
+        }
+    }
 }
 
 /// What a welcome is first paid by, the lowest first: the proof-of-work
@@ -623,6 +668,7 @@ impl Welcomes {
         let batch = self
             .queue
             .iter()
+            .filter(|(_, _, to)| !self.claims.contains_key(&to.mailbox().0))
             .take(count)
             .map(|(_, _, to)| to.clone())
             .collect();
@@ -863,8 +909,8 @@ pub struct Faucet {
     confirmed_worker: std::sync::OnceLock<Weak<Faucet>>,
     welcome_amount: Value,
     welcome_addr: Option<SocketAddr>,
-    /// Claims waiting to pay: welcomes give way to them.
-    claiming: AtomicUsize,
+    /// Wakes claims waiting for the previously signed payout to land.
+    payout_landed: Notify,
     courier: String,
     /// The faucet's own request, for `/status`.
     request: String,
@@ -1168,15 +1214,29 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     }
     let settling = faucet.clone();
     tokio::spawn(async move {
-        let mut poll = tokio::time::interval(POLL);
+        let mut next_poll = tokio::time::Instant::now();
+        let mut drain_until = next_poll;
         loop {
             tokio::select! {
-                _ = poll.tick() => {},
-                () = settling.welcomed.notified() => {}
+                _ = tokio::time::sleep_until(next_poll) => {},
+                () = settling.welcomed.notified() => {
+                    if local.is_some() {
+                        // Arrivals normally wake each other's payout. Keep checking
+                        // for confirmations briefly while the last few batches drain.
+                        drain_until = tokio::time::Instant::now() + 3 * POLL;
+                    }
+                }
             }
             settling.live(settling.clock.today()).await;
             settling.settle_account().await;
             settling.pay_welcomes().await;
+            let now = tokio::time::Instant::now();
+            next_poll = now
+                + if now < drain_until {
+                    Duration::from_secs(1)
+                } else {
+                    POLL
+                };
         }
     });
     let delivering = faucet.clone();
@@ -1696,7 +1756,7 @@ impl Faucet {
             confirmed_worker: Default::default(),
             welcome_amount,
             welcome_addr,
-            claiming: AtomicUsize::new(0),
+            payout_landed: Notify::new(),
             courier,
             request,
             app,
@@ -1896,7 +1956,7 @@ impl Faucet {
         welcome_allowed(self.welcome_budget, self.schedule, today, welcomed)
     }
 
-    /// Write out what welcomes have paid. Only [`Self::pay_welcomes`]
+    /// Write out what welcomes have paid. Only [`Self::pay_batch`]
     /// calls it, under the wallet's lock, so writes do not cross.
     async fn save_welcomed(&self, spent: u64) -> Result<(), glass_wallet::storage::StorageError> {
         self.welcomed_file
@@ -2362,22 +2422,12 @@ impl Faucet {
         kind: Kind,
         redeemer: &Redeemer,
     ) -> Redeemed {
-        self.claiming.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.pay_claim(request, amount, nonce, kind, redeemer).await;
-        self.claiming.fetch_sub(1, Ordering::Relaxed);
-        outcome
-    }
-
-    async fn pay_claim(
-        &self,
-        request: PaymentRequest,
-        amount: Value,
-        nonce: &Nonce,
-        kind: Kind,
-        redeemer: &Redeemer,
-    ) -> Redeemed {
+        let _reservation = ClaimReservation::new(&self.welcomes, request.mailbox().0, amount);
         let deadline = Instant::now() + WAIT;
         loop {
+            // Register before trying the wallet so a landing between the
+            // attempt and the wait cannot cost a whole poll interval.
+            let landed = self.payout_landed.notified();
             let mut wallet = self.wallet.lock().await;
             let outcome = self
                 .try_claim(&mut wallet, &request, amount, nonce, kind, redeemer)
@@ -2389,7 +2439,10 @@ impl Faucet {
                 None => {}
             }
             drop(wallet);
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                () = landed => {},
+                () = tokio::time::sleep(POLL) => {},
+            }
         }
     }
 
@@ -2411,6 +2464,7 @@ impl Faucet {
             match wallet.ratchet().await {
                 Ok(RatchetOutcome::Landed(batch)) => {
                     self.start_confirmed_delivery(wallet, &batch.confirmed);
+                    self.delivery_due.notify_one();
                 }
                 Ok(RatchetOutcome::NotLanded { .. } | RatchetOutcome::Replaced { .. })
                 | Err(Error::Unattested) => return None,
@@ -2447,14 +2501,13 @@ impl Faucet {
             listed: None,
             note: None,
         };
-        let result = wallet.pay_deferred(vec![recipient]).await;
+        let result = self
+            .pay_batch(wallet, self.clock.today(), Some(recipient))
+            .await;
         let paid = wallet.history().len() > made;
         // Settled before the wallet is released, so the record never names
         // a payment for this claim that another could make.
         if paid {
-            // Also before the wallet is released, so a welcome batch after
-            // this claim skips its payee.
-            self.welcomes.lock().unwrap().record_paid(wallet, made);
             // The token is spent in memory either way, and a restart reads
             // it as spent from what `paying` wrote.
             if let Err(e) = redeemer.paid(nonce, kind).await {
@@ -2579,11 +2632,10 @@ impl Faucet {
         Ok(receipt)
     }
 
-    /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
+    /// Pay a standalone welcome batch, up to [`WELCOME_BATCH`] on one sigil and no
     /// more than the faucet holds or today's share of `welcome_budget` has
     /// room for, unless the last payout is still landing or a claim waits to
-    /// pay: then they wait for the next call, as do those the budget has no
-    /// room for yet. Those paid
+    /// pay. A claim can include eligible welcomes in its own batch. Those paid
     /// leave the queue, as do those that made no coin (the payment failed
     /// before any coin was made), and all of them once the faucet cannot pay
     /// one (claims took what they had reserved).
@@ -2604,20 +2656,31 @@ impl Faucet {
         if day() != today {
             return;
         }
-        if wallet.ratchet_pending() || self.claiming.load(Ordering::Relaxed) > 0 {
+        if wallet.ratchet_pending() {
             return;
         }
-        // No more than today's allowance still has room for: a backlog
-        // queued under the last window's waits for this one's to be
-        // released, day by day, and none of it is dropped or refused.
+        let _ = self.pay_batch(&mut wallet, today, None).await;
+    }
+
+    /// The claim is always first: its write-ahead token record names the
+    /// next transfer in wallet history. Only the spare slots and balance
+    /// can pay welcomes, under their own daily budget.
+    async fn pay_batch(
+        &self,
+        wallet: &mut WalletService<NetworkProver>,
+        today: u32,
+        claim: Option<Recipient>,
+    ) -> Result<(), Error> {
         let room = self.welcome_room(today);
-        if room == 0 {
-            return;
-        }
-        let affordable =
-            usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
-        let (recipients, before): (Vec<_>, _) = {
+        let (mut recipients, before): (Vec<_>, _) = {
             let mut guard = self.welcomes.lock().unwrap();
+            if claim.is_none() && !guard.claims.is_empty() {
+                // The claim worker will include the waiting welcomes.
+                return Ok(());
+            }
+            let available = u128::from(wallet.balance().0).saturating_sub(guard.claim_value);
+            let affordable = usize::try_from(available / u128::from(self.welcome_amount.0))
+                .unwrap_or(usize::MAX);
             let Welcomes {
                 queue,
                 queued,
@@ -2627,7 +2690,7 @@ impl Faucet {
             // A claim may have paid a payee since it was queued.
             queue.retain(|(_, _, to)| !paid.contains(&to.mailbox().0));
             queued.retain(|address| !paid.contains(address));
-            if affordable == 0 && !queue.is_empty() {
+            if claim.is_none() && room > 0 && affordable == 0 && !queue.is_empty() {
                 eprintln!(
                     "faucet: too few coins left; {} welcomes dropped",
                     queue.len()
@@ -2635,7 +2698,8 @@ impl Faucet {
                 queue.clear();
                 queued.clear();
             }
-            let (batch, before) = guard.take_batch(WELCOME_BATCH.min(affordable).min(room));
+            let slots = WELCOME_BATCH - usize::from(claim.is_some());
+            let (batch, before) = guard.take_batch(slots.min(affordable).min(room));
             let recipients = batch
                 .into_iter()
                 .map(|to| Recipient {
@@ -2654,7 +2718,7 @@ impl Faucet {
             (recipients, before)
         };
         if recipients.is_empty() {
-            return;
+            return self.pay_claim_alone(wallet, claim).await;
         }
         let count = recipients.len();
         // By mailbox: a welcome of a lower rank queued while these are paid
@@ -2667,7 +2731,7 @@ impl Faucet {
         let counted = self.welcome_spent.load(Ordering::Relaxed);
         if let Err(e) = self.save_welcomed(counted.saturating_add(batch)).await {
             eprintln!("faucet: could not record what welcomes pay; {count} welcomes wait: {e}");
-            return;
+            return self.pay_claim_alone(wallet, claim).await;
         }
         self.welcome_spent
             .store(counted.saturating_add(batch), Ordering::Relaxed);
@@ -2678,17 +2742,23 @@ impl Faucet {
             .unwrap()
             .age_passed_over(&payees, before);
         let made = wallet.history().len();
+        if let Some(claim) = &claim {
+            recipients.insert(0, claim.clone());
+        }
         let result = wallet.pay_deferred(recipients).await;
+        let coins_made = wallet.history().len() > made;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
-            welcomes
-                .queue
-                .retain(|(_, _, to)| !payees.contains(&to.mailbox().0));
-            welcomes.queued.retain(|address| !payees.contains(address));
-            welcomes.record_paid(&wallet, made);
-            self.note_balance(&wallet);
+            if coins_made || claim.is_none() {
+                welcomes
+                    .queue
+                    .retain(|(_, _, to)| !payees.contains(&to.mailbox().0));
+                welcomes.queued.retain(|address| !payees.contains(address));
+            }
+            welcomes.record_paid(wallet, made);
+            self.note_balance(wallet);
         }
-        if wallet.history().len() == made {
+        if !coins_made {
             // No coin was made: give the batch back. If that cannot be
             // written the count stays too high, which only pays less.
             self.welcome_spent.store(counted, Ordering::Relaxed);
@@ -2700,15 +2770,31 @@ impl Faucet {
             self.welcome_settled
                 .store(counted.saturating_add(batch), Ordering::Relaxed);
         }
-        match result {
-            Ok(_) => {
-                println!("faucet: welcomed {count} on one sigil");
-            }
-            Err(e) if wallet.history().len() > made => {
-                eprintln!("faucet: publishing {count} welcomes: {e}");
-            }
+        match &result {
+            Ok(_) => println!("faucet: welcomed {count} on one sigil"),
+            Err(e) if coins_made => eprintln!("faucet: publishing {count} welcomes: {e}"),
             Err(e) => eprintln!("faucet: {count} welcomes not paid: {e}"),
         }
+        if !coins_made && claim.is_some() {
+            // A bad welcome must not prevent a valid claim. No transfer
+            // consumed the id reserved by the claim's write-ahead record.
+            return self.pay_claim_alone(wallet, claim).await;
+        }
+        result.map(|_| ())
+    }
+
+    async fn pay_claim_alone(
+        &self,
+        wallet: &mut WalletService<NetworkProver>,
+        claim: Option<Recipient>,
+    ) -> Result<(), Error> {
+        if let Some(claim) = claim {
+            let made = wallet.history().len();
+            let result = wallet.pay_deferred(vec![claim]).await;
+            self.welcomes.lock().unwrap().record_paid(wallet, made);
+            result?;
+        }
+        Ok(())
     }
 
     /// Carry the payouts on: publish what was made and not accepted, ratchet
@@ -2733,6 +2819,7 @@ impl Faucet {
             match wallet.ratchet().await {
                 Ok(RatchetOutcome::Landed(batch)) => {
                     self.start_confirmed_delivery(&wallet, &batch.confirmed);
+                    self.payout_landed.notify_waiters();
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("faucet: ratcheting: {e}"),
@@ -3897,7 +3984,7 @@ mod tests {
         let to = PaymentRequest::parse(&faucet.request, faucet.chain, faucet.network_id).unwrap();
         faucet.welcomes.lock().unwrap().queue.push_back((0, 0, to));
         // The day read before the wallet's lock, and the next one after.
-        let reads = AtomicUsize::new(0);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
         faucet
             .pay_welcomes_by(|| today + reads.fetch_add(1, Ordering::Relaxed) as u32)
             .await;
@@ -4276,6 +4363,39 @@ mod tests {
         // Level 0, then 1 to 3 in the order they came, then 4, 5 and 10.
         assert_eq!(came, [2, 7, 1, 4, 6, 8, 5, 3, 0]);
         assert_eq!(welcomes.queued.len(), 9);
+    }
+
+    #[test]
+    fn waiting_claims_reserve_their_amounts_and_mailboxes_until_the_last_one_leaves() {
+        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use rand::SeedableRng;
+        let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
+        let request = |binding| {
+            let opening = MailboxOpening { key, binding };
+            PaymentRequest::new(Chain::Local, NetworkId([0; 32]), opening, [0; 16])
+        };
+        let claimed = request([1; 32]);
+        let other = request([2; 32]);
+        let mailbox = claimed.mailbox().0;
+        let mut queue = Welcomes::default();
+        queue.enqueue(claimed, 0);
+        queue.enqueue(other.clone(), 0);
+        let queue = std::sync::Mutex::new(queue);
+        let first = ClaimReservation::new(&queue, mailbox, Value(20));
+        let second = ClaimReservation::new(&queue, mailbox, Value(30));
+        assert_eq!(queue.lock().unwrap().claim_value, 50);
+        drop(first);
+        {
+            let queue = queue.lock().unwrap();
+            assert_eq!(queue.claim_value, 30);
+            let (selected, _) = queue.take_batch(2);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].mailbox(), other.mailbox());
+        }
+        drop(second);
+        let queue = queue.lock().unwrap();
+        assert_eq!(queue.claim_value, 0);
+        assert_eq!(queue.take_batch(2).0.len(), 2);
     }
 
     #[test]
