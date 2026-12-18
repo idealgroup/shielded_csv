@@ -39,6 +39,48 @@ class MainnetDeploy(unittest.TestCase):
         events = re.search(r'(?ms)^on:\n(.*?)^\S', source).group(1)
         self.assertEqual(re.findall(r'(?m)^  (\w+):', events), ['workflow_dispatch'])
 
+    def test_accelerated_installer_checks_every_cpu_before_running(self):
+        guard = (ROOT / 'deploy/mainnet/require-pclmulqdq.sh').read_text()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            cpuinfo = path / 'cpuinfo'
+            uname = path / 'uname'
+            uname.write_text('#!/bin/sh\necho "$TEST_ARCH"\n')
+            uname.chmod(0o755)
+            # Execute the same guard + installer composition as the package step.
+            script = path / 'install'
+            script.write_text(guard.replace('/proc/cpuinfo', str(cpuinfo))
+                              + '#!/usr/bin/env bash\necho installer-started\n')
+            base = 'pni ssse3 sse4_1'
+            for arch, flags, ok in (
+                ('x86_64', [f'{base} pclmulqdq', f'pclmulqdq {base}'], True),
+                ('x86_64', [f'{base} pclmulqdq', base], False),
+                ('x86_64', [f'{base} pclmulqdq', 'pni ssse3 pclmulqdq'], False),
+                ('x86_64', ['pni sse4_1 pclmulqdq'], False),
+                ('x86_64', ['ssse3 sse4_1 pclmulqdq'], False),
+                ('x86_64', [f'{base} vpclmulqdq'], False),
+                ('x86_64', ['pni ssse3 sse4_11 pclmulqdq'], False),
+                ('x86_64', [], False),
+                ('aarch64', [f'{base} pclmulqdq'], False),
+            ):
+                with self.subTest(arch=arch, flags=flags):
+                    cpuinfo.write_text(''.join(f'processor : {n}\nflags : {f}\n\n'
+                                               for n, f in enumerate(flags)))
+                    env = dict(os.environ, TEST_ARCH=arch, PATH=f"{path}:{os.environ['PATH']}")
+                    result = subprocess.run(['bash', script], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, ok)
+                    self.assertEqual('installer-started' in result.stdout, ok)
+
+    def test_the_native_build_ignores_the_runners_compiler_flags(self):
+        step = re.search(r'(?ms)^      - name: Build the selected native prover\n(.*?)^      - ',
+                         WORKFLOW.read_text()).group(1)
+        commands = [line.strip() for line in step.splitlines() if not line.strip().startswith('#')]
+        build = commands.index('cargo build --locked --release -p glass-cli')
+        self.assertLess(commands.index('unset CARGO_ENCODED_RUSTFLAGS'), build)
+        self.assertLess(commands.index('export RUSTFLAGS='), build)
+        flags = [line for line in commands if 'RUSTFLAGS' in line]
+        self.assertEqual(flags[2:], ['RUSTFLAGS="-C target-feature=+pclmulqdq,+sse4.1"'])
+
     def test_no_host_is_named_in_the_repository(self):
         source = WORKFLOW.read_text()
         self.assertIn('HostName $DEPLOY_HOST', source)

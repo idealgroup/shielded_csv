@@ -202,6 +202,24 @@ against trusted release inputs. The approved installer runs as root and
 the node reads the publisher key. A compromised approved release can
 access funds. If provenance or contents cannot be verified, stop.
 
+For a Linux x86-64 launch host with PCLMULQDQ and SSE4.1, select
+`accelerated_x86` when dispatching the build. This enables the pinned MORPS
+implementation’s carry-less multiplication kernels, which also use SSE4.1,
+in the native binary. Both the build host and the destination must
+advertise both features on every CPU, along with SSSE3 and SSE3, which the
+compiler enables with SSE4.1.
+The accelerated artifact’s installer starts with the hardware check from
+`require-pclmulqdq.sh`. Review that preamble with the rest of the bundle.
+The check runs only when a release is installed. The services do not repeat
+it when they start, and an accelerated binary stops with an illegal
+instruction on a CPU without all of them. Install a portable release
+before resizing, migrating or restoring the host onto different CPUs.
+Afterwards is too late: an upgrade runs the installed binary to confirm
+the installed network before replacing it, so once that binary cannot run,
+a portable release is refused as well. Return the host to CPUs with these
+features, then install the portable release.
+Leaving the input off builds the portable binary.
+
 Calculate SHA-256 of the raw `release.tar` locally after inspection.
 The artifact ZIP hash and a digest copied from CI alone are insufficient.
 As root, atomically place a new root-only 0600 `/etc/glasscoins/release.allow`
