@@ -305,6 +305,41 @@ fn key_with_marker(dir: &Path) -> io::Result<ValidatorKey> {
     Ok(validator_key_with(5, stores))
 }
 
+/// A key that keeps checkpoints refuses to start without its checkpoint
+/// file; one whose marker predates checkpoints has the file created once,
+/// and from then on requires it.
+#[test]
+fn a_lost_checkpoint_file_refuses_and_an_old_marker_upgrades_once() {
+    let dir = scratch("checkpoint-marker").parent().unwrap().to_path_buf();
+    let marker = used_marker(&dir.join("service.key"));
+    let checkpoints = dir.join("leaves").join(CHECKPOINT_FILE);
+    drop(key_with_marker(&dir).unwrap());
+    assert!(checkpoints.is_file());
+
+    std::fs::remove_file(&checkpoints).unwrap();
+    let refused = key_with_marker(&dir).err().unwrap();
+    assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+    assert!(refused.to_string().contains(CHECKPOINT_FILE), "{refused}");
+    assert!(!checkpoints.exists());
+
+    std::fs::write(&marker, USED_BEFORE_CHECKPOINTS).unwrap();
+    drop(key_with_marker(&dir).unwrap());
+    assert!(checkpoints.is_file());
+    assert_eq!(std::fs::read(&marker).unwrap(), USED_MAGIC);
+    std::fs::remove_file(&checkpoints).unwrap();
+    assert_eq!(
+        key_with_marker(&dir).err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    std::fs::write(&marker, b"GLXUSEDX").unwrap();
+    assert_eq!(
+        key_with_marker(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The first start writes the used marker before the stores, and a restart
 /// after signing reloads them and never rewinds. Once the marker exists, a
 /// missing store, or a data directory replaced by an empty one, is refused

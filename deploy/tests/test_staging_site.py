@@ -362,9 +362,9 @@ class StagingSite(unittest.TestCase):
     }
     # What the reset leaves where it is: the validator's leaf stores among
     # them, which the key's next network signs on from. The key file and the
-    # *.leaves files are never removed, rewound or restored from a backup;
-    # the subtree-* cache may be deleted safely (the node rebuilds it), and
-    # the reset leaves it too.
+    # *.leaves files and roots.checkpoints are never removed, rewound or
+    # restored from a backup; the subtree-* cache may be deleted safely (the
+    # node rebuilds it), and the reset leaves it too.
     KEPT = {
         'validator/subtree-0': 'bottom subtree cache',
         'lightning/lightning.lock': '',
@@ -372,6 +372,7 @@ class StagingSite(unittest.TestCase):
         'validator/roots.leaves': 'used root leaves',
         'validator/blocks.leaves': 'used block leaves',
         'validator/receipts.leaves': 'used receipt leaves',
+        'validator/roots.checkpoints': 'signed root checkpoints',
     }
     # The payout service's wallet and log, and one it set aside before.
     PAYOUT = {

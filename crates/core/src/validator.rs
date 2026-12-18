@@ -209,9 +209,12 @@ pub type DutyError = SignError<std::io::Error>;
 pub enum RootError {
     /// The ledger has not had the root.
     Unknown,
-    /// The ledger does not pass through the network's [`Checkpoint`]: it is
-    /// another history than the one the key has signed.
+    /// The ledger's root at the network's [`Checkpoint`] count is another
+    /// root: it is another history than the one the key has signed.
     Forked,
+    /// The ledger has not reached the network's [`Checkpoint`] count, so
+    /// whether it is the history the key has signed is not yet known.
+    Behind,
     /// The root signer did not sign, or the checkpoint could not be stored.
     Sign(DutyError),
 }
@@ -221,6 +224,7 @@ impl std::fmt::Display for RootError {
         match self {
             Self::Unknown => f.write_str("the ledger has not had the root"),
             Self::Forked => f.write_str("the ledger is not the history this key has signed"),
+            Self::Behind => f.write_str("the ledger has not reached the root this key last signed"),
             Self::Sign(e) => write!(f, "the root signer did not sign: {e}"),
         }
     }
@@ -276,13 +280,15 @@ impl ValidatorKey {
     /// ledger's own network identity ([`Ledger::network`]), in the slot of
     /// the root's leaf count.
     ///
-    /// One history a network: `ledger` must pass through the network's
-    /// [`Checkpoint`] ([`RootError::Forked`] otherwise), which moves to
-    /// `root`, durably and before the signature, when `root` is later. A
-    /// ledger rebuilt after a reorganisation deeper than its scan trail
-    /// then gets no signature at any count, and every root signed lies on
-    /// the history through the checkpoint (docs/consensus.md, "The
-    /// validator key").
+    /// One history a network: `ledger` must have the network's
+    /// [`Checkpoint`] root at its count ([`RootError::Forked`] for another
+    /// root there, [`RootError::Behind`] before the count). The leaf is
+    /// reserved next, which refuses an exhausted or taken slot, then the
+    /// checkpoint moves to `root` when it is later, durably, and only then
+    /// is the signature made. A ledger rebuilt after a reorganisation
+    /// deeper than its scan trail then gets no signature at any count, and
+    /// every root signed lies on the history through the checkpoint
+    /// (docs/consensus.md, "The validator key").
     pub fn attest<S: SigilStore>(
         &self,
         ledger: &Ledger<S>,
@@ -298,18 +304,24 @@ impl ValidatorKey {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = checkpoints.get(&network);
         if let Some(held) = held {
-            let passed = ledger.ledger_ref_at(held.n);
-            if passed.map(|r| root_digest(&network, &StateRoot::of(&r))) != Some(held.message) {
+            let passed = ledger.ledger_ref_at(held.n).ok_or(RootError::Behind)?;
+            if root_digest(&network, &StateRoot::of(&passed)) != held.message {
                 return Err(RootError::Forked);
             }
         }
+        let message = root_digest(&network, root);
+        let mut roots = lock(&self.roots);
+        let leaf = (roots.reserve(&root_slot(&network, n), &message)).map_err(RootError::Sign)?;
         if held.is_none_or(|held| held.n < n) {
-            let message = root_digest(&network, root);
             (checkpoints.set(&network, Checkpoint { n, message }))
                 .map_err(|e| RootError::Sign(SignError::Store(e)))?;
         }
-        self.sign_in(&root_slot(&network, n), &network, *root)
-            .map_err(RootError::Sign)
+        let signature = roots.resume(leaf, &message).map_err(RootError::Sign)?;
+        Ok(SignedRoot {
+            root: *root,
+            validator: self.service,
+            signature,
+        })
     }
 
     /// The inclusion receipt for the pair `(d, t)` under validator
@@ -355,27 +367,6 @@ impl ValidatorKey {
             .is_some()
     }
 
-    /// Sign `root` as a root of `network`'s ledger in the root duty's
-    /// `slot`, producing a [`SignedRoot`] a client can trust out-of-band: at
-    /// the leaf the store holds for the slot, or the next one
-    /// ([`xmss::ServiceSigner::sign`]). Not public: outside this crate a
-    /// root is signed only through [`Self::attest`], against a ledger that
-    /// has had it.
-    fn sign_in(
-        &self,
-        slot: &Digest,
-        network: &NetworkId,
-        root: StateRoot,
-    ) -> Result<SignedRoot, DutyError> {
-        let message = root_digest(network, &root);
-        let signature = lock(&self.roots).sign(slot, &message)?;
-        Ok(SignedRoot {
-            root,
-            validator: self.service,
-            signature,
-        })
-    }
-
     /// `root` signed for tests: a root no ledger had, so with no leaf count,
     /// in the slot of its own message.
     #[cfg(any(test, feature = "testing"))]
@@ -384,7 +375,13 @@ impl ValidatorKey {
         network: &NetworkId,
         root: StateRoot,
     ) -> Result<SignedRoot, DutyError> {
-        self.sign_in(&root_digest(network, &root), network, root)
+        let message = root_digest(network, &root);
+        let signature = lock(&self.roots).sign(&message, &message)?;
+        Ok(SignedRoot {
+            root,
+            validator: self.service,
+            signature,
+        })
     }
 
     /// [`Self::sign_block`] for tests outside this crate: a block no ledger
@@ -1008,10 +1005,31 @@ mod tests {
         ));
         grow(&mut first, 5, 6, 60);
         restarted.attest(&first, &first.root()).unwrap();
-        assert_eq!(
-            checkpoints.get(&first.network()).unwrap().n,
-            first.history_leaf_count()
-        );
+        let held = checkpoints.get(&first.network()).unwrap();
+        assert_eq!(held.n, first.history_leaf_count());
+
+        // A ledger short of the checkpoint is behind, not forked, and is
+        // signed for once it reaches the checkpoint on the same history.
+        let mut third = Ledger::<Pruned>::new_for_testing(config);
+        grow(&mut third, 1, 3, 10);
+        assert!(matches!(
+            restarted.attest(&third, &common),
+            Err(RootError::Behind)
+        ));
+        grow(&mut third, 3, 5, 40);
+        grow(&mut third, 5, 6, 60);
+        assert_eq!(third.root(), first.root());
+        restarted.attest(&third, &common).unwrap();
+
+        // An exhausted signer refuses before the checkpoint moves.
+        drop(restarted);
+        let exhausted = key(Box::new(MemoryLeafStore::at(duties.roots.end)));
+        grow(&mut first, 6, 7, 70);
+        assert!(matches!(
+            exhausted.attest(&first, &first.root()),
+            Err(RootError::Sign(SignError::Exhausted))
+        ));
+        assert_eq!(checkpoints.get(&first.network()), Some(held));
     }
 
     /// The same validator key signs on two networks that differ by DA

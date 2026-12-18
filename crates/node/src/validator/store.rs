@@ -36,7 +36,9 @@
 //! file ([`key_file_stores`]): from then on a missing store means its
 //! leaves were lost, and the node refuses to start rather than create one
 //! that would sign them again (docs/consensus.md, "The validator key"). A
-//! missing checkpoint file is created: it spends no leaf.
+//! marker of `GLXUSED2` requires `roots.checkpoints` too; one of
+//! `GLXUSED1`, written before checkpoints, has it created once and is then
+//! rewritten as `GLXUSED2`.
 //!
 //! A subtree file holds a bottom subtree's one-time public key hashes, public
 //! values, so it needs no secrecy. It is written whole or not at all (a
@@ -63,7 +65,11 @@ const RECORD: usize = 4 + 32 + 32;
 const BURNT: Digest = [0; 32];
 const KEY_MAGIC: &[u8; 8] = b"GLXSKEY1";
 const SUBTREE_MAGIC: &[u8; 8] = b"GLXSUBT1";
-const USED_MAGIC: &[u8; 8] = b"GLXUSED1";
+/// The used marker of a key whose root duty keeps [`FileCheckpoints`].
+const USED_MAGIC: &[u8; 8] = b"GLXUSED2";
+/// The used marker written before checkpoints: its key's checkpoint file
+/// is created once, then the marker is rewritten as [`USED_MAGIC`].
+const USED_BEFORE_CHECKPOINTS: &[u8; 8] = b"GLXUSED1";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"GLXCKPT1";
 const CHECKPOINT_RECORD: usize = 32 + 8 + 32;
 /// The root duty's checkpoints in `[validator] data_dir`.
@@ -103,9 +109,10 @@ pub fn used_marker(key_file: &Path) -> PathBuf {
 /// `key_file`. Its first call writes [`used_marker`] (synced with its
 /// directory) before any store is opened; once the marker exists, a missing
 /// store file is refused ([`io::ErrorKind::NotFound`]) and never created,
-/// since a fresh store would sign its used leaves again. A marker that
-/// cannot be written is refused too. A store rolled back to an older copy
-/// is not caught.
+/// since a fresh store would sign its used leaves again, and so is a missing
+/// checkpoint file unless the marker predates checkpoints. A marker that
+/// cannot be written or read is refused too. A store rolled back to an
+/// older copy is not caught.
 pub fn key_file_stores(
     key_file: &Path,
     dir: &Path,
@@ -113,9 +120,20 @@ pub fn key_file_stores(
     duties: &Duties,
 ) -> io::Result<DutyStores> {
     let marker = used_marker(key_file);
+    let mut upgrade = false;
     if marker.symlink_metadata().is_ok() {
-        let missing: Vec<_> = LEAF_FILES
+        let held = std::fs::read(&marker)?;
+        upgrade = held == USED_BEFORE_CHECKPOINTS;
+        if !upgrade && held != USED_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a used marker", marker.display()),
+            ));
+        }
+        let required = LEAF_FILES
             .iter()
+            .chain((!upgrade).then_some(&CHECKPOINT_FILE));
+        let missing: Vec<_> = required
             .filter(|name| dir.join(name).symlink_metadata().is_err())
             .copied()
             .collect();
@@ -132,27 +150,45 @@ pub fn key_file_stores(
             ));
         }
     } else {
-        let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&marker)?;
-            file.write_all(USED_MAGIC)?;
-            file.sync_all()?;
-            match marker.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => File::open(parent)?.sync_all(),
-                _ => Ok(()),
-            }
-        })();
-        written.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot write {}: {error}", marker.display()),
-            )
-        })?;
+        write_marker(&marker, OpenOptions::new().write(true).create_new(true))?;
     }
     std::fs::create_dir_all(dir)?;
-    duty_stores(dir, key, duties)
+    let stores = duty_stores(dir, key, duties)?;
+    if upgrade {
+        // The checkpoint file is created and synced; from now on it is required.
+        let temporary = marker.with_extension("used.tmp");
+        write_marker(
+            &temporary,
+            OpenOptions::new().write(true).create(true).truncate(true),
+        )?;
+        std::fs::rename(&temporary, &marker)?;
+        sync_parent(&marker)?;
+    }
+    Ok(stores)
+}
+
+/// Write [`USED_MAGIC`] to `path` opened with `options`, synced with its
+/// directory.
+fn write_marker(path: &Path, options: &OpenOptions) -> io::Result<()> {
+    let written = (|| {
+        let mut file = options.open(path)?;
+        file.write_all(USED_MAGIC)?;
+        file.sync_all()?;
+        sync_parent(path)
+    })();
+    written.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot write {}: {error}", path.display()),
+        )
+    })
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => File::open(parent)?.sync_all(),
+        _ => Ok(()),
+    }
 }
 
 /// Write `key` to a new secret key file at `path`, readable by its owner

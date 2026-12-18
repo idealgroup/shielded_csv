@@ -718,11 +718,19 @@ impl<const H: usize, S: LeafStore> ServiceSigner<H, S> {
         slot: &Digest,
         message: &Digest,
     ) -> Result<ServiceSignature<H>, SignError<S::Error>> {
+        let leaf = self.reserve(slot, message)?;
+        self.resume(leaf, message)
+    }
+
+    /// [`Self::sign`]'s leaf for `message` in `slot`, durably reserved and
+    /// not yet signed: the leaf the slot holds for it, or the next one.
+    /// [`Self::resume`] signs it.
+    pub fn reserve(&mut self, slot: &Digest, message: &Digest) -> Result<u32, SignError<S::Error>> {
         if let Some(leaf) = self.store.leaf_in(slot) {
             if self.store.reserved(leaf) != Some(*message) {
                 return Err(SignError::Taken);
             }
-            return self.resume(leaf, message);
+            return Ok(leaf);
         }
         let next = self.store.next();
         if !self.range.contains(&next) {
@@ -732,7 +740,7 @@ impl<const H: usize, S: LeafStore> ServiceSigner<H, S> {
         self.store
             .reserve(leaf, slot, message)
             .map_err(SignError::Store)?;
-        self.resume(leaf, message)
+        Ok(leaf)
     }
 
     /// The signature at `leaf`, which the store holds reserved for `message`:

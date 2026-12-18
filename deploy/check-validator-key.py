@@ -19,8 +19,10 @@ naming what is wrong and never printing a key's bytes, unless:
   its used leaves again, so the deploy never makes the directory either;
 - once the key has signed, which the node records in `<key file>.used`
   beside the key file, all three leaf files exist: the node refuses to
-  start without one rather than sign its used leaves again; before that,
-  USER may create the marker in the key file's directory;
+  start without one rather than sign its used leaves again; a marker of
+  GLXUSED2 requires roots.checkpoints too, and GLXUSED1 (written before
+  checkpoints) has the node create it once; before that, USER may create
+  the marker in the key file's directory;
 - neither is inside an AWAY_DIR, a directory a reset or a new network moves
   aside.
 
@@ -55,6 +57,8 @@ SUBTREE = 1 << 16
 # A service public key is root[31] ‖ parameter[18].
 PUBLIC_KEY = NODE + PARAMETER
 LEAF_FILES = ("roots.leaves", "blocks.leaves", "receipts.leaves")
+CHECKPOINT_FILE = "roots.checkpoints"
+USED_BEFORE_CHECKPOINTS = b"GLXUSED1"
 LEAVES = re.compile(r"\[[ \t]*(0|[1-9][0-9]*)[ \t]*,[ \t]*(0|[1-9][0-9]*)[ \t]*\]")
 HOW = ("it is made offline with `glass node keygen` and installed on this host once "
        "(docs/consensus.md, The validator key); a deploy never makes or copies it")
@@ -138,14 +142,17 @@ def check(config, user, away):
         refuse(f"the leaf store directory {data_dir} is not a directory")
     if status.st_mode & 0o022:
         refuse(f"the leaf store directory {data_dir} is writable by others than its owner")
-    for name in LEAF_FILES:
+    for name in LEAF_FILES + (CHECKPOINT_FILE,):
         path = data_dir / name
         if path.exists() or path.is_symlink():
             if not stat.S_ISREG(owned(path, uid, "the leaf store").st_mode):
                 refuse(f"the leaf store {path} is not a regular file")
     marker = key_file.with_name(key_file.name + ".used")
     if marker.exists() or marker.is_symlink():
-        missing = [name for name in LEAF_FILES
+        required = LEAF_FILES
+        if marker.read_bytes() != USED_BEFORE_CHECKPOINTS:
+            required += (CHECKPOINT_FILE,)
+        missing = [name for name in required
                    if not ((data_dir / name).exists() or (data_dir / name).is_symlink())]
         if missing:
             refuse(f"{marker} records that the key has signed, but {data_dir} has no "

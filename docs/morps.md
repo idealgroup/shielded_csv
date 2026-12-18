@@ -168,8 +168,9 @@ who moves.
 
 The proven record format (`0x14`, the bare 128-byte payload, the kind word at
 bytes 120–127, untagged 4-ary nodes); every record layout and kind byte; the
-other depths; capacities of `4^D − 1` (append trees) and `4^D − 2` (indexed
-trees); an indexed insert at the stored count; the prefix proof algorithm (the
+other depths; capacities of `4^D` (the pending, finalisation and deposit
+trees; the ledger's `4^16 − 1` is the tightening above) and `4^D − 2`
+(indexed trees); an indexed insert at the stored count; the prefix proof algorithm (the
 design doc §3.4), a ledger's over itself included, with its full path;
 `B` fixed by the key; Ratchet binding the finalisation's
 `(R, N)` through `P`; Genesis's `ℓ.N ≥ 1`; `P` with `f = true` at any past
