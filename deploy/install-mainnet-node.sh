@@ -37,7 +37,8 @@ python3 -I "$stage/check-publisher-key.py" "$etc"
 getent group bitcoin >/dev/null || fail "Set up Bitcoin Core first."
 systemctl is-active --quiet bitcoind
 systemctl is-active --quiet caddy
-grep -Eq '^import /etc/caddy/conf.d/\*\.caddy$' /etc/caddy/Caddyfile || fail "Caddy must import the site's directory."
+[[ $(grep -Fxc 'import /etc/caddy/conf.d/*.caddy' /etc/caddy/Caddyfile) == 1 ]] ||
+  fail "Caddy must import the site's directory exactly once."
 for user in glass-mainnet-node "$faucet" "$app" glass-mainnet-status; do
   id "$user" >/dev/null || fail "Provision the mainnet service accounts first."
 done
@@ -66,11 +67,8 @@ esac
 mode_record=$etc/payouts-mainnet-mode
 strict=$first
 legacy=false
-commit=
-if [[ $first == false && $withdrawals == providers ]]; then
-  commit=$(sed -n '1s/^\([0-9a-f]\{40\}\) .*$/\1/p' "$stage/release.id" 2>/dev/null) || commit=
-  [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Missing the release commit."
-fi
+source "$stage/ingress.sh"
+inspect_ingress
 if [[ $first == false ]]; then
   activated_by=
   if [[ -f $mode_record ]]; then
@@ -96,10 +94,7 @@ if [[ $first == false ]]; then
     *) fail "Unknown installed payout mode." ;;
   esac
   # A reload may have exposed provider routes before the record was written.
-  # Only a site that is absent, as after a first start that stopped before
-  # cutover, or still marked deferred shows that it did not.
-  if [[ $withdrawals == deferred && ( -e $site || -L $site ) ]] &&
-     ! { [[ -f $site && ! -L $site ]] && [[ $(sed -n 1p "$site") == '# withdrawals=deferred' ]]; }; then
+  if [[ $withdrawals == deferred && -f $site && $(sed -n 1p "$site") == '# withdrawals=providers' ]]; then
     fail "The installed site may have exposed payout routes. Inspect Caddy and the providers before any deferred release."
   fi
 fi
@@ -121,11 +116,13 @@ deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first" "$strict")
 # service key, and outside what the installer replaces. The node's unit
 # runs the same check, installed in $lib, before every start.
 python3 -I "$stage/check-validator-key.py" "$stage/$config" glass-mainnet-node "$node_dir" "$faucet_dir" "$root"
-python3 -I "$stage/morps-release.py" install "$stage/glass" "$stage/$config" "$stage/app.tar.gz"
+if [[ $cutover == false ]]; then
+  python3 -I "$stage/morps-release.py" install "$stage/glass" "$stage/$config" "$stage/app.tar.gz"
+fi
 network=$(cat "$stage/network-id")
 [[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
 if [[ $first == true ]]; then
-  for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$mode_record" "$binary" "$units/$node.service"; do
+  for path in "$node_dir" "$faucet_dir" "$root/app" "$mode_record" "$binary" "$units/$node.service"; do
     [[ ! -e $path && ! -L $path ]] || fail "A mainnet installation already exists. No first-start permit issued."
   done
 else
@@ -158,6 +155,44 @@ for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9
   done <<< "$listeners"
 done
 
+http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
+ready() {
+  local unit=$1 check=$2
+  for ((attempt=0; attempt<120; attempt++)); do
+    if systemctl is-active --quiet "$unit" && "$check" 2>/dev/null; then return 0; fi
+    systemctl is-failed --quiet "$unit" && break
+    sleep 1
+  done
+  fail "Check $unit on the host. No state was reset."
+}
+node_ready() {
+  [[ -s $node_dir/archive/state.bin && ! -e $node_dir/first-start ]] || return 1
+  for port in 9480 9490 9500 9510 9520 9530; do http "$port/health" > /dev/null || return 1; done
+}
+app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
+# The chain alone: the DA wallet may be slow, or not loaded yet.
+metrics_ready() { http 9580/health | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["chain"] != "main")'; }
+faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
+# Healthy providers advertise the schedule before opening and full terms after.
+payouts_ready() {
+  local bridge code
+  bridge=$(http 9561/bridge/status) || return 1
+  code=$(curl --noproxy '*' -sS --max-time 6 -o /dev/null -w '%{http_code}' "http://127.0.0.3:9561/lightning/status") || return 1
+  MAINNET_WITHDRAWALS="$withdrawals" python3 -I "$stage/check-discovery.py" "$bridge" "$code" "$strict" "$(date -u +%FT%T+00:00)"
+}
+if [[ $cutover == true ]]; then
+  # Open only the release that actually started this ledger. Do not swap a
+  # binary, acquire the faucet wallet lock, rewrite a unit or restart a service.
+  ready "$node" node_ready
+  ready "$app" app_ready
+  ready "$metrics" metrics_ready
+  ready "$faucet" faucet_ready
+  ready "$payouts" payouts_ready
+  open_ingress
+  printf 'cutover\n' > "$stage/install-result"
+  exit 0
+fi
+
 # Unpack and validate before a service is stopped. Only the public candidate
 # is readable by the faucet user. The SSH stage and secrets remain private.
 install -d -m 755 "$root"
@@ -183,6 +218,8 @@ if [[ $strict == true ]]; then mode=first; else mode=upgrade; fi
 (cd "$release/app" && runuser -u glass-mainnet-status -- /usr/bin/node ./payouts.mjs --check "$mode")
 
 if [[ $first == true ]]; then
+  # The maintenance check above reloaded Caddy from disk before any listener
+  # or signing process starts; the later check observes both roots again.
   # Names checks for overlapping directories by resolving each service's
   # path. Give the faucet traversal only. Node children stay private (0077).
   install -d -m 710 -o glass-mainnet-node -g "$faucet" "$node_dir"
@@ -215,6 +252,7 @@ if [[ $first == true ]]; then
   install -m 600 "$release/record" "$etc/network-mainnet"
   # Nothing is public yet. A retry of this ledger keeps its launch mode.
   record_mode
+  write_ingress starting
   sed -n 's/^nonce = "\([0-9a-f]*\)"$/\1/p' "$release/$config" > "$release/permit"
   [[ $(wc -c < "$release/permit") -eq 65 ]] || fail "Invalid first-start permit."
   install -m 600 -o glass-mainnet-node "$release/permit" "$node_dir/first-start"
@@ -231,7 +269,7 @@ install -m 755 "$release/glass" "$binary.new"
 mv -f "$binary.new" "$binary"
 install -d -m 755 "$lib"
 install -m 644 "$stage/check-publisher-key.py" "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" \
-  "$stage/bitcoin-metrics.py" "$lib/"
+  "$stage/bitcoin-metrics.py" "$stage/ingress-state.py" "$lib/"
 install -m 644 "$release/filled.toml" "$etc/$config.new"
 mv -f "$etc/$config.new" "$etc/$config"
 install -m 644 "$stage/"*.service "$stage/$timer" "$units/"
@@ -239,33 +277,8 @@ if [[ -d $root/app ]]; then mv "$root/app" "$release/old-app"; fi
 mv "$release/app" "$root/app"
 systemctl daemon-reload
 systemctl reset-failed "$node" "$faucet" "$app" "$payouts" "$metrics" 2>/dev/null || true
-systemctl enable "$node" "$faucet" "$app" "$payouts" "$metrics" "$timer"
+systemctl enable "$node" "$faucet" "$app" "$payouts" "$metrics" "$timer" glass-mainnet-ingress-rollback
 
-http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
-ready() {
-  local unit=$1 check=$2
-  for ((attempt=0; attempt<120; attempt++)); do
-    if systemctl is-active --quiet "$unit" && "$check" 2>/dev/null; then return 0; fi
-    systemctl is-failed --quiet "$unit" && break
-    sleep 1
-  done
-  fail "Check $unit on the host. No state was reset."
-}
-node_ready() {
-  [[ -s $node_dir/archive/state.bin && ! -e $node_dir/first-start ]] || return 1
-  for port in 9480 9490 9500 9510 9520 9530; do http "$port/health" > /dev/null || return 1; done
-}
-app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
-# The chain alone: the DA wallet may be slow, or not loaded yet.
-metrics_ready() { http 9580/health | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["chain"] != "main")'; }
-faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
-# Healthy providers advertise the schedule before opening and full terms after.
-payouts_ready() {
-  local bridge code
-  bridge=$(http 9561/bridge/status) || return 1
-  code=$(curl --noproxy '*' -sS --max-time 6 -o /dev/null -w '%{http_code}' "http://127.0.0.3:9561/lightning/status") || return 1
-  MAINNET_WITHDRAWALS="$withdrawals" python3 -I "$stage/check-discovery.py" "$bridge" "$code" "$strict" "$(date -u +%FT%T+00:00)"
-}
 systemctl start "$node"
 ready "$node" node_ready
 systemctl start "$faucet" "$app" "$timer" "$payouts" "$metrics"
@@ -276,7 +289,16 @@ ready "$payouts" payouts_ready
 # Records the window's opening in the root marker once all three exist.
 check_records "$lib"
 
-# Keep an existing site if validation or reload fails. The directory is
+if [[ $first == true ]]; then
+  require_maintenance
+  outside_acceptance first
+  sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
+  write_ingress private
+  printf 'first\n' > "$stage/install-result"
+  exit 0
+fi
+
+# Keep an existing site if Caddy's reload fails. The directory is
 # imported by the dedicated host's Caddyfile.
 if [[ -e $site ]]; then cp -p "$site" "$release/previous.caddy"; fi
 # The legacy site is the only evidence of its mode: record it first.
@@ -293,7 +315,7 @@ install -m 644 "$stage/site.caddy" "$release/site.caddy"
 # Caddy may load the site before the record is written. A durable provider
 # site keeps a retry strict and refuses a deferred release after power loss.
 replace_site "$release/site.caddy"
-if ! caddy validate --config /etc/caddy/Caddyfile || ! systemctl reload caddy; then
+if ! systemctl reload caddy; then
   if [[ -f $release/previous.caddy ]]; then
     replace_site "$release/previous.caddy"
   else
@@ -307,6 +329,6 @@ record_mode
 if [[ $first == false && $strict == true ]]; then echo "Payout providers activated."; fi
 sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
 # The receiver reports this result, which sets the strictness of the public check.
-if [[ $first == true ]]; then result=first; elif [[ $strict == true ]]; then result=activation; else result=routine; fi
+if [[ $strict == true ]]; then result=activation; else result=routine; fi
 printf '%s\n' "$result" > "$stage/install-result"
 echo "Public services checked. Confirm the current publisher address in the node journal on the host."

@@ -300,7 +300,7 @@ class DeployAutomation(unittest.TestCase):
         # The validator signs with a key file made offline and kept on its
         # host: no env file a workflow writes names a validator secret or
         # the service seed.
-        for name in ['deploy.yml', 'deploy-staging.yml', 'deploy-mainnet.yml']:
+        for name in ['deploy.yml', 'deploy-staging.yml', 'build-mainnet.yml', 'deploy-mainnet.yml']:
             text = (ROOT / '.github/workflows' / name).read_text().split('\njobs:', 1)[1]
             for secret in ['VALIDATOR_SECRET', 'GLASS_SERVICE_SEED', 'service_key_file']:
                 with self.subTest(workflow=name, secret=secret):

@@ -134,7 +134,7 @@ test("loopback and public probes require the approved mode even on upgrades", ()
   for (const [mode, body, code, expected] of [
     ["deferred", disabled, 503, 0], ["deferred", {}, 503, 1], ["deferred", scheduled, 503, 1],
     ["deferred", { ...disabled, gate: {} }, 503, 1], ["deferred", disabled, 200, 1],
-    ["providers", disabled, 503, 1],
+    ["providers", disabled, 503, 1], ["", scheduled, 503, 1], ["unknown", scheduled, 503, 1],
   ]) {
     for (const args of [["true"], ["false", "https://wallet.example/lightning"]]) {
       const [first, ...origin] = args;
