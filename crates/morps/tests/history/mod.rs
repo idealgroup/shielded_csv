@@ -221,6 +221,7 @@ fn funded<P: AccountProver>(
             alice.address,
             &absence,
             &world.chain(&held, &time),
+            BLIND,
             SEED,
         )
         .unwrap();
@@ -230,7 +231,9 @@ fn funded<P: AccountProver>(
         .send(&[(bob.pay_to(), Value(4)), (carol.pay_to(), Value(5))])
         .unwrap();
     let claimed = alice.record();
-    alice.account = prover.send(alice.account, claimed, &coins, SEED).unwrap();
+    alice.account = prover
+        .send(alice.account, claimed, &coins, BLIND, SEED)
+        .unwrap();
     (world, alice, bob, carol, coins)
 }
 
@@ -289,6 +292,7 @@ fn receive<P: AccountProver>(
             payee.address,
             &absence,
             &world.chain(&held, &time),
+            BLIND,
             SEED,
         )
         .unwrap();
@@ -309,7 +313,15 @@ fn ratchet<P: AccountProver>(
         .ratchet(current, id.key_slot(2), landing.published_at)
         .unwrap();
     party.account = prover
-        .ratchet(prepared, finalised, BLIND, party.record(), landing, SEED)
+        .ratchet(
+            prepared,
+            finalised,
+            BLIND,
+            party.record(),
+            landing,
+            BLIND,
+            SEED,
+        )
         .unwrap();
 }
 

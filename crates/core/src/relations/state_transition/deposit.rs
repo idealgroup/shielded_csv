@@ -162,6 +162,7 @@ mod tests {
         let time = deposit.check().unwrap();
         assert_eq!(time.n, 2, "block 1 is the second block");
         let absence = state.receive_deposit(&deposit.coin, &blind, time).unwrap();
+        let next_blind = account.blind;
         let credited = MOCK
             .receive_deposit(
                 account,
@@ -170,6 +171,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&ledger, &LedgerRef::genesis(), &time),
+                next_blind,
                 SEED,
             )
             .unwrap();
@@ -200,6 +202,7 @@ mod tests {
                 *blind,
                 &absence,
                 &chain,
+                account.blind,
                 SEED,
             )
             .map(|_| ())
@@ -257,6 +260,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&other, &LedgerRef::genesis(), &time),
+                account.blind,
                 SEED,
             )
             .map(|_| ())

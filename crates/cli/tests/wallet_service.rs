@@ -7451,6 +7451,7 @@ mod tagged {
             &self,
             _: Account<Self>,
             _: AccountRecord,
+            _: u128,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -7461,6 +7462,7 @@ mod tagged {
             _: Account<Self>,
             _: AccountRecord,
             _: &[Coin; SEND_SLOTS],
+            _: u128,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -7493,6 +7495,7 @@ mod tagged {
             _: u128,
             _: AccountRecord,
             _: &Landing,
+            _: u128,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -7506,6 +7509,7 @@ mod tagged {
             _: Digest,
             _: &ReceivedAbsence,
             _: &Chain,
+            _: u128,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
@@ -7519,6 +7523,7 @@ mod tagged {
             _: Digest,
             _: &ReceivedAbsence,
             _: &Chain,
+            _: u128,
             _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")

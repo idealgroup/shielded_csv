@@ -372,7 +372,7 @@ $$
 \end{aligned}
 $$
 
-A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. The wallet keeps one blind for the account. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
+A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. Every transition that changes the core opens it under a fresh blind, the first 16 bytes of $\mathsf{H}(0x1c\|\mathsf{seed}\|\mathsf{prior}\|\mathsf{content})$, where $\mathsf{prior}$ is the previous blind and $\mathsf{content}$ the new core under the zero blind; Exclude and Disprove keep the blind. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
 
 A **finalisation** records the pending tree and its publication ledger in $\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$. Ratchet records it after proving that the sigil is the first entry authenticated by the account’s MAC for that rotation. Ratchet empties the pending tree and advances the current key slot.
 

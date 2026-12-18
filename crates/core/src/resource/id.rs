@@ -176,6 +176,8 @@ pub(crate) mod tag {
     pub const PAYOUT_HINT: Label = Label(0x1a);
     /// [`IDSeed::mac_key`] — the MAC key that tags a key slot's sigil.
     pub const MAC_KEY: Label = Label(0x1b);
+    /// [`IDSeed::state_blind`] — the blind of the account's core.
+    pub const ACCOUNT_BLIND: Label = Label(0x1c);
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -357,6 +359,23 @@ impl IDSeed {
     /// **Layout is protocol format** (same circuit as [`Self::identity`]).
     pub fn address_blind(&self, index: u32) -> Digest {
         hash(tag::ADDRESS_BLIND, &[&self.0, &index.to_le_bytes()])
+    }
+
+    /// The blind of the account's next core, whose content (the core under
+    /// the zero blind) is `content`, after a core opened by `prior`: a fresh
+    /// blind at every change to the core (`docs/shielded-csv-sigil-mac.md`
+    /// §3.1). Two copies of an account that hold different blinds keep
+    /// them apart, so their cores, and sigils, differ:
+    ///
+    /// ```text
+    /// blind = H(0x1c ‖ seed ‖ prior_le ‖ content)[..16]   // little-endian
+    /// ```
+    pub fn state_blind(&self, prior: u128, content: &Digest) -> u128 {
+        let digest = hash(
+            tag::ACCOUNT_BLIND,
+            &[&self.0, &prior.to_le_bytes(), content],
+        );
+        u128::from_le_bytes(digest[..16].try_into().expect("16 bytes"))
     }
 
     /// The secret mailbox key of the account's address at `index`, which

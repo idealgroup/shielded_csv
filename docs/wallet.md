@@ -465,6 +465,7 @@ families in [hashing](protocol.md#hashing)):
 | escrow secret | `H(0x17 ‖ seed ‖ epoch_le ‖ handle)[..16]` | the gift secret of the escrow account the wallet opened `epoch`-th (counted across all handles) for a tip to an X handle ([names and tips](#names-and-tips)) |
 | names message | `H(0x18 ‖ network ‖ statement)` | what the name key signs a names-service call, and each bundle, over, for the signing wallet's network ([names and tips](#names-and-tips)) |
 | name key | `H(0x19 ‖ seed ‖ account)` | the key a names service binds one of the wallet's X accounts (`account`, its numeric id) to: one per account; signs that account's bundles and names calls ([names and tips](#names-and-tips)) |
+| account blind | `H(0x1c ‖ seed ‖ prior_le ‖ content)[..16]` | the blind of the core a Send, Receive, Ratchet or Mint proves, `prior` the previous blind and `content` that core under the zero blind: fresh at every change to the core, kept by Exclude and Disprove, and apart in two copies that held different blinds (`IDSeed::state_blind`) |
 | payout hint mask | `H(0x1a ‖ seed ‖ address)[..4]` | masks the index of one of the wallet's addresses that a names service keeps for it — a claim's address, and the highest address a bundle upload names — carried as `index_le ⊕ mask` ([names and tips](#names-and-tips)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master

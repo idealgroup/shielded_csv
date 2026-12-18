@@ -215,7 +215,9 @@ over MORPS's public API alone. It:
   child); the account predecessor, the wallet's own, it only opens, since
   `Wallet::build` decided the stored one and each later one is its own
   proof. It checks the step and proves it, and refuses Mint;
-- opens each output by its input's blind, as `Mock` does;
+- opens the output of each transition that changes the core by the fresh
+  blind its caller hands it (`next_blind`), as `Mock` does; Exclude and
+  Disprove keep their input's;
 - supplies Genesis with the claimed state's ledger, first key slot
   `(nf, C)` and next slot's digest, from which MORPS computes `H_ID`
   ([MAC sigils](shielded-csv-sigil-mac.md) §6.1);

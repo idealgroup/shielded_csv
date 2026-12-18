@@ -20,7 +20,8 @@
 //! key slot the old next one, the excluded point `(0, ℓ_pub, 0)`, mode none
 //! and `ledgerState := ℓ_pub` ([`AccountRecord::ratchet`]). The new next
 //! slot is drawn by the wallet, so it is the one field the claim supplies.
-//! The output core uses the same blind. Ratchet opens no MAC key, and σ′'s
+//! The output core is opened by the caller's fresh blind.
+//! Ratchet opens no MAC key, and σ′'s
 //! excluded point, ledger state and mode are not read: the core is what
 //! the sigil fixed.
 
@@ -105,6 +106,7 @@ mod tests {
             blind,
             claimed.clone(),
             landing,
+            blind,
             SEED,
         )
         .map(|_| ())
@@ -122,6 +124,7 @@ mod tests {
                 pay.sender.blind,
                 claimed.clone(),
                 &pay.landing,
+                pay.sender.blind,
                 SEED,
             )
             .unwrap();

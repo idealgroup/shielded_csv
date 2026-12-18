@@ -68,8 +68,11 @@ use self::{
 /// A prover computes no state. The next account state is its caller's to
 /// compute (the [`AccountRecord`] methods) and to pass in as the claimed
 /// state; a state transition returns that same state, unchanged, with the
-/// proof of it. Every prove method takes `seed`, the 256-bit seed its
-/// randomness is expanded from; [`Mock`] ignores it.
+/// proof of it, opened by `next_blind` where the transition changes the
+/// core (Send, Receive, ReceiveDeposit, Ratchet, Mint): a fresh blind the
+/// caller draws (`docs/shielded-csv-sigil-mac.md` §3.1). Exclude and
+/// Disprove keep their input's. Every prove method takes `seed`, the 256-bit
+/// seed its randomness is expanded from; [`Mock`] ignores it.
 pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     /// The proof an [`AccountValidityProof`] carries: an `A`.
     type AccountProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
@@ -90,6 +93,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         &self,
         state: Account<Self>,
         claimed: AccountRecord,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// Send ([`state_transition::outgoing_coin`]).
@@ -98,6 +102,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         state: Account<Self>,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// Exclude ([`state_transition::exclude`]).
@@ -118,6 +123,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     ) -> Result<Account<Self>, RelationError>;
     /// Ratchet ([`state_transition::ratchet`]): from the account's own
     /// prepare proof, the state whose core it prepared opened by `blind`.
+    #[allow(clippy::too_many_arguments)]
     fn ratchet(
         &self,
         prepared: &Prepared<Self>,
@@ -125,6 +131,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// Receive ([`state_transition::incoming_coin`]).
@@ -137,6 +144,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// ReceiveDeposit ([`state_transition::deposit`]).
@@ -149,6 +157,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
     /// Prepare ([`prepare`]).

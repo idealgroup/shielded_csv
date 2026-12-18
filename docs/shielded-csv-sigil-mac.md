@@ -598,7 +598,7 @@ receipts and the service key is in §10 items 14 and 18.
     with the service key (item 18; consensus version 27). Not built: the
     PR's bundle encoding, the L1 publisher's receipts and bundle signature
     in the service-key form (its receipt is still BIP340), and the bridge
-    acknowledgement. The wallet keeps one blind an account.
+    acknowledgement.
 15. **Two copies of one wallet.** *Decided:* both copies' sigils are
     admitted, since their tags differ. An entry ahead of the wallet's own
     sigil whose tag verifies under its own MAC key is another copy's: the

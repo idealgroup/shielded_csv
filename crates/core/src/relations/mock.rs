@@ -56,10 +56,11 @@ impl AccountProver for Mock {
         &self,
         state: Account,
         claimed: AccountRecord,
+        next_blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
         state_transition::check_mint(&state, &claimed, self)?;
-        Ok(self.output(claimed, state.blind, RelationProof::Mint))
+        Ok(self.output(claimed, next_blind, RelationProof::Mint))
     }
 
     fn send(
@@ -67,10 +68,11 @@ impl AccountProver for Mock {
         state: Account,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
         outgoing_coin::check(&state, &claimed, coins, self)?;
-        Ok(self.output(claimed, state.blind, RelationProof::Send))
+        Ok(self.output(claimed, next_blind, RelationProof::Send))
     }
 
     fn exclude(
@@ -102,10 +104,11 @@ impl AccountProver for Mock {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
         ratchet::check(prepared, &finalised, blind, &ratcheted, landing, self)?;
-        Ok(self.output(ratcheted, blind, RelationProof::Ratchet))
+        Ok(self.output(ratcheted, next_blind, RelationProof::Ratchet))
     }
 
     fn receive(
@@ -116,10 +119,11 @@ impl AccountProver for Mock {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
         incoming_coin::check(&state, &claimed, coin, &blind, absence, chain, self)?;
-        Ok(self.output(claimed, state.blind, RelationProof::Receive))
+        Ok(self.output(claimed, next_blind, RelationProof::Receive))
     }
 
     fn receive_deposit(
@@ -130,10 +134,11 @@ impl AccountProver for Mock {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
         deposit::check(&state, &claimed, deposit, &blind, absence, chain, self)?;
-        Ok(self.output(claimed, state.blind, RelationProof::ReceiveDeposit))
+        Ok(self.output(claimed, next_blind, RelationProof::ReceiveDeposit))
     }
 
     fn prepare(

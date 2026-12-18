@@ -172,7 +172,9 @@ mod tests {
         let account = genesis_account();
         let mut claimed = account.state.clone();
         claimed.mint(Value(10)).unwrap();
-        let minted = MOCK.mint(account.clone(), claimed.clone(), SEED).unwrap();
+        let minted = MOCK
+            .mint(account.clone(), claimed.clone(), account.blind, SEED)
+            .unwrap();
         assert!(minted.verify(&MOCK));
         assert_eq!(minted.state, claimed);
 
@@ -187,7 +189,10 @@ mod tests {
         assert!(!window.verify(&MOCK));
 
         let refused = |state: Account, claimed: AccountRecord| {
-            MOCK.mint(state, claimed, SEED).map(|_| ()).unwrap_err()
+            let blind = state.blind;
+            MOCK.mint(state, claimed, blind, SEED)
+                .map(|_| ())
+                .unwrap_err()
         };
         assert_eq!(
             refused(lowered, claimed.clone()),

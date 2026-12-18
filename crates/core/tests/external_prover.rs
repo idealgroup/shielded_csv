@@ -78,9 +78,12 @@ impl AccountProver for Wrapped {
         &self,
         state: Account<Self>,
         claimed: AccountRecord,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.0.mint(to_mock(&state), claimed, seed).map(from_mock)
+        self.0
+            .mint(to_mock(&state), claimed, next_blind, seed)
+            .map(from_mock)
     }
 
     fn send(
@@ -88,10 +91,11 @@ impl AccountProver for Wrapped {
         state: Account<Self>,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.0
-            .send(to_mock(&state), claimed, coins, seed)
+            .send(to_mock(&state), claimed, coins, next_blind, seed)
             .map(from_mock)
     }
 
@@ -126,6 +130,7 @@ impl AccountProver for Wrapped {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.0
@@ -135,6 +140,7 @@ impl AccountProver for Wrapped {
                 blind,
                 ratcheted,
                 landing,
+                next_blind,
                 seed,
             )
             .map(from_mock)
@@ -148,6 +154,7 @@ impl AccountProver for Wrapped {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         let coin = SentCoin {
@@ -157,7 +164,16 @@ impl AccountProver for Wrapped {
             landing: coin.landing.clone(),
         };
         self.0
-            .receive(to_mock(&state), claimed, &coin, blind, absence, chain, seed)
+            .receive(
+                to_mock(&state),
+                claimed,
+                &coin,
+                blind,
+                absence,
+                chain,
+                next_blind,
+                seed,
+            )
             .map(from_mock)
     }
 
@@ -169,6 +185,7 @@ impl AccountProver for Wrapped {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.0
@@ -179,6 +196,7 @@ impl AccountProver for Wrapped {
                 blind,
                 absence,
                 chain,
+                next_blind,
                 seed,
             )
             .map(from_mock)

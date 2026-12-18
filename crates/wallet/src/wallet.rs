@@ -2215,7 +2215,9 @@ impl<P: AccountProver> Wallet<P> {
     /// Prove the transition the account state has just made from `prior`,
     /// the record it held before: `relation` proves, with the wallet's
     /// prover and a fresh seed ([`prover_seed`]), the move from the account
-    /// at `prior` to the record now held. If it refuses, the state returns
+    /// at `prior` to the record now held, and opens a changed core by the
+    /// blind it is handed ([`IDSeed::state_blind`] of the new core's
+    /// content). If it refuses, the state returns
     /// to `prior` ([`AccountState::undo`]) and the account is left as it
     /// was.
     fn advance(
@@ -2225,16 +2227,14 @@ impl<P: AccountProver> Wallet<P> {
             &P,
             Account<P>,
             AccountRecord,
+            u128,
             [u8; 32],
         ) -> Result<Account<P>, RelationError>,
     ) -> Result<(), WalletError> {
         let account = Account::new(prior.clone(), self.state_blind, self.proof.clone());
-        match relation(
-            &self.prover,
-            account,
-            self.state.record().clone(),
-            prover_seed(),
-        ) {
+        let claimed = self.state.record().clone();
+        let next_blind = (self.id().randomness).state_blind(self.state_blind, &claimed.core(0));
+        match relation(&self.prover, account, claimed, next_blind, prover_seed()) {
             Ok(account) => {
                 debug_assert_eq!(&account.state, self.state.record());
                 // The prover's output is opened by the blind it returns,
@@ -2294,7 +2294,7 @@ impl<P: AccountProver> Wallet<P> {
             .map_err(WalletError::Relation)?;
         let prior = record.clone();
         self.state.exclude(to, q);
-        self.advance(prior, |prover, state, claimed, seed| {
+        self.advance(prior, |prover, state, claimed, _, seed| {
             prover.exclude(state, claimed, &step, seed)
         })
     }
@@ -2309,7 +2309,7 @@ impl<P: AccountProver> Wallet<P> {
             .map_err(WalletError::Relation)?;
         let prior = self.state.record().clone();
         self.state.disprove(q, x, mode);
-        self.advance(prior, |prover, state, claimed, seed| {
+        self.advance(prior, |prover, state, claimed, _, seed| {
             prover.disprove(state, claimed, step, seed)
         })
     }
@@ -2501,8 +2501,8 @@ impl<P: AccountProver> Wallet<P> {
         }
         let prior = self.state.record().clone();
         self.state.mint(amount).map_err(WalletError::Balance)?;
-        self.advance(prior, |prover, state, claimed, seed| {
-            prover.mint(state, claimed, seed)
+        self.advance(prior, |prover, state, claimed, next, seed| {
+            prover.mint(state, claimed, next, seed)
         })
     }
 
@@ -2972,8 +2972,8 @@ impl<P: AccountProver> Wallet<P> {
             .state
             .receive(&coin, &blind, time)
             .map_err(WalletError::Balance)?;
-        self.advance(prior, |prover, state, claimed, seed| {
-            prover.receive(state, claimed, proof, blind, &absence, chain, seed)
+        self.advance(prior, |prover, state, claimed, next, seed| {
+            prover.receive(state, claimed, proof, blind, &absence, chain, next, seed)
         })?;
         self.record_received();
         if let Some(note) = note {
@@ -3017,8 +3017,8 @@ impl<P: AccountProver> Wallet<P> {
             .state
             .receive_deposit(&coin, &blind, time)
             .map_err(WalletError::Balance)?;
-        self.advance(prior, |prover, state, claimed, seed| {
-            prover.receive_deposit(state, claimed, deposit, blind, &absence, chain, seed)
+        self.advance(prior, |prover, state, claimed, next, seed| {
+            prover.receive_deposit(state, claimed, deposit, blind, &absence, chain, next, seed)
         })?;
         self.record_received();
         Ok(time)
@@ -3554,8 +3554,8 @@ impl<P: AccountProver> Wallet<P> {
         for batch in payments.chunks(SEND_SLOTS) {
             let prior = self.state.record().clone();
             let coins = self.state.send(batch).map_err(WalletError::Balance)?;
-            self.advance(prior, |prover, state, claimed, seed| {
-                prover.send(state, claimed, &coins, seed)
+            self.advance(prior, |prover, state, claimed, next, seed| {
+                prover.send(state, claimed, &coins, next, seed)
             })?;
             for (&(recipient, amount), coin) in batch.iter().zip(coins) {
                 self.record_sent(recipient, amount, coin);
@@ -3887,9 +3887,17 @@ impl<P: AccountProver> Wallet<P> {
                 landing.published_at,
             )
             .map_err(WalletError::Balance)?;
-        self.advance(prior, |prover, account, claimed, seed| {
+        self.advance(prior, |prover, account, claimed, next, seed| {
             let blind = account.blind();
-            prover.ratchet(&prepared, account.state, blind, claimed, landing, seed)
+            prover.ratchet(
+                &prepared,
+                account.state,
+                blind,
+                claimed,
+                landing,
+                next,
+                seed,
+            )
         })?;
         self.index += 1;
         self.pending = None;
@@ -5597,7 +5605,9 @@ mod tests {
         assert_eq!(w.proof.commitment, w.state.record().commit(w.state_blind));
         let genesis_blind = w.state_blind;
         w.mint(Value(1)).unwrap();
-        assert_eq!(w.state_blind, genesis_blind.wrapping_add(1));
+        let handed = (w.id().randomness).state_blind(genesis_blind, &w.state.record().core(0));
+        assert_ne!(handed, genesis_blind, "a changed core takes a fresh blind");
+        assert_eq!(w.state_blind, handed.wrapping_add(1));
         assert_eq!(w.proof.commitment, w.state.record().commit(w.state_blind));
         let reloaded = Wallet::from_keyfile_with_prover(&w.to_keyfile(), prover).unwrap();
         assert_eq!(reloaded.account().blind(), w.state_blind);
@@ -7187,8 +7197,8 @@ mod tests {
                 ))
             ),
             (
-                4226,
-                "39aebcb46f7f2b216dbe08a384c3a358a4db1b8bc518986288bff02a0f1cb0e1".to_string()
+                4242,
+                "0fa67244f549af3fb07f8c6662c91455b0d52b5869edccfcbe531da09c8d05b8".to_string()
             )
         );
     }

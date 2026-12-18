@@ -70,7 +70,8 @@ mod tests {
         let account = genesis_account();
         let mut claimed = account.state.clone();
         claimed.mint(Value(10)).unwrap();
-        MOCK.mint(account, claimed, SEED).unwrap()
+        let blind = account.blind;
+        MOCK.mint(account, claimed, blind, SEED).unwrap()
     }
 
     #[test]
@@ -81,7 +82,10 @@ mod tests {
             .coins_for(&[(Address([2; 32]), Value(3)), (Address([3; 32]), Value(4))]);
         let mut claimed = state.state.clone();
         claimed.send(&coins).unwrap();
-        let sent = MOCK.send(state, claimed.clone(), &coins, SEED).unwrap();
+        let blind = state.blind;
+        let sent = MOCK
+            .send(state, claimed.clone(), &coins, blind, SEED)
+            .unwrap();
         assert_eq!(sent.state.balance, Value(3));
         assert_eq!(sent.state.pending_root().n, SEND_SLOTS as u64);
         assert!(sent.verify(&MOCK));
@@ -93,7 +97,7 @@ mod tests {
         let state = funded();
         let pay = |amount| state.state.coins_for(&[(Address([2; 32]), Value(amount))]);
         let refused = |state: &Account, claimed: &AccountRecord, coins: &[Coin; SEND_SLOTS]| {
-            MOCK.send(state.clone(), claimed.clone(), coins, SEED)
+            MOCK.send(state.clone(), claimed.clone(), coins, state.blind, SEED)
                 .map(|_| ())
                 .unwrap_err()
         };
