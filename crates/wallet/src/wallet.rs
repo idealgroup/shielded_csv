@@ -4404,8 +4404,7 @@ impl<P: AccountProver> Wallet<P> {
             .finalisation_for(index)
             .ok_or(WalletError::NotFinalised)?;
         if let Some(prepared) = previous
-            && prepared.uniqueness_window == self.uniqueness_window()
-            && prepared.statement == PrepareStatement::Finalised(*finalisation)
+            && self.proves_finalisation(prepared, finalisation)
         {
             return Ok(self.sent_coin(prepared.clone(), index));
         }
@@ -4421,6 +4420,39 @@ impl<P: AccountProver> Wallet<P> {
             .prepare(&self.account(), &witness, prover_seed())
             .map_err(WalletError::Relation)?;
         Ok(self.sent_coin(prepared, index))
+    }
+
+    /// Whether [`Self::coin_proof_reusing`] would run the prover for the
+    /// coin `code` names: it is finalised, and `previous` is not a prepare
+    /// proof of its finalisation under the current window. Cheap: it proves
+    /// nothing, so a delivery pass can decide before preparing.
+    pub(crate) fn coin_proof_needs_prover(
+        &self,
+        code: &CoinCode,
+        previous: Option<&Prepared<P>>,
+    ) -> bool {
+        self.finalised_coin_index(code)
+            .and_then(|index| self.finalisation_for(index))
+            .is_some_and(|(_, finalisation)| {
+                !previous.is_some_and(|prepared| self.proves_finalisation(prepared, finalisation))
+            })
+    }
+
+    /// Whether [`Self::coin_proof_reusing`] would hand out `prepared` as it
+    /// is for the coin `code` names: the coin is finalised and `prepared`
+    /// proves its finalisation under the current window. False for a coin
+    /// that is not finalised, which has no proof to reuse.
+    pub(crate) fn coin_proof_reuses(&self, code: &CoinCode, prepared: &Prepared<P>) -> bool {
+        self.finalised_coin_index(code)
+            .and_then(|index| self.finalisation_for(index))
+            .is_some_and(|(_, finalisation)| self.proves_finalisation(prepared, finalisation))
+    }
+
+    /// Whether `prepared` proves `finalisation` under the current window,
+    /// so that any coin of that finalisation can reuse it.
+    fn proves_finalisation(&self, prepared: &Prepared<P>, finalisation: &Finalisation) -> bool {
+        prepared.uniqueness_window == self.uniqueness_window()
+            && prepared.statement == PrepareStatement::Finalised(*finalisation)
     }
 
     /// The sent coin at `index` as this account recorded it — not as a code

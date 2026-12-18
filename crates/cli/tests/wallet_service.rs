@@ -17278,6 +17278,967 @@ async fn shared_delivery_keeps_the_retry_turn_across_passes_that_upload_nothing(
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A group shares one keyfile revision. Only the acknowledged recipients
+/// advance, and a refused recipient remains eligible after its backoff.
+#[tokio::test]
+async fn grouped_delivery_commits_mixed_outcomes_in_one_revision() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let first = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    let last = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![
+            recipient(&first, Some(2), None),
+            recipient(&full, Some(3), None),
+            recipient(&last, Some(4), None),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    // A fixed base: only the test's own offset moves the wallet clock.
+    let base = unix_now();
+    alice.set_clock(Box::new(move || base + clock.load(Ordering::SeqCst)));
+    let revision = alice.wallet().revision();
+    let ids = paid.ids;
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let failures = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == ids[1] && e.is_mailbox_full())
+    );
+    {
+        let wallet = alice.lock().await;
+        assert_eq!(wallet.wallet().revision(), revision + 1);
+        assert!(wallet.history()[ids[0] as usize].proof_delivered);
+        assert_eq!(
+            wallet.history()[ids[1] as usize].status,
+            Status::DeliveryFailed
+        );
+        assert!(wallet.history()[ids[2] as usize].proof_delivered);
+    }
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    ahead.store(15, Ordering::SeqCst);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    for request in [&first, &full, &last] {
+        assert_eq!(
+            courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+            1
+        );
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        3
+    );
+    assert_eq!(bob.balance(), Value(9));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Yielding between uploads commits the attempted prefix and stops the
+/// entire pass, even if the caller would permit a later group.
+#[tokio::test]
+async fn grouped_delivery_stops_the_pass_after_a_partial_group() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    // A second finalisation forces another group after the first two uploads.
+    let mut ids = Vec::new();
+    for amounts in [&[1, 2][..], &[3]] {
+        let paid = alice
+            .pay_deferred(
+                amounts
+                    .iter()
+                    .map(|&amount| recipient(&request, Some(amount), None))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.ratchet().await.unwrap();
+        ids.extend(paid.ids);
+    }
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let posted = || courier.list(&request.mailbox(), unix_now()).unwrap().len();
+    let yielded = Cell::new(false);
+    let failures = WalletService::deliver_grouped_while(
+        || alice.lock(),
+        &mut batch,
+        || posted() == 0 || yielded.replace(true),
+    )
+    .await;
+    assert!(failures.is_empty());
+    assert!(yielded.get());
+    assert_eq!(posted(), 1);
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[ids[0] as usize].proof_delivered);
+        assert!(
+            ids[1..]
+                .iter()
+                .all(|&id| !wallet.history()[id as usize].proof_delivered)
+        );
+    }
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(posted(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Recording a group's results acknowledges exactly the payments named,
+/// in this wallet: an entry it cannot record is reported under its own id
+/// and does not hold back the rest, which are saved in one revision. The
+/// payment acknowledged is the one whose coin the courier was handed.
+#[tokio::test]
+async fn grouped_delivery_records_the_rest_of_a_group_past_a_rejected_transfer() {
+    use glass_wallet::courier::CourierClient;
+
+    let mut nodes = Nodes::start().await;
+    let (url, _, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(2), None),
+            recipient(&request, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let (uploaded, untouched) = (ids[0], ids[1]);
+    // An id past the wallet's history: no payment of this wallet's.
+    let missing = alice.history().len() as u64;
+    // The caller uploads the first payment's proof with the wallet released,
+    // as a delivery pass does, then records the group.
+    let message = CourierMessage::Handoff {
+        handoff: CoinHandoff::Coin(Box::new(alice.delivery_proof(uploaded).unwrap())),
+    };
+    CourierClient::with_transport(&url, ReqwestTransport::shared(), Chain::Local.hrp())
+        .unwrap()
+        .send(&request.opening, None, &message)
+        .await
+        .unwrap();
+    let before = alice.history().to_vec();
+    let revision = alice.wallet().revision();
+    let mut rejected = Vec::new();
+    alice
+        .record_deliveries(&[(uploaded, true), (missing, true)], &mut rejected)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&rejected[..], [(id, Error::NoSuchPayment(p))] if *id == missing && *p == missing)
+    );
+    assert_eq!(alice.wallet().revision(), revision + 1);
+    for (i, transfer) in alice.history().iter().enumerate() {
+        if i as u64 == uploaded {
+            assert!(transfer.proof_delivered && transfer.status == Status::Delivered);
+        } else {
+            assert_eq!(transfer, &before[i], "only the uploaded payment changes");
+        }
+    }
+    assert!(!alice.history()[untouched as usize].proof_delivered);
+    // The coin acknowledged is the coin the payee holds: two, not three.
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A pass stopped after preparing a payment's handoff, before uploading it,
+/// leaves it in the batch; the next pass uploads it and lets the other
+/// payment of its finalisation reuse its proof, so the prover runs once.
+#[tokio::test]
+async fn a_resumed_delivery_batch_reuses_the_proof_it_holds() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = WalletService::create_with_prover(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        Shim::new(MOCK),
+    )
+    .await
+    .unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(1), None),
+            recipient(&request, Some(2), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let before = Shim::prepares();
+    // One at a time: the pass may start and prove the first payment, then
+    // must yield before its upload.
+    let asked = Cell::new(0);
+    let failures = WalletService::deliver_shared_while(
+        || alice.lock(),
+        &mut batch,
+        || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        },
+    )
+    .await;
+    assert!(failures.is_empty());
+    assert_eq!(asked.get(), 3, "stopped right before the first upload");
+    assert_eq!(Shim::prepares() - before, 1);
+    assert!(
+        courier
+            .list(&request.mailbox(), unix_now())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(
+        Shim::prepares() - before,
+        1,
+        "the second payment reuses the kept proof"
+    );
+    let alice = alice.into_inner();
+    assert!(
+        ids.iter()
+            .all(|&id| alice.history()[id as usize].proof_delivered)
+    );
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A batch kept across passes, as the faucet keeps normal delivery's,
+/// brought up to date with the payments still waiting
+/// ([`DeliveryBatch::carry_over`]): it posts what an earlier pass prepared
+/// and never uploaded without proving again, and drops a payment that left
+/// the list. A kept handoff the delivering wallet would not hand out as it
+/// is goes back to unprepared when its turn comes, and is proven again.
+#[tokio::test]
+async fn a_kept_delivery_batch_posts_prepared_handoffs_without_proving_again() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let shim_wallet = || {
+        WalletService::create_with_prover(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            Shim::new(MOCK),
+        )
+    };
+    let (mut alice, _) = shim_wallet().await.unwrap();
+    // Sends nothing: no payment of Alice's is one of its own.
+    let (stranger, _) = shim_wallet().await.unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(1), None),
+            recipient(&request, Some(2), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let (left, kept) = (ids[0], ids[1]);
+    let alice = Mutex::new(alice);
+    let stranger = Mutex::new(stranger);
+    let posted = || courier.list(&request.mailbox(), unix_now()).unwrap().len();
+    let before = Shim::prepares();
+    // Allowed to start and to prove, then told to yield before uploading.
+    let stop_before_upload = || {
+        let asked = Cell::new(0);
+        move || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        }
+    };
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, stop_before_upload())
+            .await
+            .is_empty()
+    );
+    assert_eq!(posted(), 0);
+    assert_eq!(batch.prepared(), 2);
+    assert_eq!(Shim::prepares() - before, 1, "one group, one proof");
+    // The next pass: the first payment no longer waits; the second does,
+    // and keeps the handoff no upload of which started.
+    batch.carry_over([kept]);
+    assert_eq!(batch.prepared(), 1);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(posted(), 1);
+    assert_eq!(
+        Shim::prepares() - before,
+        1,
+        "the kept handoff is posted as it was prepared"
+    );
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[kept as usize].proof_delivered);
+        assert!(!wallet.history()[left as usize].proof_delivered);
+    }
+    // The payment dropped from the list rejoins unprepared and is proven.
+    batch.carry_over([left]);
+    assert_eq!(batch.prepared(), 0);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, stop_before_upload())
+            .await
+            .is_empty()
+    );
+    assert_eq!(batch.prepared(), 1);
+    assert_eq!(Shim::prepares() - before, 2);
+    // A wallet that does not hold the payment would not hand out its kept
+    // proof: the pass returns the handoff to unprepared, tries to prepare
+    // it, and reports the payment instead of posting it.
+    let failures =
+        WalletService::deliver_grouped_while(|| stranger.lock(), &mut batch, || true).await;
+    assert!(matches!(&failures[..], [(id, Error::NoSuchPayment(p))] if *id == left && *p == left));
+    assert_eq!(batch.prepared(), 0);
+    assert_eq!(posted(), 1);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(posted(), 2);
+    assert_eq!(
+        Shim::prepares() - before,
+        3,
+        "the dropped handoff is proven again"
+    );
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A batch kept across passes carries over no handoff whose upload was
+/// attempted: a payment its courier refused stays in the batch for retry,
+/// unprepared, and its next pass proves it again. The pass that refused it
+/// already releases its handoff once its group is recorded.
+#[tokio::test]
+async fn a_kept_delivery_batch_proves_again_a_payment_whose_upload_was_attempted() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = WalletService::create_with_prover(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        Shim::new(MOCK),
+    )
+    .await
+    .unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let open = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&open, Some(2), None),
+            recipient(&full, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let refused = ids[1];
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    // A fixed base: only the test's own offset moves the wallet clock.
+    let base = unix_now();
+    alice.set_clock(Box::new(move || base + clock.load(Ordering::SeqCst)));
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let before = Shim::prepares();
+    let failures = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == refused && e.is_mailbox_full())
+    );
+    assert_eq!(Shim::prepares() - before, 1);
+    // Released as soon as its group is recorded: the refused payment stays
+    // for retry, with no payload, before any carry-over.
+    assert!(!batch.is_empty());
+    assert_eq!(batch.prepared(), 0, "no refused handoff is held");
+    // The next pass of a kept batch: still waiting, still unprepared.
+    batch.carry_over([refused]);
+    assert!(!batch.is_empty());
+    assert_eq!(batch.prepared(), 0);
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    ahead.store(15, Ordering::SeqCst);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(
+        Shim::prepares() - before,
+        2,
+        "the attempted payment is proven again"
+    );
+    assert!(alice.into_inner().history()[refused as usize].proof_delivered);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(5));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A grouped pass that skips a held handoff whose payment is not due
+/// releases its payload: the payment stays in the batch for retry,
+/// unprepared, so the handoffs a pass prepares meanwhile keep the batch
+/// within one group. Reached by a clock stepping back into a refusal's
+/// backoff after a pass prepared the payment and stopped before uploading.
+#[tokio::test]
+async fn a_kept_delivery_batch_releases_a_held_handoff_that_is_not_due() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let payment = alice
+        .pay_deferred(vec![recipient(&request, Some(3), None)])
+        .await
+        .unwrap()
+        .ids[0];
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let mailbox = request.mailbox();
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier.post(&mailbox, &[n as u8; 32], unix_now()).unwrap();
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    // A fixed base: only the test's own offset moves the wallet clock.
+    let base = unix_now();
+    alice.set_clock(Box::new(move || base + clock.load(Ordering::SeqCst)));
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new([payment]);
+    // Refused for a full mailbox: backed off, released, still in the batch.
+    let failures = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == payment && e.is_mailbox_full())
+    );
+    for entry in courier.list(&mailbox, unix_now()).unwrap() {
+        courier.delete(&mailbox, &entry.id, unix_now()).unwrap();
+    }
+    // Past the backoff, a pass prepares it and yields before uploading.
+    ahead.store(15, Ordering::SeqCst);
+    assert!(alice.lock().await.delivery_due(payment));
+    let asked = Cell::new(0);
+    let stop_before_upload = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 2
+    };
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, stop_before_upload)
+            .await
+            .is_empty()
+    );
+    assert_eq!(batch.prepared(), 1, "held, never uploaded");
+    batch.carry_over([payment]);
+    assert_eq!(batch.prepared(), 1);
+    // The clock steps back into the backoff: the next pass skips the
+    // payment and releases its payload, keeping its id.
+    ahead.store(0, Ordering::SeqCst);
+    assert!(!alice.lock().await.delivery_due(payment));
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        batch.prepared(),
+        0,
+        "a payment backing off holds no payload"
+    );
+    assert!(!batch.is_empty());
+    assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+    // Once due, it is prepared again and delivered.
+    ahead.store(15, Ordering::SeqCst);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert!(alice.into_inner().history()[payment as usize].proof_delivered);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A resumed pass uploads the handoff it holds before it proves another
+/// finalisation's payment: given room for one step, it posts the kept
+/// handoff and runs the prover not at all.
+#[tokio::test]
+async fn a_kept_delivery_batch_posts_its_handoff_before_proving_another() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = WalletService::create_with_prover(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        Shim::new(MOCK),
+    )
+    .await
+    .unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    // Two finalisations: each payment needs its own proof.
+    let mut ids = Vec::new();
+    for amount in [1, 2] {
+        let paid = alice
+            .pay_deferred(vec![recipient(&request, Some(amount), None)])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.ratchet().await.unwrap();
+        ids.extend(paid.ids);
+    }
+    let (held, other) = (ids[0], ids[1]);
+    let alice = Mutex::new(alice);
+    let posted = || courier.list(&request.mailbox(), unix_now()).unwrap().len();
+    // Allowed `steps` answers of yes, then told to yield.
+    let allow = |steps: usize| {
+        let asked = Cell::new(0);
+        move || {
+            asked.set(asked.get() + 1);
+            asked.get() <= steps
+        }
+    };
+    let before = Shim::prepares();
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    // Starts and proves the first payment, then yields before uploading.
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, allow(2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(posted(), 0);
+    assert_eq!(batch.prepared(), 1);
+    assert_eq!(Shim::prepares() - before, 1);
+    batch.carry_over(ids.iter().copied());
+    assert_eq!(batch.prepared(), 1);
+    // Room to start and for one step: the step is the kept handoff's upload.
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, allow(2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(posted(), 1);
+    assert_eq!(
+        Shim::prepares() - before,
+        1,
+        "no fresh proof before the held upload"
+    );
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[held as usize].proof_delivered);
+        assert!(!wallet.history()[other as usize].proof_delivered);
+    }
+    batch.carry_over([other]);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(posted(), 2);
+    assert_eq!(Shim::prepares() - before, 2);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One at a time, as explicit recovery delivers, payments go in payment-id
+/// order: an older payment due again after its backoff is attempted before
+/// a newer one that holds its handoff from a failed upload.
+#[tokio::test]
+async fn one_at_a_time_delivery_attempts_an_older_payment_first() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let refusing = unavailable.clone();
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(courier.clone(), move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    // A post to a mailbox, not a batch listing.
+                    let refuse = refusing.load(Ordering::SeqCst)
+                        && req.method() == axum::http::Method::POST
+                        && req.uri().path() != "/list";
+                    async move {
+                        if refuse {
+                            return axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let full = bob.new_request(None, None).await.unwrap();
+    let open = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&full, Some(2), None),
+            recipient(&open, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let (older, newer) = (ids[0], ids[1]);
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    // A fixed base: only the test's own offset moves the wallet clock.
+    let base = unix_now();
+    alice.set_clock(Box::new(move || base + clock.load(Ordering::SeqCst)));
+    let alice = Mutex::new(alice);
+    // The older payment's mailbox is full: it backs off.
+    let failures =
+        WalletService::deliver_shared(|| alice.lock(), &mut DeliveryBatch::new([older])).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == older && e.is_mailbox_full())
+    );
+    // A batch of both: the older is not due, the newer's upload fails with
+    // no backoff and keeps its handoff, while the older stays unprepared.
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    unavailable.store(true, Ordering::SeqCst);
+    let failures = WalletService::deliver_shared(|| alice.lock(), &mut batch).await;
+    assert!(matches!(&failures[..], [(id, _)] if *id == newer));
+    assert_eq!(batch.prepared(), 1);
+    unavailable.store(false, Ordering::SeqCst);
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    ahead.store(15, Ordering::SeqCst);
+    // Room for one upload: it goes to the older payment.
+    let started = Cell::new(0);
+    let failures = WalletService::deliver_shared_observed(
+        || alice.lock(),
+        &mut batch,
+        || started.get() == 0,
+        || started.set(started.get() + 1),
+    )
+    .await;
+    assert!(failures.is_empty());
+    assert_eq!(started.get(), 1);
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[older as usize].proof_delivered);
+        assert!(!wallet.history()[newer as usize].proof_delivered);
+    }
+    assert!(
+        WalletService::deliver_shared(|| alice.lock(), &mut batch)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    for request in [&full, &open] {
+        assert_eq!(
+            courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+            1
+        );
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(5));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A courier over `store` that counts the mailbox posts it serves.
+async fn counting_courier(
+    store: Arc<CourierStore>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = posts.clone();
+    let url = glass_node::testing::spawn_courier_with(store, move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                // A post to a mailbox, not a batch listing.
+                if req.method() == axum::http::Method::POST && req.uri().path() != "/list" {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                next.run(req)
+            },
+        ))
+    })
+    .await;
+    (url, posts)
+}
+
+/// A handoff kept from a stopped pass is posted through the route the
+/// wallet delivers to its courier by when it is posted, not the one it was
+/// prepared with: moved to a local listener meanwhile, both payments of
+/// the finalisation go there.
+#[tokio::test]
+async fn a_kept_delivery_batch_posts_through_the_current_route() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let (public, at_public) = counting_courier(courier.clone()).await;
+    let (local, at_local) = counting_courier(courier.clone()).await;
+    nodes.network.courier = Some(public.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(1), None),
+            recipient(&request, Some(2), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    // Allowed to start and to prove, then told to yield before uploading.
+    let asked = Cell::new(0);
+    assert!(
+        WalletService::deliver_grouped_while(
+            || alice.lock(),
+            &mut batch,
+            || {
+                asked.set(asked.get() + 1);
+                asked.get() <= 2
+            }
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(batch.prepared(), 2);
+    let posted_before = at_public.load(Ordering::SeqCst);
+    alice
+        .lock()
+        .await
+        .set_local_delivery(
+            &public,
+            local.strip_prefix("http://").unwrap().parse().unwrap(),
+        )
+        .unwrap();
+    batch.carry_over(ids.iter().copied());
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(at_public.load(Ordering::SeqCst), posted_before);
+    assert_eq!(at_local.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Transfers under two finalisations are all delivered in one pass, but no
+/// hold of the wallet runs the prover twice: the transfers that reuse a
+/// finalisation's proof share its group, and the first of the next
+/// finalisation starts another.
+#[tokio::test]
+async fn grouped_delivery_proves_once_per_wallet_hold() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::cell::RefCell;
+
+    let mut nodes = Nodes::start().await;
+    let (url, _, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = WalletService::create_with_prover(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        Shim::new(MOCK),
+    )
+    .await
+    .unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let mut ids = Vec::new();
+    for amounts in [[1, 2], [3, 4]] {
+        let paid = alice
+            .pay_deferred(
+                amounts
+                    .map(|amount| recipient(&request, Some(amount), None))
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.ratchet().await.unwrap();
+        ids.extend(paid.ids);
+    }
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let before = Shim::prepares();
+    let calls_at_lock = RefCell::new(Vec::new());
+    let failures = WalletService::deliver_grouped_while(
+        || {
+            calls_at_lock.borrow_mut().push(Shim::prepares() - before);
+            alice.lock()
+        },
+        &mut batch,
+        || true,
+    )
+    .await;
+    assert!(failures.is_empty());
+    assert!(batch.is_empty());
+    // Each pair shares one prepare call. Recording makes no calls.
+    assert_eq!(calls_at_lock.into_inner(), [0, 1, 1, 2]);
+    assert_eq!(Shim::prepares() - before, 2);
+    let alice = alice.into_inner();
+    assert!(
+        ids.iter()
+            .all(|&id| alice.history()[id as usize].proof_delivered)
+    );
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        4
+    );
+    assert_eq!(bob.balance(), Value(10));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_delivery_save_leaves_the_event_retryable() {
     use glass_wallet::storage::StorageError;
@@ -17309,15 +18270,20 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
         }
     }
     let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(5)).await.unwrap();
     let to = signed_request(&alice, None, None);
     alice
-        .pay_deferred(vec![recipient(
-            &to,
-            Some(2),
-            Some(Destination::FileDownload),
-        )])
+        .pay_deferred(vec![
+            recipient(&to, Some(2), Some(Destination::FileDownload)),
+            recipient(&request, Some(1), None),
+            recipient(&full, Some(1), None),
+        ])
         .await
         .unwrap();
     nodes.flush_and_scan().await;
@@ -17385,6 +18351,64 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
         store.fail.load(Ordering::SeqCst),
         "no save attempted for an unchanged Delivered transfer"
     );
+    // One upload succeeds and one is refused. The save fails too.
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    alice.set_clock(Box::new(|| 100));
+    let alice = Mutex::new(alice);
+    let mut batch = glass_wallet::service::DeliveryBatch::new([1, 2]);
+    let failed = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert_eq!(failed.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .any(|(id, e)| *id == 2 && matches!(e, Error::Courier(c) if c.is_mailbox_full()))
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|(id, e)| *id == 1 && matches!(e, Error::Storage(_)))
+    );
+    assert!(!batch.is_empty());
+    {
+        let wallet = alice.lock().await;
+        assert!(
+            wallet.history()[1..3]
+                .iter()
+                .all(|t| !t.proof_delivered && t.status == Status::Confirmed)
+        );
+        assert!(!wallet.delivery_due(2));
+    }
+    let group_events = || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::PaymentDelivered(t) if [1, 2].contains(&t.id)))
+            .count()
+    };
+    assert_eq!(group_events(), 0);
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    alice.lock().await.set_clock(Box::new(|| 115));
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(group_events(), 2);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(2));
     let reopened = WalletService::open(
         nodes.network.clone(),
         ReqwestTransport::shared(),
@@ -17392,7 +18416,12 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
     )
     .await
     .unwrap();
-    assert_eq!(reopened.history()[0].status, Status::Delivered);
+    assert!(
+        reopened.history()[..3]
+            .iter()
+            .all(|t| t.proof_delivered && t.status == Status::Delivered)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// CLI pay uses this ordinary service path: a zero wait for the new payment
