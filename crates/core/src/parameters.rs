@@ -16,9 +16,10 @@ use crate::resource::id::{PublicKey, tag};
 /// default; each network configures its own.
 pub const MAX_ANCHOR_AGE: u32 = 100;
 
-/// The nullifier uniqueness window `B`, in nullifier-bearing blocks: a
-/// nullifier is admitted into block `n` only if it is in none of blocks
-/// `(n - B, n]`. Identical on every node and wallet; a node's retention `B'`
+/// The nullifier uniqueness window `B`, in nullifier-bearing blocks: block
+/// `n` suppresses an exact repeat of a pair `(d, t)` accepted under its
+/// nullifier in blocks `(n - B, n]`, and a nullifier with no entry in them
+/// leaves the window. Identical on every node and wallet; a node's retention `B'`
 /// is a separate, per-node bound. The default; each network configures its own.
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
