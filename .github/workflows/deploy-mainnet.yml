@@ -14,6 +14,10 @@ on:
         description: Authorize first ledger creation on a new mainnet host
         type: boolean
         default: false
+      accelerated_x86:
+        description: Use PCLMULQDQ and SSE4.1 for native MORPS on a supported x86-64 host
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +34,8 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, zerosync]
+    env:
+      ACCELERATED_X86: ${{ inputs.accelerated_x86 }}
     outputs:
       artifact: ${{ steps.package.outputs.artifact }}
     steps:
@@ -54,7 +60,21 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - run: cargo build --locked --release -p glass-cli
+      - name: Build the selected native prover
+        run: |
+          set -euo pipefail
+          # Flags the runner carries (its environment or Cargo config) could
+          # select CPU features the installer check does not cover. RUSTFLAGS,
+          # even empty, replaces configured flags, and the encoded form would
+          # replace RUSTFLAGS.
+          unset CARGO_ENCODED_RUSTFLAGS
+          export RUSTFLAGS=
+          if [[ "$ACCELERATED_X86" == true ]]; then
+            bash deploy/mainnet/require-pclmulqdq.sh
+            rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu'
+            RUSTFLAGS="-C target-feature=+pclmulqdq,+sse4.1"
+          fi
+          cargo build --locked --release -p glass-cli
       - name: Build the browser wallet
         env:
           NIX_CONFIG: experimental-features = nix-command flakes
@@ -88,6 +108,9 @@ jobs:
           cp target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,network-id} \
             deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,morps-release.py,node_config.py,check-validator-key.py} \
             deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py} "$INPUTS/release/"
+          if [[ "$ACCELERATED_X86" == true ]]; then
+            cat deploy/mainnet/require-pclmulqdq.sh deploy/install-mainnet-node.sh > "$INPUTS/release/install-mainnet-node.sh"
+          fi
           printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START" > "$INPUTS/release/release.id"
           (cd "$INPUTS/release" && tar -cf ../release.tar -- *)
           sha256sum "$INPUTS/release.tar"
