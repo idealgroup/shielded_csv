@@ -79,12 +79,17 @@ class MainnetDeploy(unittest.TestCase):
         self.assertEqual(top_level(rendered, 'nonce'), top_level(TEMPLATE.read_text(), 'nonce'))
 
     def test_the_validator_key_stays_on_the_host(self):
-        # The workflow carries the DA key alone; the installer checks the
-        # validator's key file and leaf stores, outside the node's
-        # directory, which the node's unit may write.
         source = WORKFLOW.read_text()
-        node_env = re.search(r"printf '([^']*)' [^\n]*node-mainnet\.env", source)[1]
-        self.assertEqual(re.findall(r'([A-Z_]+)=', node_env), ['GLASS_DA_SECRET'])
+        build, deploy = source.split('\n  deploy:\n')
+        self.assertNotIn('secrets.', build)
+        self.assertIn('environment: bitcoin-mainnet', deploy)
+        for forbidden in ('GLASS_DA_SECRET', 'GLASS_MAINNET_DA_SECRET', 'node-mainnet.env',
+                          'User root', 'scp ', 'MAINNET_STAGE'):
+            self.assertNotIn(forbidden, source)
+        self.assertIn('User scsv-deploy', deploy)
+        self.assertEqual([line.strip() for line in deploy.splitlines() if line.strip().startswith('ssh ')],
+                         ['ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"'])
+        self.assertIn('check-publisher-key.py', build)
         self.assertIn('check-validator-key.py', source)
         install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
         self.assertLess(install.index('check-validator-key.py'), install.index('systemctl stop'))

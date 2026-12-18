@@ -30,6 +30,9 @@ check_records() {
 }
 
 # Check the candidate, policy and existing custody before changing service.
+[[ ! -e $stage/node-mainnet.env && ! -L $stage/node-mainnet.env ]] ||
+  fail "Refusing staged publisher credentials."
+python3 -I "$stage/check-publisher-key.py" "$etc"
 getent group bitcoin >/dev/null || fail "Set up Bitcoin Core first."
 systemctl is-active --quiet bitcoind
 systemctl is-active --quiet caddy
@@ -67,7 +70,6 @@ else
   [[ -s $records/welcomed.json ]] ||
     fail "Missing the faucet's welcome record. Restore the faucet wallet directory whole."
   check_records "$stage"
-  cmp -s "$stage/node-mainnet.env" "$etc/node-mainnet.env" || fail "Refusing to rotate the installed DA key."
   [[ $("$binary" faucet --config "$etc/$config" network) == "$network" ]] || fail "Installed network mismatch."
 fi
 
@@ -149,8 +151,7 @@ fi
 install -m 755 "$release/glass" "$binary.new"
 mv -f "$binary.new" "$binary"
 install -d -m 755 "$lib"
-install -m 644 "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" "$lib/"
-install -m 600 "$stage/node-mainnet.env" "$etc/node-mainnet.env"
+install -m 644 "$stage/check-publisher-key.py" "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" "$lib/"
 install -m 644 "$release/filled.toml" "$etc/$config.new"
 mv -f "$etc/$config.new" "$etc/$config"
 install -m 644 "$stage/"*.service "$stage/$timer" "$units/"

@@ -34,7 +34,8 @@ issuance. Operators must accept and bound that risk independently.
    approve the runner, launch, operator budgets and funding. Lower both names' DNS TTL a day ahead.
 4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
    from `main` with `first_start=true` once, while the names still point at
-   the Mutinynet host. The installer starts and checks every service on
+   the Mutinynet host. Review and authorize the exact artifact on the host
+   as described below, then approve the environment. The installer starts and checks every service on
    loopback, then the job's last step, which checks the public origins by
    name over HTTPS, fails: they still answer from the Mutinynet host, and
    Caddy cannot get the new host's certificates before DNS points at it.
@@ -111,22 +112,101 @@ select the deployed `https://<wallet>/sdk/` source explicitly.
 
 Restrict the `bitcoin-mainnet` GitHub Environment to reviewed deployments
 from `main`. The current self-hosted `zerosync` runner needs Linux, Nix,
-Node.js 22, Python 3.9+, Rust, the WASM toolchain and SSH connectivity.
-Confirm its isolation and custody before allowing it to handle secrets.
+Node.js 22, Python 3.9+, Rust and the WASM toolchain. The build uses
+public repository variables for the two public names, validator service
+key, scan height and OAuth client IDs. Move these out of environment scope.
+Only the protected job on a fresh GitHub-hosted runner needs the deployment
+host, its host key and a constrained SSH credential. Confirm it can reach
+the SSH endpoint and require an independent reviewer before release.
 Supply independent values for every role. Never reuse staging, demo or
 public test credentials.
 
-| Environment input | Meaning |
+| Setting | Meaning |
 | --- | --- |
 | `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
 | `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
 | `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
-| Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and the DA key. Only the node gets the latter, via a root-only systemd environment file. |
+| Environment secret `MAINNET_DEPLOY_SSH_KEY` | Dedicated key for the forced command below |
 
-The validator's secret key is no input of the workflow, and no GitHub secret
-holds it: it is a file made on the host, below.
+### Provision the publisher credential on the host
+
+Keep `/etc/glasscoins` root-owned with no group or other write permission.
+Create `node-mainnet.env` privately there, root-owned mode 0600, containing
+only `GLASS_DA_SECRET=` followed by the publisher's 64 hex digits on one
+line. Preserve the exact existing file on an upgrade. Verify the expected
+publisher address separately, back up the file encrypted offline, then
+create its local integrity pin once as root.
+
+```sh
+cd /etc/glasscoins
+umask 077
+set -C
+sha256sum < node-mainnet.env | cut -d' ' -f1 > node-mainnet.env.sha256
+```
+
+Both files must be regular, private and single-link. Missing or changed
+credentials block installation and node restart. Investigate any mismatch
+against the approved backup before recovery. Remove `GLASS_MAINNET_DA_SECRET`
+from GitHub and revoke old root deploy access. Treat any previously uploaded
+key as exposed and resolve rotation and funds custody before launch.
+The validator key stays in its separate host directory.
+
+### Restrict the release account
+
+As a host administrator, install reviewed copies of `ssh-entry.sh` as
+`/usr/local/libexec/scsv-ssh-entry` and `receive-release.py` as
+`/usr/local/sbin/scsv-mainnet-release`, root-owned mode 0755 under
+root-controlled directories. Use Python 3.9+ and executable `/var/tmp`.
+Use a dedicated `scsv-deploy` account with a locked password, `/bin/sh`,
+a root-owned home and root-managed authorized keys. Prefix its only public
+key with `restrict,command="/usr/local/libexec/scsv-ssh-entry"`. Disable
+user environment overrides. Apply these sshd settings at the end of the
+configuration and validate with `sshd -t` before reloading from a separate
+admin session.
+
+```text
+Match User scsv-deploy
+    AuthenticationMethods publickey
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    ForceCommand /usr/local/libexec/scsv-ssh-entry
+```
+
+Grant only this no-argument command with `visudo`. Keep the account out of
+other privileged groups. Leave sudo environment filtering enabled.
+
+```text
+Defaults:scsv-deploy !use_pty
+scsv-deploy ALL=(root) NOPASSWD: /usr/local/sbin/scsv-mainnet-release ""
+```
+
+Check denial of shell, SCP/SFTP, forwarding, arbitrary commands and
+unapproved releases on a disposable host. Keep operator login separate.
+
+### Authorize each build once
+
+Before approving `bitcoin-mainnet`, independently inspect the build
+artifact offline as an unprivileged user. Verify the exact main commit,
+`release.id`, rendered identity, app, binaries, scripts, site and units
+against trusted release inputs. The approved installer runs as root and
+the node reads the publisher key. A compromised approved release can
+access funds. If provenance or contents cannot be verified, stop.
+
+Calculate SHA-256 of the raw `release.tar` locally after inspection.
+The artifact ZIP hash and a digest copied from CI alone are insufficient.
+As root, atomically place a new root-only 0600 `/etc/glasscoins/release.allow`
+containing one line with the full lowercase commit, `true` for the first
+start or `false` for a redeploy, and the lowercase tar SHA-256, separated
+by spaces. Approve the matching environment job. SSH accepts only `install`
+with this archive on stdin. The receiver checks the digest before parsing,
+then the exact file set and identity, and consumes the authorization before
+running the installer. Remove unused approvals if a run is cancelled or
+rejected. Inspect `/var/log/scsv-mainnet-install.log` privately on failure.
+Every retry needs review and a new authorization. Never repeat first
+start if the ledger has already been created.
 
 Use a dedicated Linux host. Install and sync Bitcoin Core 28+ as
 `bitcoind.service` using [mainnet-bitcoin.conf](../mainnet-bitcoin.conf).

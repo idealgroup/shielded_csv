@@ -1,0 +1,95 @@
+#!/usr/bin/python3 -I
+"""One operator-approved release from stdin. Install this entry point out of band."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+APPROVAL = Path("/etc/glasscoins/release.allow")
+MAX_BYTES = 512 * 1024 * 1024
+FILES = {
+    "release.id", "glass", "app.tar.gz", "glass_coins_mainnet.toml", "site.caddy",
+    "network-id", "install-mainnet-node.sh", "glasscoins-node-mainnet.service",
+    "keep-sdk-builds.sh", "node_config.py", "check-validator-key.py",
+    "check-publisher-key.py", "check-faucet-records.py", "check-discovery.py",
+    "identity.py", "payouts.mjs", "glass-mainnet-app.service",
+    "glass-mainnet-faucet.service", "glass-mainnet-ip-intel.service",
+    "glass-mainnet-ip-intel.timer", "glass-mainnet-payouts.service",
+}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("release refused")
+
+
+def receive(source, stage, approval):
+    commit, mode, digest = approval.split()
+    require(re.fullmatch("[0-9a-f]{40}", commit) and mode in ("true", "false")
+            and re.fullmatch("[0-9a-f]{64}", digest))
+    # No parsing or execution before checking the exact operator-approved bytes.
+    sha = hashlib.sha256()
+    with tempfile.TemporaryFile(dir=stage) as package:
+        while chunk := source.read(1024 * 1024):
+            require(package.tell() + len(chunk) <= MAX_BYTES)
+            sha.update(chunk)
+            package.write(chunk)
+        require(sha.hexdigest() == digest)
+        package.seek(0)
+        pending = FILES.copy()
+        with tarfile.open(fileobj=package, mode="r:") as archive:
+            for item in archive:
+                require(item.name in pending and item.isreg() and not item.issparse()
+                        and 0 < item.size <= MAX_BYTES)
+                pending.remove(item.name)
+                with archive.extractfile(item) as src, (stage / item.name).open("xb") as dest:
+                    shutil.copyfileobj(src, dest)
+        require(not pending)
+    require((stage / "release.id").read_text() == f"{commit} {mode}\n")
+    (stage / "glass").chmod(0o700)
+    return mode
+
+
+def timed_out(*_):
+    raise TimeoutError
+
+
+def install():
+    require(len(sys.argv) == 1 and os.geteuid() == 0)
+    os.chdir("/")
+    os.umask(0o077)
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(300)
+    with APPROVAL.open("rb") as permission, tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+        fcntl.flock(permission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(permission.fileno())
+        require(info.st_uid == 0 and stat.S_ISREG(info.st_mode)
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size <= 128)
+        stage = Path(tmp)
+        mode = receive(sys.stdin.buffer, stage, permission.read(128).decode("ascii"))
+        signal.alarm(0)
+        require(os.path.samestat(APPROVAL.lstat(), info))
+        # Consume even on installation failure. Re-approval requires inspection.
+        APPROVAL.unlink()
+        # Use the normal installer umask in its fresh process. No runner-supplied
+        # shell commands, arguments, environment or privileged diagnostic stream.
+        with open("/var/log/scsv-mainnet-install.log", "ab") as log:
+            subprocess.run(["/bin/bash", stage / "install-mainnet-node.sh", stage, mode],
+                           umask=0o022, stdin=subprocess.DEVNULL, stdout=log, stderr=log, check=True,
+                           env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError):
+        raise SystemExit("Release refused or installation failed. Inspect on the host.") from None
+    print("Public services checked")

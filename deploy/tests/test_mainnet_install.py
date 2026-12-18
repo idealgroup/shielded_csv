@@ -1,6 +1,7 @@
 """Run the mainnet installer against a temporary host. No service or network access."""
 import datetime
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -151,7 +152,15 @@ class MainnetInstall(unittest.TestCase):
         self.policy = self.etc / 'payouts-mainnet.json'
         self.policy.write_text(json.dumps({'network_id': NETWORK}))
         (self.stage / 'network-id').write_text(NETWORK + '\n')
-        (self.stage / 'node-mainnet.env').write_text('mock node credentials\n')
+        self.publisher = self.etc / 'node-mainnet.env'
+        self.pin = self.etc / 'node-mainnet.env.sha256'
+        self.publisher.write_text('GLASS_DA_SECRET=' + '01' * 32 + '\n')
+        self.pin.write_text(hashlib.sha256(self.publisher.read_bytes()).hexdigest() + '\n')
+        for path in (self.publisher, self.pin):
+            path.chmod(0o600)
+        checker = (DEPLOY / 'mainnet/check-publisher-key.py').read_text()
+        (self.stage / 'check-publisher-key.py').write_text(
+            'import os\n' + checker.replace('st_uid != 0', 'st_uid != os.getuid()'))
         for name in 'getent id sync sleep caddy install ss ps runuser systemctl curl node date'.split():
             path = commands / name
             path.write_text(COMMAND)
@@ -202,6 +211,18 @@ class MainnetInstall(unittest.TestCase):
     def unchanged(self):
         self.assertNotRegex(self.calls.read_text(), r'(?m)^(stop|start|restart|reload|enable) ')
         self.assertFalse(self.permit.exists())
+
+    def test_publisher_credential_is_local_and_pinned(self):
+        for path in (self.publisher, self.pin):
+            path.chmod(0o644)
+            self.assertIn('publisher credentials', self.deploy(first=True, refuse=True))
+            path.chmod(0o600)
+        self.publisher.write_text('GLASS_DA_SECRET=' + '02' * 32 + '\n')
+        error = self.deploy(first=True, refuse=True)
+        self.assertIn('publisher credentials', error)
+        self.assertNotIn('02' * 32, error)
+        self.publisher.unlink()
+        self.assertIn('publisher credentials', self.deploy(first=True, refuse=True))
 
     def test_first_start_uses_one_permit_and_redeploy_preserves_the_network(self):
         self.deploy(refuse=True)
@@ -298,7 +319,7 @@ class MainnetInstall(unittest.TestCase):
                 self.unchanged()
         self.config.write_text(original)
         (self.stage / 'node-mainnet.env').write_text('changed mock credentials\n')
-        self.assertIn('rotate', self.deploy(refuse=True))
+        self.assertIn('staged publisher', self.deploy(refuse=True))
         self.unchanged()
 
     def test_the_campaign_schedule_is_fixed_once_installed(self):
