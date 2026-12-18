@@ -2181,13 +2181,21 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
     assert_eq!(faucet.queue_welcome(&to), Ok(1));
+    let mut newcomer = wallet(&nodes.network).await;
+    let other = request(&mut newcomer).await;
+    assert_eq!(faucet.queue_welcome(&other), Ok(2));
     assert_eq!(browser.claim(&recipient, &to, 1).await, "paid");
+    // No background payout worker in this test: both transfers were made
+    // by the claim itself, before a second sigil could land.
+    assert_eq!(balance().await, total - AMOUNT - WELCOME);
     // The claim's payee counts as paid at once, without the wallet.
     assert_eq!(faucet.queue_welcome(&to), Ok(0));
     nodes.flush_and_scan().await;
     faucet.settle().await;
     faucet.pay_welcomes().await;
-    assert_eq!(balance().await, total - AMOUNT);
+    assert_eq!(balance().await, total - AMOUNT - WELCOME);
+    newcomer.receive(Origin::Courier).await.unwrap();
+    assert_eq!(newcomer.balance(), Value(WELCOME));
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
