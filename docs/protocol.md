@@ -25,12 +25,13 @@ validator is the publisher and signs each block itself), and the batch holds
 one aggregate for all of them.
 
 Wallets submit ordinary 64-byte BIP340 signatures. The publisher checks each
-submission, sorts by anchor and then nullifier, and half-aggregates the sigil
+submission, sorts by anchor count, x-only key, core and tag, and half-aggregates the sigil
 signatures across the entire bundle (under validator sequencing, across the
 entire batch). Each ordered BIP 458 input consists of
 the x-only nullifier key, the 32-byte sigil signing digest, and the original
 signature. Each entry retains its public nonce. One shared scalar replaces the
-individual response scalars. Receipts still cover the original signed sigil.
+individual response scalars. L1 receipts cover the original signed sigil. Validator
+receipts cover its digest and MAC tag.
 A group names its anchor by the anchor's leaf count `n`, never its root: the
 signing digest is over the anchor's signed root, which the publisher and every
 node read from their own history at `n`, so a sigil signed over another
@@ -39,7 +40,7 @@ The construction follows [BIP 458](https://github.com/bitcoin/bips/blob/master/b
 including the `BIP0458/randomizer` tag and the first coefficient of one.
 
 ```text
-group   = anchor_n_le64 ‖ count_u8 ‖ (nullifier32 ‖ commitment32 ‖ nonce32 ‖ tag16){count}
+group   = anchor_n_le64 ‖ count_u8 ‖ (key32 ‖ core32 ‖ nonce32 ‖ tag16){count}
 body    = aggregate_response32 ‖ group+
 bundle  = publisher32 ‖ publisher_sig64 ‖ body
 publisher signing digest = H(0x26 ‖ publisher32 ‖ body)
@@ -48,7 +49,8 @@ publisher signing digest = H(0x26 ‖ publisher32 ‖ body)
 Ingest verifies the publisher signature and the aggregate for the complete
 ordered set. An invalid aggregate rejects the entire bundle, and so does a
 group whose count is past the ledger's tip, since no root there checks it. With a valid
-aggregate, L1 sequencing still applies freshness and uniqueness per sigil.
+aggregate, L1 sequencing applies freshness and pair replay checks per sigil.
+Distinct `(d, t)` pairs sharing a nullifier can be accepted.
 Validator sequencing verifies one aggregate per batch, rejects the entire
 batch if it fails, and then requires every entry of each block to be
 admissible and the resulting root to match the signed block. In the permissioned iteration ingest also
@@ -57,8 +59,8 @@ bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`; the spec's
 publisher key, a [consensus parameter](spec.md#parameters)), and a validly
 signed bundle under any other key is rejected whole. Under validator
 sequencing the publisher is the validator (`LedgerConfig::pinned_publisher`):
-only blocks the pinned validator signed count, and `[publisher] pubkey`, if
-set, must be the validator's key. The DA layer is open, so
+only blocks signed by the pinned `[validator] service_key` count. The
+`[publisher] pubkey` setting applies to L1 sequencing. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
 inclusion. That protection holds only while the pinned key is private. A publishing
@@ -75,11 +77,11 @@ attribution per block; the sigil log records it per sigil.
 The wire encoding (`encode_bundle`, protocol format) is hand-rolled rather
 than bincode, since every node must agree on it byte for byte. Each anchor is
 written once per group of sigils sharing it. `Bundle::signed` sorts the sigils
-by anchor, then nullifier, and `decode_bundle` admits only that unique
-encoding — entries strictly increasing by (anchor count, nullifier), groups of 1 to
-255, an anchor starting a second group only after a full one — so the
-publisher's order is also the block tree's leaf order and the order the
-aggregate is verified in. For `n` sigils and `g` groups the bundle takes
+by `(anchor count, key, core, tag)`. `decode_bundle` requires that order to be
+strictly increasing, each group to have 1 to 255 sigils, and each additional
+group with the same anchor to follow a full group. The same order determines
+the relative order of its leaves and the order used to verify the
+aggregate. For `n` sigils and `g` groups the bundle takes
 `128 + 9g + 112n` bytes, saving `32(n−1)` bytes versus the full-signature
 bundle. A single sigil's aggregate is its own response (the first BIP 458
 coefficient is one), so a bundle of one sigil is checked as the ordinary
@@ -193,31 +195,35 @@ reissue requests and contact cards. Version 19 used keyfile format 33. Version 2
 
 
 
-The wallet's full **sigil** represents an **account-state transition**
-(`crates/core/src/claim/sigil/mod.rs`).
-It carries the **nullifier** of the state it spends —
-the old ephemeral x-only pubkey `P` — a **commitment to the account state being
-finalised** `cm(Σ)` (the spec's `ξ = (P, cm(Σ), anchor, sig)`), an
-**anchor**, the leaf count `n` of the account's anchor (which is also its
-ledger state when it signs), and a BIP340 Schnorr signature by `P` over
-`H(0x06 ‖ cm(Σ) ‖ StateRoot::of(anchor) ‖ t)`, the anchor's signed root,
-which the sigil does not carry: a verifier reads it from its own history at
-`n`. The standalone sigil is `P ‖ cm(Σ) ‖ n_le64 ‖ sig ‖ t`, 152 bytes
-(`Sigil::canonical_bytes`). The commitment is to Σ — the state `P`
-belongs to, with the outgoing coins already in its pending tree — *not* the
-successor: it is what the ratchet opens against the finalised state.
-`Wallet::finalise` therefore commits the state it signs; the keys rotate at the
-ratchet. Publishing it atomically nullifies the old state (by exposing `P`) and
-finalises it; the publisher bundles sigils onto the DA layer and consensus
-tracks their nullifiers. A sigil's nullifier is therefore *always* an x-only
-pubkey on the wire, in the publication index and over the vRPC. Proven objects
-hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier`, from `P` by its
-`From<PublicKey>`), and name a
-sigil without its signature by the sigil digest
-`ξd = H_XI(nf ‖ cm(Σ) ‖ anchor.root ‖ anchor.n)` (`sigil_digest`), the anchor
-as the ledger pair ingest reads at `n` in its own history. The anchor is
-checked at ingest for **freshness** — `n` must be the count of one of the last
-`A` roots of this ledger's own history. Fork recovery and account rollback are not implemented.
+A standalone **sigil** is 152 bytes in `Sigil::canonical_bytes`.
+
+```text
+P[32] ‖ core[32] ‖ anchor_n_le64 ‖ sig[64] ‖ t[16]
+```
+
+`P` is the current x-only publication key. The window, sigil log and
+proofs identify it by the nullifier digest `nf = H(0x29 ‖ P)`.
+`core` commits to the account identity, keys, balance and coin trees under
+the account blind. The excluded point, current ledger state and in-block
+mode can advance without changing the core. The wire carries only the
+sigil anchor's count. A verifier obtains the ledger pair `(root, n)` at
+that count from its own history. It checks the sigil's age and the BIP340
+signature against that history.
+
+```text
+d = H_XI(nf ‖ core ‖ anchor.root ‖ anchor.n_le64)
+t = H_TAG(d ‖ K)[0:16]
+signing_message = H(0x06 ‖ core ‖ StateRoot::of(anchor) ‖ t)
+```
+
+`K` is the account's current 32-byte MAC key. Prepare proves that the
+key opens the current key slot and that the tag is correct. Admission
+can check the Schnorr signature publicly and keeps distinct pairs under
+the same nullifier in acceptance order. The account proves its prepared
+pair is next after the point it has excluded through before Ratchet
+finalises the pending tree and rotates the key slots. See the
+[MAC-authenticated sigil design](shielded-csv-sigil-mac.md) and
+[account relations](relations.md).
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: a Send has sixteen slots, the payments in the first and fillers
@@ -226,42 +232,45 @@ accounts: a Send has sixteen slots, the payments in the first and fillers
 makes one Send of one payment; `pay` packs its recipients sixteen to a Send
 (`Wallet::send_all`). Neither signs anything — any number of Sends
 accumulate in the pending tree until `publish` signs the one sigil that
-finalises them together; while a publication awaits `ratchet`, every
-transition on the account — a new coin, `publish`, `receive`, an exclusion —
-is refused, since the sigil commits to the state as it stands. It returns a
-`CoinCode { identifier, recipient, amount }` (the identifier is the coin's
-seed) for the sender to use with `deliver`. Before `publish` signs the sigil,
-the wallet catches its account up with Exclude, so that its anchor is its
-ledger state, and runs the spec's **Prepare** with `f = false`
-(`AccountProver::prepare` with `PrepareWitness::Sigil`,
-`crates/core/src/relations/prepare.rs`). The prepare proof decides the account
-proof, opens its commitment and states `prep = H_PREP(ξd ‖ R ‖ N)` over the
-pending tree `(R, N)`; the wallet keeps the resulting
-`Prepared { statement, uniqueness_window: B, proof }`, whose statement holds the
-digest's preimage. Every coin a sender hands over is a `SentCoin`
-(`crates/core/src/relations/coin.rs`): a prepare proof, the coin, its opening in
-the pending tree the proof states, and for a prepared sigil its publication.
+finalises them together. The wallet prevents a new payment from changing the
+core while the signed sigil is pending. It can advance exclusion and
+disproof during recovery. Before signing, the wallet catches the account
+anchor up to its current ledger state and runs **Prepare** with `f = false`
+(`PrepareWitness::Sigil`). The statement binds the pair, pending tree
+`(R, N)`, excluded point and form. `N` is the pending leaf count.
+
+```text
+prep = H_PREP(H_AUTH(d ‖ t) ‖ R ‖ N_le64 ‖ H_EXCL(q ‖ anchor.root ‖ anchor.n_le64 ‖ x) ‖ form)
+```
+
+The wallet keeps `Prepared { statement, uniqueness_window: B, proof }`.
+A coin handoff carries a prepare proof, the coin and its opening under
+the pending root. A complete handoff for a prepared sigil also carries
+landing evidence.
 
 - A **pending coin** (`PendingCoin`): the coin with no publication yet, the
   signed sigil and the publisher's receipt. The sender hands it over as soon as
   the receipt is held, before the sigil lands, and can go offline. The payee
-  verifies it against the configured window, checks that the prepare proof
-  names the sigil (`PendingCoin::verify`), and checks the receipt under the
-  network's receipt key. Once the sigil lands, the payee completes it
-  (`PendingCoin::complete`) with the publication proof, the ledger `ℓ_pub` it
-  names and the prefix proof from the sigil's anchor to it.
+  verifies it against the configured window, matches the prepare statement's
+  nullifier digest, core and anchor count to the sigil (`PendingCoin::verify`),
+  and checks the receipt under the network's receipt key. The payee completes it (`PendingCoin::complete`)
+  if the landing is next after the excluded point in that proof. A landing
+  behind an earlier unaccounted entry fails this handoff. If the sender can
+  disprove the earlier tags, it can prepare the same sigil again for a new
+  handoff or deliver the finalisation after Ratchet.
 - A **coin** (`SentCoin`) complete: either with that publication, or with a
   prepare proof of `f = true` (`PrepareWitness::Finalised`), which states one
-  of the sender's finalisations, `fin = H_FIN(R ‖ ℓ_pub ‖ N)`, and needs no
+  of the sender's finalisations, `fin = H_FIN(R ‖ ℓ_pub.root ‖ N_le64 ‖ ℓ_pub.n_le64)`, and needs no
   publication because the sender's Ratchet already checked it. The sender makes
   the second on demand from its current account for any coin it ever finalised
   (`Wallet::coin_proof`); it keeps no proof of an earlier state.
   `SentCoin::check` is the one check of a coin: decide the prepare proof, open
   the coin below `N` under `R`, and for a prepared sigil run the publication
-  check (the sigil's leaf opens at `ξd` in a block that is the newest of
-  `ℓ_pub`, `ℓ_pub` extends the anchor, `1 ≤ n − t ≤ B`). It returns the coin's
-  time, `ℓ_pub`. It is hash-only beside the decision; no prover runs to make a
-  coin.
+  check (`relations::landing::next`). The landing block is newest in
+  `ℓ_pub`, which extends the excluded point's anchor by 1 to `B` blocks.
+  A block-tree opening supplies the list head, and the shared check binds
+  it to the prepared pair's position. The check returns the coin's time,
+  `ℓ_pub`. Completing the handoff uses the sender's existing proof.
 
 Both use a tagged bincode `CoinHandoff` payload (`Coin` or `Pending`).
 The wallet encrypts it for the recipient in courier messages and in
@@ -283,8 +292,10 @@ in its own history, in whichever order the two lie (`Wallet::receive_proof`,
 the incoming-coin relation's `Chain`, hash-only). Nothing less than a checked
 coin credits it: a pending coin is kept, not credited, and the bare `CoinCode`
 a `create-coin` prints is the sender's own handle for `deliver`, carrying no
-time and no proof, and a receiver refuses it. A coin's validity/uniqueness
-lives in the account's client-side PCD (stubbed here), not in a DA publication.
+time and no proof, and a receiver refuses it. Coin validity uses the
+account's proof and the receiver's checks. Mock proofs are stubs. The
+experimental MORPS backend supplies recursive proofs on a network
+configured for it.
 
 The coin names its **payee**, and the receiver checks that against its own
 identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
@@ -314,7 +325,7 @@ immutable and untimed, which the sender's pending tree holds and a coin opens.
 (`ReceivedCoins`, depth 12) of coin IDs in arrival order: it holds no value and
 no time, only the ID. The pending tree (`PendingCoins`, depth 6) holds the coins
 sent since the last finalisation; `finalisations` (`Finalisations`, depth 12)
-holds one leaf a Ratchet, `H_FIN(R ‖ ℓ_pub ‖ N)`, the pending tree it finalised
+holds one leaf a Ratchet, `H_FIN(R ‖ ℓ_pub.root ‖ N_le64 ‖ ℓ_pub.n_le64)`, the pending tree it finalised
 and the ledger its sigil was published in. A ratchet appends that leaf and
 empties the pending tree; it touches no coin leaf. The committed record holds
 **no coins**: `AccountRecord::received` is the indexed tree's root and next
@@ -358,39 +369,26 @@ validator's signature over the state root.
 
 ## Publisher receipts
 
-When the permissioned publisher accepts a sigil, it answers with a receipt: a
-BIP340 signature by the publisher key over
+The receipt format follows the network's sequencing mode.
 
-```
-H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ n_le64 ‖ sig ‖ t)   // 1 + 32 + 152 bytes
-```
+| Mode | Signature | Signing digest |
+|---|---|---|
+| L1 | BIP340, 64 bytes, under the pinned x-only publisher key | `H(0x07 ‖ publisher ‖ P ‖ core ‖ anchor_n_le64 ‖ sig ‖ t)` |
+| Validator | leanXMSS, 1,637 bytes, under the pinned 49-byte validator service key | `H(0x33 ‖ service_id ‖ d ‖ t)` |
 
-the publisher's x-only key and the sigil in its `canonical_bytes` form
-(`receipt_message`, `verify_receipt` in `claim::sigil`; **protocol format**,
-pinned in its tests). `0x07` sits next to the `0x02`–`0x06` labels. The
-receipt promises the sigil will be ingested, which the publisher can keep
-because it controls every condition ingest applies (see the publisher in
-[architecture](architecture.md)); the key inside the preimage keeps a receipt
-from being lifted onto another publisher. The sender hands the receipt to each
-payee inside its pending coin, so the payee holds the same promise, and checks
-it under the same key.
+The L1 preimage after the publisher key is the complete 152-byte submission
+(`receipt_message` and `verify_receipt` in `claim::sigil`). For a validator
+receipt, `service_id = H(0x3b ‖ validator_public_key)`. The verifier uses
+the authenticated ledger at the sigil's anchor count to reconstruct `d`
+(`ReceiptKey::verify`, `validator::verify_receipt`, `xmss::receipt_digest`).
+The same service key signs roots over `H(0x2d ‖ network ‖ root)` and
+blocks over the separately tagged digest below.
 
-The preimage names no network, and does not need to. The sigil inside it is
-signed over the ledger root at its anchor's count, and every root commits to
-its network's genesis leaf, which commits the
-[network identity](consensus.md#network-identity): two networks share no
-root, so a sigil verifies on one network only, and a receipt for it promises
-an ingestion only there. Where two deployments share a publisher key (the default demo key, which
-the example config, `scripts/demo.sh` and the deployed demo node all use), a
-receipt signed on one still verifies as a signature on the other, but it is
-for a sigil the other ledger refuses as stale, so it promises nothing there.
-
-Under validator sequencing the validator signs the receipt instead
-(`ValidatorKey::receipt`, same message with the validator's key in place of the
-publisher's), and wallets check it against the validator key they pin for
-roots. The validator signs a root as `H(0x2d ‖ network ‖ root)` and a receipt
-as `H(0x07 ‖ …)`: the tags differ, so neither signature can pass for the
-other short of a hash collision.
+The receipt promises inclusion of the admitted submission or pair. The
+recipient authenticates the anchor and checks the sigil against its own
+history. The sigil signature and digest bind the history through the anchor
+root. The recipient uses the landing or a finalisation proof to complete the
+coin.
 
 ## Batches
 
@@ -398,19 +396,19 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = first_ordinal u64 ‖ response 32 ‖ (len u32 ‖ group+ ‖ root 32 ‖ validator_sig 64)+
+batch = first_ordinal u64 ‖ response 32 ‖ (len u32 ‖ group+ ‖ root 32 ‖ validator_sig 1637)+
 ```
 
 Integers are little-endian. A block's body is only its sigils, in the
 [anchor groups](#what-a-client-posts) of an L1 bundle (`group+`), under the
-same uniqueness rules and limits, with `len` its byte length. It carries no
+same ordering rules and limits, with `len` its byte length. It carries no
 publisher key, no publisher signature and no aggregate response. Under
 validator sequencing the publisher is the validator: there is no second
 signer, so a block holds no key or signature of its own beside the
 validator's. Block `i` has ordinal `first_ordinal + i`, which is also its
 height under this mode. `root` is the ledger root right after the block, and
-`validator_sig` is the validator's signature over the block as a whole, the
-only signature over it:
+`validator_sig` is the validator service key's 1,637-byte leanXMSS
+signature over the complete block.
 
 ```
 H(0x13 ‖ network ‖ ordinal_le64 ‖ body_digest ‖ root)   // 1 + 32 + 8 + 32 + 32 bytes
@@ -438,13 +436,13 @@ under another ordinal fails there
 block produces is checked when the block is applied. The root costs 32 bytes
 a block. Without it the signature could not be checked until then, and the
 ordinal would be unauthenticated for exactly the blocks that have to wait.
-A block's sigils are in publication order (anchor count, then nullifier), since
-the group encoding requires it. The encoding is unique: at least one block,
-each body in its unique form, nothing trailing.
+A block's sigils follow publication order by `(anchor count, key, core, tag)`.
+Decoding requires at least one block, canonical bodies, and full consumption
+of the bytes.
 
 The ledger leaves, the stored sigil records and the inclusion proofs of a
 validator-sequenced network keep their formats: their publisher field holds
-the validator's service ID, which the ledger attributes every sigil to.
+the validator's service ID, which the ledger attributes its ordinary sigils to.
 
 `response` is the one BIP 458 aggregate of every sigil's signature in the
 batch, taken over the blocks in order and each block's sigils in publication
@@ -803,12 +801,17 @@ the same values.
   |---|---|---|
   | `0x21` | identity ‖ balance_le ‖ nf_cur | `AccountRecord::hash`, the base of the wallet's coin seeds |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_seed`, the seed a wallet picks for a coin |
-  | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce ‖ t){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
+  | `0x26` | publisher ‖ aggregate_response ‖ (anchor_n_le64 ‖ count_u8 ‖ (P ‖ core ‖ nonce ‖ t){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
   | `0x29` | P | `H_nf`, a published key's nullifier digest `nf`, the gap tree's key in the window (`Nullifier`'s `From<PublicKey>`) |
-  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) ‖ nonce (32 bytes) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
+  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ id32` or `0x00`) ‖ nonce[32] ‖ proof system (`0x00` Mock or `0x01 ‖ family_key[32]` MORPS) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
-  | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce ‖ t){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
+  | `0x2e` | (anchor_n_le64 ‖ count_u8 ‖ (P ‖ core ‖ nonce ‖ t){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
   | `0x30` | txid ‖ vout_le32 | `deposit_coin_seed`, a deposit coin's seed `depSeed`, whose ID is `H_DEP(seed)` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
+
+  The publisher identity under L1 sequencing is its x-only public key.
+  Under validator sequencing both identity slots hold the validator service ID.
+  The validator receipt digest uses label `0x33`; the service ID uses
+  `0x3b`. See [Publisher receipts](#publisher-receipts).
 
   Retired ledger-side labels, never reused: `0x20` (the account commitment,
   now `H_ACCOUNT`), `0x23` and `0x24` (the received and outgoing leaves; a
