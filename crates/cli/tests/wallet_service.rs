@@ -16694,6 +16694,77 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A job captured at ratchet can prove and deliver after the wallet advances.
+/// The wallet owns the acknowledgement and a retry covers only the refusal.
+#[tokio::test]
+async fn confirmed_job_binds_the_wallet_finalisation_and_recipient() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let first = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&first, Some(2), None),
+            recipient(&full, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    assert!(alice.confirmed_delivery_job(&ids).is_err());
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let prove = alice
+        .confirmed_delivery_job(&[ids[0], ids[0], ids[1]])
+        .unwrap();
+    let later = alice
+        .pay_deferred(vec![recipient(&first, Some(1), None)])
+        .await
+        .unwrap()
+        .ids[0];
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    assert!(alice.confirmed_delivery_job(&[ids[0], later]).is_err());
+
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let outcomes = tokio::task::spawn_blocking(prove)
+        .await
+        .unwrap()
+        .unwrap()
+        .post()
+        .await;
+    let failed: Vec<_> = outcomes.failures().collect();
+    assert!(matches!(&failed[..], [(id, e)] if *id == ids[1] && e.is_mailbox_full()));
+    assert!(matches!(
+        bob.record_courier_outcomes(&outcomes).await,
+        Err(Error::ForeignDelivery)
+    ));
+    alice.record_courier_outcomes(&outcomes).await.unwrap();
+    assert!(alice.history()[ids[0] as usize].proof_delivered);
+    assert!(!alice.history()[ids[1] as usize].proof_delivered);
+    assert!(alice.mailbox_full(ids[1]));
+    assert!(!alice.history()[later as usize].proof_delivered);
+    assert_eq!(courier.list(&first.mailbox(), unix_now()).unwrap().len(), 1);
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A group shares one keyfile revision. Only the acknowledged recipients
 /// advance, and a refused recipient remains eligible after its backoff.
 #[tokio::test]
