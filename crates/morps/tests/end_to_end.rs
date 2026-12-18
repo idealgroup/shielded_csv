@@ -15,7 +15,7 @@ fn the_wallet_histories_are_proved_and_decided() {
     // The relations pin the same key (`morps_scsv`'s `the_key_is_pinned`).
     assert_eq!(
         key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "fec149a0b3ef79b6084db6a9d067fda1c8502d22c4373ef98de7c38883711d57"
+        "8cf066dc284abbbe149b4f1a00bea26a35bcda6430a8a3d35d84ff09084d6adb"
     );
 
     // A network's prover takes its key directory only under its family key,

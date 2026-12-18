@@ -213,8 +213,8 @@ fn the_key_is_pinned() {
         f.file("alice.prepare").len()
     );
     expect![[r#"
-        key fec149a0b3ef79b6084db6a9d067fda1c8502d22c4373ef98de7c38883711d57
-        A RowsShape { lg_rows: 12, lg_t: 3, hashes: 256 } 6f8df3e159e5f2160e1eaeae06ff6dd9b4a20adc1573122ecc6eee3498294093
+        key 8cf066dc284abbbe149b4f1a00bea26a35bcda6430a8a3d35d84ff09084d6adb
+        A RowsShape { lg_rows: 12, lg_t: 3, hashes: 256 } 2095635744a9f94d5ebad4b0893a2842c67a190e0d0ce916b11c18bbd8b9cb6c
         P RowsShape { lg_rows: 9, lg_t: 0, hashes: 32 } dfcffc6063932609e0f036daf0ece0a45d97b42295a62adcf568e431b22b7861
         files: bob.receive 107746 B, alice.prepare 95586 B"#]]
     .assert_eq(&pinned);

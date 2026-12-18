@@ -38,7 +38,7 @@ da_publish = "witness"
 # Public proof family, part of the network ID. The node and faucet read the
 # same public directory the browser gets from /morps-keys.bin; the deploy
 # installs it (deploy/morps-release.py).
-morps_key = "fec149a0b3ef79b6084db6a9d067fda1c8502d22c4373ef98de7c38883711d57"
+morps_key = "8cf066dc284abbbe149b4f1a00bea26a35bcda6430a8a3d35d84ff09084d6adb"
 morps_keys = "/etc/glasscoins/morps-keys.bin"
 # No scan_start_height: the network starts at the Mutinynet tip this node
 # first scans from, and block 1, led by the genesis deposit, is the first DA
