@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as wallet from "./client-wallet.js";
 import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha.js";
 import { readFaucetOutcome } from "./faucet.jsx";
-import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetAskUnanswered, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
 
 export { STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
@@ -19,7 +19,9 @@ const askAmount = (amounts, entry, first) => (!entry.provider ? amounts.welcome
 
 function needsPaymentHistory(entry) {
   if (entry.ambiguous && !entry.provider && entry.state === "queued" && !entry.payment_coins?.length) return true;
-  if (entry.recovery || entry.state === "recovering") return Boolean(entry.payment_coins?.length);
+  // A recovery is read against history once it names its coins, or when
+  // its answer never came back and the welcome it asks about may be held.
+  if (entry.recovery || entry.state === "recovering") return Boolean(entry.payment_coins?.length) || faucetAskUnanswered(entry);
   return !entry.ambiguous && entry.state !== "acknowledged";
 }
 
@@ -188,8 +190,8 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     const settled = await bound.update((list) => {
       const target = list.find((entry) => sameFaucetAsk(entry, candidate));
       const payment = faucetAskPayment(target, history);
-      const allocated = target?.recovery || target?.state === "recovering"
-        ? history.filter((transfer) => target.payment_coins?.includes(transfer.coin)) : payment ? [payment] : [];
+      const allocated = (target?.recovery || target?.state === "recovering") && target.payment_coins?.length
+        ? history.filter((transfer) => target.payment_coins.includes(transfer.coin)) : payment ? [payment] : [];
       return payment ? {
         rows: list.filter((entry) => entry !== target).map((entry) => entry.faucet && entry.address === target.address
           ? { ...entry, before: [...new Set([...(entry.before ?? []), ...faucetPaymentIds(allocated, target.address)])] } : entry), value: target,
@@ -461,6 +463,11 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
           // that ask keeps the mark: one automatic try per stalled welcome.
           ...(auto || (!provider && previous?.auto) ? { auto: true } : {}),
           recovery: !provider && Boolean(previousWelcome || previous?.recovery || previous?.state === "recovering"),
+          // The coins the faucet named for this welcome stay named: if this
+          // ask's own answer never comes back, they still settle it. Its
+          // answer replaces them (`faucetAdmissionPatch`), and a `new`
+          // admission clears them.
+          ...(!provider && previous?.payment_coins?.length ? { payment_coins: [...previous.payment_coins] } : {}),
           state: "asked", before: provider && previous ? previous.before ?? [] : faucetPaymentIds(baseline, address),
         });
         // A retry replaces only that logical request. Other receivers retain
@@ -764,7 +771,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
           await acknowledgeUntrackedAsk(context, candidate);
           continue;
         }
-        if (busy && !candidate.provider && candidate.state === "asked") continue;
+        // A submission under way, here or in another tab, answers or
+        // replaces its welcome ask itself.
+        if (busy && !candidate.provider && (candidate.state === "asked" || faucetAskUnanswered(candidate))) continue;
         // Activity can initially contain a persisted display cache. Receipt
         // matching waits for this wallet's authoritative SDK snapshot.
         if (fullHistory?.token !== context.token) continue;

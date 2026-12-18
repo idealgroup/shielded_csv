@@ -41,9 +41,33 @@ export function preserveFaucetOwnership(rows) {
     ? { ...entry, ambiguous: true } : entry);
 }
 
+// A welcome recovery ask whose answer never came back: the page went away
+// while it was submitted (`interrupted`), or it is still `asked` with no
+// submission under way. The faucet never named its coins, so only the
+// wallet's own history can tell that the welcome it asks about is paid.
+// Its answer carries the coins (`payment_coins`) and leaves this state.
+export function faucetAskUnanswered(ask) {
+  return Boolean(ask?.faucet && !ask.provider && ask.recovery && !ask.ambiguous && !ask.payment_coins?.length
+    && (ask.state === "asked" || ask.state === "interrupted"));
+}
+
 export function faucetAskPayment(ask, transfers) {
   if (!ask) return null;
   const recovering = ask.recovery || ask.state === "recovering";
+  if (recovering && faucetAskUnanswered(ask)) {
+    // A recovery asks about a welcome this address was already paid or
+    // has under way, so a payment held from before the ask (`before`)
+    // answers it as well as a later one: the faucet pays one welcome per
+    // address and would only redeliver it. Only a received (COMPLETED)
+    // payment of the ask's welcome amount counts. A preconfirmation is
+    // not the proof a recovery asks for, and a daily claim paid to this
+    // address by an older sign-in is a different amount, so it cannot
+    // stand in for the welcome. With no known amount the row waits for
+    // its Retry.
+    if (!ask.amount) return null;
+    return transfers.find((transfer) => transfer.direction === "INCOMING" && transfer.counterparty === ask.address
+      && transfer.status === "COMPLETED" && transfer.amount === ask.amount) ?? null;
+  }
   if (recovering) {
     // The faucet recovers specific coins, potentially several at this
     // address. A daily claim cannot stand in for a missing welcome proof.
