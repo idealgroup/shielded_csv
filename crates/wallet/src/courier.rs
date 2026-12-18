@@ -252,9 +252,19 @@ impl CourierClient {
         sender: Option<&PrivateKey>,
         message: &CourierMessage<P>,
     ) -> Result<Delivered, ClientError> {
-        let envelope =
-            seal_message_for(self.hrp, to, sender, message).ok_or(ClientError::Unsendable)?;
+        let envelope = self.seal(to, sender, message)?;
         self.post(to, &envelope).await
+    }
+
+    /// The envelope [`Self::send`] would post: sealing is randomised, so a
+    /// caller that may post the same message again keeps these bytes.
+    pub fn seal<P: AccountProver>(
+        &self,
+        to: &MailboxOpening,
+        sender: Option<&PrivateKey>,
+        message: &CourierMessage<P>,
+    ) -> Result<Vec<u8>, ClientError> {
+        seal_message_for(self.hrp, to, sender, message).ok_or(ClientError::Unsendable)
     }
 
     /// Post `envelope` to the mailbox of the address `to` opens; the courier

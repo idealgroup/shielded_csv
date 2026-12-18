@@ -155,6 +155,15 @@ impl<P: AccountProver> Default for DeliveryBatch<P> {
 #[derive(Clone)]
 struct PreparedDelivery<P: AccountProver> {
     proof: SentCoin<P>,
+    route: DeliveryRoute,
+    /// Whether an upload of this handoff has started: such a handoff is
+    /// retried as it is within a one-at-a-time batch, but not carried over
+    /// ([`DeliveryBatch::carry_over`]).
+    uploaded: bool,
+}
+
+#[derive(Clone)]
+struct DeliveryRoute {
     client: CourierClient,
     opening: MailboxOpening,
     sender: Option<PrivateKey>,
@@ -162,10 +171,6 @@ struct PreparedDelivery<P: AccountProver> {
     card: Option<PaymentRequest>,
     /// The note that goes with the coin ([`Recipient::note`]).
     note: Option<Vec<u8>>,
-    /// Whether an upload of this handoff has started: such a handoff is
-    /// retried as it is within a one-at-a-time batch, but not carried over
-    /// ([`DeliveryBatch::carry_over`]).
-    uploaded: bool,
 }
 
 /// How a delivery pass ([`WalletService::deliver_groups`]) orders its
@@ -190,12 +195,145 @@ enum DeliveryMode {
     OneAtATime,
 }
 
+/// The most handoffs one group of grouped delivery
+/// ([`WalletService::deliver_grouped_while`]) or of a confirmed batch's
+/// worker ([`ConfirmedDeliveries::post_next`]) posts before its outcomes are
+/// saved.
+const DELIVERY_GROUP: usize = 16;
+
 impl DeliveryMode {
     fn width(self) -> usize {
         match self {
-            Self::Grouped => 16,
+            Self::Grouped => DELIVERY_GROUP,
             Self::OneAtATime => 1,
         }
+    }
+}
+
+impl<P: AccountProver> PreparedDelivery<P> {
+    async fn post(&self) -> Result<courier::Delivered, courier::ClientError> {
+        let message = self.message();
+        self.route
+            .client
+            .send(&self.route.opening, self.route.sender.as_ref(), &message)
+            .await
+    }
+
+    /// The sealed envelope [`Self::post`] posts; sealing is randomised.
+    fn seal(&self) -> Result<Vec<u8>, courier::ClientError> {
+        self.route.client.seal(
+            &self.route.opening,
+            self.route.sender.as_ref(),
+            &self.message(),
+        )
+    }
+
+    /// Post `envelope`, as [`Self::seal`] made it.
+    async fn post_sealed(
+        &self,
+        envelope: &[u8],
+    ) -> Result<courier::Delivered, courier::ClientError> {
+        self.route.client.post(&self.route.opening, envelope).await
+    }
+
+    fn message(&self) -> CourierMessage<P> {
+        handoff_message(
+            CoinHandoff::Coin(Box::new(self.proof.clone())),
+            self.route.card.clone(),
+            self.route.note.clone(),
+        )
+    }
+}
+
+/// Immutable handoffs from one newly confirmed sigil, all under its one
+/// shared proof ([`WalletService::confirmed_delivery_job`]), posted a group
+/// at a time ([`Self::post_next`]).
+pub struct ConfirmedDeliveries<P: AccountProver> {
+    instance: [u8; 16],
+    /// Handoffs not yet posted, the one being posted first.
+    deliveries: VecDeque<(u64, PreparedDelivery<P>)>,
+    /// The completed posts of the group in progress, held here until the
+    /// group is returned so that a cancelled [`Self::post_next`] loses none.
+    group: Vec<Posted>,
+    /// The sealed envelope of the front handoff, kept from its first post
+    /// until a post of it completes: a post resumed after a cancelled one
+    /// sends the same bytes, which a courier that took them stores once.
+    sealed: Option<Vec<u8>>,
+}
+
+/// One group's courier results, to record on the originating wallet
+/// ([`WalletService::record_courier_outcomes`]).
+pub struct DeliveryOutcomes {
+    instance: [u8; 16],
+    posts: Vec<Posted>,
+    /// Whether the courier's refusals have been applied to the wallet's
+    /// backoff: once per post, however often the outcomes are recorded.
+    refusals_applied: bool,
+}
+
+/// One post of [`DeliveryOutcomes`].
+struct Posted {
+    id: u64,
+    result: Result<courier::Delivered, courier::ClientError>,
+    /// Whether the payment has been ranked as a failed delivery for this
+    /// post ([`WalletService::record_delivery_failure`]): at most once, so
+    /// recording the outcomes again does not move it behind later failures.
+    ranked: bool,
+}
+
+impl DeliveryOutcomes {
+    /// The payments the group posted, in order.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.posts.iter().map(|post| post.id)
+    }
+
+    /// The posts the courier did not take, with its errors.
+    pub fn failures(&self) -> impl Iterator<Item = (u64, &courier::ClientError)> {
+        self.posts
+            .iter()
+            .filter_map(|post| post.result.as_ref().err().map(|e| (post.id, e)))
+    }
+}
+
+impl<P: AccountProver> ConfirmedDeliveries<P> {
+    /// Post the next group of up to 16 handoffs, one after another, without
+    /// holding a wallet guard; `None` once all have been posted. The caller
+    /// records each group's outcomes before posting the next, so a stalled
+    /// upload holds back only the acknowledgements of its own group.
+    ///
+    /// Cancel-safe: the job keeps the group in progress, both the outcomes
+    /// of posts that completed and the handoff being posted, until the group
+    /// is returned. Called again after a cancelled call, it posts that
+    /// handoff again, as the same sealed envelope (the courier stores a
+    /// repeated envelope once, and the recipient takes a repeated coin
+    /// once), and returns the whole group, the outcomes already completed
+    /// included.
+    pub async fn post_next(&mut self) -> Option<DeliveryOutcomes> {
+        while self.group.len() < DELIVERY_GROUP {
+            let Some((id, prepared)) = self.deliveries.front() else {
+                break;
+            };
+            let id = *id;
+            let result = match &self.sealed {
+                Some(envelope) => prepared.post_sealed(envelope).await,
+                None => match prepared.seal() {
+                    Ok(envelope) => prepared.post_sealed(self.sealed.insert(envelope)).await,
+                    Err(e) => Err(e),
+                },
+            };
+            self.sealed = None;
+            self.deliveries.pop_front();
+            self.group.push(Posted {
+                id,
+                result,
+                ranked: false,
+            });
+        }
+        (!self.group.is_empty()).then(|| DeliveryOutcomes {
+            instance: self.instance,
+            posts: std::mem::take(&mut self.group),
+            refusals_applied: false,
+        })
     }
 }
 
@@ -1174,6 +1312,8 @@ pub enum Error {
     NothingPending,
     /// No sent payment with this id.
     NoSuchPayment(u64),
+    /// Courier results captured from a different wallet instance.
+    ForeignDelivery,
     /// A bare coin code was handed over where only a coin proof credits.
     NeedsProof,
     /// The detached handoff cannot be read or opened by this wallet.
@@ -1501,6 +1641,7 @@ impl std::fmt::Display for Error {
             Error::NothingPending => {
                 write!(f, "nothing to ratchet on: no finalisation is pending")
             }
+            Error::ForeignDelivery => write!(f, "courier results belong to another wallet"),
             Error::NoSuchPayment(id) => write!(f, "no sent payment with id {id}"),
             Error::NeedsProof => write!(
                 f,
@@ -7609,7 +7750,7 @@ impl<P: AccountProver> WalletService<P> {
     /// The client that posts payment `payment`'s handoff: to its courier,
     /// through the route this service delivers to that courier by now
     /// ([`Self::set_local_delivery`]).
-    fn delivery_route(&self, payment: u64) -> Result<CourierClient, Error> {
+    fn delivery_courier(&self, payment: u64) -> Result<CourierClient, Error> {
         let transfer = self
             .transfer(payment)
             .ok_or(Error::NoSuchPayment(payment))?;
@@ -7813,16 +7954,116 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<PreparedDelivery<P>, Error> {
         let transfer = self.transfer(id).ok_or(Error::NoSuchPayment(id))?;
         Ok(PreparedDelivery {
-            client: self.delivery_route(id)?,
-            sender: transfer
-                .sender_card
-                .map(|index| self.wallet.mailbox_key(index)),
-            card: self.attached_card(&transfer)?,
-            opening: transfer.recipient_opening.ok_or(Error::NoOpening(id))?,
-            note: self.wallet.note(&transfer.coin).map(<[u8]>::to_vec),
+            route: self.delivery_route(&transfer)?,
             proof: self.delivery_proof_reusing(id, previous)?,
             uploaded: false,
         })
+    }
+
+    fn delivery_route(&self, transfer: &Transfer) -> Result<DeliveryRoute, Error> {
+        let courier = transfer.courier.as_ref().ok_or(Error::NoCourier)?;
+        Ok(DeliveryRoute {
+            client: self.delivery_client(courier)?,
+            sender: transfer
+                .sender_card
+                .map(|index| self.wallet.mailbox_key(index)),
+            card: self.attached_card(transfer)?,
+            opening: transfer
+                .recipient_opening
+                .ok_or(Error::NoOpening(transfer.id))?,
+            note: self.wallet.note(&transfer.coin).map(<[u8]>::to_vec),
+        })
+    }
+
+    /// Snapshot a single ratcheted batch for a worker. Every route and witness
+    /// comes from the wallet. Proving, encryption and HTTP can run off-lock.
+    pub fn confirmed_delivery_job(
+        &self,
+        ids: &[u64],
+    ) -> Result<impl FnOnce() -> Result<ConfirmedDeliveries<P>, Error> + use<P>, Error> {
+        let instance = self.wallet.instance();
+        let mut seen = HashSet::new();
+        let mut routes = Vec::with_capacity(ids.len());
+        let mut codes = Vec::with_capacity(ids.len());
+        for &id in ids.iter().filter(|&&id| seen.insert(id)) {
+            let transfer = self
+                .transfer(id)
+                .filter(|t| {
+                    t.direction == Direction::Sent
+                        && t.status == Status::Confirmed
+                        && !t.proof_delivered
+                })
+                .ok_or(Error::NoSuchPayment(id))?;
+            codes.push(transfer.coin_code());
+            routes.push((id, self.delivery_route(&transfer)?));
+        }
+        let prove = self.wallet.finalised_batch_job(&codes)?;
+        Ok(move || {
+            let coins = prove()?;
+            Ok(ConfirmedDeliveries {
+                instance,
+                sealed: None,
+                deliveries: routes
+                    .into_iter()
+                    .zip(coins)
+                    .map(|((id, route), proof)| {
+                        let prepared = PreparedDelivery {
+                            route,
+                            proof,
+                            uploaded: false,
+                        };
+                        (id, prepared)
+                    })
+                    .collect(),
+                group: Vec::new(),
+            })
+        })
+    }
+
+    /// Persist one group's per-recipient outcomes
+    /// ([`ConfirmedDeliveries::post_next`]) on the wallet that created the
+    /// job, in one revision. Returns the entries that could not be recorded,
+    /// each under its own id; the rest are saved without them. Like grouped
+    /// delivery's own attempts, a post the courier did not take, an entry
+    /// that could not be recorded, and every post of a group whose save
+    /// failed are ranked as failed deliveries ([`Self::delivery_order`]), so
+    /// ordinary passes try them after payments that have not failed; a saved
+    /// acknowledgement clears the rank. Both a refusal's backoff
+    /// ([`Self::delivery_due`]) and that rank are applied once per post: the
+    /// same outcomes recorded again, after a failed save, extend no backoff
+    /// and move no payment behind later failures.
+    pub async fn record_courier_outcomes(
+        &mut self,
+        outcomes: &mut DeliveryOutcomes,
+    ) -> Result<Vec<(u64, Error)>, Error> {
+        if self.wallet.instance() != outcomes.instance {
+            return Err(Error::ForeignDelivery);
+        }
+        if !outcomes.refusals_applied {
+            outcomes.refusals_applied = true;
+            for post in &outcomes.posts {
+                if let Err(e) = &post.result {
+                    self.record_refusal(post.id, e);
+                }
+            }
+        }
+        let statuses: Vec<_> = outcomes
+            .posts
+            .iter()
+            .map(|post| (post.id, post.result.is_ok()))
+            .collect();
+        let mut rejected = Vec::new();
+        let saved = self.record_deliveries(&statuses, &mut rejected).await;
+        for post in &mut outcomes.posts {
+            let failed = post.result.is_err()
+                || saved.is_err()
+                || rejected.iter().any(|(id, _)| *id == post.id);
+            if failed && !post.ranked {
+                post.ranked = true;
+                self.record_delivery_failure(post.id);
+            }
+        }
+        saved.map(|()| rejected)
     }
 
     async fn deliver_groups<L, F, G, C, U>(
@@ -7934,8 +8175,8 @@ impl<P: AccountProver> WalletService<P> {
                         if !kept.uploaded && !wallet.delivery_reuses(id, &kept.proof.prepared) {
                             *slot = None;
                         } else {
-                            match wallet.delivery_route(id) {
-                                Ok(client) => kept.client = client,
+                            match wallet.delivery_courier(id) {
+                                Ok(client) => kept.route.client = client,
                                 Err(e) => {
                                     wallet.record_delivery_attempt(order, at);
                                     wallet.record_delivery_failure(id);
@@ -7999,15 +8240,7 @@ impl<P: AccountProver> WalletService<P> {
                     .expect("prepared");
                 prepared.uploaded = true;
                 on_upload();
-                let message = handoff_message(
-                    CoinHandoff::Coin(Box::new(prepared.proof.clone())),
-                    prepared.card.clone(),
-                    prepared.note.clone(),
-                );
-                let result = prepared
-                    .client
-                    .send(&prepared.opening, prepared.sender.as_ref(), &message)
-                    .await;
+                let result = prepared.post().await;
                 outcomes.push((at, id, result));
             }
             if outcomes.is_empty() {
