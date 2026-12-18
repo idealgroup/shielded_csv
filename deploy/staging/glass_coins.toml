@@ -214,6 +214,8 @@ issuer = "https://DEPLOY_HOST/faucet"
 # enrolled before it (deploy/staging/restart-node.sh).
 data_dir = "/var/lib/glass-faucet-test/faucet"
 courier = "https://DEPLOY_HOST/courier"
+# Only sealed payments for this exact public courier use its local listener.
+local_delivery = true
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
 # in glass-faucet-test-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:9541"

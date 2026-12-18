@@ -98,6 +98,12 @@ of 2,390,000 is a conservative ceiling of 1,000 full weeks plus welcomes.
 Late enrolment reduces actual issuance. This allocation sets no BTC budget.
 
 Wallets sign courier requests for the exact HTTPS `/courier` origin and path.
+For the single-host launch, keep `[faucet] local_delivery = true` and verify
+that `[courier] addr` is a loopback listener reachable from the faucet.
+Only the faucet's sealed payment uploads go directly there. Confirm a
+welcome and a redemption reach their distinct mailboxes through the public
+wallet. If the courier moves off-host, disable local delivery and retest
+the proxy path before cutover.
 The courier keeps 64-entry mailboxes for seven days in a 1,024 MiB store.
 Encrypted backups have a separate 256 MiB cap and a 365-day TTL from upload.
 Users need the backup as well as the words. The faucet origin serves

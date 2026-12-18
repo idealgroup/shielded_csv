@@ -76,6 +76,11 @@ class PublicWallet(unittest.TestCase):
         self.assertEqual(wallet["faucet_page"], "https://claims.example/")
         self.assertEqual(wallet["names"], "https://claims.example/faucet/names")
         self.assertEqual(wallet["faucet_wallet_origin"], "https://wallet.example")
+        for template in (config, STAGING):
+            self.assertTrue(node_config.boolean(template, "faucet", "local_delivery"))
+            self.assertTrue(node_config.boolean(template, "courier", "enable"))
+            self.assertEqual(node_config.setting(template, "faucet", "courier"),
+                             node_config.setting(template, "courier", "url"))
         for section, key in [("courier", "url"), ("wallet", "courier"), ("faucet", "courier")]:
             self.assertEqual(node_config.setting(config, section, key), wallet["courier"])
         for key in ["mailbox_cap", "store_cap_mb", "ttl_hours", "backup_cap_mb", "backup_ttl_days"]:

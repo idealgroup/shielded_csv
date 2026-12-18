@@ -98,10 +98,10 @@ made_run_dir=
 [ -n "${RUN_DIR:-}" ] || { RUN_DIR=$(run_dir "$name"); made_run_dir=1; }
 # The spike takes a 4 KiB first backup upload per wallet, every fourth fill
 # key: a dataset of its own, so the others' is not regenerated.
-data_args=()
+data_args=("${LOAD_SIGILS:-100000}" "${LOAD_CAS_KEYS:-64}" "${LOAD_CAS_STEPS:-1000}" "${LOAD_FILL_KEYS:-1200}")
 if [ "$script" = spike ]; then
   DATA=${DATA:-$(data_dir data-spike)}
-  data_args=("${LOAD_SIGILS:-100000}" 64 1000 "${LOAD_FILL_KEYS:-64000}")
+  data_args[3]="${LOAD_FILL_KEYS:-64000}"
   [ -z "${PROOFS:-}" ] || data_args+=(--proofs "${SPIKE_PROOFS:-8000}" --proof-bytes "${PROOF_BYTES:=204800}")
   export PROOF_BYTES
 fi
@@ -115,7 +115,34 @@ RUN_DIR=$(cd "$RUN_DIR" && pwd)
 reserve "$RUN_DIR" || { [ -z "$made_run_dir" ] || rmdir "$RUN_DIR"; exit 1; }
 ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} ${WEB:+18300 18310} || exit 1
 host_line
+[ ! -e "$RUN_DIR/validator.key" ] && [ ! -e "$RUN_DIR/validator.key.used" ] && [ ! -e "$RUN_DIR/validator" ] ||
+  { echo "use a fresh RUN_DIR for the test signer" >&2; exit 1; }
 render_config "$RUN_DIR/node.toml"
+# Fresh memory-DA runs have no previous signer. Never clone or rewind a
+# validator with used leaves when switching the workload or genesis.
+if grep -qx 'service_key = "VALIDATOR_SERVICE_KEY"' "$RUN_DIR/node.toml"; then
+  (
+    set +x
+    umask 077
+    cd "$RUN_DIR"
+    seed=$(openssl rand -hex 32)
+    service=$(GLASS_SERVICE_SEED="$seed" "$GLASS" node keygen --out validator.key --leaves 0 65536 --data-dir validator)
+    pattern='^service_key = "[0-9a-f]{98}"$'
+    [[ "$service" =~ $pattern ]] || exit 1
+    sed "s/^service_key = .*/$service/" node.toml >node.toml.tmp
+    mv node.toml.tmp node.toml
+  )
+fi
+if [ -n "${LOAD_MORPS_KEYS:-}" ]; then
+  family=$("$GLASS" morps key "$LOAD_MORPS_KEYS")
+  [[ "$family" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  cp "$LOAD_MORPS_KEYS" "$RUN_DIR/morps-keys.bin"
+  {
+    printf 'morps_key = "%s"\nmorps_keys = "morps-keys.bin"\n' "$family"
+    cat "$RUN_DIR/node.toml"
+  } >"$RUN_DIR/node.toml.tmp"
+  mv "$RUN_DIR/node.toml.tmp" "$RUN_DIR/node.toml"
+fi
 export_urls
 caddy_port=$(port 18400)
 if [ -n "${CADDY:-}" ]; then
@@ -133,11 +160,16 @@ fi
 if [ -n "${FAUCET:-}" ]; then
   export FAUCET_URL=http://127.0.0.1:$(port 18140) WELCOME_URL=http://127.0.0.1:$(port 18141) FAUCET_DATA=$RUN_DIR
   oauth=http://127.0.0.1:$(port 18150)
+  case ${FAUCET_LOCAL_DELIVERY:-true} in
+    true|false) ;;
+    *) echo "FAUCET_LOCAL_DELIVERY must be true or false" >&2; exit 1 ;;
+  esac
   # As deploy/glass_coins.toml's, with a campaign from today (UTC) and no
   # enrolment limits; its requests name the node's courier.
   cat >>"$RUN_DIR/node.toml" <<TOML
 
 [faucet]
+local_delivery = ${FAUCET_LOCAL_DELIVERY:-true}
 addr = "127.0.0.1:$(port 18140)"
 url = "$FAUCET_URL"
 app = "http://127.0.0.1:$(port 18300)/"
@@ -307,7 +339,7 @@ echo "$header" >samples.csv
 ) &
 sampler=$!
 
-k6=(k6 run -q --no-usage-report)
+k6=(k6 run -q --no-usage-report -e "SEQUENCING=${SEQUENCING:-l1}")
 # The flood example's services, at the moved ports; its courier is the one
 # signatures name, [courier] url.
 flood_urls=(--publisher "$PUBLISHER" --vrpc "$VRPC" --archive "$ARCHIVE" --validator "$VALIDATOR" --explorer "$EXPLORER"
@@ -384,6 +416,7 @@ if [ -n "${FAUCET:-}" ] && [ -f summary.json ]; then
            printf "welcomes: %d made while the load ran, %d still queued when it ended\n", during, accepted - during
            printf "delivered: %d of %d recipients (%d welcomes, %d redeems paid), %d proofs at them (%d re-deliveries)\n",
            owed - missing, owed, accepted, redeemed, files, files - (owed - missing) }' faucet.log
+  echo "faucet courier HTTP 429 responses: $(grep -c 'courier returned 429' faucet.log || true)"
   grep -cE "faucet: (publishing|ratcheting|a payout failed|delivering|recovering|[0-9]+ welcomes not paid)" faucet.log | awk '$1 > 0 {print "faucet errors in faucet.log: " $1}' || true
 fi
 # In braces with stderr dropped, so the shell does not report the jobs killed.

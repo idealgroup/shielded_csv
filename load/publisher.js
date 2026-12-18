@@ -16,6 +16,8 @@ export const first = Number(__ENV.FIRST_SIGIL || 5000); // the seed script uses 
 const backlogged = new Counter('backlogged');
 const resent = new Counter('resent_409');
 const accepted = new Counter('accepted');
+// Receipt::to_bytes: BIP340 on L1, leanXMSS under validator sequencing.
+const receiptBytes = __ENV.SEQUENCING === 'validator' ? 1637 : 64;
 
 export const options = plan(['publisher POST /tx', 'publisher GET /status', 'publisher GET /health'], 'run', { checks: ['rate==1'] });
 
@@ -28,7 +30,7 @@ export function run() {
   });
   if (res.status === 429) backlogged.add(1);
   else if (res.status === 409) resent.add(1);
-  else if (check(res, { 'accepted with a 64-byte receipt': (r) => r.status === 200 && r.body.byteLength === 64 })) accepted.add(1);
+  else if (check(res, { [`accepted with a ${receiptBytes}-byte receipt`]: (r) => r.status === 200 && r.body.byteLength === receiptBytes })) accepted.add(1);
   if (n % 10 === 0) {
     get(`${U.publisher}/status`, 'publisher GET /status');
     get(`${U.publisher}/health`, 'publisher GET /health');

@@ -1656,6 +1656,8 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// How far the couriers' clocks are ahead of this wallet's own, which
     /// courier clients keep up to date ([`CourierClient::with_clock`]).
     courier_skew: Arc<AtomicI64>,
+    /// Exact public URL and the host's direct client for payment posts only.
+    local_delivery: Option<(String, CourierClient)>,
     /// What receiving remembers of the proofs it has checked.
     proofs_seen: ProofsSeen<P>,
     listeners: Vec<Listener>,
@@ -2324,6 +2326,7 @@ impl<P: AccountProver> WalletService<P> {
         )
         .await?;
         reopened.keyfile_reader = self.keyfile_reader;
+        reopened.local_delivery.clone_from(&self.local_delivery);
         if reopened.wallet.same_backup_state(&self.wallet) {
             reopened.backed_up = self.backed_up;
             reopened.backup_due = self.backup_due;
@@ -2405,6 +2408,7 @@ impl<P: AccountProver> WalletService<P> {
             keyfile_reader: Wallet::from_keyfile_with_prover,
             clock: default_clock(),
             courier_skew: Arc::default(),
+            local_delivery: None,
             proofs_seen: ProofsSeen::default(),
             listeners: Vec::new(),
             receipt_hook: None,
@@ -2503,6 +2507,45 @@ impl<P: AccountProver> WalletService<P> {
             CourierClient::with_transport(url, self.transport.clone(), self.network.chain.hrp())?
                 .with_clock(self.clock.clone(), self.courier_skew.clone()),
         )
+    }
+
+    /// Route sealed payment uploads for one public courier to its local
+    /// listener. This is host configuration, never taken from a payment
+    /// request or saved in a keyfile. Signed operations use the public URL.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_local_delivery(
+        &mut self,
+        public: &str,
+        addr: std::net::SocketAddr,
+    ) -> Result<(), Error> {
+        check_courier_url(public)?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(courier::ClientError::BadUrl(
+                "expected a loopback courier listener".into(),
+            )
+            .into());
+        }
+        let local = if addr.port() == 80 {
+            format!("http://{}", addr.to_string().trim_end_matches(":80"))
+        } else {
+            format!("http://{addr}")
+        };
+        let client = CourierClient::with_transport(
+            &local,
+            crate::transport::ReqwestTransport::direct(),
+            self.network.chain.hrp(),
+        )?;
+        self.local_delivery = Some((public.to_owned(), client));
+        Ok(())
+    }
+
+    fn delivery_client(&self, url: &str) -> Result<CourierClient, Error> {
+        if let Some((public, client)) = &self.local_delivery
+            && url == public
+        {
+            return Ok(client.clone());
+        }
+        self.courier_client(url)
     }
 
     fn mailbox(&self, index: u32) -> Mailbox {
@@ -7192,7 +7235,7 @@ impl<P: AccountProver> WalletService<P> {
                 let message =
                     handoff_message(handoff.clone(), self.attached_card(&transfer)?, note);
                 let posted = self
-                    .courier_client(&url)?
+                    .delivery_client(&url)?
                     .send(&opening, sender.as_ref(), &message)
                     .await;
                 match posted {
@@ -7447,7 +7490,7 @@ impl<P: AccountProver> WalletService<P> {
                         .map(<[u8]>::to_vec);
                     Ok::<_, Error>(PreparedDelivery {
                         proof: wallet.delivery_proof(id)?,
-                        client: wallet.courier_client(&courier)?,
+                        client: wallet.delivery_client(&courier)?,
                         sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
                         card,
                         opening,
@@ -11400,6 +11443,47 @@ mod tests {
         assert!(service.proofs_seen.verified(&junk.sigil).is_none());
         assert!(service.check_prepared(&junk).is_err());
         assert!(!service.check_prepared(&genuine).unwrap());
+    }
+
+    #[tokio::test]
+    async fn local_delivery_only_routes_posts_to_the_exact_courier() {
+        let (store, url, dir) = courier_at("local-delivery").await;
+        let addr = url.strip_prefix("http://").unwrap().parse().unwrap();
+        let public = "https://wallet.example/courier";
+        let mut wallet = service();
+        wallet.set_courier(Some(public.into())).unwrap();
+        assert!(
+            wallet
+                .set_local_delivery(public, "192.0.2.1:9510".parse().unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            wallet.delivery_client(public).unwrap().origin(),
+            "https://wallet.example"
+        );
+        wallet.set_local_delivery(public, addr).unwrap();
+        assert_eq!(
+            wallet.courier_client(public).unwrap().origin(),
+            "https://wallet.example"
+        );
+        assert_eq!(
+            wallet
+                .delivery_client("https://wallet.example/courier-other")
+                .unwrap()
+                .origin(),
+            "https://wallet.example"
+        );
+        assert_eq!(
+            wallet.request_at(0, None, None).unwrap().courier.as_deref(),
+            Some(public)
+        );
+
+        let local = wallet.delivery_client(public).unwrap();
+        assert_eq!(local.origin(), url);
+        let opening = wallet.wallet.opening_at(0);
+        local.post(&opening, b"sealed").await.unwrap();
+        assert_eq!(store.list(&opening.mailbox(), unix_now()).unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A courier over a store of its own in a fresh directory: the store,
