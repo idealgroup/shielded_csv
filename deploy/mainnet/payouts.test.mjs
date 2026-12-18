@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createWithdrawRails } from "../../web/client/src/withdraw.js";
-import { payoutServer, preflight } from "./payouts.mjs";
+import { checkMode, payoutServer, preflight } from "./payouts.mjs";
 
 const network = {
   chain: "main", sequencing: "validator", validator: "11".repeat(49),
@@ -74,6 +74,77 @@ async function serve(t, state, pins = policy, now = () => Date.parse(policy.open
   return (path, options) => fetch(`http://127.0.0.1:${server.address().port}${path}`, options);
 }
 
+const deferred = { network_id: policy.network_id, withdrawals: "deferred" };
+
+test("deferral requires explicit agreement, the launch network and no provider settings", async () => {
+  const { wallet } = fixture();
+  checkMode("deferred", deferred);
+  checkMode("providers", policy);
+  assert.throws(() => checkMode("providers", deferred));
+  assert.throws(() => checkMode("deferred", policy));
+  for (const changed of [
+    { network_id: "55".repeat(32) }, { withdrawals: "off" }, { withdrawals: null },
+    { address: policy.address }, { ...policy },
+  ]) assert.throws(() => payoutServer(wallet, network, { ...deferred, ...changed }));
+  assert.throws(() => payoutServer(wallet, network, { network_id: policy.network_id }));
+  for (const changed of [{ chain: "test" }, { withdraw: "https://other.example/bridge" }]) {
+    assert.throws(() => payoutServer(wallet, { ...network, ...changed }, deferred));
+  }
+  const calls = [];
+  for (const mode of ["first", "upgrade"]) {
+    await preflight(wallet, network, deferred, mode, url => calls.push(url));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("one wallet rediscovers providers after deferral, without a new network or an early opening", async t => {
+  const state = fixture();
+  const opening = Date.parse(policy.opens_at);
+  let time = opening - 120000;
+  let get = await serve(t, state, deferred, () => time);
+  const rails = createWithdrawRails({
+    url: "/bridge", fetch: (...args) => get(...args), usable: state.wallet.usable_bridge_status, clock: () => time,
+  });
+  await rails.check();
+  assert.ok(rails.configured && !rails.available);
+  const response = await get("/bridge/status");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { withdrawals: "deferred" });
+  assert.equal((await get("/lightning/status")).status, 503);
+  const stillDeferred = get;
+
+  time = opening - 60000;
+  get = await serve(t, fixture(), policy, () => time);
+  await rails.recheck();
+  assert.ok(!rails.available);
+  time = opening;
+  await rails.recheck();
+  assert.ok(rails.available);
+  assert.equal(await rails.lightning(), state.bridge.lightning);
+  // Time alone never enables a site that has stayed in deferred mode.
+  assert.deepEqual(await (await stillDeferred("/bridge/status")).json(), { withdrawals: "deferred" });
+  assert.deepEqual(state.calls, []);
+});
+
+test("loopback and public probes require the approved mode even on upgrades", () => {
+  const script = fileURLToPath(new URL("./check-discovery.py", import.meta.url));
+  const disabled = { withdrawals: "deferred" };
+  const scheduled = { bridge: "test", gate: {}, opens_at: policy.opens_at };
+  for (const [mode, body, code, expected] of [
+    ["deferred", disabled, 503, 0], ["deferred", {}, 503, 1], ["deferred", scheduled, 503, 1],
+    ["deferred", { ...disabled, gate: {} }, 503, 1], ["deferred", disabled, 200, 1],
+    ["providers", disabled, 503, 1],
+  ]) {
+    for (const args of [["true"], ["false", "https://wallet.example/lightning"]]) {
+      const [first, ...origin] = args;
+      const result = spawnSync("python3", ["-I", script, JSON.stringify(body), String(code), first,
+        "2026-12-18T08:00:00+00:00", ...origin], { env: { ...process.env, MAINNET_WITHDRAWALS: mode } });
+      assert.equal(result.status, expected, result.stderr.toString());
+    }
+  }
+});
+
 test("the wallet gets recovery only until midnight Pacific, then both withdrawal routes", async t => {
   const state = fixture();
   const opening = Date.parse("2026-12-25T00:00:00-08:00");
@@ -104,7 +175,8 @@ test("first-start probes distinguish scheduled closure from outage and premature
     const script = fileURLToPath(new URL("./check-discovery.py", import.meta.url));
     const stamp = new Date(at).toISOString().replace("Z", "+00:00");
     for (const args of [[], [state.bridge.lightning]]) {
-      const result = spawnSync("python3", ["-I", script, body, String(code), String(first), stamp, ...args]);
+      const result = spawnSync("python3", ["-I", script, body, String(code), String(first), stamp, ...args],
+                               { env: { ...process.env, MAINNET_WITHDRAWALS: "providers" } });
       assert.equal(result.status, expected, result.stderr.toString());
     }
   };
@@ -303,6 +375,7 @@ test("the compiled wallet accepts the adapter's gate and rejects an incomplete s
   { skip: !existsSync(wasm) && "build web/client/pkg to exercise the wallet" }, async () => {
     const { default: init, GlassWallet } = await import("../../web/client/pkg/glass_wallet.js");
     await init({ module_or_path: await readFile(wasm) });
+    assert.equal(GlassWallet.usable_bridge_status('{"withdrawals":"deferred"}'), false);
     const { bridge } = fixture();
     bridge.bridge = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
     assert.equal(GlassWallet.usable_bridge_status(JSON.stringify(bridge)), true);

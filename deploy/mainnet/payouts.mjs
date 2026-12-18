@@ -15,13 +15,24 @@ function requireMatch(ok) {
   if (!ok) throw new Error("Payout configuration does not match the launch network");
 }
 
+// Check the release's choice against the operator's policy both before
+// installation and on a plain service restart.
+export function checkMode(mode, policy) {
+  requireMatch(mode === (policy.withdrawals === "deferred" ? "deferred" : "providers"));
+}
+
 function checkConfig(wallet, network, policy) {
   const origin = new URL(network.courier).origin;
   requireMatch(origin.startsWith("https://") && network.courier === origin + "/courier"
     && network.withdraw === origin + "/bridge" && network.chain === "main"
     && network.sequencing === "validator" && serviceKey.test(network.validator)
     && digest.test(policy.network_id) && wallet.network_id(network) === policy.network_id
-    && digest.test(policy.bridge) && policy.bridge !== network.validator
+    && typeof wallet.usable_lightning_request === "function");
+  if (Object.hasOwn(policy, "withdrawals")) {
+    requireMatch(policy.withdrawals === "deferred" && Object.keys(policy).length === 2);
+    return origin;
+  }
+  requireMatch(digest.test(policy.bridge) && policy.bridge !== network.validator
     && /^0[23][a-f0-9]{96}$/.test(policy.gate_key)
     && digest.test(policy.lightning_recipient) && digest.test(policy.lightning_mailbox)
     && digest.test(policy.lightning_identity)
@@ -29,8 +40,7 @@ function checkConfig(wallet, network, policy) {
     && [policy.bitcoin_budget_sats, policy.lightning_budget_sats].every(
       amount => Number.isSafeInteger(amount) && amount > 0)
     && policy.opens === "2026-12-25" && policy.opens_at === "2026-12-25T08:00:00Z"
-    && policy.epoch === "mainnet-1"
-    && typeof wallet.usable_lightning_request === "function");
+    && policy.epoch === "mainnet-1");
   if (policy.closes != null) {
     requireMatch(/^\d{4}-\d{2}-\d{2}$/.test(policy.closes) && policy.closes >= policy.opens
       && new Date(policy.closes).toISOString().slice(0, 10) === policy.closes);
@@ -132,6 +142,7 @@ async function provider(fetch, port) {
 // and, for the bridge, separately for claim recovery (`recovery`).
 function checkProviders(wallet, network, policy, fetch) {
   const origin = checkConfig(wallet, network, policy);
+  if (policy.withdrawals === "deferred") return async () => ({ deferred: true });
   return async () => {
     const [bitcoin, lightning] = await Promise.all([provider(fetch, 9560), provider(fetch, 9575)]);
     const open = ({ healthy, status }, check) => healthy && status ? passes(() => {
@@ -151,19 +162,22 @@ function checkProviders(wallet, network, policy, fetch) {
 // The discovery answers: each route's HTTP status and JSON body. Both rails
 // open together. A closed bridge still offers claim recovery when its
 // pinned key and post gate match. A non-2xx answer is inconclusive to the
-// web app, so the bridge route answers 200 with recovery fields or `{}`.
-function answer({ recovery, bridge, lightning }) {
+// web app, so the bridge route answers 200 with a deferral, recovery fields
+// or `{}`.
+function answer({ deferred, recovery, bridge, lightning }) {
+  if (deferred) return { bitcoin: [200, { withdrawals: "deferred" }], lightning: [503, {}] };
   if (bridge && lightning) return { bitcoin: [200, bridge], lightning: [200, lightning] };
   return { bitcoin: [200, recovery ?? {}], lightning: [503, {}] };
 }
 
 // The installer's check of the candidate SDK, policy and providers. The
-// policy and SDK must always pass. First start requires both providers open.
+// policy and SDK must always pass. Initial provider activation requires both.
 // A routine upgrade proceeds while a provider is down or paused, as
 // discovery then closes new withdrawals: it returns what it would answer.
 export async function preflight(wallet, network, policy, mode, fetch = globalThis.fetch) {
   if (mode !== "first" && mode !== "upgrade") throw new Error("Usage: payouts.mjs --check first|upgrade");
   const checked = await checkProviders(wallet, network, policy, fetch)();
+  if (checked.deferred) return ["Withdrawals deliberately deferred. No providers checked."];
   const closed = [
     !checked.bridge && "Bitcoin bridge unavailable or outside the launch policy",
     !checked.lightning && "Lightning service unavailable or outside the launch policy",
@@ -216,6 +230,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const module = await import(new URL(glue, sdk));
   await module.default({ module_or_path: await readFile(new URL(wasm, sdk)) });
   const policy = JSON.parse(await readFile("/etc/glasscoins/payouts-mainnet.json", "utf8"));
+  const mode = (await readFile("withdrawals", "utf8")).trim();
+  checkMode(mode, policy);
   if (process.argv[2] === "--check") {
     for (const note of await preflight(module.GlassWallet, network, policy, process.argv[3], fetch)) {
       console.error(note);

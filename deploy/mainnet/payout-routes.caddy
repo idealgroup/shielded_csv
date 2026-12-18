@@ -1,0 +1,18 @@
+# New withdrawals discover BOTH services through the policy check.
+handle /bridge/status {
+	reverse_proxy 127.0.0.3:9561
+}
+handle /lightning/status {
+	reverse_proxy 127.0.0.3:9561
+}
+# Existing claims and refunds continue independently of discovery.
+@bitcoin path /bridge/claims /bridge/claims/* /bridge/gated-claims /bridge/payouts /bridge/tokens /bridge/tokens/check
+handle @bitcoin {
+	uri strip_prefix /bridge
+	reverse_proxy 127.0.0.3:9560
+}
+@lightning path /lightning/address/* /lightning/fee-quote /lightning/payouts/*
+handle @lightning {
+	uri strip_prefix /lightning
+	reverse_proxy 127.0.0.3:9575
+}

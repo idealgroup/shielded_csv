@@ -38,24 +38,7 @@ WALLET_HOST {
 			respond "Not found" 404
 		}
 	}
-	# New withdrawals discover BOTH services through the policy check.
-	# Existing claims and refunds continue independently of discovery.
-	handle /bridge/status {
-		reverse_proxy 127.0.0.3:9561
-	}
-	handle /lightning/status {
-		reverse_proxy 127.0.0.3:9561
-	}
-	@bitcoin path /bridge/claims /bridge/claims/* /bridge/gated-claims /bridge/payouts /bridge/tokens /bridge/tokens/check
-	handle @bitcoin {
-		uri strip_prefix /bridge
-		reverse_proxy 127.0.0.3:9560
-	}
-	@lightning path /lightning/address/* /lightning/fee-quote /lightning/payouts/*
-	handle @lightning {
-		uri strip_prefix /lightning
-		reverse_proxy 127.0.0.3:9575
-	}
+	PAYOUT_ROUTES
 	handle {
 		reverse_proxy 127.0.0.3:9550
 	}

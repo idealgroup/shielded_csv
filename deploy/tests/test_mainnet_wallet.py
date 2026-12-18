@@ -41,10 +41,11 @@ class PublicWallet(unittest.TestCase):
         self.network = self.stage / "network.json"
         self.local = ROOT / "web/client/network.json"
 
-    def build(self, **changes):
+    def build(self, withdrawals="providers", **changes):
         shutil.copyfile(self.local, self.network)
         result = subprocess.run([sys.executable, PUBLIC / "render.py", self.stage, self.network, "ae03bf1"],
-                                env={**os.environ, **ENV, **changes}, capture_output=True, text=True)
+                                env={**os.environ, **ENV, "MAINNET_WITHDRAWALS": withdrawals, **changes},
+                                capture_output=True, text=True)
         if changes:
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(self.network.read_bytes(), self.local.read_bytes())
@@ -166,6 +167,18 @@ class PublicWallet(unittest.TestCase):
         ]:
             with self.subTest(key=key):
                 self.build(**{"MAINNET_" + key: value})
+
+    def test_deferral_changes_only_provider_routes(self):
+        self.build()
+        original = self.config, self.network.read_bytes()
+        self.build(withdrawals="deferred")
+        self.assertEqual((self.config, self.network.read_bytes()), original)
+        self.assertNotRegex(self.site, r":(9560|9561|9575)")
+        self.assertIn("@deferred path /bridge /bridge/* /lightning /lightning/*", self.site)
+        self.assertIn("respond 503", self.site)
+        self.assertIn("handle /bridge/status {", self.site)
+        self.assertIn('respond `{"withdrawals":"deferred"}` 200', self.site)
+        self.build(MAINNET_WITHDRAWALS="unknown")
 
     def test_only_the_checked_status_advertises_payouts(self):
         self.build()

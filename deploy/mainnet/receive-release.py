@@ -15,6 +15,7 @@ import tempfile
 
 APPROVAL = Path("/etc/glasscoins/release.allow")
 MAX_BYTES = 512 * 1024 * 1024
+RESULTS = (b"first\n", b"activation\n", b"routine\n")
 FILES = {
     "release.id", "glass", "app.tar.gz", "glass_coins_mainnet.toml", "site.caddy",
     "network-id", "install-mainnet-node.sh", "glasscoins-node-mainnet.service",
@@ -83,14 +84,25 @@ def install():
         # Use the normal installer umask in its fresh process. No runner-supplied
         # shell commands, arguments, environment or privileged diagnostic stream.
         with open("/var/log/scsv-mainnet-install.log", "ab") as log:
-            subprocess.run(["/bin/bash", stage / "install-mainnet-node.sh", stage, mode],
-                           umask=0o022, stdin=subprocess.DEVNULL, stdout=log, stderr=log, check=True,
-                           env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
+            return run(["/bin/bash", stage / "install-mainnet-node.sh", stage, mode], stage, log)
+
+
+def run(command, stage, log):
+    """Run the installer writing straight to the log, then return the result
+    it wrote last into the private stage: first, activation or routine. The
+    runner checks the public origins as strictly as a first start unless the
+    result is routine."""
+    subprocess.run(command, umask=0o022, stdin=subprocess.DEVNULL, stdout=log, stderr=log, check=True,
+                   env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
+    result = (stage / "install-result").read_bytes()
+    require(result in RESULTS)
+    return result.decode().strip()
 
 
 if __name__ == "__main__":
     try:
-        install()
+        result = install()
     except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError):
         raise SystemExit("Release refused or installation failed. Inspect on the host.") from None
+    print(f"install={result}")
     print("Public services checked")

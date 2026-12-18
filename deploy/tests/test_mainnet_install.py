@@ -20,13 +20,19 @@ from deploy_test_support import ROOT
 DEPLOY = ROOT / 'deploy'
 CONFIG = 'glass_coins_mainnet.toml'
 NETWORK, RECIPIENT = 'ab' * 32, 'cd' * 32
+COMMIT, OTHER = '1f' * 20, '2e' * 20
+DEFERRED = json.dumps({'withdrawals': 'deferred'})
 
 # Every path used by a service points into HOST. The real rendered TOML is
 # unchanged so identity.py checks the same paths as on a deployment.
 COMMAND = r'''#!/usr/bin/env bash
 set -eu
 case ${0##*/} in
-  getent|id|sync|sleep|caddy) ;;
+  getent|id|sleep) ;;
+  sync) echo "sync $*" >> "$HOST/calls" ;;
+  caddy)
+    # Stops the installer abruptly once the site is in place.
+    if [[ -n ${INTERRUPT_CADDY:-} && $* != *--adapter* ]]; then kill -KILL "$PPID"; exit 1; fi ;;
   date)
     [[ $* == "-u +%FT%T+00:00" ]] || exit 2
     echo "${TODAY:-2026-12-17}T${HOUR:-00}:00:00+00:00" ;;
@@ -49,6 +55,11 @@ case ${0##*/} in
     if [[ $2 == glass-mainnet-status ]]; then
       [[ $5 == ./payouts.mjs && $6 == --check && -f $5 && ($7 == first || $7 == upgrade) ]]
       echo "$7" >> "$HOST/payout-checks"
+      if grep -q '"deferred"' "$HOST/etc/glasscoins/payouts-mainnet.json"; then
+        [[ $(cat withdrawals) == deferred ]] || exit 1
+      else
+        [[ $(cat withdrawals) == providers ]] || exit 1
+      fi
       [[ -z ${FAIL_PAYOUTS:-} ]]
       exit
     fi
@@ -148,6 +159,9 @@ class MainnetInstall(unittest.TestCase):
         self.marker = self.etc / 'faucet-mainnet-campaign'
         self.binary = self.host / 'usr/local/bin/glass-mainnet'
         self.calls = self.host / 'calls'
+        self.mode = self.etc / 'payouts-mainnet-mode'
+        self.site = self.host / 'etc/caddy/conf.d/glass-mainnet.caddy'
+        self.checks = self.host / 'payout-checks'
         self.config = self.stage / CONFIG
         commands = self.host / 'commands'
         caddy = self.host / 'etc/caddy'
@@ -160,6 +174,7 @@ class MainnetInstall(unittest.TestCase):
         self.policy = self.etc / 'payouts-mainnet.json'
         self.policy.write_text(json.dumps({'network_id': NETWORK}))
         (self.stage / 'network-id').write_text(NETWORK + '\n')
+        self.release(COMMIT)
         self.publisher = self.etc / 'node-mainnet.env'
         self.pin = self.etc / 'node-mainnet.env.sha256'
         self.publisher.write_text('GLASS_DA_SECRET=' + '01' * 32 + '\n')
@@ -198,25 +213,39 @@ class MainnetInstall(unittest.TestCase):
             'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
         # Public proof file installation is exercised separately with a fake CLI.
         (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
-        network = dist / 'network.json'
+        self.render('providers')
+        (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
+        with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
+            archive.add(dist, arcname='dist')
+
+    def render(self, mode):
+        network = self.host / 'dist/network.json'
         shutil.copy(ROOT / 'web/client/network.json', network)
         subprocess.run([sys.executable, DEPLOY / 'mainnet/render.py', self.stage, network, 'a1b2c3d'],
                        env=dict(os.environ, MAINNET_WALLET_HOST='wallet.example',
                                 MAINNET_FAUCET_HOST='faucet.example', MAINNET_SCAN_START_HEIGHT='880000',
                                 MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID='github',
-                                MAINNET_X_CLIENT_ID='x', MAINNET_MONITOR_SOURCE_IPS='192.0.2.7'), check=True)
-        (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
-        with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
-            archive.add(dist, arcname='dist')
+                                MAINNET_X_CLIENT_ID='x', MAINNET_MONITOR_SOURCE_IPS='192.0.2.7',
+                                MAINNET_WITHDRAWALS=mode), check=True)
+
+    def release(self, commit):
+        (self.stage / 'release.id').write_text(f'{commit} false\n')
 
     def deploy(self, first=False, refuse=False, **env):
         self.calls.write_text('')
+        outcome = self.stage / 'install-result'
+        outcome.unlink(missing_ok=True)
         result = subprocess.run(['bash', self.script, self.stage, str(first).lower()],
                                 env={**self.env, **env}, capture_output=True, text=True, timeout=20)
         if refuse:
             self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(outcome.exists())
+            self.result = None
         else:
             self.assertEqual(result.returncode, 0, result.stderr + self.calls.read_text())
+            self.result = outcome.read_text()
+            self.assertIn(self.result, ('first\n', 'activation\n', 'routine\n'))
+            self.result = self.result.strip()
         return result.stderr
 
     def unchanged(self):
@@ -239,6 +268,7 @@ class MainnetInstall(unittest.TestCase):
         self.deploy(refuse=True)
         self.unchanged()
         self.deploy(first=True)
+        self.assertEqual(self.result, 'first')
         self.assertEqual(self.record.read_text().splitlines(), [NETWORK, '2390000', RECIPIENT])
         self.assertTrue(f'recipient = "{RECIPIENT}"' in (self.etc / CONFIG).read_text())
         self.assertEqual(self.record.stat().st_mode & 0o777, 0o600)
@@ -253,6 +283,7 @@ class MainnetInstall(unittest.TestCase):
         self.unchanged()
         (self.stage / 'glass').write_text(COMMAND + '# next build\n')
         self.deploy(LISTENER='9510', OWNER='glasscoins-node-mainnet.service')
+        self.assertEqual(self.result, 'routine')
         self.assertTrue(self.binary.read_text().endswith('# next build\n'))
         self.assertEqual((self.host / 'starts').read_text().splitlines(), ['initialized', 'resumed'])
         self.assertEqual(self.wallet.read_text().strip(), RECIPIENT)
@@ -277,6 +308,202 @@ class MainnetInstall(unittest.TestCase):
         stop = next(c for c in self.calls.read_text().splitlines()
                     if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
         self.assertIn('glass-mainnet-metrics', stop)
+
+    def test_deferred_launch_then_strict_activation_on_the_original_ledger(self):
+        deferred = json.dumps({'withdrawals': 'deferred'})
+        pins = json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'})
+        self.render('deferred')
+        self.deploy(first=True, refuse=True)
+        self.unchanged()
+        self.policy.write_text(pins)
+        self.deploy(first=True, PAYOUTS_CLOSED=deferred)
+        site = self.site
+        self.assertNotRegex(site.read_text(), r':(9560|9575)')
+        self.assertEqual(self.mode.read_text(), 'deferred\n')
+        backup = self.node / 'courier/backup'
+        backup.write_text('saved')
+        self.ledger.write_text('running ledger')
+        files = [self.wallet, self.record, self.ledger, backup, self.records / 'spent.json',
+                 self.faucet / 'names' / NETWORK / 'used.bin', self.etc / CONFIG]
+        originals = [path.read_bytes() for path in files]
+        self.deploy(PAYOUTS_CLOSED=deferred)
+        self.render('providers')
+        self.policy.write_text(json.dumps({'network_id': NETWORK}))
+        self.assertIn('genesis recipient', self.deploy(refuse=True))
+        self.unchanged()
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'genesis_recipient': '00' * 32}))
+        self.assertIn('genesis recipient', self.deploy(refuse=True))
+        self.unchanged()
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'genesis_recipient': RECIPIENT}))
+        self.deploy(refuse=True, FAIL_PAYOUTS='1')
+        self.unchanged()
+        self.assertNotRegex(site.read_text(), r':(9560|9575)')
+        self.deploy()
+        self.assertIn(':9560', site.read_text())
+        self.assertIn(':9575', site.read_text())
+        self.assertEqual(self.checks.read_text().splitlines()[-2:], ['first', 'first'])
+        self.assertEqual(self.result, 'activation')
+        self.assertEqual(self.mode.read_text(), f'providers\n{COMMIT}\n')
+        # The provider site and its directory are durable before Caddy loads them.
+        calls = self.calls.read_text().splitlines()
+        self.assertLess(calls.index(f'sync {site}.new'), calls.index(f'sync {site.parent}'))
+        self.assertLess(calls.index(f'sync {site.parent}'), calls.index('reload caddy'))
+        self.assertFalse(Path(f'{site}.new').exists())
+        self.assertLess(calls.index('reload caddy'), calls.index(f'sync {self.mode} {self.etc}'))
+        self.assertEqual((self.host / 'starts').read_text().splitlines(), ['initialized', 'resumed', 'resumed'])
+        self.assertEqual([path.read_bytes() for path in files], originals)
+        self.assertFalse(self.permit.exists())
+        # Later provider releases are routine upgrades.
+        self.release(OTHER)
+        self.deploy(PAYOUTS_CLOSED='{}')
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
+        self.assertEqual(self.result, 'routine')
+        self.assertEqual(self.mode.read_text(), 'providers\n')
+        self.render('deferred')
+        self.policy.write_text(pins)
+        self.assertIn('recovery routes', self.deploy(refuse=True))
+        self.unchanged()
+
+    def launch_deferred(self):
+        self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
+        self.deploy(first=True, PAYOUTS_CLOSED=DEFERRED)
+
+    def stage_providers(self):
+        self.render('providers')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'genesis_recipient': RECIPIENT}))
+
+    def test_failed_activation_retries_strictly_or_takes_a_deferred_repair(self):
+        self.launch_deferred()
+        self.stage_providers()
+        # Readiness fails after the provider app is in place.
+        self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
+        self.assertEqual((self.host / 'opt/glass-mainnet/app/withdrawals').read_text(), 'providers\n')
+        self.assertEqual(self.mode.read_text(), 'deferred\n')
+        self.assertNotRegex(self.site.read_text(), r':(9560|9575)')
+        self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
+        self.assertEqual(self.checks.read_text().splitlines()[-2:], ['first', 'first'])
+        # A deferred release repairs the host while the site is still deferred.
+        self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
+        self.deploy(PAYOUTS_CLOSED=DEFERRED)
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
+        self.assertEqual((self.host / 'opt/glass-mainnet/app/withdrawals').read_text(), 'deferred\n')
+        self.assertEqual(self.mode.read_text(), 'deferred\n')
+        self.assertNotRegex(self.site.read_text(), r':(9560|9561|9575)')
+        self.assertEqual(self.result, 'routine')
+
+    def test_a_provider_site_without_its_record_keeps_activation_strict(self):
+        self.launch_deferred()
+        # Stopped after installing the provider site, before the record.
+        self.stage_providers()
+        shutil.copy(self.stage / 'site.caddy', self.site)
+        self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
+        self.assertIn('may have exposed payout routes', self.deploy(refuse=True, PAYOUTS_CLOSED=DEFERRED))
+        self.unchanged()
+        # Nor does a site that lost its mode line show it is still deferred.
+        provider_site = self.site.read_text()
+        for damaged in ('', provider_site.split('\n', 1)[1], '# withdrawals=deferred'[:-1] + '\n'):
+            with self.subTest(site=damaged[:30]):
+                self.site.write_text(damaged)
+                self.assertIn('may have exposed payout routes',
+                              self.deploy(refuse=True, PAYOUTS_CLOSED=DEFERRED))
+                self.unchanged()
+        self.site.write_text(provider_site)
+        self.stage_providers()
+        self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'first')
+        self.deploy()
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'first')
+        self.assertEqual(self.result, 'activation')
+        self.assertEqual(self.mode.read_text(), f'providers\n{COMMIT}\n')
+
+    def test_a_retry_of_the_activation_release_stays_strict(self):
+        self.launch_deferred()
+        self.stage_providers()
+        self.deploy()
+        self.assertEqual(self.result, 'activation')
+        # The public check failed. The same release again is still checked
+        # as an activation and keeps the record's commit.
+        self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'first')
+        self.deploy()
+        self.assertEqual(self.result, 'activation')
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'first')
+        self.assertEqual(self.mode.read_text(), f'providers\n{COMMIT}\n')
+        # Another commit is routine and ends it, so a rollback is routine too.
+        for commit in (OTHER, COMMIT):
+            with self.subTest(commit=commit):
+                self.release(commit)
+                self.deploy(PAYOUTS_CLOSED='{}')
+                self.assertEqual(self.result, 'routine')
+                self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
+                self.assertEqual(self.mode.read_text(), 'providers\n')
+
+    def test_malformed_mode_records_and_release_ids_are_refused(self):
+        self.launch_deferred()
+        self.stage_providers()
+        for record in ('providers\nxyz\n', f'deferred\n{COMMIT}\n', f'providers\n{COMMIT}\n{COMMIT}\n',
+                       f'providers\n\n{COMMIT}\n', f'providers {COMMIT}\n', f'providers\n{COMMIT[:-1]}\n'):
+            with self.subTest(record=record):
+                self.mode.write_text(record)
+                self.assertIn('Unknown installed payout mode', self.deploy(refuse=True))
+                self.unchanged()
+        self.mode.write_text('deferred\n')
+        for release_id in (None, 'abc false\n', f'{COMMIT.upper()} false\n'):
+            with self.subTest(release_id=release_id):
+                if release_id is None:
+                    (self.stage / 'release.id').unlink()
+                else:
+                    (self.stage / 'release.id').write_text(release_id)
+                self.assertIn('release commit', self.deploy(refuse=True))
+                self.unchanged()
+
+    def test_a_legacy_provider_install_takes_its_first_upgrade(self):
+        self.deploy(first=True)
+        self.assertEqual(self.mode.read_text(), 'providers\n')
+        # Installed by a release before the mode line and its record.
+        self.mode.unlink()
+        provider_site = self.site.read_text()
+        self.site.write_text(provider_site.split('\n', 1)[1])
+        self.deploy(PAYOUTS_CLOSED='{}')
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
+        self.assertEqual(self.result, 'routine')
+        self.assertEqual(self.mode.read_text(), 'providers\n')
+        self.mode.unlink()
+        self.site.write_text(provider_site.split('\n', 1)[1])
+        self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
+        self.assertIn('recovery routes', self.deploy(refuse=True, PAYOUTS_CLOSED=DEFERRED))
+        self.unchanged()
+        # Anything else without the record needs the operator.
+        self.stage_providers()
+        for site in ('# withdrawals=providers\n' + provider_site.split('\n', 1)[1],
+                     provider_site.split('\n', 1)[1].replace('127.0.0.3:9575', '127.0.0.3:9999')):
+            with self.subTest(site=site[:30]):
+                self.site.write_text(site)
+                self.assertIn('payout mode record', self.deploy(refuse=True))
+                self.unchanged()
+        self.site.unlink()
+        self.assertIn('payout mode record', self.deploy(refuse=True))
+        self.unchanged()
+        self.mode.write_text('unknown\n')
+        self.assertIn('Unknown installed payout mode', self.deploy(refuse=True))
+        self.unchanged()
+
+    def test_an_interrupted_legacy_upgrade_keeps_its_mode(self):
+        self.deploy(first=True)
+        self.mode.unlink()
+        self.site.write_text(self.site.read_text().split('\n', 1)[1])
+        # Stopped after replacing the legacy site, before Caddy loaded it.
+        self.deploy(refuse=True, INTERRUPT_CADDY='1')
+        self.assertEqual(self.site.read_text().splitlines()[0], '# withdrawals=providers')
+        self.assertEqual(self.mode.read_text(), 'providers\n')
+        self.deploy(PAYOUTS_CLOSED='{}')
+        self.assertEqual(self.result, 'routine')
+        self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
+        self.assertEqual(self.mode.read_text(), 'providers\n')
 
     def test_unexpected_listener_and_mismatched_payout_policy_block_first_start(self):
         self.assertIn('listener', self.deploy(first=True, refuse=True, LISTENER='9550'))
