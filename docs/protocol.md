@@ -796,7 +796,7 @@ the same values.
   request message, moved to the courier's tagged hashes and per-address keys),
   `0x0d` (the history's root, now `H_LEDGER`), `0x12` (the Lightning
   withdrawal commitment, removed in consensus version 22) and `0x14` (the
-  address binding, now `H_ADDRESS`). `0x17` through `0x1a` label escrow secrets, names signatures, name keys and payout hints. `0x1b` to `0x1f` are unassigned. The ledger-side labels
+  address binding, now `H_ADDRESS`). `0x17` through `0x1a` label escrow secrets, names signatures, name keys and payout hints, `0x1b` the MAC key and `0x1c` the blind of the account's core (`IDSeed::state_blind`, fresh at every change to the core). `0x1d` to `0x1f` are unassigned. The ledger-side labels
   start at `0x20`:
 
   | Label | Preimage after the label | Function |

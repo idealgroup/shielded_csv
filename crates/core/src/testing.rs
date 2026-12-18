@@ -270,10 +270,13 @@ pub fn payment(payments: &[(Address, Value)]) -> Payment {
     let mut state = AccountState::new(account.state.clone(), Vec::new(), Vec::new(), Vec::new())
         .expect("a genesis record");
     state.mint(Value(10_000)).unwrap();
-    let account = MOCK.mint(account, state.record().clone(), SEED).unwrap();
+    let blind = account.blind;
+    let account = MOCK
+        .mint(account, state.record().clone(), blind, SEED)
+        .unwrap();
     let coins = state.send(payments).expect("a funded sender");
     let sender = MOCK
-        .send(account, state.record().clone(), &coins, SEED)
+        .send(account, state.record().clone(), &coins, blind, SEED)
         .unwrap();
     let prepared = MOCK
         .prepare(&sender, &sigil_witness(&id, LedgerRef::genesis()), SEED)
@@ -815,9 +818,10 @@ mod shim {
             &self,
             state: Account<Self>,
             claimed: AccountRecord,
+            next_blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
-            Ok(self.output(self.mock.mint(to_mock(&state), claimed, seed)?))
+            Ok(self.output(self.mock.mint(to_mock(&state), claimed, next_blind, seed)?))
         }
 
         fn send(
@@ -825,9 +829,13 @@ mod shim {
             state: Account<Self>,
             claimed: AccountRecord,
             coins: &[Coin; SEND_SLOTS],
+            next_blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
-            Ok(self.output(self.mock.send(to_mock(&state), claimed, coins, seed)?))
+            Ok(self.output(
+                self.mock
+                    .send(to_mock(&state), claimed, coins, next_blind, seed)?,
+            ))
         }
 
         fn exclude(
@@ -857,6 +865,7 @@ mod shim {
             blind: u128,
             ratcheted: AccountRecord,
             landing: &Landing,
+            next_blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             let account = self.mock.ratchet(
@@ -865,6 +874,7 @@ mod shim {
                 blind,
                 ratcheted,
                 landing,
+                next_blind,
                 seed,
             )?;
             Ok(self.output(account))
@@ -878,6 +888,7 @@ mod shim {
             blind: Digest,
             absence: &ReceivedAbsence,
             chain: &Chain,
+            next_blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             if !self.verify_prepared(&coin.prepared) {
@@ -891,9 +902,16 @@ mod shim {
                 opening: coin.opening.clone(),
                 landing: coin.landing.clone(),
             };
-            let account =
-                self.mock
-                    .receive(to_mock(&state), claimed, &coin, blind, absence, chain, seed)?;
+            let account = self.mock.receive(
+                to_mock(&state),
+                claimed,
+                &coin,
+                blind,
+                absence,
+                chain,
+                next_blind,
+                seed,
+            )?;
             Ok(self.output(account))
         }
 
@@ -905,6 +923,7 @@ mod shim {
             blind: Digest,
             absence: &ReceivedAbsence,
             chain: &Chain,
+            next_blind: u128,
             seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             let account = self.mock.receive_deposit(
@@ -914,6 +933,7 @@ mod shim {
                 blind,
                 absence,
                 chain,
+                next_blind,
                 seed,
             )?;
             Ok(self.output(account))

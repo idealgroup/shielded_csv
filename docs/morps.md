@@ -144,8 +144,10 @@ who moves.
   publisher zero, and a published sigil's is `H_PUBL(auth ‖ publisher ‖
   head)` (`0x46`, `object::publ`, whose head the landing reads), not
   `hash_bytes(vk ‖ sig)` (compat doc §3.5, `object::sigil::SD`); the block
-  leaf's `daHeight` is the block's ordinal under validator sequencing. No
-  constraint reads the withdrawal commitment, `sd` or `daHeight`.
+  leaf's `daHeight` is the block's ordinal under validator sequencing. The
+  deposit publication pins `sd` and publisher to zero
+  (`gadget::published`); no constraint reads the withdrawal commitment or
+  `daHeight`.
 - Reserve or drop `coin_stmt` (`0x0D`) and `coin` (`0x18`): shielded_csv has
   no coin proof. The deposit objects stay live: `coin_id::DEP` (`0x12`),
   `dep_nf` (`0x16`) and `ReceiveDeposit` are the spec's deposit construction
@@ -156,17 +158,21 @@ who moves.
   `morps_scsv::transition::deposit_xi` (MORPS commit `e7b48219a`,
   `docs/wallet-integration.md` §5.2); running MORPS's own `deposit_xi` on
   those inputs is owed.
-- Optional tightenings, where MORPS's circuit admits more than this code:
-  ledger `N ≤ 4^16`, pending `N′ ≤ 4^6` and finalisations `F′ ≤ 4^12`, against
-  `4^D − 1` here (a deposit tree, never appended to, may fill all `4^6`). The
-  native checks are stricter, so nothing is admitted that should not be.
+- An optional tightening, where MORPS's circuit admits more than ingest:
+  ingest stops the ledger at `4^16 − 1` leaves (`Ledger::room`), so no
+  ledger reaches `N = 4^16`, which the circuit and the native relation
+  checks both admit, as every append tree's openings and prefix proofs do
+  (`CountedTree`). The account trees agree: both
+  sides fill the pending tree to `4^6` and the finalisations to `4^12`, and a
+  deposit tree, never appended to, may fill all `4^6`.
 
 **Confirmed compatible**
 
 The proven record format (`0x14`, the bare 128-byte payload, the kind word at
 bytes 120–127, untagged 4-ary nodes); every record layout and kind byte; the
-other depths; capacities of `4^D − 1` (append trees) and `4^D − 2` (indexed
-trees); an indexed insert at the stored count; the prefix proof algorithm (the
+other depths; capacities of `4^D` (the pending, finalisation and deposit
+trees; the ledger's `4^16 − 1` is the tightening above) and `4^D − 2`
+(indexed trees); an indexed insert at the stored count; the prefix proof algorithm (the
 design doc §3.4), a ledger's over itself included, with its full path;
 `B` fixed by the key; Ratchet binding the finalisation's
 `(R, N)` through `P`; Genesis's `ℓ.N ≥ 1`; `P` with `f = true` at any past
@@ -215,7 +221,9 @@ over MORPS's public API alone. It:
   child); the account predecessor, the wallet's own, it only opens, since
   `Wallet::build` decided the stored one and each later one is its own
   proof. It checks the step and proves it, and refuses Mint;
-- opens each output by its input's blind, as `Mock` does;
+- opens the output of each transition that changes the core by the fresh
+  blind its caller hands it (`next_blind`), as `Mock` does; Exclude and
+  Disprove keep their input's;
 - supplies Genesis with the claimed state's ledger, first key slot
   `(nf, C)` and next slot's digest, from which MORPS computes `H_ID`
   ([MAC sigils](shielded-csv-sigil-mac.md) §6.1);

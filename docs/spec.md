@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 17 Dec 2026*
+*Last revised: 18 Dec 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -323,7 +323,7 @@ These byte values and layouts are consensus format. Proven record kind `0x07` is
 
 Every tree is a fixed-depth 4-ary Merkle tree. A tree of depth $D$ has $4^D$ leaf positions, filled densely from index 0; leaf $i$ sits under digit $(i\gg 2k)\mathbin{\&}3$ at level $k+1$, least significant first. A node is the tree-node hash of its four children. An empty position at level $k$ is $Z_k$, with $Z_0=0^{32}$ and $Z_{k+1}$ the node of four $Z_k$. A path to a position is its index and three siblings at each level.
 
-* An **append tree** binds its count: it is named by the pair $(\mathsf{root},N)$ of its root and leaf count, and holds fewer than $4^D$ leaves, so the position $N$ always exists. Appending needs its **frontier**, the path of position $N$, which is part of the state that holds the tree and is committed through its root. A **prefix proof** shows the tree of $N_1$ leaves a prefix of the tree of $N_2\ge N_1$: the paths of position $N_1$ in both, which agree left of the path and the older of which is empty right of it. A tree is a prefix of itself. The ledger’s history, an account’s pending tree and its finalisations are append trees.
+* An **append tree** binds its count: it is named by the pair $(\mathsf{root},N)$ of its root and leaf count, and holds at most $4^D$ leaves. Appending needs its **frontier**, the path of position $N$, which exists while $N<4^D$; a full tree takes no append, and its frontier is its root, which is part of the state that holds the tree and is committed through its root. A **prefix proof** shows the tree of $N_1$ leaves a prefix of the tree of $N_2\ge N_1$: the paths of position $N_1$ in both, which agree left of the path and the older of which is empty right of it. A tree is a prefix of itself. The ledger’s history, an account’s pending tree and its finalisations are append trees.
 * An **indexed tree** holds a set of 32-byte keys, ordered as byte strings, with sentinels $0^{32}$ and $1^{256}$. Its leaves are **gap leaves** $\mathsf{H}_{\mathsf{GAP}}(k\,\|\,k^+\,\|\,\mathsf{head})$ in arrival order: leaf 0 is the sentinel gap $(0^{32},1^{256})$, and inserting $x$ rewrites the gap $(k,k^+)$ holding it to $(k,x)$ and appends $(x,k^+)$ at the next free index $n$. Absence of $x$ is one leaf with $k<x<k^+$. An insert is proven from the root by that leaf and the path of position $n$. It holds at most $4^D-2$ keys. The window uses the list head for each key. The received set and sentinel gap use a zero head.
 * A **sigil tree** is a plain tree of a block’s sigil leaves, in accepted order; its root does not bind its count.
 
@@ -372,7 +372,7 @@ $$
 \end{aligned}
 $$
 
-A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. The wallet keeps one blind for the account. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
+A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. Exclude and Disprove keep the blind. Every other transition takes its output blind from the output state's opening in its witness, and the relations place no constraint on it. A wallet samples Genesis's blind at random. It opens each later new core under a fresh blind, the first 16 bytes of $\mathsf{H}(0x1c\|\mathsf{seed}\|\mathsf{prior}\|\mathsf{content})$, where $\mathsf{prior}$ is the previous blind and $\mathsf{content}$ the new core under the zero blind. That derivation is wallet behaviour, which a verifier cannot see. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
 
 A **finalisation** records the pending tree and its publication ledger in $\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$. Ratchet records it after proving that the sigil is the first entry authenticated by the account’s MAC for that rotation. Ratchet empties the pending tree and advances the current key slot.
 
@@ -839,8 +839,8 @@ Disprove constructs a proposed head or segment. Exclude and Landing authenticate
 
 1. Check that $\sigma.N$ is a multiple of 16.
 2. For each slot $k=1,\dots,16$ in order, constrain $0\le c_k.\mathsf{value}\le\mathsf{MAX\_MONEY}$, check $\mathsf{balance}\ge c_k.\mathsf{value}$, and set $\mathsf{balance}:=\mathsf{balance}-c_k.\mathsf{value}$.
-3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{seed}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must stay below $4^{D_P}$.
-4. Set the mode to none and preserve the remaining fields and the blind.
+3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{seed}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must not exceed $4^{D_P}$.
+4. Set the mode to none and preserve the remaining fields. The blind is the output opening's.
 
 An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not check the seeds, which are the sender’s to choose. The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s time is established when it is [checked](#4-coins).
 
@@ -854,7 +854,7 @@ Ratchet outputs an account proof of the complete ratcheted state. Its predecesso
 2. Verify that the input state and blind open the statement’s core and that its current nullifier equals the statement’s $\mathsf{nf}$. The statement’s excluded point, used in step 1, supplies the relevant ledger and list constraints.
 3. Append the finalisation of the input pending tree at $\ell_{\mathsf{pub}}$ and clear the pending tree. Refuse if no finalisation can be appended.
 4. Require $\mathsf{H}_{\mathsf{KEYSLOT}}(\mathsf{nf}'\|C')$ equal to the input next slot. Move the opening into the current slot and set the next slot to the supplied digest.
-5. Set $(q,\alpha,x)=(0^{32},\ell_{\mathsf{pub}},0^{32})$, mode none and ledger state $\ell_{\mathsf{pub}}$. Preserve the ID, balance, received set and blind.
+5. Set $(q,\alpha,x)=(0^{32},\ell_{\mathsf{pub}},0^{32})$, mode none and ledger state $\ell_{\mathsf{pub}}$. Preserve the ID, balance and received set. The blind is the output opening's.
 
 The sigil commits to the input core. Updating the account’s exclusion evidence while its sigil is live leaves the signed core available for Ratchet.
 
@@ -893,7 +893,7 @@ The sigil commits to the input core. Updating the account’s exclusion evidence
    =\sigma.\mathsf{balance}+c.\mathsf{value},
    $$
    without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
-7. Set the mode to none and preserve the remaining fields and the blind.
+7. Set the mode to none and preserve the remaining fields. The blind is the output opening's.
 
 The history check always places the coin’s time in the history of the output account’s ledger state; only when $\ell_c$ extends it does the ledger state change. $\mathsf{anchor}$ carries over: a receive that moves the ledger state past it means the next $\mathsf{Exclude}$ reaches the new ledger state. A withdrawal commitment has no opening as an address, so the opening constraint rejects a withdrawal coin for every account.
 
@@ -994,7 +994,7 @@ $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_
 | $i$ | Zero-based index of the deposit coin. |
 | $\ell_{\mathsf{pub}}$, $\Pi_{\mathsf{pub}}$ | Publication ledger and the deposit sigil’s publication proof. |
 
-1. Compute $\mathsf{nf}_{\mathsf{dep}}(\ell)$, $\Sigma_{\mathsf{dep}}$ and $\xi_{\mathsf{dep}}$ from $\ell$ and $(R,N)$, as given under the [deposit account](#deposit-account) and [deposit sigil](#deposit-sigil).
+1. Check $\ell.N\ge 1$. Compute $\mathsf{nf}_{\mathsf{dep}}(\ell)$, $\Sigma_{\mathsf{dep}}$ and $\xi_{\mathsf{dep}}$ from $\ell$ and $(R,N)$, as given under the [deposit account](#deposit-account) and [deposit sigil](#deposit-sigil).
 2. Verify that $\Pi_{\mathsf{pub}}$ places the leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$, the newest block of $\ell_{\mathsf{pub}}$.
 3. Verify that the coin’s outgoing leaf opens at index $i<N$ under $R$.
 4. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.

@@ -165,9 +165,11 @@ impl AccountProver for Shadow {
         &self,
         state: Account<Self>,
         claimed: AccountRecord,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        MOCK.mint(to_mock(&state), claimed, seed).map(from_mock)
+        MOCK.mint(to_mock(&state), claimed, next_blind, seed)
+            .map(from_mock)
     }
 
     fn send(
@@ -175,18 +177,21 @@ impl AccountProver for Shadow {
         state: Account<Self>,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        let mock = |c: &[Coin; SEND_SLOTS]| MOCK.send(to_mock(&state), claimed.clone(), c, seed);
+        let mock = |c: &[Coin; SEND_SLOTS]| {
+            MOCK.send(to_mock(&state), claimed.clone(), c, next_blind, seed)
+        };
         let mut more = *coins;
         more[0].amount = Value(more[0].amount.0 + 1);
         let result = mock(coins);
         judged(
             Kind::Send,
             &result,
-            step::send(rules(), &state, &claimed, coins),
+            step::send(rules(), &state, &claimed, coins, next_blind),
             mock(&more),
-            step::send(rules(), &state, &claimed, &more),
+            step::send(rules(), &state, &claimed, &more, next_blind),
         );
         result.map(from_mock)
     }
@@ -240,14 +245,23 @@ impl AccountProver for Shadow {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         let mock = |f: &AccountRecord| {
             let (p, r) = (prepared_to(prepared), ratcheted.clone());
-            MOCK.ratchet(&p, f.clone(), blind, r, landing, seed)
+            MOCK.ratchet(&p, f.clone(), blind, r, landing, next_blind, seed)
         };
         let fill = |f: &AccountRecord| {
-            step::ratchet(rules(), &prepared.statement, f, blind, &ratcheted, landing)
+            step::ratchet(
+                rules(),
+                &prepared.statement,
+                f,
+                blind,
+                &ratcheted,
+                landing,
+                next_blind,
+            )
         };
         let mut richer = finalised.clone();
         richer.balance = Value(richer.balance.0 + 1);
@@ -270,13 +284,25 @@ impl AccountProver for Shadow {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         let mock = |b: Digest| {
             let (s, c) = (to_mock(&state), coin_to(coin));
-            MOCK.receive(s, claimed.clone(), &c, b, absence, chain, seed)
+            MOCK.receive(s, claimed.clone(), &c, b, absence, chain, next_blind, seed)
         };
-        let fill = |b: &Digest| step::receive(rules(), &state, &claimed, coin, b, absence, chain);
+        let fill = |b: &Digest| {
+            step::receive(
+                rules(),
+                &state,
+                &claimed,
+                coin,
+                b,
+                absence,
+                chain,
+                next_blind,
+            )
+        };
         let mut other = blind;
         other[0] ^= 1;
         let result = mock(blind);
@@ -296,14 +322,33 @@ impl AccountProver for Shadow {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         let mock = |d: &DepositCoin| {
             let s = to_mock(&state);
-            MOCK.receive_deposit(s, claimed.clone(), d, blind, absence, chain, seed)
+            MOCK.receive_deposit(
+                s,
+                claimed.clone(),
+                d,
+                blind,
+                absence,
+                chain,
+                next_blind,
+                seed,
+            )
         };
         let fill = |d: &DepositCoin| {
-            step::receive_deposit(rules(), &state, &claimed, d, &blind, absence, chain)
+            step::receive_deposit(
+                rules(),
+                &state,
+                &claimed,
+                d,
+                &blind,
+                absence,
+                chain,
+                next_blind,
+            )
         };
         let mut elsewhere = deposit.clone();
         elsewhere.opening.path.index ^= 1;
@@ -386,6 +431,16 @@ const COMMON: [Kind; 6] = [
 /// (a) The uncontested history fills every transition as glass-core
 /// states it, the finalised Prepare after the Ratchet and the Receive of
 /// the coin it re-delivers among them.
+/// The Send that fills the pending tree's last position fills as Mock
+/// accepts it, and the Send after it is refused by both.
+#[test]
+fn a_send_filling_the_pending_tree_fills_as_glass_core_states_it() {
+    let capacity = 1 << (2 * glass_core::parameters::PENDING_DEPTH);
+    assert_eq!(history::filled_pending(&Shadow, B), capacity);
+    let sends = FILLED.with(|f| f.borrow().iter().filter(|k| **k == Kind::Send).count());
+    assert_eq!(sends as u64, capacity / SEND_SLOTS as u64);
+}
+
 #[test]
 fn an_uncontested_history_fills_as_glass_core_states_it() {
     let outcome = history::uncontested(&Shadow, B);

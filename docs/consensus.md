@@ -300,12 +300,16 @@ refuses a data directory written under other values (exit 65, as above); see
   of one of the last A roots of its own history, checking its signature over
   its own root at that count, and
   the publisher refuses one whose anchor would age out before its bundle lands.
-- **B** (`uniqueness_window`) — the uniqueness window. A nullifier is admitted
-  into nullifier-bearing block `n` only if it is in none of blocks `(n − B, n]`, so one published in block `j` is spendable
-  again in block `j + B`: ingest checks a candidate block against the window minus
-  the block that would leave the window with it (`Ledger::nullifier_is_spent`,
-  which the publisher applies ahead of time), and expires that block before
-  applying the new one.
+- **B** (`uniqueness_window`) — the uniqueness window. Ingest accepts every
+  distinct pair `(d, t)` under a nullifier and links them onto that
+  nullifier's list. It suppresses an exact repeat of a pair accepted in
+  blocks `(n − B, n]`, earlier in the same block included: it checks a
+  candidate block against the window minus the block that would leave the
+  window with it (`Ledger::is_repeat`, which the publisher applies ahead of
+  time), and expires that block before applying the new one. A nullifier
+  with no entry in the last `B` blocks leaves the window, and its next
+  entry's list starts again from the empty head
+  ([MAC sigils](shielded-csv-sigil-mac.md) §4).
 - **B' = `retention` ≥ B** — how many recent nullifier-bearing blocks a node
   keeps in full; the history tree is always kept whole. What a server can *serve*
   follows from this. Retention does **not** change the root, but it cannot fall
@@ -333,12 +337,12 @@ uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight 
 `ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range`):
 
 - **Reorg idempotence.** A bundle from block `n`, anchored at `a`, scanned again
-  at `n'` after a DA reorganisation (see below) is refused as spent while
-  `n' − n < B` and as stale once `n' − a > A`. With `n − a ≥ 1` the two cover
+  at `n'` after a DA reorganisation (see below) is suppressed as a repeat
+  while `n' − n < B` and refused as stale once `n' − a > A`. With `n − a ≥ 1` the two cover
   every `n'` exactly when `A ≤ B`.
-- **Ratchetability.** Prepare requires the account caught up, so the sigil's
-  signed anchor is the account anchor, at height `t`, through which its
-  Exclude steps proved the key unpublished. Ingest admits the sigil in block
+- **Ratchetability.** Prepare requires the account caught up, and the
+  wallet signs its sigil at the account anchor, at height `t`, through which
+  its Exclude steps proved the key's list. Ingest admits the sigil in block
   `n` only if `1 ≤ n − t ≤ A`. A coin's check and the ratchet relation both
   run the publication check, which requires `1 ≤ n − t ≤ B`. If `A > B` were
   allowed, a sigil landing with `B < n − t ≤ A` would fail both. Using a later
@@ -346,15 +350,16 @@ uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight 
   proving that sigil's publication, subject to the
   [replacement rules](spec.md#signing-and-retries).
 
-Both upper bounds are inclusive. The publication check rejects `gap ≥ B`, but
-the gap counts only the blocks in between (`gap = n − t − 1`), so `n − t = B`
-passes.
+Both upper bounds are inclusive: `n − t = A` passes ingest and `n − t = B`
+passes the publication check (`relations/landing.rs`).
 
 The exclusion range covers the account anchor's newest leaf through the sigil's
 signed anchor, inclusive. For an account bound to the genesis root, the range
-starts at the genesis leaf. When block `n` contains the sigil and `n − t ≤ B`,
-consensus's uniqueness window rules out any publication of the same key in
-the blocks between the range end and block `n`.
+starts at the genesis leaf. Other sigils under the same key may land in the
+blocks between the range end and block `n`: the list head the sigil's leaf
+carries links every entry under the key since the range end, and the
+account proves each entry before its own not its own (Disprove) or its own
+first ([MAC sigils](shielded-csv-sigil-mac.md) §§4, 6.3).
 
 ### Sequencing modes
 
@@ -489,28 +494,27 @@ order, and the first that fails is the answer
    under the key. A wallet resending a sigil whose first answer was lost thus
    learns that it landed, and is not sent to prove a published sigil dead.
    The current window reaches one block further back than
-   `Ledger::nullifier_is_spent`, which answers for the next block and leaves
-   out the oldest of the `B`, so the answer holds through the last block that
-   still has the sigil, even with `A = B = 1`. Once that block has left the
-   window the ledger no longer holds the nullifier, and the later checks
-   answer. The lookup runs under the publisher and ledger locks, so it is
+   `Ledger::is_repeat`, which answers for the next block and leaves out the
+   oldest of the `B`, so the answer holds through the last block that still
+   has the sigil, even with `A = B = 1`. Once that block has left the window
+   the ledger no longer holds the pair, and the later checks answer. The lookup runs under the publisher and ledger locks, so it is
    bounded: only when the window holds the nullifier, it reads the records of
    the at most `A` blocks the sigil's anchor lets it be in
    (`Ledger::accepted_between`), and builds no proof.
-3. **The sigils held under its nullifier**, queued or in flight (in a signed
-   L1 bundle the ledger has not ingested). A held sigil is *live* until it is
-   *dead*: its anchor count is one this ledger reached and its root there is
-   no longer among its last `A`. That is final, since roots only age and the ledger never rolls
-   back, so no order in which the outstanding bundles land can make consensus
-   accept a dead sigil. A held sigil whose anchor count the ledger has not
-   reached is live: a ledger still catching up, as after a rebuild, may not
-   have reached it. The live sigil sent again gets its receipt again; a different
-   sigil under a live one's nullifier is `conflict`. Dead sigils are passed
-   over, so a dead sigil does not block its
-   [replacement](spec.md#signing-and-retries) and is no longer answered with
-   a receipt.
-4. **Spent.** A nullifier another sigil holds against the next block is
-   `in-ledger` (`SubmitError::Spent`).
+3. **The same pair held**, queued or in flight (in a signed L1 bundle the
+   ledger has not ingested). A held sigil is *live* until it is *dead*: its
+   anchor count is one this ledger reached and its root there is no longer
+   among its last `A`. That is final, since roots only age and the ledger
+   never rolls back, so no order in which the outstanding bundles land can
+   make consensus accept a dead sigil. A held sigil whose anchor count the
+   ledger has not reached is live: a ledger still catching up, as after a
+   rebuild, may not have reached it. A live held sigil of the same pair
+   under the same key, sent again, gets its receipt again. A different pair
+   under the same key is admitted beside it, as consensus admits it. Dead
+   sigils are passed over and no longer answered with a receipt.
+4. **Repeat.** A pair the next block would suppress as a repeat
+   (`Ledger::is_repeat`), landed in a block step 2 did not read, is
+   `in-ledger` (`SubmitError::Landed`).
 5. **Anchor fresh.** One older than the last `A` roots is `stale`.
 6. **Capacity.** The ephemeral history budget, the admission bound (the
    blocks that can land ahead of it must leave its anchor among the last `A`)
@@ -865,7 +869,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 31 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets write keyfile format 55 and refuse older keyfiles, formats 43 to 54 included, without migration.
+Wallets write keyfile format 56 and refuse older keyfiles, formats 43 to 55 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -1927,6 +1931,13 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 29 states the account relations as the MORPS circuit
+does: an append tree holds up to `4^D` leaves, so a Send may fill the
+pending tree's last position and a Ratchet the finalisations', and
+ReceiveDeposit requires an anchor holding a block; the circuit pins the
+deposit leaf `H_SIGIL(d ‖ 0 ‖ 0)`'s two other slots to zero, as the clear
+relation already did, which changes the MORPS key. Ingest is unchanged. Wallet
+keyfile format 56 holds an account's frontiers as open or full.
 Consensus version 28 makes a published sigil's leaf `H_PUBL`, kind `0x46`,
 over its pair, its publisher and its nullifier's list head after its block.
 Ledger sidecar format 29 holds each sigil record's head in place of its

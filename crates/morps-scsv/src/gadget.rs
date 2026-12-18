@@ -253,8 +253,9 @@ pub fn carry<C: Cs>(cs: &mut C, new: &mut Preimage, old: &Preimage, fields: &[Fi
 /// (§4.5, steps 1 and 2, `docs/wallet-integration.md` §5.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sighting {
-    /// The leaf: a deposit's `SIGIL`, its `XI` unread and the sigil
-    /// digest's in its place, or a published sigil's `PUBL`.
+    /// The leaf: a deposit's `SIGIL`, of which only the gadget's own
+    /// fields are read (its `XI` the deposit digest, the other slots
+    /// zero), or a published sigil's `PUBL`.
     pub sigil: Payload,
     /// Its index in the block's sigil tree.
     pub sigil_index: u64,
@@ -293,13 +294,15 @@ fn sighted<C: Cs>(cs: &mut C, leaf: &[B<C>], w: impl Fn(&C::Witness) -> &Sightin
     [root, n, height]
 }
 
-/// The sigil digest `xi` is in the newest block of a ledger: returns that
-/// ledger's root and count (§4.5, steps 1 and 2).
+/// The deposit sigil's leaf over the digest `xi`, its other two slots zero
+/// as consensus inserts it, is in the newest block of a ledger: returns
+/// that ledger's root and count (§4.5, steps 1 and 2).
 pub fn published<C: Cs>(cs: &mut C, xi: &[B<C>], w: impl Fn(&C::Witness) -> &Sighting + Copy) -> (Vec<B<C>>, Vec<B<C>>) {
     let mut s = kinded(cs, sigil::KIND);
     s.set(cs, sigil::XI, xi);
+    let zero = lits(cs, &[0; 32]);
     for f in [sigil::SD, sigil::PUBLISHER] {
-        s.input(cs, f, move |x| w(x).sigil.get(f).to_vec());
+        s.set(cs, f, &zero);
     }
     let leaf = s.finish(cs);
     let [root, n, _] = sighted(cs, leaf.bits(), w);

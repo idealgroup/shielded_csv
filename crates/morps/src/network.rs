@@ -198,9 +198,10 @@ impl AccountProver for NetworkProver {
         &self,
         state: Account<Self>,
         claimed: AccountRecord,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        each!(self, p => Ok(account_of(p.mint(account_in(&state)?, claimed, seed)?)))
+        each!(self, p => Ok(account_of(p.mint(account_in(&state)?, claimed, next_blind, seed)?)))
     }
 
     fn send(
@@ -208,9 +209,10 @@ impl AccountProver for NetworkProver {
         state: Account<Self>,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        each!(self, p => Ok(account_of(p.send(account_in(&state)?, claimed, coins, seed)?)))
+        each!(self, p => Ok(account_of(p.send(account_in(&state)?, claimed, coins, next_blind, seed)?)))
     }
 
     fn exclude(
@@ -240,11 +242,12 @@ impl AccountProver for NetworkProver {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         each!(self, p => {
             let prepared = prepared_in(prepared).ok_or_else(other_system)?;
-            let account = p.ratchet(&prepared, finalised, blind, ratcheted, landing, seed)?;
+            let account = p.ratchet(&prepared, finalised, blind, ratcheted, landing, next_blind, seed)?;
             Ok(account_of(account))
         })
     }
@@ -257,11 +260,12 @@ impl AccountProver for NetworkProver {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         each!(self, p => {
             let (state, coin) = (account_in(&state)?, coin_in(coin)?);
-            let account = p.receive(state, claimed, &coin, blind, absence, chain, seed)?;
+            let account = p.receive(state, claimed, &coin, blind, absence, chain, next_blind, seed)?;
             Ok(account_of(account))
         })
     }
@@ -274,12 +278,13 @@ impl AccountProver for NetworkProver {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         each!(self, p => {
             let state = account_in(&state)?;
             let account =
-                p.receive_deposit(state, claimed, deposit, blind, absence, chain, seed)?;
+                p.receive_deposit(state, claimed, deposit, blind, absence, chain, next_blind, seed)?;
             Ok(account_of(account))
         })
     }

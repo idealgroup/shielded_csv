@@ -6,7 +6,8 @@
 //! checks that `claimed` is `state` credited with `deposit`:
 //!
 //! - the account proof verifies and opens to `state`;
-//! - the deposit coin checks ([`DepositCoin::check`]): the deposit sigil
+//! - the deposit coin checks ([`DepositCoin::check`]): `ℓ` holds a block
+//!   (`ℓ.N ≥ 1`), the deposit sigil
 //!   computed from `ℓ` and `(R, N)` is in the newest block of `ℓ_pub`, the
 //!   coin opens in `(R, N)` below `N`, and its value is within
 //!   `MAX_MONEY`; the coin's time is `ℓ_pub`;
@@ -52,6 +53,7 @@ pub struct DepositCoin {
 impl DepositCoin {
     /// Check the deposit coin (see the module docs); its time `ℓ_pub`.
     pub fn check(&self) -> Result<LedgerRef, RelationError> {
+        ensure(self.ledger.n >= 1, "deposit anchor holds no block")?;
         ensure(
             self.inclusion.record == deposit::record(&self.ledger, &self.deposits),
             "publication is not of the deposit sigil",
@@ -162,6 +164,7 @@ mod tests {
         let time = deposit.check().unwrap();
         assert_eq!(time.n, 2, "block 1 is the second block");
         let absence = state.receive_deposit(&deposit.coin, &blind, time).unwrap();
+        let next_blind = account.blind;
         let credited = MOCK
             .receive_deposit(
                 account,
@@ -170,6 +173,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&ledger, &LedgerRef::genesis(), &time),
+                next_blind,
                 SEED,
             )
             .unwrap();
@@ -200,6 +204,7 @@ mod tests {
                 *blind,
                 &absence,
                 &chain,
+                account.blind,
                 SEED,
             )
             .map(|_| ())
@@ -212,6 +217,12 @@ mod tests {
         assert_eq!(
             refused(&account, &wrong_ledger, &blind),
             violated("publication is not of the deposit sigil")
+        );
+        let mut no_block = deposit.clone();
+        no_block.ledger.n = 0;
+        assert_eq!(
+            refused(&account, &no_block, &blind),
+            violated("deposit anchor holds no block")
         );
         let mut wrong_tree = deposit.clone();
         wrong_tree.deposits.n = 2;
@@ -257,6 +268,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&other, &LedgerRef::genesis(), &time),
+                account.blind,
                 SEED,
             )
             .map(|_| ())

@@ -608,8 +608,8 @@ impl Trees {
         sent_coins: &[Coin],
         finalisations: &[Finalisation],
     ) -> Option<Self> {
-        let pending_capacity = (1 << (2 * PENDING_DEPTH)) - 1;
-        let finalisations_capacity = (1 << (2 * FINALISATIONS_DEPTH)) - 1;
+        let pending_capacity = 1 << (2 * PENDING_DEPTH);
+        let finalisations_capacity = 1 << (2 * FINALISATIONS_DEPTH);
         if received_coins.len() > ReceivedCoins::CAPACITY
             || finalisations.len() > finalisations_capacity
         {
@@ -1238,16 +1238,17 @@ mod tests {
         );
     }
 
-    /// The pending tree holds whole Sends up to its last free position: the
-    /// Send that would overrun it is refused with a typed error.
+    /// The pending tree holds whole Sends up to its last position: the Send
+    /// that would overrun it is refused with a typed error.
     #[test]
     fn a_full_pending_tree_refuses_a_send() {
         let mut record = state();
         let fillers = [Coin::filler(); SEND_SLOTS];
-        let capacity = (1u64 << (2 * crate::parameters::PENDING_DEPTH)) - 1;
+        let capacity = 1u64 << (2 * crate::parameters::PENDING_DEPTH);
         for _ in 0..capacity / SEND_SLOTS as u64 {
             record.send(&fillers).unwrap();
         }
+        assert_eq!(record.pending_root().n, capacity);
         let full = record.clone();
         assert_eq!(record.send(&fillers), Err(BalanceError::PendingFull));
         assert_eq!(record, full);

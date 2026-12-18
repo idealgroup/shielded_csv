@@ -223,7 +223,7 @@ which any holder of the block can serve.
 | Send | 33 | 35 | 3 | 2,004 |
 | Ratchet | 93 | 97 | 2 | 1,478 |
 | Receive | 159 | 163 | 3 | 3,079 |
-| ReceiveDeposit | 132 | 132 | 3 | 2,428 |
+| ReceiveDeposit | 132 | 132 | 3 | 2,432 |
 | Disprove (new, `A` index 6) | — | 179 | 51 | 2,882 |
 | Prepare (`P`) | 18 | 23 | 1 | 309 |
 
@@ -598,7 +598,7 @@ receipts and the service key is in §10 items 14 and 18.
     with the service key (item 18; consensus version 27). Not built: the
     PR's bundle encoding, the L1 publisher's receipts and bundle signature
     in the service-key form (its receipt is still BIP340), and the bridge
-    acknowledgement. The wallet keeps one blind an account.
+    acknowledgement.
 15. **Two copies of one wallet.** *Decided:* both copies' sigils are
     admitted, since their tags differ. An entry ahead of the wallet's own
     sigil whose tag verifies under its own MAC key is another copy's: the

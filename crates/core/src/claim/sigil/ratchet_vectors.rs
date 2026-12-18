@@ -95,6 +95,7 @@ fn prepare_sender() -> (Archive, ID, Account, AccountState, LedgerRef) {
             sender_blind,
             &absence,
             &chain_between(&archive, &genesis, &anchor),
+            BLIND,
             SEED,
         )
         .unwrap();
@@ -103,7 +104,7 @@ fn prepare_sender() -> (Archive, ID, Account, AccountState, LedgerRef) {
     let pay_to = Address::open(&recipient.identity, &[RECIPIENT_SEED; 32]);
     let coins = state.send(&[(pay_to, Value(5))]).unwrap();
     let account = PROVER
-        .send(account, state.record().clone(), &coins, SEED)
+        .send(account, state.record().clone(), &coins, BLIND, SEED)
         .unwrap();
     let (to, tiles, chain) = catch_up(
         &archive,
@@ -286,12 +287,13 @@ fn vectors() -> Json {
                 BLIND,
                 claimed.clone(),
                 &landing,
+                BLIND,
                 SEED
             )
             .is_err()
     );
     let ratcheted = PROVER
-        .ratchet(&within, finalised, BLIND, claimed, &landing, SEED)
+        .ratchet(&within, finalised, BLIND, claimed, &landing, BLIND, SEED)
         .unwrap();
     assert!(ratcheted.verify(&PROVER));
 

@@ -146,6 +146,7 @@ mod tests {
         let coin = pay.coin(0);
         let time = coin.check(&MOCK).unwrap();
         let absence = state.receive(&coin.coin, &blind, time).unwrap();
+        let next_blind = account.blind;
         let credited = MOCK
             .receive(
                 account,
@@ -154,6 +155,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&pay.vrpc, &LedgerRef::genesis(), &time),
+                next_blind,
                 SEED,
             )
             .unwrap();
@@ -178,6 +180,7 @@ mod tests {
         crate::testing::refresh_account_stub(&mut account);
         state.disprove([1; 32], [2; 32], crate::account::Mode::Own);
         let absence = state.receive(&coin.coin, &blind, published).unwrap();
+        let next_blind = account.blind;
         let credited = MOCK
             .receive(
                 account,
@@ -186,6 +189,7 @@ mod tests {
                 blind,
                 &absence,
                 &chain_between(&pay.vrpc, &LedgerRef::genesis(), &published),
+                next_blind,
                 SEED,
             )
             .unwrap();
@@ -218,6 +222,7 @@ mod tests {
                 *blind,
                 absence,
                 chain,
+                account.blind,
                 SEED,
             )
             .map(|_| ())

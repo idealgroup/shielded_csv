@@ -157,7 +157,7 @@ fn the_budgets_hold() {
         ("alice.ratchet", 97, 2, 1478),
         ("bob.receive", 163, 3, 3079),
         ("bob.receive2", 163, 3, 3079),
-        ("alice.deposit", 132, 3, 2428),
+        ("alice.deposit", 132, 3, 2432),
         ("alice.disprove", 179, 51, 2882),
         ("alice.prepare", 23, 1, 309),
         ("alice.final", 23, 1, 309),
@@ -434,7 +434,12 @@ fn a_deposit_refuses() {
     // Another anchor, another deposit count, another sigil leaf.
     assert_eq!(run(&|w| w.deposit.ledger.n += 1), "deposit.publication");
     assert_eq!(run(&|w| w.deposit.deposits.n += 1), "deposit.publication");
-    assert_eq!(run(&|w| w.deposit.sighting.sigil = w.deposit.sighting.sigil.with(sigil::SD, &[1; 32])), "deposit.publication");
+    // The leaf's other two slots are the circuit's zeros: a witness naming
+    // others fills the honest step, its leaf unchanged.
+    for f in [sigil::SD, sigil::PUBLISHER] {
+        let other = with(&**w, |w| w.deposit.sighting.sigil = w.deposit.sighting.sigil.with(f, &[1; 32]));
+        assert_eq!(w_fill(p, &Witness::ReceiveDeposit(Box::new(other)), &c.states), Ok(c.filled.step.state));
+    }
     assert_eq!(run(&|w| w.deposit.sighting.published.n += 1), "deposit.publication");
     assert_eq!(run(&|w| w.deposit.coin.coin = w.deposit.coin.coin.with(out_coin::VALUE, &5u64.to_le_bytes())), "deposit.coin");
     assert_eq!(run(&|w| w.deposit.coin.index = 2), "deposit.coin");

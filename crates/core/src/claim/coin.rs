@@ -253,9 +253,9 @@ impl<P: AccountProver> SentCoin<P> {
 /// ([`Receipt`], checked with
 /// [`ReceiptKey::verify`](crate::claim::sigil::ReceiptKey::verify)), its promise that the
 /// sigil will land: with it the payee holds the same preconfirmation the
-/// sender does. It settles which sigil will land under the key, since the admitting
-/// party admits one sigil per nullifier, but it is a promise, not evidence:
-/// nothing is credited until the publication completes the coin.
+/// sender does. It is a promise, not evidence: whether the sigil is the
+/// first under its key that the account's MAC tags is decided when the
+/// publication completes the coin, and nothing is credited before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct PendingCoin<P: AccountProver = Mock> {

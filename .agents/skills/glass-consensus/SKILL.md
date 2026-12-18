@@ -10,7 +10,7 @@ corresponding implementation and callers. For canonical encoding changes, also
 read [protocol formats](../../../docs/protocol.md). Commands run from the repo root.
 
 1. Locate the boundary: `Ledger::ingest_block` owns acceptance;
-   `Ledger::nullifier_is_spent` and `anchor_is_fresh` are shared with publisher
+   `Ledger::is_repeat` and `anchor_is_fresh` are shared with publisher
    admission. A publisher-only fix may leave DA ingest inconsistent.
 2. Identify which commitment or proof changes. `StateRoot` is the history
    tree's root bound to its count; each block leaf commits its height, the

@@ -16,16 +16,19 @@ use crate::resource::id::{PublicKey, tag};
 /// default; each network configures its own.
 pub const MAX_ANCHOR_AGE: u32 = 100;
 
-/// The nullifier uniqueness window `B`, in nullifier-bearing blocks: a
-/// nullifier is admitted into block `n` only if it is in none of blocks
-/// `(n - B, n]`. Identical on every node and wallet; a node's retention `B'`
+/// The nullifier uniqueness window `B`, in nullifier-bearing blocks: block
+/// `n` suppresses an exact repeat of a pair `(d, t)` accepted under its
+/// nullifier in blocks `(n - B, n]`, and a nullifier with no entry in them
+/// leaves the window. Identical on every node and wallet; a node's retention `B'`
 /// is a separate, per-node bound. The default; each network configures its own.
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
 /// The depth of the ledger's history ([`crate::ledger::tree`]), one leaf a
 /// nullifier-bearing block. A tree of depth `D` has `4^D` positions; every
-/// depth below is a consensus or account limit, and a tree holds fewer
-/// leaves than its positions (the sigil tree excepted, which may fill).
+/// depth below is a consensus or account limit. The sigil, pending and
+/// finalisation trees, and a deposit tree, may fill all their positions;
+/// the indexed trees hold fewer, and so does the history, by ingest alone
+/// (`Ledger::room`): its openings and prefix proofs admit a full tree.
 pub const LEDGER_DEPTH: usize = 16;
 /// A block's sigil tree, which
 /// [`MAX_BLOCK_SIGILS`](crate::ledger::batch::MAX_BLOCK_SIGILS) fits.
@@ -104,7 +107,12 @@ pub const DISPROVE_ENTRIES: usize = 56;
 // publisher ‖ head)` (kind 0x46), binding the head of its nullifier's list
 // after its block and no part of its signature, and the deposit sigil's
 // `H_SIGIL(d ‖ 0 ‖ 0)`.
-pub const CONSENSUS_VERSION: u32 = 28;
+// Version 29 states the relations as the MORPS circuit does: an append tree
+// holds up to `4^D` leaves, so a Send may fill the pending tree's last
+// position and a Ratchet the finalisations', and ReceiveDeposit requires an
+// anchor holding a block; the circuit pins the deposit leaf's two other
+// slots to zero, as the clear relation already did.
+pub const CONSENSUS_VERSION: u32 = 29;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

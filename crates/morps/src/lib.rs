@@ -4,8 +4,9 @@
 //! family's verifier. Each witness becomes a step in [`step`]; this module
 //! decides the predecessors, proves the step and wraps the proof file.
 //!
-//! A transition's output is opened by its input's blind, as with
-//! [`glass_core::relations::Mock`]: the prover draws no blind of its own.
+//! A transition that changes the core is opened by the caller's
+//! `next_blind`, as with [`glass_core::relations::Mock`]; Exclude and
+//! Disprove keep their input's blind. The prover draws no blind of its own.
 //! Every prove method refuses a witness its step refuses, and Mint always.
 
 pub mod network;
@@ -227,6 +228,7 @@ impl AccountProver for MorpsProver {
         &self,
         _: Account<Self>,
         _: AccountRecord,
+        _: u128,
         _: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         Err(RelationError::Violated("MORPS proves no mint"))
@@ -237,12 +239,13 @@ impl AccountProver for MorpsProver {
         state: Account<Self>,
         claimed: AccountRecord,
         coins: &[Coin; SEND_SLOTS],
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.opened(&state)?;
-        let filled = step::send(&self.0.rules, &state, &claimed, coins)?;
+        let filled = step::send(&self.0.rules, &state, &claimed, coins, next_blind)?;
         let child = state.proof.relation();
-        self.output(claimed, state.blind(), [Some(child), None], &filled, seed)
+        self.output(claimed, next_blind, [Some(child), None], &filled, seed)
     }
 
     fn exclude(
@@ -278,6 +281,7 @@ impl AccountProver for MorpsProver {
         blind: u128,
         ratcheted: AccountRecord,
         landing: &Landing,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         ensure(
@@ -291,10 +295,11 @@ impl AccountProver for MorpsProver {
             blind,
             &ratcheted,
             landing,
+            next_blind,
         )?;
         self.output(
             ratcheted,
-            blind,
+            next_blind,
             [None, Some(&prepared.proof)],
             &filled,
             seed,
@@ -309,6 +314,7 @@ impl AccountProver for MorpsProver {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.opened(&state)?;
@@ -324,9 +330,10 @@ impl AccountProver for MorpsProver {
             &blind,
             absence,
             chain,
+            next_blind,
         )?;
         let children = [Some(state.proof.relation()), Some(&coin.prepared.proof)];
-        self.output(claimed, state.blind(), children, &filled, seed)
+        self.output(claimed, next_blind, children, &filled, seed)
     }
 
     fn receive_deposit(
@@ -337,6 +344,7 @@ impl AccountProver for MorpsProver {
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,
+        next_blind: u128,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.opened(&state)?;
@@ -348,9 +356,10 @@ impl AccountProver for MorpsProver {
             &blind,
             absence,
             chain,
+            next_blind,
         )?;
         let child = state.proof.relation();
-        self.output(claimed, state.blind(), [Some(child), None], &filled, seed)
+        self.output(claimed, next_blind, [Some(child), None], &filled, seed)
     }
 
     fn prepare(

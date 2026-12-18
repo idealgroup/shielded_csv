@@ -104,7 +104,10 @@ pub trait InclusionAccumulator: Accumulator {
 /// whose state holds only the frontier appends through it.
 pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// Proof that one root extends another by appended leaves, a root
-    /// itself by none among them.
+    /// itself by none among them. A tree with a capacity may have none over
+    /// itself once full, when the proof names the free position after the
+    /// newest leaf ([`CountedTree`]): extensions that end at a full
+    /// tree from a smaller one have one.
     type ExtensionProof;
     /// What an append needs beside the root; its default is the empty
     /// tree's.
@@ -119,7 +122,9 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
 
     /// Proof that the tree after its first `to` leaves extends the tree
     /// after its first `from`; `None` unless
-    /// `from <= to <= ` [`Self::leaf_count`].
+    /// `from <= to <= ` [`Self::leaf_count`], and `None` for `from` a full
+    /// tree's count where there is no proof over a full tree
+    /// ([`Self::ExtensionProof`]).
     fn get_extension_proof(&self, from: u64, to: u64) -> Option<Self::ExtensionProof>;
 
     /// The number of leaves `new_root` extends `prev_root` by, if `proof`
@@ -147,8 +152,10 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     fn proves_newest(proof: &Self::InclusionProof) -> bool;
 
     /// The extension of a root over itself, from the opening of its newest
-    /// leaf `leaf`; `None` unless [`Self::proves_newest`] holds of it. It
-    /// verifies under the root the opening does.
+    /// leaf `leaf`; `None` unless [`Self::proves_newest`] holds of it, and
+    /// `None` for a full tree's root where there is no proof over a full tree
+    /// ([`Self::ExtensionProof`]), however valid the opening. It verifies
+    /// under the root the opening does.
     fn reflexive_extension(
         newest: &Self::InclusionProof,
         leaf: &Self::Item,

@@ -14,6 +14,8 @@
 //!   disproves with `own`, prepares at the `within` form, and Bob and her
 //!   own Ratchet accept it.
 //!
+//! [`filled_pending`] has Alice fill her pending tree instead.
+//!
 //! Spam is signed under her nullifier's key with a tag that is not her MAC.
 
 use glass_core::{
@@ -221,6 +223,7 @@ fn funded<P: AccountProver>(
             alice.address,
             &absence,
             &world.chain(&held, &time),
+            BLIND,
             SEED,
         )
         .unwrap();
@@ -230,7 +233,9 @@ fn funded<P: AccountProver>(
         .send(&[(bob.pay_to(), Value(4)), (carol.pay_to(), Value(5))])
         .unwrap();
     let claimed = alice.record();
-    alice.account = prover.send(alice.account, claimed, &coins, SEED).unwrap();
+    alice.account = prover
+        .send(alice.account, claimed, &coins, BLIND, SEED)
+        .unwrap();
     (world, alice, bob, carol, coins)
 }
 
@@ -289,6 +294,7 @@ fn receive<P: AccountProver>(
             payee.address,
             &absence,
             &world.chain(&held, &time),
+            BLIND,
             SEED,
         )
         .unwrap();
@@ -309,7 +315,15 @@ fn ratchet<P: AccountProver>(
         .ratchet(current, id.key_slot(2), landing.published_at)
         .unwrap();
     party.account = prover
-        .ratchet(prepared, finalised, BLIND, party.record(), landing, SEED)
+        .ratchet(
+            prepared,
+            finalised,
+            BLIND,
+            party.record(),
+            landing,
+            BLIND,
+            SEED,
+        )
         .unwrap();
 }
 
@@ -536,4 +550,21 @@ pub fn spam_within<P: AccountProver>(prover: &P, window: u32) -> Outcome<P> {
         prepared: vec![stale, prepared],
         received,
     }
+}
+
+/// Alice Sends until her pending tree holds `4^D_P` coins, the last Send
+/// filling its last position, and the Send after it is refused: the
+/// tree's count.
+pub fn filled_pending<P: AccountProver>(prover: &P, window: u32) -> u64 {
+    let (_, mut alice, ..) = funded(prover, window);
+    while let Ok(coins) = alice.state.send(&[]) {
+        let claimed = alice.record();
+        alice.account = prover
+            .send(alice.account, claimed, &coins, BLIND, SEED)
+            .unwrap();
+    }
+    let fillers = alice.record().coins_for(&[]);
+    let refused = prover.send(alice.account.clone(), alice.record(), &fillers, BLIND, SEED);
+    assert!(refused.is_err(), "a Send past a full pending tree");
+    alice.record().pending_root().n
 }

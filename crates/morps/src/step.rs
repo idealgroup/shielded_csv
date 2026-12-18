@@ -16,7 +16,7 @@ use glass_core::{
         BlockCommitment, HistoricalNonInclusion, LedgerRef, SigilInclusion,
         accumulator::{HistoryExtension, ReceivedAbsence},
         sigil_log::SigilRecord,
-        tree::{CountedPath, GapProof, Path},
+        tree::{CountedPath, Frontier, GapProof, Path},
     },
     parameters::SEND_SLOTS,
     relations::{
@@ -73,6 +73,13 @@ fn siblings<const D: usize>(path: &Path) -> Result<Siblings<D>, RelationError> {
         .as_slice()
         .try_into()
         .map_err(|_| RelationError::Violated("a path is not of its tree's depth"))
+}
+
+/// The first free position's path of a tree an append extends; a full
+/// tree takes none.
+fn frontier<const D: usize>(tree: &Frontier<D>) -> Result<&Path, RelationError> {
+    tree.path()
+        .ok_or(RelationError::Violated("the tree is full"))
 }
 
 fn ledger_ref(l: &LedgerRef) -> object::LedgerRef {
@@ -272,12 +279,13 @@ fn opening(coin: &Coin, path: &CountedPath) -> Result<CoinOpening, RelationError
     ))
 }
 
-/// The payee's half of a receipt; the output blind is the input's.
+/// The payee's half of a receipt, its output opened by `next`.
 fn credit<P: AccountProver>(
     state: &Account<P>,
     blind: &Digest,
     absence: &ReceivedAbsence,
     chain: &Chain,
+    next: u128,
 ) -> Result<Credit, RelationError> {
     let (order, history) = order(chain)?;
     let low = &absence.low;
@@ -293,7 +301,7 @@ fn credit<P: AccountProver>(
         ),
         order,
         history,
-        r: state.blind().to_le_bytes(),
+        r: next.to_le_bytes(),
     })
 }
 
@@ -318,17 +326,18 @@ pub fn send<P: AccountProver>(
     state: &Account<P>,
     claimed: &AccountRecord,
     coins: &[Coin; SEND_SLOTS],
+    next: u128,
 ) -> Result<Filled, RelationError> {
     let w = t::Send::from_frontier(
         account(&state.state, state.blind()),
         coins.map(|c| out_coin(&c)),
-        &siblings(&state.state.pending.path)?,
-        state.blind().to_le_bytes(),
+        &siblings(frontier(&state.state.pending)?)?,
+        next.to_le_bytes(),
     );
     let children = [state.proof.commitment.0, [0; 32]];
     stating(
         morps_scsv::send_step(&rules.params, &rules.net, &w, children),
-        claimed.commit(state.blind()).0,
+        claimed.commit(next).0,
     )
 }
 
@@ -421,22 +430,24 @@ pub fn ratchet(
     blind: u128,
     ratcheted: &AccountRecord,
     landing: &Landing,
+    next: u128,
 ) -> Result<Filled, RelationError> {
     let w = t::Ratchet::new(
         prepared(statement, landing)?,
         account(finalised, blind),
-        &siblings(&finalised.finalisations.path)?,
+        &siblings(frontier(&finalised.finalisations)?)?,
         ratcheted.next_slot,
-        blind.to_le_bytes(),
+        next.to_le_bytes(),
     );
     let children = [[0; 32], statement.digest()];
     stating(
         morps_scsv::ratchet_step(&rules.params, &rules.net, &w, children),
-        ratcheted.commit(blind).0,
+        ratcheted.commit(next).0,
     )
 }
 
 /// Receive the sent `coin` into `state`, to `claimed`.
+#[allow(clippy::too_many_arguments)]
 pub fn receive<P: AccountProver>(
     rules: &Rules,
     state: &Account<P>,
@@ -445,6 +456,7 @@ pub fn receive<P: AccountProver>(
     blind: &Digest,
     absence: &ReceivedAbsence,
     chain: &Chain,
+    next: u128,
 ) -> Result<Filled, RelationError> {
     let statement = &coin.prepared.statement;
     let delivered = match (statement, &coin.landing) {
@@ -453,18 +465,19 @@ pub fn receive<P: AccountProver>(
         (_, None) => return Err(RelationError::Violated("coin's landing is missing")),
     };
     let w = t::Receive {
-        credit: credit(state, blind, absence, chain)?,
+        credit: credit(state, blind, absence, chain, next)?,
         delivered,
         coin: opening(&coin.coin, &coin.opening)?,
     };
     let children = [state.proof.commitment.0, statement.digest()];
     stating(
         morps_scsv::receive_step(&rules.params, &rules.net, &w, children),
-        claimed.commit(state.blind()).0,
+        claimed.commit(next).0,
     )
 }
 
 /// Receive the deposit coin `deposit` into `state`, to `claimed`.
+#[allow(clippy::too_many_arguments)]
 pub fn receive_deposit<P: AccountProver>(
     rules: &Rules,
     state: &Account<P>,
@@ -473,10 +486,11 @@ pub fn receive_deposit<P: AccountProver>(
     blind: &Digest,
     absence: &ReceivedAbsence,
     chain: &Chain,
+    next: u128,
 ) -> Result<Filled, RelationError> {
     let PendingRoot { root, n } = deposit.deposits;
     let w = t::ReceiveDeposit {
-        credit: credit(state, blind, absence, chain)?,
+        credit: credit(state, blind, absence, chain, next)?,
         deposit: t::DepositCoin {
             ledger: ledger_ref(&deposit.ledger),
             deposits: object::LedgerRef { n, root },
@@ -491,7 +505,7 @@ pub fn receive_deposit<P: AccountProver>(
     let children = [state.proof.commitment.0, [0; 32]];
     stating(
         morps_scsv::receive_deposit_step(&rules.params, &rules.net, &w, children),
-        claimed.commit(state.blind()).0,
+        claimed.commit(next).0,
     )
 }
 
