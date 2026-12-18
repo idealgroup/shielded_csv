@@ -36,6 +36,80 @@ const wrapper = ({ children }) => React.createElement(React.Fragment, null, chil
 // Interface components show their children and nothing else.
 const components = new Proxy({}, { get: (_, name) => (name === "__esModule" ? false : wrapper) });
 
+// Mounts the page afresh at /explorer`hash` against `fetch` (called as
+// `fetch(url, { signal })`, with the /api prefix kept). The page's poll timer and `pageshow` listener
+// are handed back rather than run, and every request timeout is held until
+// `expire()` ends them all, so a test decides when a request times out.
+function mount(fetch, { cache = { transfers: [] }, hash = "", any = true } = {}) {
+  dom.window.history.replaceState(null, "", `/explorer${hash}`);
+  const root = document.createElement("div");
+  root.id = "root";
+  document.getElementById("root").replaceWith(root);
+  let poll;
+  const listeners = {};
+  const timeouts = [];
+  const context = {
+    module: { exports: {} }, h: React.createElement, React,
+    document, location: dom.window.location, fetch, setTimeout, clearTimeout, AbortController,
+    AbortSignal: {
+      // `any: false` is a browser without `AbortSignal.any`.
+      ...(any ? { any: signals => AbortSignal.any(signals) } : {}),
+      timeout: () => { const timeout = new AbortController(); timeouts.push(timeout); return timeout.signal; },
+    },
+    window: { addEventListener: (type, listener) => { listeners[type] = listener; }, removeEventListener() {} },
+    localStorage: { getItem: key => (key === "glass_app_cache" ? JSON.stringify(cache) : null) },
+    setInterval: callback => { poll = callback; return 1; }, clearInterval() {},
+    require(name) {
+      if (name === "react") return React;
+      if (name === "react-dom/client") return reactDom;
+      if (name === "./explorer-data.js") return require("../client/src/explorer-data.js");
+      if (name === "./explorer-witness.js") return require("../client/src/explorer-witness.js");
+      if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, useReducedMotion: () => true,
+        motion: new Proxy({}, { get: (_, tag) => element(tag) }) };
+      if (name === "./shell.jsx") return { TEXT_ACTION: "", formatDigits: String };
+      if (name === "./theme.js") return { watchSystemTheme() {} };
+      if (name.includes("copy-button")) return { CopyButton: wrapper, useCopyToClipboard: () => ({ copy() {}, status: "" }) };
+      if (name.includes("value-flash")) return { ValueFlash: ({ value }) => String(value) };
+      return components;
+    },
+  };
+  vm.runInNewContext(code, context);
+  return {
+    poll: () => poll(),
+    restore: () => listeners.pageshow({ persisted: true }),
+    expire: () => timeouts.splice(0).forEach(timeout => timeout.abort(new Error("signal timed out"))),
+    page: () => root.textContent,
+  };
+}
+
+// A scripted explorer service: `answers[path]` (a function of the request
+// count for that path, or a value) answers at once; a path in `holding` waits
+// until the test answers it. Every request ends as its signal aborts.
+function service(answers, holding = () => false) {
+  const sent = [];
+  const gates = [];
+  const json = value => ({ ok: true, status: 200, json: async () => value });
+  const fetch = (url, { signal } = {}) => {
+    const path = url.replace(/^\/api/, "").replace(/^\/blocks\?.*/, "/blocks");
+    sent.push(path);
+    const count = sent.filter(p => p === path).length;
+    return new Promise((resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason));
+      if (holding(path, count)) {
+        gates.push({ path, signal, answer: value => resolve(value === null ? { ok: false, status: 404 } : json(value)) });
+        return;
+      }
+      const answer = typeof answers[path] === "function" ? answers[path](count) : answers[path];
+      resolve(answer instanceof Error ? { ok: false, status: 500, statusText: answer.message } : json(answer));
+    });
+  };
+  return { fetch, sent, gates, gate: path => gates.find(g => g.path === path && !g.signal?.aborted) };
+}
+
+const STATUS = { sequencing: "l1", scanned_height: 899, shielded_blocks: 3 };
+const BLOCK = { number: 3, height: 900, root: "r3", block_hash: "h3", txs: [{ txid: "t3", nullifiers: ["other"] }] };
+const PENDING = { queued: [], queued_count: 7, in_flight: null, additional_in_flight: [], in_flight_count: 0 };
+
 test("a wallet link names no nullifier before /pending answers, nor after it turns out partial", async () => {
   const sent = [];
   const gates = [];
@@ -54,28 +128,7 @@ test("a wallet link names no nullifier before /pending answers, nor after it tur
   const gate = path => gates.find(g => g.path === path);
   const lookups = () => sent.filter(path => path.startsWith("/publication/"));
   const cache = { transfers: ["first", "second"].map(nullifier => ({ direction: "OUTGOING", nullifier })) };
-  let poll;
-  const context = {
-    module: { exports: {} }, h: React.createElement, React,
-    document, location: dom.window.location, fetch, setTimeout, clearTimeout,
-    localStorage: { getItem: key => (key === "glass_app_cache" ? JSON.stringify(cache) : null) },
-    setInterval: callback => { poll = callback; return 1; }, clearInterval() {},
-    require(name) {
-      if (name === "react") return React;
-      if (name === "react-dom/client") return reactDom;
-      if (name === "./explorer-data.js") return require("../client/src/explorer-data.js");
-      if (name === "./explorer-witness.js") return require("../client/src/explorer-witness.js");
-      if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, useReducedMotion: () => true,
-        motion: new Proxy({}, { get: (_, tag) => element(tag) }) };
-      if (name === "./shell.jsx") return { TEXT_ACTION: "", formatDigits: String };
-      if (name === "./theme.js") return { watchSystemTheme() {} };
-      if (name.includes("copy-button")) return { CopyButton: wrapper, useCopyToClipboard: () => ({ copy() {}, status: "" }) };
-      if (name.includes("value-flash")) return { ValueFlash: ({ value }) => String(value) };
-      return components;
-    },
-  };
-  vm.runInNewContext(code, context);
-  const page = () => document.getElementById("root").textContent;
+  const { poll, page } = mount(fetch, { cache, hash: "#first" });
 
   // The page is up and has asked for the pending list, which has not come.
   await until(() => gate("/pending"), "the first /pending request");
@@ -102,4 +155,75 @@ test("a wallet link names no nullifier before /pending answers, nor after it tur
   assert.match(page(), /120 pending/);
   for (let i = 0; i < 5; i++) await tick();
   assert.deepEqual(lookups(), ["/publication/first"], "the second nullifier is not named");
+});
+
+test("a slow /pending does not hold back status and blocks, nor empty blocks show before /blocks answers", async () => {
+  const api = service({ "/status": STATUS, "/blocks": [] }, path => path === "/pending" || path === "/blocks");
+  const { page } = mount(api.fetch);
+  await until(() => page().includes("900 DA blocks"), "status, shown while /blocks and /pending wait");
+  assert.equal(page().includes("Loading…"), true, "Landed waits for /blocks");
+  assert.equal(page().includes("No sigils have landed yet"), false);
+  api.gate("/blocks").answer([BLOCK]);
+  await until(() => page().includes("Block 3"), "the block, shown while /pending waits");
+  assert.equal(page().includes("pending"), false, "the pending count is not known yet");
+  api.gate("/pending").answer(PENDING);
+  await until(() => page().includes("7 pending"), "the pending count once /pending answers");
+});
+
+test("a hung request times out and no longer blocks later polls", async () => {
+  const api = service({ "/status": STATUS, "/blocks": [BLOCK], "/pending": PENDING }, (path, count) => path === "/pending" && count === 1);
+  const { poll, page, expire } = mount(api.fetch);
+  await until(() => page().includes("Block 3"), "the first poll's blocks");
+  const sentBefore = api.sent.length;
+  poll();
+  await tick();
+  assert.equal(api.sent.length, sentBefore, "a poll in flight holds the next");
+  expire();
+  await until(() => page().includes("did not answer"), "the timed-out poll's error");
+  assert.equal(page().includes("Block 3"), true, "the timeout keeps the blocks shown");
+  poll();
+  await until(() => page().includes("7 pending"), "the next poll's pending count");
+  assert.equal(page().includes("did not answer"), false, "a complete poll clears the error");
+});
+
+test("a failed poll keeps the status, blocks and pending already shown", async () => {
+  const down = new Error("Service Unavailable");
+  const answer = value => count => (count === 1 ? value : down);
+  const api = service({ "/status": answer(STATUS), "/blocks": answer([BLOCK]), "/pending": answer(PENDING) });
+  const { poll, page } = mount(api.fetch);
+  await until(() => page().includes("7 pending") && page().includes("Block 3"), "the first poll");
+  poll();
+  await until(() => page().includes("did not answer (500 Service Unavailable)"), "the failed poll's error");
+  assert.equal(page().includes("Block 3"), true);
+  assert.equal(page().includes("Loading…"), false);
+  assert.equal(page().includes("900"), true, "the status is kept");
+});
+
+test("a page restored from the back/forward cache polls afresh instead of waiting on its old request", async () => {
+  const api = service({ "/status": STATUS, "/blocks": [BLOCK], "/pending": PENDING }, (path, count) => path === "/pending" && count === 1);
+  const { poll, page, restore } = mount(api.fetch);
+  await until(() => page().includes("Block 3"), "the first poll's blocks");
+  const stale = api.gate("/pending");
+  poll();
+  await tick();
+  assert.equal(api.sent.filter(path => path === "/status").length, 1, "the hung poll holds the timer's poll");
+  restore();
+  assert.equal(stale.signal.aborted, true, "the old request is abandoned");
+  await until(() => page().includes("7 pending"), "the fresh poll's pending count");
+  assert.equal(api.sent.filter(path => path === "/status").length, 2);
+  assert.equal(page().includes("did not answer"), false, "the abandoned poll sets no error");
+});
+
+test("without AbortSignal.any a request still ends on its timeout and on a restore", async () => {
+  const api = service({ "/status": STATUS, "/blocks": [BLOCK], "/pending": PENDING }, (path, count) => path === "/pending" && count <= 2);
+  const { poll, page, expire, restore } = mount(api.fetch, { any: false });
+  await until(() => page().includes("Block 3"), "the first poll's blocks");
+  expire();
+  await until(() => page().includes("did not answer"), "the timed-out poll's error");
+  poll();
+  await until(() => api.sent.filter(path => path === "/pending").length === 2, "the second poll");
+  const stale = api.gate("/pending");
+  restore();
+  assert.equal(stale.signal.aborted, true, "the old request is abandoned");
+  await until(() => page().includes("7 pending"), "the fresh poll's pending count");
 });

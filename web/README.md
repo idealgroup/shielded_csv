@@ -106,8 +106,14 @@ Explorer polling makes at most two `/blocks` requests each cycle: the latest
 page and a rotating historical page. A large tip gap is fetched over multiple
 cycles while the previous contiguous range remains visible with Loading newer
 blocks; head polling resumes once the gap connects. A missing connecting range
-shows a retry error. Successful block, status, and pending reads are applied
-independently even when another read fails; that failure remains visible.
+shows a retry error. Block, status, and pending reads are each applied the
+moment they answer, so a slow or failed one holds back neither of the others;
+a failure shows in the line under the count and leaves what is already shown in
+place. Until `/blocks` and `/pending` first answer, Landed and Pending read
+Loading… rather than an empty list. Every explorer request ends after 8 s,
+under the 10 s poll interval, so one that never answers cannot hold the poll
+guard and stop later polls. A page restored from the browser's back/forward
+cache abandons the requests it had in flight and polls again at once.
 Older opened rows refresh over successive cycles, so their
 posting state and confirmation counts can lag. The final history page is trimmed
 at the oldest opened boundary. Load more waits for an active poll and disappears
