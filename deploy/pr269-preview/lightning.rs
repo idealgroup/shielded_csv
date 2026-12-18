@@ -1,7 +1,18 @@
 //! Long-running PR preview using the Lightning integration suite's simulated node.
-use super::*;
+use crate::simulated_lnd::Lnd;
+use async_trait::async_trait;
 use axum::{Router, response::Html, routing::get};
+use bitcoin::hashes::{Hash, sha256};
+use glass_cli::lightning::{AddressTerms, Addresses, Payouts, Policy};
+use glass_core::{claim::withdrawal::L1Network, hash::Digest, lightning::parse_lightning_invoice};
+use glass_morps::network::NetworkProver;
+use glass_node::lnurl::AddressInvoice;
+use glass_wallet::Network;
+use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long past its expiry an issued invoice stays payable by the simulated
@@ -21,11 +32,11 @@ fn now() -> u64 {
 /// each) so that an unexpired invoice is still payable after a restart, and
 /// are forgotten once they can no longer be paid, so the public preview's
 /// memory and file stay bounded by what it issued in the last day.
-struct PreviewPay {
+pub(crate) struct PreviewPay {
     lnd: Arc<Lnd>,
     file: PathBuf,
     /// Each issued preimage with the time the node forgets it.
-    issued: StdMutex<Vec<(Digest, u64)>>,
+    pub(crate) issued: StdMutex<Vec<(Digest, u64)>>,
 }
 
 impl PreviewPay {
@@ -35,7 +46,7 @@ impl PreviewPay {
     /// holds a line that is not a record, is an error: opened as if empty,
     /// the next issue would write the file over, and invoices already handed
     /// out would still be quoted but no longer paid.
-    fn open(lnd: Arc<Lnd>, dir: &Path) -> Result<Self, String> {
+    pub(crate) fn open(lnd: Arc<Lnd>, dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let file = dir.join("preview-invoices");
         let unreadable = |why: String| format!("{}: {why}", file.display());
@@ -70,7 +81,7 @@ impl PreviewPay {
     /// A new invoice, recorded before it is handed out. If the record cannot
     /// be written, nothing is issued and what was issued before stands, in
     /// memory and in the file: the next issue starts from the same list.
-    fn issue(&self, amount_msat: Option<u64>, expiry: u64) -> Result<String, String> {
+    pub(crate) fn issue(&self, amount_msat: Option<u64>, expiry: u64) -> Result<String, String> {
         let preimage = rand::random();
         let now = now();
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,15 +120,31 @@ impl PreviewPay {
         *issued = kept;
         self.lnd.knows(preimage);
         drop(issued);
-        Ok(glass_core::testing::lightning_invoice(
-            L1Network::Signet,
-            preimage,
-            now,
-            expiry,
-            amount_msat,
-        ))
+        Ok(invoice(preimage, now, expiry, amount_msat))
     }
 }
+
+/// The public fixture signing key identifies the simulated Signet payee.
+fn invoice(preimage: Digest, timestamp: u64, expiry: u64, amount_msat: Option<u64>) -> String {
+    use std::time::Duration;
+    let mut builder = InvoiceBuilder::new(Currency::Signet)
+        .description("Glass Coins withdrawal fixture".into())
+        .payment_hash(sha256::Hash::hash(&preimage))
+        .payment_secret(PaymentSecret([8; 32]))
+        .duration_since_epoch(Duration::from_secs(timestamp))
+        .expiry_time(Duration::from_secs(expiry))
+        .min_final_cltv_expiry_delta(18);
+    if let Some(amount) = amount_msat {
+        builder = builder.amount_milli_satoshis(amount);
+    }
+    let key = secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+    builder
+        .build_signed(|msg| secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &key))
+        .unwrap()
+        .to_string()
+}
+
+pub(crate) const METADATA: &str = r#"[["text/identifier","bob@pay.test"]]"#;
 
 #[async_trait]
 impl Addresses for PreviewPay {
@@ -147,8 +174,12 @@ impl Addresses for PreviewPay {
     }
 }
 
-async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
-    let payee = parse_lightning_invoice(&invoice([1; 32], None, 3600), None, 0)
+pub(crate) async fn app(
+    network: Network,
+    prover: NetworkProver,
+    dir: &Path,
+) -> (Router, Arc<Payouts>, Arc<Lnd>) {
+    let payee = parse_lightning_invoice(&invoice([1; 32], now(), 3600, None), None, 0)
         .unwrap()
         .payee;
     // Lnd's route table is in sats; its Payments implementation returns msat.
@@ -158,7 +189,6 @@ async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
         ..Default::default()
     });
     let pay = Arc::new(PreviewPay::open(lnd.clone(), dir).unwrap());
-    let prover = NetworkProver::new(&network.consensus, None).unwrap();
     let payouts = Arc::new(
         Payouts::open_in(
             network,
@@ -190,216 +220,4 @@ async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
         payouts,
         lnd,
     )
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "runs the VPS preview until stopped"]
-async fn local_fee_preview() {
-    let cfg: serde_json::Value = serde_json::from_str(include_str!("network.json")).unwrap();
-    let mut nonce = [0; 32];
-    hex::decode_to_slice(cfg["nonce"].as_str().unwrap(), &mut nonce).unwrap();
-    let network = Network {
-        publisher: "http://127.0.0.1:17680".into(),
-        vrpc: Some("http://127.0.0.1:17681".into()),
-        archive: Some("http://127.0.0.1:17682".into()),
-        backup: None,
-        courier: Some(cfg["courier"].as_str().unwrap().into()),
-        chain: Chain::Local,
-        validator: Some(
-            glass_core::xmss::PublicKey::from_bytes(
-                &hex::decode(cfg["validator"].as_str().unwrap()).unwrap(),
-            )
-            .unwrap(),
-        ),
-        // Validator sequencing: the validator is the publisher.
-        publisher_key: None,
-        validator_url: Some("http://127.0.0.1:17683".into()),
-        // The preview network's identity, as its node and wallet take it
-        // from the same file: the nonce is part of it.
-        consensus: Consensus::new(100, 200)
-            .with_sequencing(glass_core::parameters::Sequencing::Validator)
-            .with_nonce(nonce),
-        marker: cfg["marker"].as_str().unwrap().into(),
-        unbound_for_testing: false,
-        explorer: None,
-        withdraw: None,
-        names: None,
-    };
-    let (app, service, _) = app(network, Path::new("/var/lib/glass-pr269-ln")).await;
-    let listen = tokio::net::TcpListener::bind("127.0.0.1:17687")
-        .await
-        .unwrap();
-    let worker = async {
-        loop {
-            service.receive().await;
-            pay_out(&service).await;
-            service.refund().await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    };
-    tokio::select! { _ = worker => {}, result = axum::serve(listen,app).into_future() => result.unwrap() }
-}
-
-#[tokio::test]
-async fn preview_quotes_three_sats() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
-    let nodes = Nodes::spawn(&dir).await;
-    let (app, _service, _) = app(nodes.network.clone(), &dir.join("ln")).await;
-    let url = spawn_router(app).await;
-    let client = reqwest::Client::new();
-    let page = client
-        .get(format!("{url}/examples"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let invoices: Vec<_> = page
-        .split("<textarea readonly>")
-        .skip(1)
-        .map(|s| s.split_once("</textarea>").unwrap().0)
-        .collect();
-    assert_eq!(invoices.len(), 2);
-    for to in [invoices[0], invoices[1], "bob@pay.test"] {
-        let reply: serde_json::Value = client
-            .post(format!("{url}/fee-quote"))
-            .json(&serde_json::json!({"to":to,"sats":21}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(reply["fee_cap_sats"], 3);
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-async fn example_invoice(app: Router) -> String {
-    let url = spawn_router(app).await;
-    let page = reqwest::get(format!("{url}/examples"))
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let invoice = page.split_once("<textarea readonly>").unwrap().1;
-    invoice.split_once("</textarea>").unwrap().0.to_owned()
-}
-
-#[tokio::test]
-async fn an_issued_invoice_is_paid_after_a_restart() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
-    let nodes = Nodes::spawn(&dir).await;
-    let (app, service, lnd) = self::app(nodes.network.clone(), &dir.join("ln")).await;
-    let invoice = example_invoice(app).await;
-    let hash = parse_lightning_invoice(&invoice, None, 0)
-        .unwrap()
-        .payment_hash;
-    // The served router keeps the first service, and its lock on the
-    // directory, alive: the restarted fixture reads a copy of its state.
-    drop((service, lnd));
-    let reopened = dir.join("reopened");
-    std::fs::create_dir(&reopened).unwrap();
-    std::fs::copy(
-        dir.join("ln/preview-invoices"),
-        reopened.join("preview-invoices"),
-    )
-    .unwrap();
-    let (_app, _service, lnd) = self::app(nodes.network.clone(), &reopened).await;
-    let paid = lnd.send(&invoice, &hash, 21, 3, b"").await.unwrap();
-    assert!(matches!(paid, Payment::Succeeded { .. }), "{paid:?}");
-    // One it never issued is still unknown to it.
-    let other = sha256::Hash::hash(&[7; 32]).to_byte_array();
-    let unknown = lnd.send(&invoice, &other, 21, 3, b"").await.unwrap();
-    assert!(matches!(unknown, Payment::Failed(_)), "{unknown:?}");
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn expired_invoices_are_forgotten() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
-    let lnd = Arc::new(Lnd::default());
-    let pay = PreviewPay::open(lnd.clone(), &dir).unwrap();
-    pay.issue(None, 600).unwrap();
-    pay.issue(None, 600).unwrap();
-    // Both run out; the next issue drops them from the node and the file.
-    for issued in pay.issued.lock().unwrap().iter_mut() {
-        issued.1 = 0;
-    }
-    pay.issue(None, 600).unwrap();
-    assert_eq!(lnd.preimages.lock().unwrap().len(), 1);
-    assert_eq!(pay.issued.lock().unwrap().len(), 1);
-    let file = std::fs::read_to_string(dir.join("preview-invoices")).unwrap();
-    assert_eq!(file.lines().count(), 1);
-    // A recorded invoice that ran out while stopped is not loaded.
-    std::fs::write(
-        dir.join("preview-invoices"),
-        format!("{} 1\n{file}", hex::encode([3; 32])),
-    )
-    .unwrap();
-    let lnd = Arc::new(Lnd::default());
-    let pay = PreviewPay::open(lnd.clone(), &dir).unwrap();
-    assert_eq!(pay.issued.lock().unwrap().len(), 1);
-    assert_eq!(lnd.preimages.lock().unwrap().len(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn an_unreadable_record_file_is_not_opened_as_empty() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
-    let file = dir.join("preview-invoices");
-    let open = || PreviewPay::open(Arc::new(Lnd::default()), &dir).map(|_| ());
-    open().expect("a missing file is a fresh store");
-    let good = format!("{} {}\n", hex::encode([3; 32]), u64::MAX);
-    for damaged in [
-        "not a record\n",
-        "abcd 5\n",
-        &format!("{good}{}\n", &good[..40]),
-    ] {
-        std::fs::write(&file, damaged).unwrap();
-        let refused = open().unwrap_err();
-        assert!(refused.contains("is not a record"), "{refused}");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            damaged,
-            "left as found"
-        );
-    }
-    // Something that is there but cannot be read as a file.
-    std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir(&file).unwrap();
-    assert!(open().is_err());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn a_failed_record_issues_nothing_and_the_next_issue_works() {
-    let dir = std::env::temp_dir().join(format!("glass-preview-{}", rand::random::<u64>()));
-    let lnd = Arc::new(Lnd::default());
-    let pay = PreviewPay::open(lnd.clone(), &dir).unwrap();
-    pay.issue(None, 600).unwrap();
-    let recorded = std::fs::read_to_string(dir.join("preview-invoices")).unwrap();
-    // The staged file cannot be written: a directory is in its place.
-    let staged = dir.join("preview-invoices.new");
-    std::fs::create_dir(&staged).unwrap();
-    let refused = pay.issue(None, 600).unwrap_err();
-    assert!(refused.contains("Could not record"), "{refused}");
-    assert_eq!(pay.issued.lock().unwrap().len(), 1);
-    assert_eq!(lnd.preimages.lock().unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read_to_string(dir.join("preview-invoices")).unwrap(),
-        recorded
-    );
-    // Once writing works again, so does issuing.
-    std::fs::remove_dir(&staged).unwrap();
-    pay.issue(None, 600).unwrap();
-    assert_eq!(pay.issued.lock().unwrap().len(), 2);
-    assert_eq!(lnd.preimages.lock().unwrap().len(), 2);
-    std::fs::remove_dir_all(dir).unwrap();
 }

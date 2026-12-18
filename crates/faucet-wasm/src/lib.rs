@@ -20,7 +20,7 @@ struct FaucetNetwork {
     marker: Option<String>,
     /// The network nonce (hex), the zero nonce when absent.
     nonce: Option<String>,
-    /// MORPS's family key (hex), Mock's proofs when absent.
+    /// The pinned MORPS family key (hex).
     morps_key: Option<String>,
     sequencing: Option<String>,
     publisher_key: Option<String>,
@@ -46,6 +46,13 @@ fn public_key(hex: Option<&str>) -> Result<Option<PublicKey>, JsValue> {
     .transpose()
 }
 
+/// Identifies the test module built for the faucet page's fixtures.
+#[cfg(feature = "testing")]
+#[wasm_bindgen]
+pub fn test_mock_proofs() -> bool {
+    true
+}
+
 /// The signed request a claim is paid to, checked against the site's
 /// deployment settings and the courier serving its faucet.
 #[wasm_bindgen]
@@ -68,7 +75,10 @@ pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
         .with_nonce(bytes32(config.nonce.as_deref())?)
         .with_proof_system(match config.morps_key.as_deref() {
             Some(key) => ProofSystem::Morps(bytes32(Some(key))?),
+            #[cfg(feature = "testing")]
             None => ProofSystem::Mock,
+            #[cfg(not(feature = "testing"))]
+            None => return Err(error("morps_key is required for the faucet network")),
         });
     consensus.check_bounds().map_err(error)?;
     let marker = config.marker.as_deref().unwrap_or_default();

@@ -4,13 +4,29 @@ import path from "node:path";
 import test from "node:test";
 import { ShieldedWallet as BrowserWallet } from "../dist/index.js";
 import { _storage, ShieldedWallet, WalletNotFoundError } from "../dist/node.js";
-import { source, temp } from "./source.mjs";
+import { glue, network, source, temp, wasm } from "./source.mjs";
 
 // What the class answers without a network: the checks it makes itself,
 // before anything is asked of the wallet module's services.
 const root = temp();
 const options = { dir: path.join(root, "wallets"), source: source(path.join(root, "source")), sync: false };
 const open = async (name) => (await ShieldedWallet.initialize({ options: { ...options, name } })).wallet;
+// Fund the fixture before opening it through the SDK. Only the test WASM
+// exports mint. Its separate module instance keeps its storage binding local.
+async function openFunded(name, amount) {
+  const fixture = await import(`data:text/javascript;base64,${glue.toString("base64")}#fixture`);
+  await fixture.default({ module_or_path: wasm });
+  fs.mkdirSync(options.dir, { recursive: true });
+  fixture.GlassWallet.use_storage(_storage(options.dir));
+  const { wallet } = await fixture.GlassWallet.create(network, name);
+  try {
+    await wallet.mint(amount);
+  } finally {
+    wallet.free();
+  }
+  return open(name);
+}
+
 const refused = (promise) => promise.then(() => assert.fail("was not refused"), (error) => error);
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -55,8 +71,8 @@ test("a call that is wrong in itself is refused at once, as not made", async () 
     assert.equal((await refused(alice.batchTransfer([{ receiverAddress: invoice.encodedInvoice }, { receiverAddress: "no invoice" }]))).paymentOutcome, "not-made");
     assert.deepEqual(await alice.batchTransfer([]), []);
     await assert.rejects(bob.createInvoice({ amountSats: 0 }), /more than 0 sats/);
-    await assert.rejects(alice.mint(0), /more than 0 sats/);
-    await assert.rejects(alice.mint(1.5), /whole number of sats/);
+    assert.equal(alice.mint, undefined);
+    await assert.rejects(bob.createInvoice({ amountSats: 1.5 }), /whole number of sats/);
     await assert.rejects(alice.getTransfers(-1), TypeError);
     await assert.rejects(alice.getTransferProof("x"), TypeError);
     assert.deepEqual(await alice.getTransfers(), { transfers: [], offset: 0 });
@@ -137,10 +153,9 @@ test("a keyfile this version cannot read is replaced only when asked", async () 
 });
 
 test("a transfer pays what was asked when it was called, whatever the caller changes before its turn", async () => {
-  const payer = await open("payer");
+  const payer = await openFunded("payer", 100n);
   const payee = await open("payee");
   try {
-    await payer.mint(100);
     const [a, b] = [(await payee.createInvoice()).invoice, (await payee.createInvoice()).invoice];
     // A call that takes the turn first: the batch waits behind it.
     const before = payer.claimProof("no proof").catch(() => {});
@@ -171,14 +186,12 @@ test("a call made once cleanup is called is refused at once, and spends nothing"
   const payee = await open("closing-payee");
   const { invoice } = await payee.createInvoice({ amountSats: 2 });
   await payee.cleanup();
-  const wallet = await open("closing");
-  await wallet.mint(10);
+  const wallet = await openFunded("closing", 10n);
   // A transfer asked for before is made (and not published: the network is not reached).
   const before = refused(wallet.transfer({ receiverAddress: invoice.encodedInvoice }));
   const cleanup = wallet.cleanup();
   // Asked for after, in the same tick.
   const after = [
-    wallet.mint(5),
     wallet.transfer({ receiverAddress: invoice.encodedInvoice, intent: "after" }),
     wallet.batchTransfer([{ receiverAddress: invoice.encodedInvoice }]),
     wallet.gifts.give(wallet.gifts.newSecret(), 1),
@@ -206,7 +219,7 @@ test("a call made once cleanup is called is refused at once, and spends nothing"
   await wallet.cleanup();
   const again = await open("closing");
   try {
-    // The mint and the transfer asked for before, and nothing after.
+    // The funded balance less the transfer asked for before, and nothing after.
     assert.equal((await again.getBalance()).balance, 8n);
     const outgoing = (await again.getTransfers()).transfers.filter((t) => t.transferDirection === "OUTGOING");
     assert.deepEqual(outgoing.map((t) => t.totalValue), [2]);

@@ -28,7 +28,6 @@
 
 import init, { GlassWallet } from "./wallet-proxy.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
-import { startingBalance } from "./demo.js";
 import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
@@ -101,7 +100,6 @@ const appData = createAppData({
 // what the tab writes, since the wallet's copy may be a gift's only secret.
 let appDataMerged = null;
 let appDataCarried = [];
-const DEMO_STARTING_BALANCE = startingBalance(network);
 // The faucet new users get coins from, if this network has one.
 const FAUCET = network.faucet ?? null;
 // The account's encrypted backup stays at the network's courier whichever
@@ -925,11 +923,13 @@ function activateMetadata(instance) {
 // needs its key directory before any wallet is made or opened: the site
 // serves it beside the app.
 async function loadMorpsKeys() {
-  if (!network.morps_key) return;
+  if (!/^[a-f0-9]{64}$/i.test(network.morps_key ?? "")) {
+    throw new Error("The network requires a MORPS family key (morps_key)");
+  }
   const response = await fetch(new URL("/morps-keys.bin", location.origin));
   if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
   const keys = new Uint8Array(await response.arrayBuffer());
-  GlassWallet.set_morps_keys(keys);
+  await GlassWallet.set_morps_keys(keys);
   // The page's own module decides the keyfiles it reads (`keyfile_identity`
   // and the like) with the network's prover, as an opened wallet would.
   GlassWallet.load_prover(network);
@@ -1308,7 +1308,7 @@ async function openStored() {
 }
 
 // `ahead`: made on the login screen before the user chooses (`createWallet`).
-async function createFresh(ahead, mint) {
+async function createFresh(ahead) {
   // Clearing the keyfile would lose its balance: a stored wallet is replaced
   // only by a saved file (`restoreKeyfile`), or by a new one when this app
   // cannot read it. One of another network is not replaced here either: the
@@ -1338,8 +1338,6 @@ async function createFresh(ahead, mint) {
     try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
     const created = await GlassWallet.create(network);
     attach(created.wallet);
-    // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
-    if (mint && DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
     await issueAhead(wallet);
     return created;
   });
@@ -1518,12 +1516,11 @@ async function shareKeyfile(bytes, name) {
 }
 
 // A new wallet, unused until Create or a gift link takes it (`takeWallet`): on
-// the login screen it is made before the user chooses (`ahead`). `mint`:
-// whether it gets the starting coins.
-async function createWallet({ ahead = false, mint = true } = {}) {
+// the login screen it is made before the user chooses (`ahead`).
+async function createWallet({ ahead = false } = {}) {
   await ensureReady();
   try {
-    const created = await createFresh(ahead, mint);
+    const created = await createFresh(ahead);
     return { mnemonic: created.mnemonic };
   } catch (e) {
     // Another tab made this browser's wallet first: this one opens it.
@@ -1535,7 +1532,7 @@ async function createWallet({ ahead = false, mint = true } = {}) {
       // another tab: the lock took it away, and nothing is stored now. The
       // wallet asked for is made after all.
       if (hasStoredWallet()) throw opening;
-      return { mnemonic: (await createFresh(ahead, mint)).mnemonic };
+      return { mnemonic: (await createFresh(ahead)).mnemonic };
     }
     return { mnemonic: await storedMnemonic() };
   }
@@ -2489,7 +2486,6 @@ async function importProof(view, file) {
 ensureReady().catch(() => {});
 
 export {
-  DEMO_STARTING_BALANCE,
   backupWords,
   requestStatus,
   giftsFunded,

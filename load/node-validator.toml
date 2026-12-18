@@ -10,6 +10,8 @@ uniqueness_window = 200
 max_anchor_age = 100
 sequencing = "validator"
 marker = "5c06"
+morps_key = "8cf066dc284abbbe149b4f1a00bea26a35bcda6430a8a3d35d84ff09084d6adb"
+morps_keys = "morps-keys.bin"
 
 [publisher]
 enable = true

@@ -186,7 +186,9 @@ pub struct Consensus {
 /// §8). A party holding one decides no proof of the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProofSystem {
+    /// The wire tag for the test prover.
     Mock,
+    /// The family key of the network's MORPS directory.
     Morps(Digest),
 }
 
@@ -195,7 +197,9 @@ impl Consensus {
     pub const DEFAULT: Self = Self::new(MAX_ANCHOR_AGE, UNIQUENESS_WINDOW);
 
     /// This build's version with a network's `A` and `B`, under L1
-    /// sequencing and the zero nonce.
+    /// sequencing and the zero nonce. This template carries the test proof
+    /// system. A production network sets its family key with
+    /// [`Self::with_proof_system`].
     pub const fn new(max_anchor_age: u32, uniqueness_window: u32) -> Self {
         Self {
             version: CONSENSUS_VERSION,

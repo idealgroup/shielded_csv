@@ -35,8 +35,9 @@ use std::time::Instant;
 use anyhow::{Context, bail};
 use clap::Parser;
 use glass_cli::wallet::NetworkArgs;
+use glass_core::hash::Digest;
+use glass_core::resource::id::{ID, IDSeed};
 use glass_node::config::Config;
-use glass_wallet::Wallet;
 use glass_wallet::faucet_tokens::{self, DayKey};
 use glass_wallet::request::PaymentRequest;
 use rand::SeedableRng;
@@ -85,6 +86,7 @@ struct Keys {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let file = Config::load(Some(&args.config))?;
+    file.morps_family_key()?;
     let network = NetworkArgs::default().network(&file)?;
     let courier = file
         .faucet
@@ -92,28 +94,30 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .or(network.courier.clone())
         .context("no courier: set [faucet] courier")?;
-    let window = network.consensus.uniqueness_window;
     let genesis = network.genesis();
     let chain = network.chain;
     let network_id = network.id();
-    // A new wallet's request on its first address, as the app makes one,
-    // and the courier mailbox (hex) it is paid at.
+    // These clients sign a request and blind faucet tokens. Both need only
+    // the account keys at genesis, so no account transition is proved.
     let wallet = move |n: u64| {
         let mut rng = StdRng::seed_from_u64(args.seed << 40 | n);
-        let mut wallet =
-            Wallet::generate_at_with_window(&mut rng, genesis, window).on_network(network_id);
-        wallet.new_address();
+        let id = ID {
+            randomness: IDSeed::random(&mut rng),
+            ledger: genesis,
+        };
+        let mut request = PaymentRequest::new(chain, network_id, id.opening(0), rand::random());
+        request.courier = Some(courier.clone());
         // Read back as the faucet reads it, so a request it would refuse
         // fails here rather than as `400 request` under load.
-        let request = wallet
-            .signed_request(chain, 0, Some(courier.clone()), None, None)
+        let request = request
+            .signed(&id.randomness.mailbox_key(0))
             .and_then(|r| r.encode())
             .and_then(|r| {
                 PaymentRequest::parse(&r, chain, network_id)
                     .map(|parsed| (r, hex::encode(parsed.mailbox().0)))
             })
             .map_err(|e| anyhow::anyhow!("{e:?}"));
-        (wallet, request)
+        (id.randomness.faucet_token_key(), request)
     };
     fs::create_dir_all(&args.out)?;
     let http = reqwest::Client::builder()
@@ -172,8 +176,7 @@ async fn main() -> anyhow::Result<()> {
 
     let started = Instant::now();
     let signins = rows(args.signins, 1 << 32, &|n| {
-        let (wallet, _) = wallet(n);
-        let key = wallet.faucet_token_key();
+        let (key, _) = wallet(n);
         let login = faucet_tokens::requests(&key, &keys.issuer, SLOT, &keys.mine)?;
         let all = faucet_tokens::requests(&key, &keys.issuer, SLOT, &keys.published)?;
         Ok(serde_json::to_string(&[
@@ -194,12 +197,12 @@ async fn main() -> anyhow::Result<()> {
         {
             redeems.push(done??);
         }
-        let (wallet, request) = wallet(2 << 32 | n);
+        let (key, request) = wallet(2 << 32 | n);
         let (request, mailbox) = request?;
         let (http, faucet, keys) = (http.clone(), faucet.clone(), keys.clone());
         let user = args.first_user + n;
         set.spawn(async move {
-            let token = sign_in(&http, &faucet, &keys, &wallet, user).await?;
+            let token = sign_in(&http, &faucet, &keys, &key, user).await?;
             anyhow::Ok((n, serde_json::to_string(&[token, request])?, mailbox))
         });
     }
@@ -261,17 +264,16 @@ async fn keys(http: &reqwest::Client, faucet: &str) -> anyhow::Result<Keys> {
     })
 }
 
-/// Sign `wallet` in as the mock provider's `user`; its first token.
+/// Sign the account holding `key` in as the mock provider's `user`; its first token.
 async fn sign_in(
     http: &reqwest::Client,
     faucet: &str,
     keys: &Keys,
-    wallet: &Wallet,
+    key: &Digest,
     user: u64,
 ) -> anyhow::Result<String> {
-    let key = wallet.faucet_token_key();
-    let login = faucet_tokens::requests(&key, &keys.issuer, SLOT, &keys.mine)?;
-    let all = faucet_tokens::requests(&key, &keys.issuer, SLOT, &keys.published)?;
+    let login = faucet_tokens::requests(key, &keys.issuer, SLOT, &keys.mine)?;
+    let all = faucet_tokens::requests(key, &keys.issuer, SLOT, &keys.published)?;
     let location = |response: &reqwest::Response| -> anyhow::Result<String> {
         if !response.status().is_redirection() {
             bail!("expected a redirect, got {}", response.status());
@@ -317,7 +319,7 @@ async fn sign_in(
             .await?,
     )?;
     let responses = hex::decode(body["tokens"].as_str().context("no tokens")?)?;
-    let tokens = faucet_tokens::tokens(&key, &keys.issuer, SLOT, &keys.mine, &responses)?;
+    let tokens = faucet_tokens::tokens(key, &keys.issuer, SLOT, &keys.mine, &responses)?;
     tokens
         .into_iter()
         .find(|token| token.day == 0)

@@ -295,9 +295,9 @@ the incoming-coin relation's `Chain`, hash-only). Nothing less than a checked
 coin credits it: a pending coin is kept, not credited, and the bare `CoinCode`
 a `create-coin` prints is the sender's own handle for `deliver`, carrying no
 time and no proof, and a receiver refuses it. Coin validity uses the
-account's proof and the receiver's checks. Mock proofs are stubs. The
-experimental MORPS backend supplies recursive proofs on a network
-configured for it.
+account's proof and the receiver's checks. Released wallets use experimental
+MORPS recursive proofs under their network's pinned key family. Tests can
+also exercise the same wallet flow with Mock's stub proofs.
 
 The coin names its **payee**, and the receiver checks that against its own
 identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver

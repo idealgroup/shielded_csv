@@ -6,7 +6,8 @@
 #   load/restart.sh          needs k6 on PATH: nix develop
 #
 # Environment as load/profile.sh: GLASS, RUN_DIR (default load/runs/restart-<time>,
-# or -NN after it for a run started in the same second), DATA, SEQUENCING, PORT_OFFSET.
+# or -NN after it for a run started in the same second), DATA, SEQUENCING,
+# LOAD_MORPS_KEYS, PORT_OFFSET.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/ready.sh"
@@ -21,9 +22,10 @@ ports_free "${SERVICE_PORTS[@]}" || exit 1
 export DATA=${DATA:-$(data_dir data)}
 mkdir -p "$RUN_DIR" "$DATA"
 DATA=$(cd "$DATA" && pwd)
-cd "$RUN_DIR"
+RUN_DIR=$(cd "$RUN_DIR" && pwd)
 host_line
-render_config node.toml
+prepare_run
+cd "$RUN_DIR"
 export_urls
 # The courier's signed reads in signed.json are good for minutes: sign them now.
 (cd "$(dirname "$here")" && cargo run -q --release --locked -p glass-cli --example load_data -- \

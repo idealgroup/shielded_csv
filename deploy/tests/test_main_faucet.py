@@ -61,15 +61,9 @@ class MainFaucet(unittest.TestCase):
                 self.assertEqual('https://faucet.shieldedcsv.com {' in caddy, enabled == 'true')
                 self.assertNotIn('https://FAUCET_HOST', caddy)
                 self.assertNotIn('FAUCET_APP_URL', config)
-                # Exercise the real browser bootstrap decision: removing social
-                # login must not switch new main wallets to browser demo minting.
-                script = ('import {readFileSync} from "node:fs"; import {startingBalance} from '
-                          + json.dumps((ROOT / 'web/client/src/demo.js').as_uri())
-                          + '; console.log(startingBalance(JSON.parse(readFileSync(process.argv[1], "utf8"))));')
-                browser = subprocess.run(['node', '--input-type=module', '-e', script, str(network_path)],
-                                         capture_output=True, text=True)
-                self.assertEqual(browser.returncode, 0, browser.stderr)
-                self.assertEqual(browser.stdout.strip(), '0')
+                # Both configurations fund new wallets from the faucet on the
+                # pinned MORPS network, whose proof system has no mint.
+                self.assertRegex(network['morps_key'], r'^[a-f0-9]{64}$')
         app_unit = (ROOT / 'deploy/glasscoins-app.service').read_text()
         self.assertIn('Environment=FAUCET_WELCOME_URL=http://127.0.0.1:8141/welcome', app_unit)
         faucet_unit = (ROOT / 'deploy/glasscoins-faucet.service').read_text()

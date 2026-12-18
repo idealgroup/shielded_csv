@@ -26,7 +26,8 @@ use serde::Deserialize;
 /// The file every binary looks for when `--config` is not given.
 pub const DEFAULT_FILE: &str = "glass_coins.toml";
 
-/// The shared config file: every field optional; missing sections are empty.
+/// The shared config file. Missing sections are empty. Services validate
+/// their required settings before starting.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -57,9 +58,8 @@ pub struct Config {
     /// ([`Config::nonce`]): drawn at random when a chain is made. Unset is
     /// the zero nonce.
     pub nonce: Option<String>,
-    /// MORPS's family key (hex, 32 bytes) when the network's account proofs
-    /// are MORPS's ([`Config::proof_system`]), a consensus setting like the
-    /// nonce. Unset is Mock.
+    /// The required MORPS family key (hex, 32 bytes), a consensus setting
+    /// like the nonce. Only test builds accept a network without a key.
     pub morps_key: Option<String>,
     /// The MORPS key directory file, whose family key must be `morps_key`
     /// ([`Config::morps_keys`]): local to a machine, not consensus.
@@ -623,19 +623,27 @@ impl Config {
         })
     }
 
-    /// The proof system `morps_key` names: MORPS under that family key, or
-    /// Mock when unset.
+    /// The MORPS family key pinned by this network.
+    pub fn morps_family_key(&self) -> anyhow::Result<[u8; 32]> {
+        let key = self
+            .morps_key
+            .as_deref()
+            .context("morps_key is required: pin the network's MORPS family key")?;
+        hex::decode(key)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .context("morps_key must be 32 bytes of hex")
+    }
+
+    /// The network's proof system. Test fixtures can omit the MORPS pin
+    /// to exercise the Mock prover.
     pub fn proof_system(&self) -> anyhow::Result<glass_core::parameters::ProofSystem> {
         use glass_core::parameters::ProofSystem;
-        self.morps_key
-            .as_ref()
-            .map_or(Ok(ProofSystem::Mock), |hex| {
-                hex::decode(hex)
-                    .ok()
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .map(ProofSystem::Morps)
-                    .context("morps_key must be 32 bytes of hex")
-            })
+        #[cfg(any(test, feature = "testing"))]
+        if self.morps_key.is_none() && self.morps_keys.is_none() {
+            return Ok(ProofSystem::Mock);
+        }
+        self.morps_family_key().map(ProofSystem::Morps)
     }
 
     /// The bytes of the key directory file `morps_keys` names, if any.
@@ -788,6 +796,27 @@ fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn morps_family_pin_is_required_and_invalid_pins_never_fall_back() {
+        use glass_core::parameters::ProofSystem;
+        let mut config = Config::default();
+        assert!(
+            config
+                .morps_family_key()
+                .unwrap_err()
+                .to_string()
+                .contains("morps_key is required")
+        );
+        config.morps_keys = Some("morps-keys.bin".into());
+        assert!(config.proof_system().is_err());
+        for invalid in ["", "aa", "zz"] {
+            config.morps_key = Some(invalid.to_owned());
+            assert!(config.proof_system().is_err());
+        }
+        config.morps_key = Some(hex::encode([9; 32]));
+        assert_eq!(config.proof_system().unwrap(), ProofSystem::Morps([9; 32]));
+    }
 
     /// The shipped demo config keeps parsing, and every service finds what it
     /// needs in it.

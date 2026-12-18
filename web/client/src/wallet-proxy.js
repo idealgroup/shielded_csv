@@ -229,7 +229,7 @@ export default async function init(options) {
 const statics = {
   set_morps_keys(keys) {
     page.GlassWallet.set_morps_keys(keys);
-    if (worker) call(null, "set_morps_keys", [keys]).catch(() => {});
+    if (worker) return call(null, "set_morps_keys", [keys]);
   },
 };
 

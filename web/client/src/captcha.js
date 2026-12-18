@@ -2,15 +2,9 @@
 // wallet server's `/create`, see server.js), a new wallet asks it first;
 // past a client's first, it answers with an ALTCHA proof-of-work challenge
 // whose work doubles with each further wallet (create-handler.js), solved
-// here in workers (captcha-worker.js) and sent back. A speed bump only: `mint` is unbacked
-// demo issuance any other client can call, and a script solves the
-// challenge as well as this page.
-//
-// Without a faucet a new wallet mints its starting coins in the browser
-// (demo.js), so Create waits for the server's leave (`GATED`). With one,
-// nothing is minted here: the wallet is made at once, and the server, once
-// it lets a new wallet through, has the faucet pay its request a welcome
-// (`welcome`).
+// here in workers (captcha-worker.js) and sent back. Where a faucet is
+// configured, the wallet is created immediately and the server can have
+// the faucet pay a welcome. Without one, Create follows the configured gate.
 
 import { busyRetry, faucetReceipt } from "./get-coins.js";
 

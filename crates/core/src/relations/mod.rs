@@ -15,8 +15,8 @@
 //!
 //! This is the proof system's seam: [`AccountProver`], one method per
 //! transition where a proof is made and one per proof kind where one is
-//! decided. [`Mock`] implements it by checking each relation in the clear;
-//! a real prover and decider implement the trait instead.
+//! decided. In tests, [`Mock`] implements it by checking each relation in
+//! the clear. Production callers supply the network's prover and decider.
 
 pub mod coin;
 
@@ -168,6 +168,12 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         seed: [u8; 32],
     ) -> Result<Prepared<Self>, RelationError>;
 
+    /// Whether this prover handles the proof's system. This distinguishes
+    /// an incompatible stored proof from a failed verification. Provers
+    /// whose proof type names just one system accept the type by default.
+    fn supports_account_proof(&self, _proof: &Self::AccountProof) -> bool {
+        true
+    }
     /// Decide an account proof's statement. [`Account::verify`] adds the
     /// opening of its commitment.
     fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool;

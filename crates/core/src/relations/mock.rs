@@ -21,14 +21,17 @@ use crate::{
     },
 };
 
-/// The mock prover and decider: it checks each relation's witnesses and
+/// The test prover and decider: it checks each relation's witnesses and
 /// returns its statement with a stub proof, which it decides by the
 /// statement's window alone (and a prepare proof by the digest it holds).
 /// It holds the consensus uniqueness window `B`, the one public input the
-/// relations take, and ignores every seed.
+/// relations take, and ignores every seed. Outside tests this type is
+/// uninhabited. Its associated proof types still describe serialized data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mock {
     pub uniqueness_window: u32,
+    #[cfg(not(any(test, feature = "testing")))]
+    _test_only: std::convert::Infallible,
 }
 
 impl Mock {

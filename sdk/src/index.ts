@@ -1168,14 +1168,6 @@ export class ShieldedWallet {
     };
   }
 
-  /**
-   * Demo issuance: credit `amountSats` out of thin air. The coins are
-   * unbacked; for development and test networks.
-   */
-  mint(amountSats: number | bigint): Promise<{ balance: bigint }> {
-    return this.#use(async () => ({ balance: BigInt(await this.#wallet.mint(amountSats)) }), true);
-  }
-
   /** One round of the background work now, besides the ones that run by themselves. */
   sync(): Promise<void> {
     return this.#use(() => this.#wallet.sync());
@@ -1199,7 +1191,7 @@ export class ShieldedWallet {
   /**
    * Stop the background sync and let go of the wallet, once the calls
    * already made have finished. Every call on the wallet made once
-   * `cleanup` is called is refused at once, a transfer, gift or mint as a
+   * `cleanup` is called is refused at once, a transfer or gift as a
    * `PaymentError` that made nothing. No event is raised after it.
    */
   cleanup(): Promise<void> {

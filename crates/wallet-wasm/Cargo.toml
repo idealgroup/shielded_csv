@@ -8,6 +8,10 @@ rust-version.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Only the WASM module built for browser/SDK tests may run Mock proofs.
+testing = ["glass-wallet/testing", "glass-morps/testing"]
+
 [dependencies]
 glass-core.workspace = true
 glass-wallet.workspace = true

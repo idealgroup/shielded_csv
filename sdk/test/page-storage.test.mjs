@@ -10,7 +10,7 @@ const network = { publisher: "http://publisher.invalid", chain: "local", uniquen
 const given = [];
 const prototype = new Proxy({}, { get: () => () => {} });
 const GlassWallet = new Proxy(function GlassWallet() {}, {
-  get: (target, key) => (key === "prototype" ? prototype : key === "use_storage" ? (storage) => void given.push(storage) : () => false),
+  get: (target, key) => (key === "prototype" ? prototype : key === "test_mock_proofs" ? () => true : key === "use_storage" ? (storage) => void given.push(storage) : () => false),
 });
 const module = { GlassWallet };
 

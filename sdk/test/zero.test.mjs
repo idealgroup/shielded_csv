@@ -16,7 +16,7 @@ test("a request for 0 sats is not paid its own amount", async () => {
     // Made by the module itself, past the SDK's refusal of such a request: as another wallet could sign one.
     const request = await wallet.raw.new_request(0n, undefined);
     assert.equal(sdk.parseRequest(request).amount, 0);
-    assert.equal(await wallet.mint(10), 10);
+    assert.equal(await wallet.raw.mint(10n), 10n);
     await assert.rejects(wallet.pay({ to: request }), { name: "TypeError", message: /asks for 0 sats/, paymentOutcome: "not-made" });
     await assert.rejects(wallet.pay({ to: request, amount: 0 }), { name: "TypeError", message: /more than 0 sats/, paymentOutcome: "not-made" });
     assert.equal(await wallet.balance(), 10);

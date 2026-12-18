@@ -17,11 +17,9 @@
 #
 # This is the script recorded in docs/demo.gif (see docs/demo.tape).
 #
-# DEMO_PROVER=morps proves every transition with MORPS instead of Mock
-# (docs/morps.md, The prover): the node runs validator sequencing at MORPS's
-# window over a key directory `glass morps keygen` writes (cached in target/),
-# and Alice, made before the node starts, is funded by the genesis deposit
-# block 1 pays her, since MORPS proves no mint.
+# The wallets prove their transitions with MORPS. The node runs validator
+# sequencing, and block 1 pays the genesis deposit to Alice. The demo caches
+# the public MORPS key directory in target/.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -33,8 +31,10 @@ BOLD=$'\033[1m'; CYAN=$'\033[36m'; GREEN=$'\033[32m'; DIM=$'\033[2m'; OFF=$'\033
 # node is: no typing animation, no pauses. The screen recording sets it to 1 so
 # commands type out and there is time to read the output between steps.
 PACE=${DEMO_PACE:-0}
-PROVER=${DEMO_PROVER:-mock}
-case "$PROVER" in mock | morps) ;; *) echo "DEMO_PROVER must be mock or morps" >&2; exit 1 ;; esac
+if [ "${DEMO_PROVER:-morps}" != morps ]; then
+  echo "the demo requires MORPS proofs" >&2
+  exit 1
+fi
 
 scaled() { awk -v p="$PACE" -v m="$1" 'BEGIN { printf "%.3f", p * m }'; }
 if [ "$PACE" = 0 ]; then
@@ -103,7 +103,7 @@ pass_turn() { echo "$1" > "$TURN"; }
 
 # --- the panes ---------------------------------------------------------------
 #
-# Steps alternate: 1 Alice creates an account, 2 Bob does, 3 Alice mints,
+# Steps alternate: 1 Alice checks her balance, 2 Bob creates an account, 3 Alice claims her deposit,
 # 4 Bob issues an address, 5 Alice pays — one `pay` makes the coin, publishes,
 # waits for the block, ratchets, and writes the coin proof for Bob — 6 Bob
 # verifies that proof and credits the coin, 7 and 8 both read their balance.
@@ -119,20 +119,12 @@ sender_pane() {
   local w="glass wallet --keyfile alice.bin"
 
   await_turn 1
-  if [ "$PROVER" = morps ]; then
-    # Made before the node started, so that block 1's deposit pays it.
-    run $w balance
-  else
-    run $w init
-  fi
+  # Alice was created before the node started so block 1 pays her deposit.
+  run $w balance
   pass_turn 2
 
   await_turn 3
-  if [ "$PROVER" = morps ]; then
-    run $w deposit
-  else
-    run $w mint --amount 10
-  fi
+  run $w deposit
   pass_turn 4
 
   await_turn 5
@@ -191,24 +183,6 @@ node_pane() {
   exec glass node
 }
 
-# Publish a few unrelated payments before the demo starts, so Alice pays into a
-# ledger that already has history. Without this her sigil lands in block zero
-# and the coin proof's exclusion half has nothing to range over.
-warm_ledger() {
-  local dir=$1 blocks=$2 wallet addr i
-  wallet="./target/release/glass wallet --config $dir/glass_coins.toml \
-          --keyfile $dir/warmup.bin"
-  until $wallet status >/dev/null 2>&1; do sleep 0.2; done
-  $wallet init >/dev/null 2>&1
-  $wallet mint --amount 100 >/dev/null 2>&1
-  addr=$($wallet address --new)
-  for i in $(seq 1 "$blocks"); do
-    # One sigil per bundle, so each payment becomes its own block once the
-    # publisher flushes and the node scans it back in; `pay` waits for it.
-    $wallet pay --to "$addr" 1 "$dir/warmup.handoff" >/dev/null 2>&1
-  done
-}
-
 # --- orchestration -----------------------------------------------------------
 
 # MORPS's window: the network's B, MORPS's one network parameter.
@@ -238,10 +212,7 @@ morps_keys() {
 }
 
 write_config() {
-  if [ "$PROVER" = morps ]; then
-    # MORPS proves at its own window, and under validator sequencing block 1,
-    # with the genesis deposit, is built as the ledger starts.
-    cat > "$1/glass_coins.toml" <<EOF
+  cat > "$1/glass_coins.toml" <<EOF
 da = "memory"
 uniqueness_window = $MORPS_WINDOW
 max_anchor_age = 100
@@ -267,36 +238,6 @@ $(cat "$1/validator.pub")
 service_key_file = "$1/validator.key"
 service_leaves = [0, 65536]
 data_dir = "$1/validator"
-EOF
-  else
-    cat > "$1/glass_coins.toml" <<EOF
-da = "memory"
-uniqueness_window = 200
-max_anchor_age = 100
-marker = "5c07"
-
-[publisher]
-enable = true
-addr = "127.0.0.1:8080"
-pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
-bundle = 1
-interval = 1
-
-[vrpc]
-enable = true
-addr = "127.0.0.1:8090"
-retention = 400
-
-[validator]
-enable = true
-addr = "127.0.0.1:8120"
-$(cat "$1/validator.pub")
-service_key_file = "$1/validator.key"
-service_leaves = [0, 65536]
-data_dir = "$1/validator"
-EOF
-  fi
-  cat >> "$1/glass_coins.toml" <<EOF
 
 [archive]
 enable = true
@@ -316,17 +257,13 @@ orchestrate() {
 
   cargo build --release --quiet --bins
   service_key "$dir"
-  if [ "$PROVER" = morps ]; then
-    morps_keys "$dir"
-    write_config "$dir"
-    # Alice first, offline, then the deposit that pays her address.
-    local address
-    address=$(./target/release/glass wallet --config "$dir/glass_coins.toml" \
-      --keyfile "$dir/alice.bin" init 2>/dev/null | awk '/address:/ { print $2 }')
-    printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 10\n' "$address" >> "$dir/glass_coins.toml"
-  else
-    write_config "$dir"
-  fi
+  morps_keys "$dir"
+  write_config "$dir"
+  # Alice first, offline, then the deposit that pays her address.
+  local address
+  address=$(./target/release/glass wallet --config "$dir/glass_coins.toml" \
+    --keyfile "$dir/alice.bin" init 2>/dev/null | awk '/address:/ { print $2 }')
+  printf '\n[genesis_deposit]\nrecipient = "%s"\namount = 10\n' "$address" >> "$dir/glass_coins.toml"
 
   tmux new-session -d -s "$SESSION" -x "$(tput cols)" -y "$(tput lines)" \
     "'$0' --pane sender '$dir'; touch '$dir/sender.done'; sleep 86400"
@@ -350,8 +287,6 @@ orchestrate() {
   # own rather than waiting on a keypress.
   (
     sleep 1
-    # MORPS proves no mint; block 1, the deposit's, is already history.
-    [ "$PROVER" = morps ] || warm_ledger "$dir" 3
     pause "$(scaled 3)"
     echo 1 > "$dir/turn"
     waited=0

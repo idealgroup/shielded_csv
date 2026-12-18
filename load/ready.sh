@@ -139,6 +139,39 @@ render_config() {
   sed -E "${args[@]}" "$template" >"$out"
 }
 
+# Install the public directory against the run's pin and make its fresh
+# disposable validator. Both node starts of a restart run use these files.
+prepare_run() {
+  local file=$RUN_DIR/node.toml keys=$RUN_DIR/morps-keys.bin family
+  [ ! -e "$RUN_DIR/validator.key" ] && [ ! -e "$RUN_DIR/validator.key.used" ] && [ ! -e "$RUN_DIR/validator" ] ||
+    { echo "use a fresh RUN_DIR for the test signer" >&2; return 1; }
+  render_config "$file"
+  if [ -n "${LOAD_MORPS_KEYS:-}" ]; then
+    [ "$LOAD_MORPS_KEYS" -ef "$keys" ] || cp "$LOAD_MORPS_KEYS" "$keys"
+    family=$("$GLASS" morps key "$keys")
+  else
+    family=$("$GLASS" morps keygen "$keys")
+  fi
+  if ! [[ "$family" =~ ^[0-9a-f]{64}$ ]] || ! grep -Fqx "morps_key = \"$family\"" "$file"; then
+    echo "the MORPS key directory must match the load network's family key" >&2
+    return 1
+  fi
+  if grep -qx 'service_key = "VALIDATOR_SERVICE_KEY"' "$file"; then
+    (
+      set +x
+      umask 077
+      cd "$RUN_DIR"
+      local seed service pattern
+      seed=$(openssl rand -hex 32)
+      service=$(GLASS_SERVICE_SEED="$seed" "$GLASS" node keygen --out validator.key --leaves 0 65536 --data-dir validator)
+      pattern='^service_key = "[0-9a-f]{98}"$'
+      [[ "$service" =~ $pattern ]] || exit 1
+      sed "s/^service_key = .*/$service/" node.toml >node.toml.tmp
+      mv node.toml.tmp node.toml
+    )
+  fi
+}
+
 # The URLs lib.js reads, at the moved ports.
 export_urls() {
   export PUBLISHER=http://127.0.0.1:$(port 18080) VRPC=http://127.0.0.1:$(port 18090) \

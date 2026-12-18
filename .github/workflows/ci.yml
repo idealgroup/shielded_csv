@@ -36,6 +36,28 @@ jobs:
       - name: Deployment staging regressions
         run: python3 -m unittest discover -s deploy/tests
 
+      - name: Check the native CLI without test features
+        run: |
+          cargo test --locked -p glass-morps --test network
+          cargo check --locked -p glass-cli --features preview-ln --bin preview-ln
+          cargo build --locked -p glass-cli --bin glass
+          glass="${CARGO_TARGET_DIR:-target}/debug/glass"
+          expect_error() {
+            local expected="$1" output
+            shift
+            if output=$("$glass" "$@" 2>&1); then
+              echo "unexpected success: glass $*" >&2
+              return 1
+            fi
+            echo "$output"
+            grep -Fq -- "$expected" <<< "$output"
+          }
+          expect_error "unrecognized subcommand 'mint'" wallet mint --help
+          expect_error "morps_key is required" wallet --config /dev/null balance
+          config="$RUNNER_TEMP/morps-invalid.toml"
+          echo 'morps_key = "invalid"' > "$config"
+          expect_error "morps_key must be 32 bytes of hex" wallet --config "$config" balance
+
       - name: Test
         run: cargo test --locked
 
@@ -61,13 +83,23 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Test and bundle the web app
+      - name: Bundle the production web app
         working-directory: web
         run: |
           npm ci
+          npm run build
+          node --test tests/morps-release-wasm.mjs
+
+      - name: Build WASM fixtures for the web and SDK tests
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg --test
+
+      - name: Test the web app
+        working-directory: web
+        run: |
           node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
           node --test ../deploy/mainnet/payouts.test.mjs
-          npm run build
 
       # The SDK other sites and servers load the wallet with, run in Node.js
       # against the wallet module built above.

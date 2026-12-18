@@ -6,8 +6,8 @@ wallet itself is a WebAssembly module served by the network's wallet host;
 this package loads it and wraps it.
 
 > [!WARNING]
-> Experimental and unaudited. The protocol's proof system is still stubbed and
-> `mint` issues unbacked demo coins, so use it for test funds only.
+> Experimental and unaudited. Use test funds only. The wallet requires a pinned
+> MORPS proof family. Mock proofs and unbacked minting are confined to tests.
 
 It is not on npm. [Build it](#build) and copy the `dist/` folder into your
 project (it has no dependencies), or install this directory
@@ -279,7 +279,6 @@ in a call made while the first is still loading the module.
 | `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed` (received and in the balance), `TransferIncoming` (seen, its block not landed; not every transfer is seen that early), `TransferConfirmed` (an outgoing one is settled), `TransferDelivered` (handed to the receiver's courier, usually before it is settled), `BalanceUpdated`, `WithdrawalUpdated`, `LightningPaymentUpdated`, `MailArrived` (contacts and requests, not payments), `SyncError`. |
 | `getTransferProof(id)`, `claimProof(proof)` | Hand a confirmed transfer over by hand, for an address that names no courier; taking the proof records it as handed over. The claim returns `{ claimed, rejected, deferred }`. |
 | `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
-| `mint(amountSats)` | Unbacked demo coins, in the balance and spendable at once. Returns `{ balance }`. |
 | `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
 | `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished; calls made after it are refused. |
 | `withdrawals`, `lightning`, `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
@@ -523,8 +522,8 @@ slow lookups can take minutes; its failure comes as `sync:error
 
 ## Rules that matter
 
-- **Amounts are whole sats, and more than none.** A transfer, gift, invoice
-  (`couriers.withTerms` included) or mint of 0 is refused, and so is a
+- **Amounts are whole sats, and more than none.** A transfer, gift or invoice
+  (`couriers.withTerms` included) of 0 is refused, and so is a
   transfer without `amountSats` to an invoice that asks for 0, and a wait
   for 0 (`minSats`). An amount you pass (`amountSats`, `minSats`) is a
   number or a bigint; `minSats`, a total, may be past what a number holds
@@ -564,7 +563,7 @@ slow lookups can take minutes; its failure comes as `sync:error
   already asked for is finished before the wallet closes, and a sync round
   under way stops at its next step, raising no `sync:error`. Every call on
   the wallet made once `cleanup()` is called, in the same tick too, is
-  refused at once ("the wallet is closed"); a transfer, gift, mint or
+  refused at once ("the wallet is closed"); a transfer, gift or
   `claimProof` as `not-made`.
 - **The sync runs every `syncIntervalMs`,** 4000 by default, at least
   250 and at most 2147483647 (about 24.8 days, the longest a timer holds). If the publisher refuses a transaction because it cannot store it,
@@ -674,7 +673,7 @@ npm run build   # src/ -> dist/
 Outside it, `npm ci` first installs the TypeScript the lock file pins.
 `dist/` is not committed. The tests run the built package in Node.js against
 the wallet module built from this checkout
-(`scripts/build-wasm.sh web/client/pkg` from the repository root), with no
+(`scripts/build-wasm.sh web/client/pkg --test` from the repository root), with no
 network:
 
 ```sh
@@ -683,7 +682,7 @@ npm test
 
 ### MORPS networks
 
-When the network description sets `morps_key`, the browser and Node SDK
+The network description must pin the MORPS family in `morps_key`. The browser and Node SDK
 load `morps-keys.bin` beside `manifest.json` before wallet use. Include it
 when mirroring a source locally. The wallet checks the public directory
 against the network's family. Keep the network pin with your trusted

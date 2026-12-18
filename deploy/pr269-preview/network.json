@@ -10,6 +10,7 @@
   "uniqueness_window": 200,
   "max_anchor_age": 100,
   "marker": "d3da",
+  "morps_key": "8cf066dc284abbbe149b4f1a00bea26a35bcda6430a8a3d35d84ff09084d6adb",
   "nonce": "47068a5783285f8a63798112b097cf0f0f9e88f85724cd9ae2ef5256e3b25de0",
   "sequencing": "validator",
   "withdraw": "https://gift-preview.2-29-129-43.sslip.io/bridge",

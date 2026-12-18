@@ -9,8 +9,7 @@ annex of an ordinary transaction, which nullifies an account's publication key
 and commits to the state being finalised. Consensus never learns who paid whom,
 or how much.
 
-This repository is a WIP demo of the protocol with the proof system
-still stubbed out. See [Status](#status).
+Released wallets use the experimental MORPS prover. See [Status](#status).
 
 <p align="center">
   <img src="docs/demo.gif" width="100%"
@@ -23,32 +22,17 @@ Requires [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer (the crat
 uses the 2024 edition). With `rustup`, the first `cargo` command installs the
 version [rust-toolchain.toml](rust-toolchain.toml) pins, which CI also uses.
 
-```sh
-cargo build --release
-
-# glass reads glass_coins.toml from the working directory, so put one there
-cp config/glass_coins.example.toml glass_coins.toml
-
-# which roles a node runs — payment intake, proof serving, archive — is
-# toggled per section in that file
-./target/release/glass node
-```
+To run two local wallets against an in-memory node, install `tmux` and run:
 
 ```sh
-# ...and in another terminal
-ALICE="./target/release/glass wallet --keyfile .data/alice.bin"
-BOB="./target/release/glass wallet --keyfile .data/bob.bin"
-
-$ALICE init && $BOB init          # accounts are created offline
-$ALICE mint --amount 10           # bootstrap a balance
-$BOB address --new                # a payment request on a fresh diversified address
-$ALICE pay --to <request> 3             # one sigil for every --to; waits for the block,
-                                        # ratchets and delivers to Bob's courier
-$BOB receive                            # pull proofs from the courier
-# Step by step: create-coin (repeatable), publish, ratchet, deliver <id>.
-# Sealed handoff: $ALICE pay --to <request> 3 coin.handoff; $BOB receive coin.handoff
-$ALICE balance && $BOB balance
+scripts/demo.sh
 ```
+
+The script generates the public MORPS proof keys and a temporary validator key.
+It funds Alice from the genesis deposit, pays Bob, and shows both balances.
+For your own local configuration, generate the public keys with
+`glass morps keygen morps-keys.bin`. Set `morps_keys` to that file and
+`morps_key` to the family key printed by the command.
 
 `glass wallet --help` documents the rest (each payment-flow step,
 `update-ledger-state`, `status`, diversified addresses, endpoint overrides, and
@@ -74,11 +58,12 @@ cargo test            # unit plus end-to-end wallet ↔ node flows
 > [!WARNING]
 > Experimental. Not completed, not audited, not for real money.
 
-What exists today is the node side: the consensus accumulator, the proofs
-served over it, the publishing path onto Bitcoin, and a wallet that drives all
-three. The client-side proof system is stubbed, so complete account validity is
-not cryptographically established. The demo also has no bridge (`mint` credits a
-balance out of thin air) and no fee handling.
+Released wallets construct and verify proofs with MORPS under the family key
+pinned by their network. Full account-validity security remains unestablished.
+Tests can use Mock, which checks relations in the clear and returns stub
+proofs. Its `mint` credits an unbacked balance.
+See the [proof boundary](docs/relations.md#proof-boundary) and
+[implementation status](docs/status.md).
 
 ## Links
 

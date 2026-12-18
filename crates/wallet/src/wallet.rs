@@ -10,7 +10,7 @@
 //! # Account ID, addresses, and keys
 //!
 //! Everything hangs off an [`ID`](glass_core::resource::id::ID) — a seed
-//! bound to a ledger — fixed once at [`Wallet::generate`] and never moved:
+//! bound to a ledger — fixed at creation with [`Wallet::generate_at_with_prover`] and never moved:
 //!
 //! - the **identity** ([`IDSeed::identity`]), the account id
 //!   `H_ID(ledger ‖ nf(genesis key) ‖ C_0)`, `C_0` the commitment to the
@@ -30,11 +30,10 @@
 //! The ID's ledger is the **ledger** ([`LedgerRef`]) at creation, whose
 //! signed [`StateRoot`] digest the key schedule binds — the history tree,
 //! the one append-only, consistency-provable commitment every node shape
-//! signs (see [`Wallet::generate_at`]). Because it is a
+//! signs. Because it is a
 //! creation *lower bound* rather than a freshness requirement, `generate`
 //! never needs connectivity: it takes the best root the device knows
-//! ([`Wallet::generate_at`]) or falls back to the ledger's genesis root
-//! ([`Wallet::generate`]), a protocol constant. A stale root is sound — it
+//! or falls back to the network's genesis root. A stale root is sound — it
 //! only lengthens the genesis lifetime-uniqueness range, and the genesis root
 //! gives the full-history range. Addresses are therefore issuable fully
 //! offline in every case, and [`Wallet::next_nullifier`] is stable from
@@ -132,7 +131,9 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, ReceivedRequest};
+use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
+#[cfg(any(test, feature = "testing"))]
+use crate::contacts::{Contacts47, Contacts48};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -148,9 +149,9 @@ use glass_core::claim::sigil::{
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
 use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
-use glass_core::parameters::{
-    Consensus, DISPROVE_ENTRIES, NetworkId, SEND_SLOTS, UNIQUENESS_WINDOW,
-};
+#[cfg(any(test, feature = "testing"))]
+use glass_core::parameters::UNIQUENESS_WINDOW;
+use glass_core::parameters::{Consensus, DISPROVE_ENTRIES, NetworkId, SEND_SLOTS};
 use glass_core::relations::landing::Landing;
 use glass_core::relations::prepare::{Form, PrepareStatement, PrepareWitness, Prepared};
 use glass_core::relations::state_transition::{
@@ -236,8 +237,7 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// the account returned, and what the next transition verifies.
     proof: AccountValidityProof<P>,
     /// The prover every transition runs through, and every proof the wallet
-    /// takes in is decided by. Not persisted: [`Mock`]'s window is the one
-    /// its account proof carries.
+    /// takes in is decided by. Supplied by the caller when the wallet opens.
     prover: P,
     /// The BIP39 entropy the seed was derived from, for backup; `None` for a
     /// wallet built from a raw seed.
@@ -311,7 +311,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 }
 
 /// The format [`Persisted`] and [`Backup`] are written in.
-/// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+/// [`Wallet::from_keyfile_with_prover`] and [`Wallet::from_backup_with_prover`] refuse any other.
 // Format 44 keyfiles and backups lack format 45's tip records, so they no
 // longer decode and are refused as older.
 // Format 45 adds the escrow accounts the wallet tipped unregistered X
@@ -1204,6 +1204,7 @@ mod saved_sent {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Wallet {
     /// A **cold** wallet on no network: fresh seed, zero balance, ID bound
     /// to the genesis root of the unbound identity
@@ -1297,9 +1298,8 @@ impl Wallet {
 }
 
 impl<P: AccountProver> Wallet<P> {
-    /// As [`Self::generate_at`], with every transition proved and every
-    /// proof decided by `prover`, which holds the network's public
-    /// parameters (its consensus window). The caller authenticates `ledger`.
+    /// Create a fresh wallet on the caller-authenticated `ledger`.
+    /// Every transition uses `prover` and its public network parameters.
     /// [`WalletError::Relation`] when `prover` refuses genesis (for
     /// [`Mock`], a zero window).
     pub fn generate_at_with_prover(
@@ -1311,8 +1311,8 @@ impl<P: AccountProver> Wallet<P> {
         Self::generate_with(rng, entropy, ledger, prover)
     }
 
-    /// As [`Self::from_mnemonic`], proved with `prover`. The caller
-    /// authenticates `ledger` as for [`Self::generate_at`].
+    /// Derive a fresh genesis account from the mnemonic at the caller-authenticated
+    /// `ledger`, using the supplied network prover.
     ///
     /// [`WalletError::Relation`] when `prover` refuses genesis (for
     /// [`Mock`], a zero window).
@@ -1428,6 +1428,9 @@ impl<P: AccountProver> Wallet<P> {
         }: Persisted<P, C>,
         prover: P,
     ) -> Result<Self, WalletError> {
+        if !prover.supports_account_proof(p.proof.relation()) {
+            return Err(WalletError::UnsupportedProofSystem);
+        }
         // The words the wallet shows for backup must be the ones its seed
         // came from.
         if entropy.is_some_and(|entropy| seed_of(entropy) != seed) {
@@ -2131,7 +2134,7 @@ impl<P: AccountProver> Wallet<P> {
 
     /// The signed root of the ledger this account's ID is bound to, which
     /// its key schedule binds ([`IDSeed::master_xpriv`]); fixed at
-    /// [`Self::generate`].
+    /// [`Self::generate_at_with_prover`].
     pub fn id_accumulator(&self) -> Digest {
         StateRoot::of(&self.id_ledger).digest()
     }
@@ -2152,7 +2155,7 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// This freshly made account as one of `network`, whose root the caller
-    /// bound it to ([`Self::generate_at`]). The constructors leave the
+    /// bound it to ([`Self::generate_at_with_prover`]). The constructors leave the
     /// unbound identity of test ledgers.
     pub fn on_network(mut self, network: NetworkId) -> Self {
         self.network = network;
@@ -2164,7 +2167,7 @@ impl<P: AccountProver> Wallet<P> {
     /// transition before building it.
     ///
     /// Stable from birth: the genesis key's accumulator is fixed at
-    /// [`Self::generate`], so later anchoring never moves this.
+    /// [`Self::generate_at_with_prover`], so later anchoring never moves this.
     pub fn next_nullifier(&self) -> Nullifier {
         Nullifier::from(self.ephemeral_privkey().derive_pubkey())
     }
@@ -4654,6 +4657,7 @@ impl Wallet {
     /// statements for consistency, with the mock prover under the window its
     /// account proof carries. Use [`crate::service::Network::check`] before
     /// using the wallet on a configured network.
+    #[cfg(any(test, feature = "testing"))]
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
         Self::from_keyfile_with(bytes, |window| {
             Ok(Mock {
@@ -4670,6 +4674,7 @@ impl Wallet {
     /// unchanged since format 48), neither changing wallet
     /// identity, proofs or signed payments. The next state save uses the
     /// current format.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
         fn open<C: serde::de::DeserializeOwned + Into<Contacts>>(
             bytes: &[u8],
@@ -4865,6 +4870,7 @@ impl Wallet {
     /// Restore the wallet `mnemonic` backed up in `backup`, decided by
     /// [`Mock`] under the window the backup's account proof carries; see
     /// [`Self::from_backup_with_prover`].
+    #[cfg(any(test, feature = "testing"))]
     pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
         Self::restore_with(mnemonic, backup, |window| Mock {
             uniqueness_window: window,
@@ -4983,7 +4989,10 @@ impl<P: AccountProver> Wallet<P> {
             },
             prover,
         )
-        .map_err(|_| WalletError::BadBackup)
+        .map_err(|err| match err {
+            WalletError::UnsupportedProofSystem => err,
+            _ => WalletError::BadBackup,
+        })
     }
 }
 
@@ -5163,6 +5172,10 @@ impl std::str::FromStr for CoinCode {
 pub enum WalletError {
     /// The keyfile was not a valid serialised wallet.
     BadKeyfile,
+    /// The required prover has not been loaded for keyfile inspection.
+    ProofKeysUnavailable,
+    /// The saved proof uses a different proof system.
+    UnsupportedProofSystem,
     /// The backup does not decrypt under the seed, or does not hold a
     /// valid wallet.
     BadBackup,
@@ -5231,6 +5244,14 @@ impl std::fmt::Display for WalletError {
             WalletError::IncomingFull => write!(
                 f,
                 "pending incoming queue is full; retry after candidates complete or expire"
+            ),
+            WalletError::UnsupportedProofSystem => write!(
+                f,
+                "wallet uses a different proof system; Mock test wallets cannot be migrated to MORPS"
+            ),
+            WalletError::ProofKeysUnavailable => write!(
+                f,
+                "load the network's matching MORPS proof keys before reading this wallet"
             ),
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
             WalletError::AppDataTooLarge => write!(

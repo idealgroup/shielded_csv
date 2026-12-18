@@ -569,6 +569,7 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
 /// The keyfile `bytes` as an import stores them: checked to be a wallet
 /// made on `network`, and re-encoded with a fresh instance.
 fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    prover(network)?;
     let mut wallet =
         glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover).map_err(error)?;
     network.check(&wallet).map_err(error)?;
@@ -872,63 +873,48 @@ thread_local! {
     static KEYFILE_PROVER: RefCell<Option<NetworkProver>> = const { RefCell::new(None) };
 }
 
-/// The prover of `network`'s proof system ([`NetworkProver::new`]), over the
-/// key directory the page handed in. A MORPS prover a keyfile read already
-/// built ([`keyfile_prover`]) under the network's family key and window is
-/// taken over, not built again.
+/// Build the network's selected prover, checking its public key directory
+/// against the family pinned in the network configuration.
 fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
-    use glass_core::relations::AccountProver;
     let consensus = network.consensus;
     if let Some((built, prover)) = PROVER.with_borrow(Clone::clone)
         && built == consensus
     {
         return Ok(prover);
     }
-    let prover = match KEYFILE_PROVER.take() {
-        Some(NetworkProver::Morps(built))
-            if consensus.proof_system
-                == glass_core::parameters::ProofSystem::Morps(built.key())
-                && built.uniqueness_window() == consensus.uniqueness_window =>
-        {
-            NetworkProver::Morps(built)
-        }
-        other => {
-            KEYFILE_PROVER.set(other);
-            let keys = MORPS_KEYS.with_borrow(Clone::clone);
-            NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?
-        }
-    };
+    let keys = MORPS_KEYS.with_borrow(Clone::clone);
+    let prover = NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?;
+    KEYFILE_PROVER.set(None);
     PROVER.set(Some((consensus, prover.clone())));
     Ok(prover)
 }
 
-/// The prover a keyfile is read with where no network is known: the page's
-/// prover when its window is the keyfile's; else, on a page that holds MORPS
-/// keys, MORPS at that window (never Mock: its keyfiles hold MORPS proofs);
-/// else Mock at that window. A window MORPS has no network for refuses the
-/// keyfile.
+/// A network-independent inspection uses the installed network's proof family
+/// at the keyfile's window. The page first pins that family via `load_prover`
+/// or by opening a wallet.
 fn keyfile_prover(window: u32) -> Result<NetworkProver, glass_wallet::WalletError> {
     use glass_core::relations::AccountProver;
-    let held = [
-        PROVER.with_borrow(|p| p.as_ref().map(|(_, p)| p.clone())),
-        KEYFILE_PROVER.with_borrow(Clone::clone),
-    ];
-    if let Some(prover) = held
-        .into_iter()
-        .flatten()
-        .find(|p| p.uniqueness_window() == window)
-    {
-        return Ok(prover);
-    }
-    let Some(keys) = MORPS_KEYS.with_borrow(Clone::clone) else {
-        return Ok(NetworkProver::Mock(glass_core::relations::Mock {
-            uniqueness_window: window,
-        }));
+    let Some((mut consensus, selected)) = PROVER.with_borrow(Clone::clone) else {
+        #[cfg(feature = "testing")]
+        if MORPS_KEYS.with_borrow(Option::is_none) {
+            return Ok(NetworkProver::Mock(glass_core::relations::Mock {
+                uniqueness_window: window,
+            }));
+        }
+        return Err(glass_wallet::WalletError::ProofKeysUnavailable);
     };
-    let prover = glass_morps::KeyDir::decode(&keys)
-        .and_then(|keys| glass_morps::MorpsProver::new(keys, window))
-        .map(NetworkProver::Morps)
-        .map_err(|_| glass_wallet::WalletError::BadKeyfile)?;
+    if selected.uniqueness_window() == window {
+        return Ok(selected);
+    }
+    if let Some(cached) = KEYFILE_PROVER.with_borrow(Clone::clone)
+        && cached.uniqueness_window() == window
+    {
+        return Ok(cached);
+    }
+    consensus.uniqueness_window = window;
+    let keys = MORPS_KEYS.with_borrow(Clone::clone);
+    let prover = NetworkProver::new(&consensus, keys.as_deref())
+        .map_err(|_| glass_wallet::WalletError::ProofKeysUnavailable)?;
     KEYFILE_PROVER.set(Some(prover.clone()));
     Ok(prover)
 }
@@ -1085,8 +1071,7 @@ struct NetworkConfig {
     /// The network nonce (hex, 32 bytes), part of the network identity; the
     /// zero nonce when unset.
     nonce: Option<String>,
-    /// MORPS's family key (hex, 32 bytes) when the network's account proofs
-    /// are MORPS's; Mock when unset.
+    /// The network's required MORPS family key (hex, 32 bytes).
     morps_key: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
@@ -1156,7 +1141,10 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         )
         .with_proof_system(match config.morps_key.as_deref() {
             Some(key) => glass_core::parameters::ProofSystem::Morps(parse_hash32(key)?),
+            #[cfg(feature = "testing")]
             None => glass_core::parameters::ProofSystem::Mock,
+            #[cfg(not(feature = "testing"))]
+            None => return Err(error("the network requires a MORPS family key (morps_key)")),
         }),
         marker: config.marker.unwrap_or_default(),
         unbound_for_testing: false,
@@ -2023,6 +2011,12 @@ impl GlassWallet {
         })
     }
 
+    /// Identifies the fixture module built exclusively for browser and SDK tests.
+    #[cfg(feature = "testing")]
+    pub fn test_mock_proofs() -> bool {
+        true
+    }
+
     /// Hand in the network's MORPS key directory file, fetched by the page,
     /// before the first wallet of a MORPS network is made or opened.
     pub fn set_morps_keys(keys: Vec<u8>) {
@@ -2128,6 +2122,7 @@ impl GlassWallet {
     /// `open`, which refuses one made on another network.
     pub fn stored_on_other_network(network: JsValue) -> Result<bool, JsValue> {
         let network = parse_network(network)?;
+        prover(&network)?;
         let storage = BrowserStorage::named(None).map_err(error)?;
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(false);
@@ -2148,6 +2143,7 @@ impl GlassWallet {
         stored: String,
     ) -> Result<Option<Uint8Array>, JsValue> {
         let network = parse_network(network)?;
+        prover(&network)?;
         Ok(hex::decode(stored)
             .ok()
             .filter(|bytes| made_on_other_network(&network, bytes))
@@ -2177,6 +2173,7 @@ impl GlassWallet {
     /// keyfile `stored` is, and that its addresses are this network's.
     pub fn keyfile_owner(network: JsValue, stored: String) -> Result<Option<String>, JsValue> {
         let network = parse_network(network)?;
+        prover(&network)?;
         Ok(hex::decode(stored)
             .ok()
             .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
@@ -2196,6 +2193,7 @@ impl GlassWallet {
         stored: String,
     ) -> Result<Option<Vec<String>>, JsValue> {
         let network = parse_network(network)?;
+        prover(&network)?;
         Ok(hex::decode(stored)
             .ok()
             .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
@@ -3295,7 +3293,8 @@ impl GlassWallet {
             .map_err(service_error)
     }
 
-    /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.
+    /// Fund a test fixture with unbacked coins.
+    #[cfg(feature = "testing")]
     pub async fn mint(&self, amount: u64) -> Result<u64, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;

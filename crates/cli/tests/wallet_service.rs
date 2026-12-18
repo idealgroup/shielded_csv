@@ -18279,7 +18279,7 @@ async fn bridge_refusing_claims(
     seed: u8,
     gate: Option<(glass_node::gate::Gate, &std::path::Path)>,
 ) -> (
-    Arc<glass_node::bridge::Bridge<glass_core::ledger::Pruned>>,
+    Arc<glass_node::bridge::Bridge<glass_core::ledger::Pruned, glass_core::relations::Mock>>,
     String,
     Arc<std::sync::atomic::AtomicBool>,
 ) {

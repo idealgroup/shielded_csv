@@ -221,6 +221,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   // What the adapter gives the gift claims, `signSweep` among them.
   let giftDeps = null;
   const GlassWallet = {
+    set_morps_keys() {},
+    load_prover() {},
     exists: () => values.has(KEYFILE),
     // Whose wallet the keyfile `stored` is, whatever network it was made on.
     keyfile_identity: (stored) => {
@@ -288,12 +290,16 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   const pageListeners = {};
   const context = {
-    fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
+    fetch: async url => {
+      if (url.href === "https://wallet.test/morps-keys.bin") return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) };
+      fetched.push(url);
+      return { ok: true, text: async () => "OK" };
+    }, AbortSignal,
     module: { exports: {} }, URL, crypto: globalThis.crypto, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     // Shown, unless a test hides it (`page.show`): a hidden tab's calls
     // wait until it is shown (wallet-lock.js).
-    document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
+    document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", morps_key: "ab".repeat(32), validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: {
@@ -379,7 +385,6 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     require(name) {
       if (name === "./wallet-proxy.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
-      if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");

@@ -800,8 +800,9 @@ network's 32-byte nonce (`Consensus::nonce`, the config's `nonce`, hex; the
 zero nonce when unset), which a new chain draws at random when its config is
 written (`openssl rand -hex 32`), so that two chains of the same rules,
 marker and keys are distinct networks with distinct genesis ledgers.
-`proof_system` is the network's proof system (`Consensus::proof_system`):
-`0x00` for Mock's proofs, or `0x01` and MORPS's 32-byte family key (the
+`proof_system` is the network's proof system (`Consensus::proof_system`). The tag
+`0x00` identifies Mock in tests and historical data. Released networks use
+`0x01` and MORPS's 32-byte family key (the
 config's `morps_key`, hex; [morps](morps.md) §8). `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
@@ -1334,8 +1335,9 @@ tiles at a time.
 its ledger and checks the bounded pair-replay window. Wallets establish the
 account history with Exclude and Disprove, using the account's own anchor.
 Prepare binds the resulting excluded point for the shared landing check.
-MORPS verifies recursive proofs on networks configured for it. Mock uses
-stub proofs. See [account relations](relations.md).
+Released wallets and bridges verify recursive proofs under the network's
+MORPS key family. Tests can exercise these flows with Mock's stub proofs.
+See [account relations](relations.md).
 
 ### Sequencer recovery, indexing and service limits
 

@@ -107,6 +107,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         proof_bytes,
     } = args;
     let file = Config::load(Some(&config))?;
+    file.morps_family_key()?;
     let courier = file.courier.url.clone().unwrap_or_else(|| {
         format!(
             "http://{}",

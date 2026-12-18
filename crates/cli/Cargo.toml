@@ -1,13 +1,26 @@
 [package]
 name = "glass-cli"
+default-run = "glass"
 description = "Demo of the Glass Coins protocol: private payments settled in the Taproot annex of ordinary Bitcoin transactions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Mock proof fixtures and the mint command for integration tests.
+testing = ["glass-node/testing", "glass-wallet/testing"]
+# Standalone simulated Lightning provider for the gift preview.
+preview-ln = ["dep:bitcoin", "dep:lightning-invoice"]
+
 [[bin]]
 name = "glass"
 path = "src/bin/glass.rs"
+
+[[bin]]
+name = "preview-ln"
+path = "../../deploy/pr269-preview/main.rs"
+required-features = ["preview-ln"]
+test = false
 
 [[example]]
 name = "load_data"
@@ -15,6 +28,8 @@ test = true
 
 [dependencies]
 glass-core.workspace = true
+bitcoin = { workspace = true, optional = true }
+lightning-invoice = { workspace = true, optional = true }
 glass-wallet.workspace = true
 glass-node.workspace = true
 glass-morps.workspace = true
@@ -35,8 +50,11 @@ async-trait.workspace = true
 privacypass.workspace = true
 
 [dev-dependencies]
+# Build the subprocess driven by integration tests with the same test prover.
+glass-cli = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 glass-core = { workspace = true, features = ["testing"] }
 glass-node = { workspace = true, features = ["testing"] }
 bitcoin.workspace = true
 bitcoincore-rpc.workspace = true
+lightning-invoice.workspace = true

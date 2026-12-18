@@ -7,9 +7,8 @@
 //! ([`crate::payout`]). That balance is whatever was sent to the key, not
 //! deposits the ledger accounts for.
 //! Claims are decided with the network's prover ([`Bridge::open_with_prover`]).
-//! On a Mock network that is the stub, which accepts a prepare proof of a
-//! pending tree without establishing that an account ever committed that
-//! tree; on a MORPS network the prepare proof is MORPS's `P`, which does.
+//! The network's pinned MORPS verifier decides the prepare proof that
+//! binds the pending tree to its account.
 //!
 //! A sender withdraws by paying a coin to a withdrawal commitment and
 //! handing the bridge a [`WithdrawalClaim`]: the coin's ordinary handoff
@@ -118,12 +117,17 @@ use glass_core::claim::withdrawal::{
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
-use glass_core::parameters::{Consensus, ProofSystem};
+use glass_core::parameters::Consensus;
+#[cfg(any(test, feature = "testing"))]
+use glass_core::parameters::ProofSystem;
+use glass_core::relations::AccountProver;
+#[cfg(any(test, feature = "testing"))]
+use glass_core::relations::Mock;
 use glass_core::relations::coin::SentCoin;
 use glass_core::relations::landing::{Landing, next};
 use glass_core::relations::prepare::PrepareStatement;
-use glass_core::relations::{AccountProver, Mock};
 use glass_core::vrpc::{self, VrpcService};
+use glass_morps::network::NetworkProver;
 use std::collections::{BTreeMap, HashSet};
 
 /// Basename of the JSON-lines log the bridge persists to.
@@ -253,7 +257,7 @@ pub enum ClaimState {
 
 /// A claim the bridge holds, its handoff proved by `P`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record<P: AccountProver = Mock> {
+pub struct Record<P: AccountProver = NetworkProver> {
     pub key: Digest,
     pub claim: WithdrawalClaim<P>,
     pub acknowledgement: Signature,
@@ -384,7 +388,7 @@ enum LogEntry {
     },
 }
 
-struct Store<P: AccountProver = Mock> {
+struct Store<P: AccountProver> {
     records: Vec<Record<P>>,
     file: Option<File>,
     write_failed: bool,
@@ -907,7 +911,7 @@ impl<P> BridgeProver for P where
 
 /// The bridge over this node's own ledger view and publication index,
 /// deciding every handoff it is given with the prover `P` it holds.
-pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
+pub struct Bridge<S: SigilStore, P: AccountProver = NetworkProver> {
     config: BridgeConfig,
     /// Decides claims on submission and completes and decides pending
     /// coins on settlement; built once, for the network's consensus window.
@@ -943,9 +947,10 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
 }
 
 /// A shared bridge handle.
-pub type SharedBridge<S, P = Mock> = Arc<Bridge<S, P>>;
+pub type SharedBridge<S, P = NetworkProver> = Arc<Bridge<S, P>>;
 
-impl<S: SigilStore> Bridge<S> {
+#[cfg(any(test, feature = "testing"))]
+impl<S: SigilStore> Bridge<S, Mock> {
     /// A bridge whose log lives under `dir`, reloading what it holds; in
     /// memory only without one. It holds the mock prover for `ledger`'s
     /// consensus window, and is refused for a ledger whose proofs are not
@@ -983,8 +988,8 @@ async fn ledger_consensus<S: SigilStore>(ledger: &Mutex<VrpcService<S>>) -> Cons
 }
 
 impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
-    /// [`Bridge::open`], deciding handoffs with `prover`, the prover for
-    /// `ledger`'s consensus. The uniqueness window is read from `ledger`
+    /// Open the claim log under `dir` (or in memory), deciding handoffs with
+    /// the prover for `ledger`'s consensus. The uniqueness window is read from `ledger`
     /// itself, waiting for its lock, so it cannot differ from the ledger the
     /// bridge settles against. Whatever window `prover` holds, a handoff
     /// stating another window is refused at admission and rejected at
@@ -3482,7 +3487,7 @@ mod tests {
 
     /// Record `claim` as acknowledged without admitting it: what the log of
     /// a bridge that admitted it under earlier rules holds.
-    fn hold<S: SigilStore>(bridge: &Bridge<S>, claim: &WithdrawalClaim) {
+    fn hold<S: SigilStore>(bridge: &Bridge<S, Mock>, claim: &WithdrawalClaim) {
         let key = claim.key();
         let acknowledgement = bridge.config.key.acknowledge(&key);
         let mut store = bridge.store.lock().unwrap();

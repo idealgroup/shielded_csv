@@ -169,7 +169,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   const wallet = {
     // Whether a call has waited a while for the lock another tab holds.
     ...(walletBusy ? { walletBusy } : {}),
-    metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
+    metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, FAUCET: faucet ? "/faucet" : null,
     hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => !markGone, settleUnusedHint: async () => markStands, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
     createWallet: createWallet ?? (async () => { await opening; return true; }),

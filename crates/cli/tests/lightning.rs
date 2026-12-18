@@ -5,8 +5,15 @@
 //! the coin's note, and is paid over Lightning once the service holds the
 //! coin preconfirmed, or paid back when Lightning fails.
 
-#[path = "../../../deploy/pr269-preview/lightning.rs"]
+#[path = "lightning/preview.rs"]
 mod preview;
+#[path = "../../../deploy/pr269-preview/lightning.rs"]
+mod preview_service;
+#[path = "../../../deploy/pr269-preview/simulated_lnd.rs"]
+mod simulated_lnd;
+
+use preview_service::METADATA;
+use simulated_lnd::Lnd;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,7 +42,7 @@ use glass_morps::network::NetworkProver;
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::lightning::{Listed, Listing, Payment, base64_std};
+use glass_node::lightning::{Listing, Payment};
 use glass_node::lnurl::AddressInvoice;
 use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
 use glass_node::testing::spawn_router;
@@ -165,175 +172,6 @@ fn invoice(preimage: Digest, amount_msat: Option<u64>, expiry: u64) -> String {
     )
 }
 
-/// LND, as far as the service sees it: each hash's outcome is `script`'s
-/// next answer to a send, or `Succeeded` with the preimage it knows.
-#[derive(Default)]
-struct Lnd {
-    /// Its node identity.
-    node: String,
-    network: Option<L1Network>,
-    /// Fee limits sends and lookups were made under.
-    fee_limits: StdMutex<Vec<u64>>,
-    preimages: StdMutex<HashMap<Digest, Digest>>,
-    /// Answers to sends, in order; empty: success.
-    script: StdMutex<Vec<Payment>>,
-    outcomes: StdMutex<HashMap<Digest, Payment>>,
-    /// The amount each hash was last sent at: LND keeps one payment per
-    /// hash, which a new send replaces once the last one failed.
-    amounts: StdMutex<HashMap<Digest, u64>>,
-    /// Sends never reach LND (a stop between logging an attempt and
-    /// sending it): an error, and nothing recorded.
-    unreachable: std::sync::atomic::AtomicBool,
-    /// Each payment sent, in LND's payment index order: its hash, invoice
-    /// and payout tag (empty: none, a payment made outside the service).
-    payments: StdMutex<Vec<(Digest, String, Vec<u8>)>>,
-    sends: AtomicU64,
-    /// Answers to sends are lost on the way back.
-    lose_answers: std::sync::atomic::AtomicBool,
-    /// The payment listing fails.
-    unlisted: std::sync::atomic::AtomicBool,
-    /// The routing fee a route estimate answers, in sats; `None`: no route
-    /// can be estimated.
-    estimate: StdMutex<Option<u64>>,
-    /// What a route estimate to each of these nodes answers instead of
-    /// `estimate`, in sats; `None`: no route to it.
-    routes: StdMutex<HashMap<[u8; 33], Option<u64>>>,
-}
-
-impl Lnd {
-    fn knows(&self, preimage: Digest) {
-        let hash = sha256::Hash::hash(&preimage).to_byte_array();
-        self.preimages.lock().unwrap().insert(hash, preimage);
-    }
-}
-
-#[async_trait]
-impl Payments for Lnd {
-    fn network(&self) -> L1Network {
-        self.network.unwrap_or(L1Network::Signet)
-    }
-    fn fee_limit_sats(&self) -> u64 {
-        10
-    }
-    fn node_id(&self) -> &str {
-        &self.node
-    }
-    async fn estimate_fee_msat(&self, dest: &[u8; 33], _: u64) -> anyhow::Result<u64> {
-        let routed = self.routes.lock().unwrap().get(dest).copied();
-        routed
-            .unwrap_or(*self.estimate.lock().unwrap())
-            .map(|sats| sats * 1_000)
-            .ok_or_else(|| anyhow::anyhow!("no route to estimate"))
-    }
-    async fn send(
-        &self,
-        invoice: &str,
-        hash: &Digest,
-        amount: u64,
-        fee: u64,
-        tag: &[u8],
-    ) -> anyhow::Result<Payment> {
-        anyhow::ensure!(
-            !self.unreachable.load(Ordering::SeqCst),
-            "the connection was refused"
-        );
-        self.sends.fetch_add(1, Ordering::SeqCst);
-        self.amounts.lock().unwrap().insert(*hash, amount);
-        self.payments
-            .lock()
-            .unwrap()
-            .push((*hash, invoice.to_owned(), tag.to_vec()));
-        self.fee_limits.lock().unwrap().push(fee);
-        let mut script = self.script.lock().unwrap();
-        let outcome = if script.is_empty() {
-            match self.preimages.lock().unwrap().get(hash) {
-                Some(preimage) => Payment::Succeeded {
-                    preimage: hex::encode(preimage),
-                    fee_msat: fee.min(1) * 1000,
-                },
-                None => Payment::Failed("Unknown test invoice".into()),
-            }
-        } else {
-            script.remove(0)
-        };
-        self.outcomes.lock().unwrap().insert(*hash, outcome.clone());
-        if self.lose_answers.load(Ordering::SeqCst) {
-            anyhow::bail!("the connection was reset");
-        }
-        Ok(outcome)
-    }
-    /// As LND's client answers: a payment sent at another amount is not
-    /// the one looked up, and an error unless it failed, when LND knows
-    /// none of this one.
-    async fn lookup(&self, hash: &Digest, amount: u64, fee: u64) -> anyhow::Result<Payment> {
-        self.fee_limits.lock().unwrap().push(fee);
-        let outcome = self.outcomes.lock().unwrap().get(hash).cloned();
-        let sent_at = self.amounts.lock().unwrap().get(hash).copied();
-        Ok(match outcome {
-            None => Payment::Missing,
-            Some(outcome) if sent_at.is_none_or(|sent| sent == amount) => outcome,
-            Some(Payment::Failed(_)) => Payment::Missing,
-            Some(_) => anyhow::bail!("LND returned a different payment amount"),
-        })
-    }
-    async fn holds(&self, hash: &Digest) -> anyhow::Result<bool> {
-        Ok(matches!(
-            self.outcomes.lock().unwrap().get(hash),
-            Some(Payment::InFlight | Payment::Succeeded { .. })
-        ))
-    }
-    async fn last_payment_index(&self) -> anyhow::Result<u64> {
-        Ok(self.payments.lock().unwrap().len() as u64)
-    }
-    async fn record_of(&self, hash: &Digest) -> anyhow::Result<Option<String>> {
-        let held = matches!(
-            self.outcomes.lock().unwrap().get(hash),
-            Some(Payment::InFlight | Payment::Succeeded { .. })
-        );
-        Ok(self
-            .payments
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|(sent, _, _)| sent == hash)
-            .filter(|_| held)
-            .and_then(|(_, _, tag)| (!tag.is_empty()).then(|| base64_std(tag))))
-    }
-    async fn payments_after(&self, index: u64, _: usize) -> anyhow::Result<Listing> {
-        anyhow::ensure!(
-            !self.unlisted.load(Ordering::SeqCst),
-            "the payment listing failed"
-        );
-        let outcomes = self.outcomes.lock().unwrap();
-        let payments: Vec<Listed> = self
-            .payments
-            .lock()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .skip(index as usize)
-            .map(|(i, (hash, invoice, tag))| Listed {
-                index: i as u64 + 1,
-                hash: *hash,
-                invoice: invoice.clone(),
-                status: match outcomes.get(hash) {
-                    Some(Payment::Succeeded { .. }) => "SUCCEEDED",
-                    Some(Payment::InFlight) => "IN_FLIGHT",
-                    _ => "FAILED",
-                }
-                .into(),
-                record: (!tag.is_empty()).then(|| base64_std(tag)),
-            })
-            .collect();
-        Ok(Listing {
-            next: payments.last().map_or(index, |p| p.index),
-            payments,
-            done: true,
-        })
-    }
-}
-
 /// A Lightning address `bob@pay.test` whose service hands out a fresh
 /// invoice, with a fresh preimage LND knows, for each request; or fails.
 struct Pay {
@@ -349,8 +187,6 @@ struct Pay {
     clock: Arc<AtomicU64>,
     age: AtomicU64,
 }
-
-const METADATA: &str = r#"[["text/identifier","bob@pay.test"]]"#;
 
 #[async_trait]
 impl Addresses for Pay {

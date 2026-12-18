@@ -249,19 +249,18 @@ decides the three histories over a key it generates, and holds the
 uncontested payees to the proofs the sender made, of her sigil and of its
 finalisation.
 
-A network names its proof system in its consensus (`ProofSystem`, the
-config's `morps_key`; [consensus](consensus.md)): Mock, or MORPS under a
-family key. Every binary proves and decides with
-`glass_morps::network::NetworkProver`, built from the consensus and the key
-directory file (`NetworkProver::new`), which is Mock or a `MorpsProver` and
-refuses a directory whose family key is not the network's. Its proofs carry
-their system, and a prover of one refuses the other's. The node and the CLI
-read the file `morps_keys` names; the browser wallet is handed the file the
-site serves at `/morps-keys.bin` (`GlassWallet.set_morps_keys`) and builds
-its prover once a page. The demo, staging and Bitcoin mainnet templates pin MORPS.
-A network without this setting continues to use Mock. Changing the proof
-family changes the network identity. See the [staging procedure](../web/README.md)
-and [mainnet runbook](../deploy/mainnet/README.md).
+Released wallets and services require the network's MORPS family key
+(`morps_key`, 32 bytes of hex). The family key identifies the proof
+circuits and is part of the network identity. Native wallets load the
+public directory named by `morps_keys`. Browser and SDK wallets load
+`morps-keys.bin` from their configured source. `NetworkProver::new`
+rejects missing or mismatched keys. The demo, staging and Bitcoin mainnet
+templates all pin MORPS.
+
+Mock proofs are available in test builds. The Mock tag stays in the wire
+format so old proofs remain identifiable. Moving a Mock network to MORPS
+requires a fresh network and wallets. See the
+[staging procedure](../web/README.md) and [mainnet runbook](../deploy/mainnet/README.md).
 
 `glass-morps` builds for `wasm32-unknown-unknown`. MORPS's `Setup`,
 `Prover` and `Verifier` are `Send + Sync`.

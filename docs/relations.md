@@ -23,7 +23,7 @@ hands over.
   `(R, N)` the deposit sigil is recomputed from (`claim::deposit`), the coin and
   its path, and the sigil's inclusion in its block, the newest of the coin's
   time; `DepositCoin::check` checks it from public data), plus `check_mint`,
-  the demo's unbacked issuance, which only `Mock` proves. ReceiveDeposit then
+  the test fixture's unbacked issuance, which only `Mock` proves. ReceiveDeposit then
   runs Receive's one credit (`incoming_coin::credit`) with the coin's ID
   `H_DEP(seed)`.
 - `prepare` holds the prepare proof: `PrepareWitness::{Sigil, Finalised}` is
@@ -71,7 +71,8 @@ expanded from; `Mock` ignores it, tests pin it, and the wallet draws it from the
 OS. Its associated types are the proofs `AccountValidityProof` and `Prepared`
 carry, and those statements, with `Account`, `SentCoin`, `PendingCoin`,
 `CoinHandoff`, `WithdrawalClaim` and the wallet, are generic over the prover
-with `Mock` as the default. `Mock` checks each relation in the clear and returns
+with `Mock` retained as a type default for the existing wire schema.
+Only test builds can construct a Mock prover. It checks each relation in the clear and returns
 stub proofs: its account proof names the transition that made it, and its
 prepare proof holds the digest it states. The experimental `MorpsProver`
 implements the same trait, proves and verifies the recursive statements, and

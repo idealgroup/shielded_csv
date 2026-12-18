@@ -12,6 +12,22 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
+const networkDescription = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+const morpsKey = networkDescription.morps_key;
+if (typeof morpsKey !== "string" || !/^[0-9a-f]{64}$/.test(morpsKey)) {
+  throw new Error("client/network.json must pin the MORPS family in morps_key");
+}
+const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
+const sdkWasm = fs.readFileSync("client/pkg/glass_wallet_bg.wasm");
+for (const [name, glue, wasm] of [
+  ["wallet", sdkGlue, sdkWasm],
+  ["faucet", fs.readFileSync("client/pkg/glass_faucet.js"), fs.readFileSync("client/pkg/glass_faucet_bg.wasm")],
+]) {
+  const exports = WebAssembly.Module.exports(await WebAssembly.compile(wasm));
+  if (exports.some(({ name }) => name.endsWith("test_mock_proofs")) || glue.includes("test_mock_proofs")) {
+    throw new Error(`Build the release ${name} module with scripts/build-wasm.sh before packaging the site`);
+  }
+}
 const DIST = "dist";
 const ASSETS = path.join(DIST, "assets");
 const ENTRY = "client/src/main.jsx";
@@ -103,10 +119,9 @@ await esbuild.build({
       'import { renderToString } from "react-dom/server";',
       'import { Login } from "./login.jsx";',
       'import { NewWalletShell } from "./shell.jsx";',
-      'import { startingBalance } from "./demo.js";',
       'import network from "../network.json";',
       "export const login = renderToString(<Login mainnet={network.chain === 'main'} onCreate={() => {}} onRestore={async () => {}} />);",
-      "export const walletShell = renderToString(<NewWalletShell balance={startingBalance(network)} />);",
+      "export const walletShell = renderToString(<NewWalletShell balance={0} />);",
     ].join("\n"),
     resolveDir: "client/src",
     loader: "jsx",
@@ -138,7 +153,6 @@ function withCsp(html) {
   );
 }
 
-const networkDescription = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
 const network = JSON.stringify(networkDescription).replace(/</g, "\\u003c");
 const html = fs
   .readFileSync("client/index.html", "utf8")
@@ -187,20 +201,17 @@ for (const file of ["manifest.json", "network.json"]) {
 // the repository: client/morps-keys.bin is reused while its family key is
 // the network's, written by `glass morps keygen` otherwise, and the build
 // stops on a key that is not the network's.
-const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
-if (morpsKey) {
-  const keys = "client/morps-keys.bin";
-  const glass = (...args) =>
-    execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "glass-cli", "--bin", "glass", "--", "morps", ...args],
-      { cwd: "..", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
-  const held = fs.existsSync(keys) ? glass("key", path.join("web", keys)) : null;
-  const built = held === morpsKey ? held : glass("keygen", path.join("web", keys));
-  if (built !== morpsKey) {
-    throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
-  }
-  fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
-  fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
+const keys = "client/morps-keys.bin";
+const glass = (...args) =>
+  execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "glass-cli", "--bin", "glass", "--", "morps", ...args],
+    { cwd: "..", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
+const held = fs.existsSync(keys) ? glass("key", path.join("web", keys)) : null;
+const built = held === morpsKey ? held : glass("keygen", path.join("web", keys));
+if (built !== morpsKey) {
+  throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
 }
+fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
+fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
 // The wallet for other sites' pages and for servers (the wallet SDK), which
 // the server lets any origin read: the wasm-bindgen pair as built, in a
 // directory of sdk/ named by its content, kept by its readers for good, and
@@ -212,13 +223,12 @@ if (morpsKey) {
 // wasm, each followed by a newline: each file is bound whole, so no bytes can
 // move from one to the other under the same name. A deploy checks the builds
 // it keeps against it (deploy/keep-sdk-builds.sh).
-const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
-const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
+const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(sdkWasm)}\n`).slice(0, 16);
 fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
 fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
 // SDK clients read files inside their configured, CORS-enabled source.
-if (morpsKey) fs.copyFileSync(path.join(DIST, "morps-keys.bin"), path.join(DIST, "sdk", "morps-keys.bin"));
+fs.copyFileSync(path.join(DIST, "morps-keys.bin"), path.join(DIST, "sdk", "morps-keys.bin"));
 fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
   glue: `${sdkPair}/glass_wallet.js`,
   wasm: `${sdkPair}/glass_wallet_bg.wasm`,

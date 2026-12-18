@@ -19,7 +19,7 @@
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
 //! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
 //! wallet request cancel <contact> <hash>｜list [--all]｜dismiss <hash>
-//! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
+//! wallet deposit                                # credit the genesis deposit to its designated account
 //! wallet pay --to <request> [amount] [courier｜file] ...
 //!   (the whole sender side for every --to on one sigil: coins, publish,
 //!    wait up to --timeout for the block, ratchet, deliver)
@@ -261,14 +261,14 @@ enum Commands {
     },
     /// Print the account balance.
     Balance,
-    /// Credit the balance out of thin air (bootstrap — no bridge yet).
+    /// Mint an unbacked balance for a Mock test fixture.
+    #[cfg(feature = "testing")]
     Mint {
         #[arg(long)]
         amount: u64,
     },
     /// Credit the network's genesis deposit, the config's `[genesis_deposit]`,
-    /// to the account it pays: how a network that refuses `mint` (MORPS's)
-    /// is funded.
+    /// to its designated account.
     Deposit,
     /// Pay every `--to` on one sigil: make the coins, publish, wait for the
     /// block, ratchet, and deliver each proof.
@@ -732,6 +732,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             println!("{}", wallet.balance().0);
             Ok(())
         }
+        #[cfg(feature = "testing")]
         Commands::Mint { amount } => {
             let balance = wallet.mint(Value(amount)).await?;
             println!("minted {amount}; balance is now {}", balance.0);

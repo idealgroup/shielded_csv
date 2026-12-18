@@ -1797,7 +1797,9 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
 /// `services`' ledger and index, its window closed at the end of 2025 and
 /// its clock the system's, so the point is long due. Its receipt key is
 /// the one [`withdrawal_coin`] signs with.
-async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge::Bridge<Pruned> {
+async fn closing_bridge<D: NullifierDa>(
+    services: &Services<D>,
+) -> crate::bridge::Bridge<Pruned, glass_core::relations::Mock> {
     use crate::bridge::{Bridge, BridgeConfig};
     use glass_core::claim::sigil::PublisherKey;
     use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};

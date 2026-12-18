@@ -28,7 +28,6 @@
 
 <section id="main" hidden>
   <div id="balance">0 sats</div>
-  <button id="mint">Mint 10 (demo coins)</button>
 
   <h2>Receive</h2>
   <input id="ask" type="number" min="0" placeholder="amount (optional)">
@@ -116,7 +115,6 @@ action("create", async () => {
   $("mnemonic").textContent = made.mnemonic;
 });
 action("restore", async () => show((await ShieldedWallet.initialize({ mnemonicOrSeed: $("words").value, options })).wallet));
-action("mint", async () => { await wallet.mint(10); await render(); });
 action("request", async () => {
   const amountSats = $("ask").value === "" ? undefined : Number($("ask").value);
   $("requestText").textContent = (await wallet.createInvoice({ amountSats })).invoice.encodedInvoice;

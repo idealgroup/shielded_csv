@@ -36,6 +36,7 @@ function withNavigator(t, navigator) {
 const prototype = new Proxy({}, { get: (_, key) => (key === "then" ? undefined : () => {}) });
 const raw = Object.create(prototype);
 const calls = {
+  test_mock_proofs: () => true,
   use_storage() {},
   exists: (name) => kept.has(name),
   stored_mnemonic: (name) => kept.get(name) ?? null,

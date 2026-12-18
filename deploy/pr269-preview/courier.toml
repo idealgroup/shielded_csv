@@ -1,4 +1,6 @@
 da = "memory"
+morps_key = "@MORPS_KEY@"
+morps_keys = "@RELEASE@/dist/morps-keys.bin"
 sequencing = "validator"
 [courier]
 enable = true

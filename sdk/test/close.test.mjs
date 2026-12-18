@@ -32,18 +32,18 @@ test("a closed wallet is freed, and refuses every call before it reaches the mod
 test("a call made once close is called is refused, in the same tick too, and what was asked before is finished", async () => {
   const sdk = await connect({ module, network, storage, name: "same-tick" });
   const { wallet } = await sdk.createWallet();
-  const before = wallet.mint(7);
+  const before = wallet.createRequest();
   const closed = wallet.close();
   // Made after close, before anything was awaited.
-  const after = [wallet.mint(5), wallet.address(), wallet.contacts.list(), wallet.steps.ratchetPending(), wallet.sync(), wallet.gifts.give("00".repeat(16), 1)];
+  const after = [wallet.createRequest(), wallet.address(), wallet.contacts.list(), wallet.steps.ratchetPending(), wallet.sync(), wallet.gifts.give("00".repeat(16), 1)];
   assert.throws(() => wallet.start(), /the wallet is closed/);
-  assert.equal(await before, 7);
+  const request = await before;
   for (const call of after) await assert.rejects(call, /the wallet is closed/);
   await assert.rejects(after[5], { paymentOutcome: "not-made" });
   await closed;
   const again = await sdk.openWallet();
   try {
-    assert.equal(await again.balance(), 7);
+    assert.equal(await again.owns(request), true);
   } finally {
     await again.close();
   }
@@ -55,7 +55,7 @@ test("a sync round under way when the wallet is closed stops at its next step, q
   const errors = [];
   wallet.on("sync_error", (event) => errors.push(event.step));
   // The publisher cannot be reached: a round's steps fail, which a round not closed reports.
-  await wallet.mint(3);
+  await wallet.raw.mint(3n);
   await wallet.pay({ to: await wallet.raw.new_request(undefined, undefined), amount: 1 }).catch(() => {});
   await wallet.sync();
   assert.ok(errors.length > 0);
@@ -94,12 +94,12 @@ test("a wallet closed as its sync round reaches the withdrawals and Lightning pa
   // open meanwhile.
   const contacts = raw.contacts.bind(raw);
   let reads = 0;
-  let closed, minted, finish;
-  raw.mint = () => new Promise((resolve) => (finish = resolve));
+  let closed, exported, finish;
+  raw.export_keyfile = () => new Promise((resolve) => (finish = resolve));
   raw.contacts = () => {
     if (++reads === 2) {
       errors.length = 0;
-      minted = wallet.mint(1);
+      exported = wallet.exportKeyfile();
       closed = wallet.close();
     }
     return contacts();
@@ -107,8 +107,9 @@ test("a wallet closed as its sync round reaches the withdrawals and Lightning pa
   await wallet.sync();
   assert.equal(reads, 2);
   assert.deepEqual(errors, []);
-  finish(1n);
-  assert.equal(await minted, 1);
+  const bytes = Uint8Array.of(1);
+  finish(bytes);
+  assert.equal(await exported, bytes);
   await closed;
   assert.deepEqual(errors, []);
 });

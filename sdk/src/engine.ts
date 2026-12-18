@@ -84,7 +84,8 @@ export interface NetworkConfig {
   uniqueness_window: number;
   max_anchor_age: number;
   sequencing?: "l1" | "validator";
-  morps_key?: string;
+  /** The required 32-byte MORPS proof family in hex. */
+  morps_key: string;
   marker?: string;
   nonce?: string;
   explorer?: string;
@@ -1033,7 +1034,7 @@ const STATIC_CALLS = [
 ];
 const WALLET_CALLS = [
   "subscribe", "address", "mnemonic", "balance", "history", "incoming", "request_status", "explorer_url",
-  "export_keyfile", "new_request", "mint", "ratchet_pending", "holds_receipt", "pay", "publish", "ratchet",
+  "export_keyfile", "new_request", "ratchet_pending", "holds_receipt", "pay", "publish", "ratchet",
   "refresh_publications", "deliver", "deliver_pending", "back_up", "receive", "status",
   "create_outgoing_coin", "update_ledger_state", "pending_nullifier", "identity", "prepare_handoff",
   "mark_handoff_shared",
@@ -1597,11 +1598,17 @@ const loadedFamily = new WeakMap<object, string>();
 
 export async function loadMorps(wallet: Raw, network: NetworkConfig, read: () => Promise<Uint8Array>): Promise<void> {
   const family = network.morps_key;
-  if (family == null || loadedFamily.get(wallet) === family) return;
-  if (!/^[a-f0-9]{64}$/i.test(family) || typeof wallet.set_morps_keys !== "function") {
+  if (family == null && wallet.test_mock_proofs?.() === true) return;
+  if (typeof family !== "string" || !/^[a-f0-9]{64}$/i.test(family) ||
+      typeof wallet.set_morps_keys !== "function" || typeof wallet.load_prover !== "function") {
     throw new Error("the network requires a MORPS family and a compatible wallet module");
   }
-  wallet.set_morps_keys(await read());
+  if (loadedFamily.get(wallet) !== family) {
+    const keys = await read();
+    loadedFamily.delete(wallet);
+    wallet.set_morps_keys(keys);
+  }
+  wallet.load_prover(network);
   loadedFamily.set(wallet, family);
 }
 
@@ -3471,15 +3478,6 @@ export class Wallet {
     this.#loop = null;
     if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
-  }
-
-  /**
-   * Demo issuance: credit `amount` sats out of thin air and return the new
-   * balance. The coins are unbacked; for development and test networks.
-   */
-  mint(amount: number | bigint): Promise<number> {
-    const value = payable(amount, "amount");
-    return this.#call(async (raw) => Number(await raw.mint(value)));
   }
 
   /** The whole wallet, seed included, as bytes for {@link Sdk.importKeyfile}. Keep it secret. */

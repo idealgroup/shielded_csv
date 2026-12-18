@@ -374,7 +374,7 @@ Each wallet transition runs the spec relation that checks it
 (`Wallet<P: AccountProver = Mock>`, which holds it beside the account and does
 not persist it): genesis at creation, the outgoing-coin relation on a send,
 the incoming-coin relation on a receive, Exclude on a catch-up, ratchet, and
-the demo's mint, plus the prepare proof at `finalise` (`f = false`) and for an
+the test-only mint, plus the prepare proof at `finalise` (`f = false`) and for an
 old coin (`f = true`, `Wallet::coin_proof`). Every prove call takes a fresh
 256-bit seed from the OS (`prover_seed`). The wallet makes its own checks,
 keeps the record it holds, makes the transition in place with the
@@ -386,13 +386,13 @@ returns the state to the kept record (`AccountState::undo`, which also takes
 back the coin the transition added), and is as it was. `Wallet::{generate_at,from_mnemonic,from_keyfile,from_backup}_with_prover`
 take a configured prover, and a keyfile or backup whose stored proofs do not
 verify under it is refused; a prover that refuses genesis is an error
-(`WalletError::Relation`) from the first two. The `Mock` constructors without the suffix load a
-keyfile or backup with `Mock` under the window its account proof carries.
-`WalletService<P = Mock>` likewise has `create`, `open`, `restore` and
-`open_gift` with `_with_prover` variants, and `gift_status_with_prover`, and
-decides incoming prepare proofs with the wallet's prover.
-`create` and `open_gift` check a new wallet against the network
-(`Network::check`, as `open` and `restore` do) before saving it, so a prover
+(`WalletError::Relation`) from the first two. Released wallets use the network's
+pinned MORPS prover. Tests can use the constructors without `_with_prover`
+to load a Mock keyfile or backup under the window its account proof carries.
+`WalletService` takes the configured prover in `create_with_prover`,
+`open_with_prover`, `restore_with_prover` and `open_gift_with_prover` and
+decides incoming prepare proofs with it. Each constructor checks the wallet
+against the network (`Network::check`) before saving it, so a prover
 for another window saves nothing. `finalise`, `ratchet` and `coin_proof` take
 no window: they prove and decide under the window of the wallet's prover,
 which matches the account's. `handoff` still takes a caller-supplied window and
@@ -401,11 +401,11 @@ one. Reading or giving a gift needs no genesis proof: `gift_status_with_prover`,
 `give` (whose payment request is signed by the derived gift keys) and
 reopening a saved gift account (`open_gift_with_prover`) derive the gift's
 keys and address from its secret alone, and the configured prover proves a
-genesis only when `open_gift` creates the account in empty storage. The wallet persists the latest account proof, whose statement
+genesis only when `open_gift_with_prover` creates the account in empty storage. The wallet persists the latest account proof, whose statement
 is the complete output commitment of that transition. `Wallet::build`
 decides the stored proof and opens its commitment with the state and blind
-(`Account::verify`). The demo's `mint` is proved like any transition
-(`AccountProver::mint`), which only `Mock` does.
+(`Account::verify`). Tests can credit a Mock wallet with `mint`. The MORPS
+prover refuses this transition.
 
 The pending sigil is kept **prepared** (`Pending { prepared, sigil, receipt }`):
 a `Prepared` whose statement names the sigil by its nullifier digest,
@@ -1353,9 +1353,9 @@ that carries the account's secret.
   proof that is missing, invalid or unattested, and a failing lifetime-range
   proof, is an ordinary error to try again, and the account's storage and the
   caller's pending gift stay (a rogue vRPC cannot make a gift look swept).
-- `WalletService::gift_status(network, transport, gift)` (with `Mock`; or
-  `gift_status_with_prover`, decoding the mailbox as that prover's handoffs) says where a gift
-  stands from the ledger and the courier alone, making no account and storing
+- `WalletService::gift_status_with_prover` decodes the mailbox as the configured
+  prover's handoffs. It reports where a gift stands from the ledger and the
+  courier alone, making no account and storing
   nothing: `Claimed` (the first nullifier is in the ledger, attested as
   above), else `Ready { amount }` (a coin for the gift's address waits in
   the courier's mailbox; the amount is what that coin states, verified only
@@ -4350,9 +4350,8 @@ withdrawals it made there; a new withdrawal, and the code and tokens for
 one, need `withdraw`. The browser follows withdrawals only while `withdraw`
 is set.
 
-The bridge checks the coin with the configured proof backend
-([status](status.md)). Mock uses stub proofs. Demo issuance has no BTC
-backing. With the default settings the bridge records the intended payout.
+The bridge checks the coin with the network's pinned MORPS prover
+([status](status.md)). The configured genesis deposit has no BTC backing. With the default settings the bridge records the intended payout.
 A bridge run with a funded payout key does broadcast it, from that key's own
 balance ([API](../API.md#payout-transactions)); the wallet's `withdrawals`
 still reports the recorded payout, and the transaction's id is read from the

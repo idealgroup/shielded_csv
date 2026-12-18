@@ -7,15 +7,16 @@ backup uploads and the courier's signed reads). Everything runs against a node o
 network is involved. The services are unaudited demo software, so this tests
 latency, limits and memory, not security.
 
-**Proving depends on the run.** The default remains Mock. For native
-MORPS proofs, generate a public directory with `glass morps keygen` and
-set `LOAD_MORPS_KEYS` to the resulting file. The faucet then proves real
-test payments on the in-memory network. k6's simulated wallets do not
-run browser proving. The older benchmark numbers below used Mock.
+The load network pins the MORPS family key. Both runners generate its
+public directory in the run directory, or copy an existing one from
+`LOAD_MORPS_KEYS` and check its family key. The native faucet proves its
+payments on the in-memory network. k6 simulates browser traffic. The older
+benchmark numbers below used Mock.
 
 ```sh
 nix develop                           # k6 (1.6 to 2.4 work); nix-shell -p jq heaptrack for the extras
-cargo build --release --locked -p glass-cli --bin glass --example load_data
+cargo build --release --locked -p glass-cli --example load_data
+cargo build --release --locked -p glass-cli --bin glass
 load/profile.sh vrpc -e MODE=ramp     # a fresh node, the vRPC script, RSS and fds in samples.csv
 load/table.sh load/runs/vrpc-*/summary.json
 ```
@@ -81,7 +82,7 @@ ports never share a node's config, courier files or snapshots.
 `SEQUENCING=validator` runs `load/node-validator.toml` in place of
 `load/node.toml`: validator sequencing as the L2 launch runs it, a ledger
 block every `block_time_ms` (2 s), batches to the memory DA, 1,637-byte
-receipts. For either template, `profile.sh` fills the placeholder with
+receipts. For either template, both runners fill the placeholder with
 a fresh disposable signer generated in each run directory using OpenSSL
 and `glass node keygen`. Allow time for one 65,536-leaf subtree. Keep
 the directory private and never reuse a signer's key or records. When
@@ -194,7 +195,8 @@ batch to the last, and the recipients delivered to and the re-deliveries.
 That rate is the launch's real welcome throughput.
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+cargo build --release --locked -p glass-cli --example load_data --example faucet_data
+cargo build --release --locked -p glass-cli --bin glass
 FAUCET=1 PROFILER=none load/profile.sh faucet -e MODE=steady -e RATE=50 -e DURATION=20
 ```
 
@@ -285,8 +287,7 @@ fixed rate, since k6 cannot follow each wallet's timeline. There are also
 `PROOF_BYTES` (200 KiB, as `courier.js`), at most `PROOF_RATE` (50, what
 the faucet pays) a second. It is posted to a mailbox, then fetched and
 deleted with signatures `load_data` made (`--proofs`, `SPIKE_PROOFS`
-8,000). Real proof sizes are unknown while PCD proofs are stubs, so this
-stands in for them.
+8,000). These synthetic uploads measure courier traffic at the chosen size.
 
 A level holds when the canary's p99 is under `CANARY_P99_MS` (250), every
 route's p95 under `P95_MS` (500), the wasm under `P95_WASM_MS` (2,000),
@@ -319,7 +320,8 @@ p99, failures, `/create` outcomes, checks failed, backups full, KB a wallet
 and MB/s over the level's length (`step_secs`, which the run records).
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
+cargo build --release --locked -p glass-cli --example load_data --example faucet_data
+cargo build --release --locked -p glass-cli --bin glass
 scripts/build-wasm.sh web/client/pkg  # then web/dist, as web/README.md builds it
 (cd web && npm ci && npm run build)
 NOFILE=65536 WEB_NOFILE=65536 FAUCET_NOFILE=65536 FAUCET=1 WEB=1 PROFILER=none load/profile.sh spike
@@ -377,9 +379,8 @@ independent client addresses and the intended Linux services before launch.
 
 ### Measured on this M4 Mac
 
-These numbers leave out proving ([see above](#load-tests)), and
-`PROOF_BYTES` only stands in for a proof's size. Repeat them once a MORPS
-prover is integrated before sizing a host from them.
+These measurements used Mock for the faucet and synthetic uploads of
+`PROOF_BYTES` at the courier. Use a new MORPS run to size a host.
 
 Measured on an M4 Mac (10 cores, 24 GB) with everything on one host,
 validator sequencing, `NOFILE=65536 WEB_NOFILE=65536 FAUCET_NOFILE=65536`,
@@ -461,7 +462,8 @@ because courier reads need fresh BIP340 signatures (a 300 s window) and the
 connection attacks need raw sockets. No k6 is needed:
 
 ```sh
-cargo build --release --locked -p glass-cli --bin glass --example load_data --example flood
+cargo build --release --locked -p glass-cli --example load_data --example flood
+cargo build --release --locked -p glass-cli --bin glass
 PROFILER=none load/profile.sh flood baseline                 # the canary alone
 PROFILER=none load/profile.sh flood idle --conns 1100 --duration 45
 LOAD_STORE_MB=256 PROFILER=none load/profile.sh flood store-fill --conns 32
@@ -531,8 +533,8 @@ did not land). After each level it prints the payments completed and
 their rate over the level's wall time, which includes the last payments
 finishing after `--step-secs`. The sigils are anchored at genesis and stay admissible for
 `A = 100` blocks, so keep the whole ramp within about 100 blocks of a fresh
-node. The coin proofs are stub-sized: a real PCD proof would raise the
-courier's bytes per payment.
+node. This scenario fixes its courier payload at 32 KiB independently
+of the size of a wallet's proof.
 
 Before the per-address limits, directly against the node (Desktop: Ryzen 5 3600 6c/12t, 15 GB, NVMe; flood and node on
 one host; release; fd limit 1024; 20-45 s each; canary baseline p99 under

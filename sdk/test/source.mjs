@@ -1,5 +1,5 @@
 // What the web build publishes under sdk/, made here from the wallet module
-// built from this checkout (scripts/build-wasm.sh web/client/pkg): a
+// built from this checkout (scripts/build-wasm.sh web/client/pkg --test): a
 // manifest, and the module's two files in a directory named by their hash.
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";

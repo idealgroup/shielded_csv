@@ -16,12 +16,11 @@
 //! attested tip (Exclude). [`WalletService::pay`] runs the
 //! whole sender side for any number of recipients on one sigil.
 //! [`WalletService::back_up`] keeps the account's encrypted backup at a
-//! courier current, and [`WalletService::restore`] brings it back from the
+//! courier current, and [`WalletService::restore_with_prover`] brings it back from the
 //! 12 words alone.
 //!
 //! Each transition runs the spec relation that checks it, and the wallet
-//! keeps the account validity proof the relation returns; the recursive
-//! proofs themselves are stubs. A frontend polling on a timer calls
+//! keeps the account validity proof the configured prover returns. A frontend polling on a timer calls
 //! `ratchet` while a finalisation is pending, then `update_ledger_state`,
 //! `deliver` for confirmed payments, and `receive` from its courier,
 //! serialised with its other wallet calls.
@@ -81,9 +80,11 @@ use glass_core::ledger::{
     accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
 use glass_core::lightning::parse_lightning_invoice;
+#[cfg(any(test, feature = "testing"))]
+use glass_core::parameters::ProofSystem;
 use glass_core::parameters::{
-    Consensus, ConsensusMismatch, EXCLUSION_TILES, InvalidWindowBounds, NetworkId, ProofSystem,
-    Sequencing, check_da_marker,
+    Consensus, ConsensusMismatch, EXCLUSION_TILES, InvalidWindowBounds, NetworkId, Sequencing,
+    check_da_marker,
 };
 use glass_core::relations::landing::{Landing, next};
 use glass_core::relations::prepare::{PrepareStatement, Prepared};
@@ -206,7 +207,7 @@ pub struct Network {
     pub courier: Option<String>,
     /// The courier the account's encrypted backup is kept at
     /// ([`WalletService::back_up`]), and restored from by the words alone
-    /// ([`WalletService::restore`]): the network's own, which unlike
+    /// ([`WalletService::restore_with_prover`]): the network's own, which unlike
     /// `courier` the user does not choose. `None` keeps no backup.
     pub backup: Option<String>,
     /// The chain family named by payment request prefixes.
@@ -2122,7 +2123,7 @@ impl Gift {
     }
 }
 
-/// Where a gift stands ([`WalletService::gift_status`]).
+/// Where a gift stands ([`WalletService::gift_status_with_prover`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiftStatus {
     /// Swept: the gift account's first nullifier is in the ledger.
@@ -2279,9 +2280,7 @@ impl<P: AccountProver> WalletService<P> {
         Ok((service, created))
     }
 
-    /// As [`WalletService::open`], with the keyfile's proofs decided by
-    /// `prover`: a keyfile whose stored proofs do not verify under it is
-    /// refused.
+    /// Open the wallet in storage and check its saved proofs under `prover`.
     pub async fn open_with_prover(
         network: Network,
         transport: SharedTransport,
@@ -2340,7 +2339,7 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// Reopen a newer shared keyfile as part of this live session.
-    /// Unlike a fresh [`Self::open`], a metadata-only reload retains whether
+    /// Unlike a fresh [`Self::open_with_prover`], a metadata-only reload retains whether
     /// the session already uploaded (or still owes) a backup. Real wallet
     /// changes keep the new service's backup due. Callers must serialize the
     /// read with shared storage writes, just as when opening a wallet.
@@ -2404,7 +2403,7 @@ impl<P: AccountProver> WalletService<P> {
         ))?;
         let backup = CourierClient::with_transport(&url, transport.clone(), network.chain.hrp())?
             .with_clock(default_clock(), Arc::default())
-            .backup(&Wallet::<Mock>::backup_key_for(mnemonic)?)
+            .backup(&Wallet::backup_key_for(mnemonic)?)
             .await?
             .ok_or(Error::NoBackup)?;
         let wallet = load(mnemonic, &backup)?;
@@ -3587,7 +3586,7 @@ impl<P: AccountProver> WalletService<P> {
         Ok(())
     }
 
-    /// Sweep this gift account (from [`Self::open_gift`]) into the wallet
+    /// Sweep this gift account (from [`Self::open_gift_with_prover`]) into the wallet
     /// `to` names: pull the gift's proof from the courier, then pay the whole
     /// balance to `to` as an ordinary payment, which needs the publisher and
     /// lands as a sigil. `to` must name a courier, which the receiving wallet
@@ -3990,7 +3989,7 @@ impl<P: AccountProver> WalletService<P> {
     /// returned ([`crate::wallet::PaymentAttempt`]). A record still there when
     /// the next `pay` starts is of one that never returned, and nobody was
     /// told how its payment stood: if it signed nothing its coins are unmade,
-    /// as [`Self::open`] does, and this payment goes ahead; if it signed, the
+    /// as [`Self::open_with_prover`] does, and this payment goes ahead; if it signed, the
     /// payment stands and this one is refused, once, naming it
     /// ([`Error::PaymentInterrupted`]).
     ///
@@ -5366,7 +5365,7 @@ impl<P: AccountProver> WalletService<P> {
     /// coin, as a payment is ([`Self::pay_inner`];
     /// [`crate::wallet::PaymentAttempt`]), and the record dropped once the
     /// attempt has returned. One that never returned and signed nothing is
-    /// unmade, here and at [`Self::open`], with its opening and token, so
+    /// unmade, here and at [`Self::open_with_prover`], with its opening and token, so
     /// withdrawing again withdraws once; one that signed stands, and this
     /// withdrawal is refused once, naming it
     /// ([`Error::PaymentInterrupted`]). The same goes for an earlier `pay`.
@@ -10097,10 +10096,6 @@ impl<P: AccountProver> Drop for ActivePayment<'_, P> {
 }
 
 /// Refuse a courier URL that a request could not name.
-/// The services proved with [`Mock`], the one prover there is: each
-/// constructor below makes or loads its account with [`Mock`] under the
-/// network's consensus window, or under the window a keyfile or backup
-/// carries, which [`Network::check`] then matches to the network's.
 impl WalletService {
     /// The publisher's status, without a wallet.
     pub async fn publisher_status(
@@ -10113,7 +10108,10 @@ impl WalletService {
                 .await?,
         )
     }
+}
 
+#[cfg(any(test, feature = "testing"))]
+impl WalletService {
     /// Create a new wallet in `storage`, proved with [`Mock`]; see
     /// [`Self::create_with_prover`].
     pub async fn create(
@@ -10205,6 +10203,7 @@ impl WalletService {
 
 /// The mock prover at `network`'s window, for the [`Mock`] constructors
 /// above: refused on a network whose proofs are not Mock's.
+#[cfg(any(test, feature = "testing"))]
 fn mock_of(network: &Network) -> Result<Mock, Error> {
     if network.consensus.proof_system != ProofSystem::Mock {
         return Err(Error::MissingConfig(

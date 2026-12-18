@@ -5,7 +5,7 @@
 Writes into <file> (web/client/network.json) what <config> (a node's
 glass_coins.toml) decides, as node_config.app_settings reads it: the
 `marker` ("" when unset), `nonce` (absent when unset: the zero nonce),
-`morps_key` (absent when unset: Mock's proofs),
+`morps_key` (the required MORPS family key),
 `uniqueness_window` and `max_anchor_age` (the node's defaults, 10000 and
 100, when unset),
 `sequencing` ("validator", or absent under L1 sequencing), `validator` from

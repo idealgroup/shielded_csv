@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Makes the Mock prover available to integration tests and test harnesses.
+testing = ["glass-core/testing"]
+
 [dependencies]
 glass-core.workspace = true
 serde.workspace = true

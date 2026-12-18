@@ -1,5 +1,7 @@
 da = "memory"
 marker = "d3da"
+morps_key = "@MORPS_KEY@"
+morps_keys = "@RELEASE@/dist/morps-keys.bin"
 # The network's nonce, part of its identity, the same in network.json: each
 # time the preview network is started anew it is given a new one in both
 # files and the wallet is rebuilt (README.md), so a wallet of the network

@@ -255,9 +255,8 @@ def app_settings(config):
       node does.
     - `nonce`: the network nonce (64 hex digits), absent when unset, which
       the node and the wallet then take as the zero nonce.
-    - `morps_key`: MORPS's family key (64 hex digits) when the network's
-      account proofs are MORPS's, absent for Mock's. The site then serves
-      the key directory file at /morps-keys.bin.
+    - `morps_key`: MORPS's required family key (64 hex digits). The site serves
+      the public key directory at /morps-keys.bin.
     - `sequencing`: "validator" under validator sequencing; under L1
       sequencing (also the node's default) the key is absent, as in the
       checked-in local network.json.
@@ -291,9 +290,11 @@ def app_settings(config):
         raise SystemExit("nonce in the node config is not 32 bytes of hex")
     values["nonce"] = None if nonce is None else nonce.lower()
     morps_key = setting(config, "", "morps_key")
-    if morps_key is not None and not _KEY.fullmatch(morps_key):
+    if morps_key is None:
+        raise SystemExit("morps_key is required to build a wallet network")
+    if not _KEY.fullmatch(morps_key):
         raise SystemExit("morps_key in the node config is not 32 bytes of hex")
-    values["morps_key"] = None if morps_key is None else morps_key.lower()
+    values["morps_key"] = morps_key.lower()
     sequencing = setting(config, "", "sequencing")
     if sequencing not in (None, "l1", "validator"):
         raise SystemExit('sequencing in the node config must be "l1" or "validator"')

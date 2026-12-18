@@ -68,7 +68,8 @@
 # in the same second as another), DATA (load_data output, generated when
 # missing; default load/runs/data, or data-port<PORT_OFFSET> on moved ports,
 # whose origin its signatures name), PROFILER (heaptrack|none), SEQUENCING (l1|validator, default l1,
-# validator with FAUCET=1), PORT_OFFSET,
+# validator with FAUCET=1), PORT_OFFSET, LOAD_MORPS_KEYS (a public key
+# directory to copy in place of generating one),
 # LOAD_BUNDLE and LOAD_INTERVAL (sigils per block under L1, seconds between
 # flushes or batch checks), LOAD_STORE_MB and LOAD_BACKUP_MB (courier caps), NOFILE (the node's fd limit, default 1024 as
 # under systemd), NOSEED=1 (skip seeding), SEED_SIGILS, FAUCET=1, FAUCET_WELCOMES,
@@ -115,34 +116,7 @@ RUN_DIR=$(cd "$RUN_DIR" && pwd)
 reserve "$RUN_DIR" || { [ -z "$made_run_dir" ] || rmdir "$RUN_DIR"; exit 1; }
 ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} ${WEB:+18300 18310} || exit 1
 host_line
-[ ! -e "$RUN_DIR/validator.key" ] && [ ! -e "$RUN_DIR/validator.key.used" ] && [ ! -e "$RUN_DIR/validator" ] ||
-  { echo "use a fresh RUN_DIR for the test signer" >&2; exit 1; }
-render_config "$RUN_DIR/node.toml"
-# Fresh memory-DA runs have no previous signer. Never clone or rewind a
-# validator with used leaves when switching the workload or genesis.
-if grep -qx 'service_key = "VALIDATOR_SERVICE_KEY"' "$RUN_DIR/node.toml"; then
-  (
-    set +x
-    umask 077
-    cd "$RUN_DIR"
-    seed=$(openssl rand -hex 32)
-    service=$(GLASS_SERVICE_SEED="$seed" "$GLASS" node keygen --out validator.key --leaves 0 65536 --data-dir validator)
-    pattern='^service_key = "[0-9a-f]{98}"$'
-    [[ "$service" =~ $pattern ]] || exit 1
-    sed "s/^service_key = .*/$service/" node.toml >node.toml.tmp
-    mv node.toml.tmp node.toml
-  )
-fi
-if [ -n "${LOAD_MORPS_KEYS:-}" ]; then
-  family=$("$GLASS" morps key "$LOAD_MORPS_KEYS")
-  [[ "$family" =~ ^[0-9a-f]{64}$ ]] || exit 1
-  cp "$LOAD_MORPS_KEYS" "$RUN_DIR/morps-keys.bin"
-  {
-    printf 'morps_key = "%s"\nmorps_keys = "morps-keys.bin"\n' "$family"
-    cat "$RUN_DIR/node.toml"
-  } >"$RUN_DIR/node.toml.tmp"
-  mv "$RUN_DIR/node.toml.tmp" "$RUN_DIR/node.toml"
-fi
+prepare_run
 export_urls
 caddy_port=$(port 18400)
 if [ -n "${CADDY:-}" ]; then

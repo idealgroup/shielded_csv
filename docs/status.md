@@ -1,6 +1,6 @@
 # Implementation status and spec differences
 
-Shielded CSV is experimental, unaudited software for test funds only. Demo
+Shielded CSV is experimental, unaudited software for test funds only. Test-only
 `mint` issuance has no BTC backing. Compare implementation behavior with
 the [protocol specification](spec.md).
 
@@ -114,15 +114,13 @@ the [protocol specification](spec.md).
 
 ## Missing security and functionality
 
-- **Proofs are experimental.** Mock checks the relations in the clear
+- **Proofs are experimental.** Test builds can use Mock, which checks the relations in the clear
   and returns stub account and prepare proofs. A Mock proof does not
   authenticate a transition chain. On a MORPS network, the experimental
   adapter constructs and verifies recursive proofs under the configured
-  family key and consensus window. The node, CLI and browser wallet
-  select the configured backend, and on a MORPS network nothing falls back
-  to Mock: `Bridge::open` and the `WalletService` Mock constructors refuse
-  it, the browser wallet reads keyfiles with MORPS, and a gift's keys are
-  derived without a proof (`AccountKeys`). The MORPS adapter refuses `mint`. The
+  family key and consensus window. Released nodes, CLIs and browser wallets require a MORPS pin.
+  The browser wallet reads MORPS keyfiles using the matching public key directory.
+  A gift's keys are derived without a proof (`AccountKeys`). The MORPS adapter refuses `mint`. The
   node's bridge verifies handoffs under its configured prover and checks
   their window against its ledger. See the [proof boundary](relations.md#proof-boundary).
   Running relation and proof tests does not certify production security.
@@ -142,7 +140,8 @@ the [protocol specification](spec.md).
   key, for value that was minted, and the multisig that would sign is outside
   this demo (a single hot key signs). Payouts are not rolled back after a
   reorganisation, the fee rate is fixed at 1 sat/vB, and the wallet does not
-  record the payout's txid; the bridge's API reports it. `mint` creates demo value without a deposit. **TODO:** remove `mint` once deposits land. Publishers have no accounts or fee-coin completion flow.
+  record the payout's txid; the bridge's API reports it. Tests can fund a
+  Mock wallet with `mint`. Publishers have no accounts or fee-coin completion flow.
   Publisher attribution is present, but payment to that publisher is not
   implemented. A fee flow needs the recipient-completed coin below:
   the publisher is paid in the state its sigil commits to and must complete

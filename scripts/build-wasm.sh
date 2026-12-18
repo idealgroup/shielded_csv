@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the browser wallet and the stand-alone faucet wasm-bindgen packages.
 #
-#   scripts/build-wasm.sh [out-dir]      # default: target/pkg
+#   scripts/build-wasm.sh [out-dir] [--test]      # default: target/pkg, production modules
 #
 # Needs: the wasm32-unknown-unknown target and a clang that targets wasm32
 # plus libc headers for the C dependencies (secp256k1-sys, blake2b). The Rust
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 OUT=${1:-target/pkg}
 
 if command -v nix >/dev/null && [ -z "${GLASS_WASM_ENV:-}" ]; then
-  exec nix develop --extra-experimental-features 'nix-command flakes' . --command "$0" "$OUT"
+  exec nix develop --extra-experimental-features 'nix-command flakes' . --command "$0" "$@"
 fi
 
 WASM_BINDGEN_VERSION=$(cargo pkgid -p wasm-bindgen | sed 's/.*@//')
@@ -30,7 +30,12 @@ if [ -z "$WASM_BINDGEN" ] || [ "$("$WASM_BINDGEN" --version 2>/dev/null)" != "wa
   fi
 fi
 
-cargo build --locked -p glass-wallet-wasm -p glass-faucet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
+case "${2:-}" in
+  "") set -- ;;
+  --test) set -- --features glass-wallet-wasm/testing,glass-faucet-wasm/testing ;;
+  *) echo "usage: $0 [out-dir] [--test]" >&2; exit 1 ;;
+esac
+cargo build "$@" --locked -p glass-wallet-wasm -p glass-faucet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
 mkdir -p "$OUT"
 "$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_wallet_wasm.wasm \
   --out-dir "$OUT" --out-name glass_wallet --target web --no-typescript

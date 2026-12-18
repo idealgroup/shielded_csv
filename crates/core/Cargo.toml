@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Shared test fixtures (`glass_core::testing`) for downstream crates' tests.
+# The Mock prover and shared fixtures for downstream crates' tests.
 testing = []
 
 [dependencies]
@@ -25,6 +25,8 @@ bitcoin-hpke.workspace = true
 url = "2.5.8"
 
 [dev-dependencies]
+# The external prover integration test wraps Mock via the public API.
+glass-core = { path = ".", features = ["testing"] }
 # The service-signature vectors (docs/spec/validator-vectors.json).
 serde_json.workspace = true
 

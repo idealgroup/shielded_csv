@@ -1,10 +1,9 @@
-//! **The prover a network runs** ([`NetworkProver`]): Mock or MORPS, as its
-//! consensus names ([`ProofSystem`]), behind one [`AccountProver`] type, so
-//! the wallet, the node and the browser wallet hold one concrete prover
-//! whichever a network chose (`docs/morps.md` §8). Its proofs carry their
-//! system ([`Kind`]); a prover of one system refuses, and never decides, a
-//! proof of the other.
+//! [`NetworkProver`] runs MORPS with the family key named by consensus
+//! ([`ProofSystem`], `docs/morps.md` §8). Tests can also run Mock. The wire
+//! tag ([`Kind`]) identifies the proof system before a proof is decided.
 
+#[cfg(any(test, feature = "testing"))]
+use glass_core::relations::Mock;
 use glass_core::{
     account::AccountRecord,
     claim::coin::Coin,
@@ -12,12 +11,12 @@ use glass_core::{
     ledger::accumulator::ReceivedAbsence,
     parameters::{Consensus, ProofSystem, SEND_SLOTS},
     relations::{
-        AccountProver, Chain, Mock, RelationError,
+        AccountProver, Chain, RelationError,
         coin::SentCoin,
         landing::Landing,
-        prepare::{PrepareWitness, Prepared},
+        prepare::{PrepareProof, PrepareWitness, Prepared},
         state_transition::{
-            Account, AccountValidityProof, deposit::DepositCoin, disprove::Disproof,
+            Account, AccountValidityProof, RelationProof, deposit::DepositCoin, disprove::Disproof,
             exclude::Exclusion,
         },
     },
@@ -34,31 +33,37 @@ pub enum Kind<M, P> {
     Morps(P),
 }
 
-type AccountKind = Kind<<Mock as AccountProver>::AccountProof, Proof>;
-type PrepareKind = Kind<<Mock as AccountProver>::PrepareProof, Proof>;
+type AccountKind = Kind<RelationProof, Proof>;
+type PrepareKind = Kind<PrepareProof, Proof>;
 
-/// Mock, or MORPS over the network's key directory.
+/// MORPS over the network's key directory, or the test prover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkProver {
+    #[cfg(any(test, feature = "testing"))]
     Mock(Mock),
     Morps(MorpsProver),
 }
 
 impl NetworkProver {
-    /// The prover of `consensus`'s proof system at its window: Mock, or
-    /// MORPS over the key directory file `keys` ([`KeyDir::decode`]).
+    /// Construct the consensus prover at its window. MORPS takes the key
+    /// directory file `keys` ([`KeyDir::decode`]).
     ///
     /// # Errors
     ///
-    /// [`Error::Key`] under MORPS without `keys`, or with a directory whose
-    /// family key is not the consensus's; any refusal of
+    /// [`Error::Key`] for Mock outside tests, missing MORPS keys, or a
+    /// directory with a different family key. Also returns any refusal of
     /// [`KeyDir::decode`] or [`MorpsProver::new`].
     pub fn new(consensus: &Consensus, keys: Option<&[u8]>) -> Result<Self, Error> {
         let window = consensus.uniqueness_window;
         match (consensus.proof_system, keys) {
+            #[cfg(any(test, feature = "testing"))]
             (ProofSystem::Mock, _) => Ok(Self::Mock(Mock {
                 uniqueness_window: window,
             })),
+            #[cfg(not(any(test, feature = "testing")))]
+            (ProofSystem::Mock, _) => {
+                Err(Error::Key("Mock proofs are available only in tests".into()))
+            }
             (ProofSystem::Morps(key), Some(keys)) => {
                 // The family key first: a directory not the network's is
                 // refused before any setup.
@@ -83,6 +88,7 @@ trait Arm: AccountProver {
     fn prepare_kind(proof: Self::PrepareProof) -> PrepareKind;
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Arm for Mock {
     fn account_proof(proof: &AccountKind) -> Option<&Self::AccountProof> {
         match proof {
@@ -175,6 +181,7 @@ fn coin_in<Q: Arm>(coin: &SentCoin<NetworkProver>) -> Result<SentCoin<Q>, Relati
 macro_rules! each {
     ($self:expr, $p:ident => $body:expr) => {
         match $self {
+            #[cfg(any(test, feature = "testing"))]
             NetworkProver::Mock($p) => $body,
             NetworkProver::Morps($p) => $body,
         }
@@ -296,6 +303,14 @@ impl AccountProver for NetworkProver {
         seed: [u8; 32],
     ) -> Result<Prepared<Self>, RelationError> {
         each!(self, p => Ok(prepared_of(p.prepare(&account_in(account)?, witness, seed)?)))
+    }
+
+    fn supports_account_proof(&self, proof: &Self::AccountProof) -> bool {
+        match self {
+            #[cfg(any(test, feature = "testing"))]
+            Self::Mock(_) => Mock::account_proof(proof).is_some(),
+            Self::Morps(_) => MorpsProver::account_proof(proof).is_some(),
+        }
     }
 
     fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool {

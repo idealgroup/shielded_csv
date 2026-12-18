@@ -1154,7 +1154,7 @@ const freshGift = giftLink && !wallet.hasTakenWallet();
 const claimCreate = !!pendingClaim && !giftLink && !earlyCreate && !GATED && !wallet.hasTakenWallet();
 const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || claimCreate || wallet.hasTakenWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
-const cache = freshGift || earlyCreate || claimCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+const cache = freshGift || earlyCreate || claimCreate ? { balance: 0, transfers: [] } : readJson(CACHE_KEY, {});
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
@@ -7121,7 +7121,7 @@ function useGift(rememberPayees) {
   }, []);
 
   const create = () => {
-    const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
+    const making = wallet.createWallet().then(() => wallet.takeWallet());
     making.then(gifted.resolve, gifted.reject);
     making.then((fresh) => fresh && milestone("wallet_created"), () => {});
     take(giftLink.secret);
@@ -11134,7 +11134,7 @@ export function App() {
     taking.then((fresh) => {
       if (!fresh) return;
       milestone("wallet_created");
-      writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
+      writeCache({ balance: 0, transfers: [] });
       forget();
       askFaucet({ first: true });
     }, () => {});
@@ -11156,7 +11156,7 @@ export function App() {
     started(making.then(() => wallet.takeWallet()));
     prepared = null;
     seen.current = null;
-    setBalance(wallet.DEMO_STARTING_BALANCE);
+    setBalance(0);
     setTransfers([]);
     setRequest("");
     setScreen("wallet");
