@@ -5199,15 +5199,38 @@ the transition and emit the event once.
 The set is in memory, so a restart before re-delivery needs another request.
 A dedicated delivery worker wakes immediately for recovery and also retries
 five seconds after the previous pass completes, without catching up missed timer
-ticks. `WalletService::deliver_shared_observed` visits transfers in history
-order. After a successful upload and durable acknowledgement it retains one
-local prepare proof for the rest of that pass, replacing it on the next
-success. A coin can reuse it only for the identical finalisation (pending
-root and count, publication root and count) and consensus window. Each
-recipient still gets its own coin, opening and encrypted message. Retries
-keep their individual prepared payloads. A fresh pass or restart can prove
-again without a persisted cache. Preparation takes the wallet lock, releases
-it for the courier call, then reacquires it to persist the result. Account settlement and welcome batching run separately, so slow
+ticks. The faucet visits transfers in history order, after any handoffs kept from an
+earlier pass, and retains the most recent
+local prepare proof during a pass, starting from a handoff an earlier pass
+prepared when one is kept. A coin can reuse it only for the identical
+finalisation (pending root and count, publication root and count) and consensus
+window. Each recipient gets its own coin, opening and encrypted message.
+Normal delivery prepares up to 16 transfers under one wallet lock, releases
+the lock for the courier calls, then saves their individual outcomes in one
+wallet revision. A lock covers at most one fresh prepare proof: transfers that
+reuse it join the group, and the first that needs another proof starts the
+next group, so claims and recovery wait for one proof at most. It checks for
+waiting recovery work before each fresh proof and each upload. When the pass
+yields, it records the attempted uploads and leaves the rest for a later pass.
+Once a group is recorded, each of its handoffs whose upload was attempted and
+that is still waiting (refused, unrecorded or unsaved) is released to its
+payment ID, so a courier outage holds IDs, not proofs; it is prepared again on
+its next attempt. The faucet keeps normal delivery's batch in memory between
+passes. It keeps only handoffs prepared and not yet uploaded, at most one
+group (a held handoff whose payment is backing off gives up its payload when
+a pass skips it), and the next pass posts them before preparing others, without proving
+again: a group holding such a handoff starts no fresh proof before uploading
+it. When a kept handoff's turn comes, the pass checks that its proof still
+covers the coin's finalisation under the current window, else proves it
+again, and resolves its courier route again. Each pass drops a payment that no
+longer waits for delivery. A restart proves again. Explicit recovery handles
+one transfer at a time, in payment-ID order, and keeps its prepared payloads
+while its batch is retained. A transfer whose outcome
+cannot be recorded is reported alone and stays in the batch; the rest of its
+group is still saved. If the save fails, each affected transfer remains
+retryable. The worker reports the shared failure once and still reports
+each courier refusal under the payment that received it. A restart after an upload can post the
+coin again. The recipient deduplicates it by coin ID. Account settlement and welcome batching run separately, so slow
 recovery uploads do not hold up claims or new welcomes. A payout not yet
 finalized stays with ordinary delivery; an earlier finalized coin can be delivered
 while a later sigil is pending. The faucet keeps its

@@ -737,6 +737,8 @@ impl Shim {
 }
 
 mod shim {
+    use std::cell::Cell;
+
     use super::Shim;
     use crate::account::AccountRecord;
     use crate::claim::coin::Coin;
@@ -768,7 +770,17 @@ mod shim {
         }
     }
 
+    thread_local! {
+        static PREPARE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
     impl Shim {
+        /// Calls to `prepare` across all shims on this thread. Identical
+        /// mock proofs alone cannot distinguish recomputation from reuse.
+        pub fn prepare_calls() -> usize {
+            PREPARE_CALLS.get()
+        }
+
         fn output(&self, account: Account<Mock>) -> Account<Shim> {
             let blind = if self.reblind {
                 account.blind.wrapping_add(1)
@@ -914,6 +926,7 @@ mod shim {
             witness: &PrepareWitness,
             seed: [u8; 32],
         ) -> Result<Prepared<Self>, RelationError> {
+            PREPARE_CALLS.set(PREPARE_CALLS.get() + 1);
             self.mock
                 .prepare(&to_mock(account), witness, seed)
                 .map(|prepared| prepared_to(&prepared))

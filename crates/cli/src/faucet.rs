@@ -841,7 +841,15 @@ pub struct Faucet {
     welcomed: Notify,
     delivery_due: Notify,
     recovery_generation: AtomicU64,
-    delivering: Mutex<()>,
+    /// Serialises delivery passes, and keeps normal delivery's batch from
+    /// one pass to the next ([`Self::deliver_pending`]): a pass told to yield
+    /// before uploading what it prepared leaves those handoffs to the next,
+    /// which posts them first, without proving again while the wallet still
+    /// reuses their proofs. Only handoffs never uploaded are kept, at most
+    /// one group ([`DeliveryBatch::carry_over`]); a payment whose upload was
+    /// attempted keeps only its id once its group is recorded, and is
+    /// prepared again. Only in memory: a restart proves them afresh.
+    delivering: Mutex<DeliveryBatch<NetworkProver>>,
     welcome_amount: Value,
     welcome_addr: Option<SocketAddr>,
     /// Claims waiting to pay: welcomes give way to them.
@@ -1676,7 +1684,7 @@ impl Faucet {
             welcomed: Notify::new(),
             delivery_due: Notify::new(),
             recovery_generation: AtomicU64::new(0),
-            delivering: Mutex::new(()),
+            delivering: Mutex::new(DeliveryBatch::default()),
             welcome_amount,
             welcome_addr,
             claiming: AtomicUsize::new(0),
@@ -2742,13 +2750,13 @@ impl Faucet {
     async fn deliver_pending(&self) {
         // Serialize upload workers, not wallet operations. Neither proof
         // preparation nor recording a result holds the wallet during HTTP.
-        let _delivering = self.delivering.lock().await;
+        let mut normal = self.delivering.lock().await;
         let requested = {
             let mut welcomes = self.welcomes.lock().unwrap();
             welcomes.expire_recovery();
             welcomes.redeliver.clone()
         };
-        let mut normal = {
+        {
             let wallet = self.wallet.lock().await;
             let mut welcomes = self.welcomes.lock().unwrap();
             welcomes.expire_recovery();
@@ -2782,7 +2790,12 @@ impl Faucet {
                     .recovery_progress
                     .insert(address, RecoveryProgress::new(DeliveryBatch::new(ids)));
             }
-            DeliveryBatch::new(
+            drop(welcomes);
+            // Normal delivery's batch is kept across passes: brought up to
+            // date with the payments still waiting, it keeps only handoffs
+            // prepared and not yet uploaded, at most one group; the pass
+            // checks each against the wallet when it reaches it.
+            normal.carry_over(
                 wallet
                     .history()
                     .iter()
@@ -2791,8 +2804,8 @@ impl Faucet {
                             && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
                     })
                     .map(|t| t.id),
-            )
-        };
+            );
+        }
         let mut completed = HashSet::new();
         let mut scheduled: Vec<_> = requested.keys().copied().collect();
         {
@@ -2908,9 +2921,9 @@ impl Faucet {
         let normal_turn = RecoveryInstant::now();
         let recovery_generation = self.recovery_generation.load(Ordering::Relaxed);
         let yield_to_recovery = std::sync::OnceLock::new();
-        for (id, e) in WalletService::<NetworkProver>::deliver_shared_while(
+        for (id, e) in WalletService::<NetworkProver>::deliver_grouped_while(
             || self.wallet.lock(),
-            &mut normal,
+            &mut *normal,
             || {
                 normal_turn.elapsed() < POLL
                     || (!*yield_to_recovery
