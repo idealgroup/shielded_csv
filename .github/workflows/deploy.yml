@@ -313,7 +313,7 @@ jobs:
           fi
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env app.env \
-            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
+            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh deploy/morps-release.py deploy/node_config.py \
             app.tar.gz deploy/keep-sdk-builds.sh deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 

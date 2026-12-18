@@ -321,6 +321,10 @@ for key in service_key_file data_dir; do
     esac
   done
 done
+# The public MORPS directory the config names, from the app the release
+# serves; an installed file that differs is refused, never replaced.
+python3 -I "$stage/morps-release.py" install "$stage/glass" "$staged" "$stage/app.tar.gz" \
+  || fail "The release's MORPS directory is missing or not the network's. Nothing was changed."
 # The identity the staged binary gives the staged config, the one its
 # wallets will check. Run as root, who alone can read the stage; it opens no
 # wallet and writes nothing.
