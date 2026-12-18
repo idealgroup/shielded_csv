@@ -60,8 +60,10 @@ class WorkflowShell(unittest.TestCase):
         # ends it at the first apostrophe, a comment's included: what follows
         # would run on the runner, and the quote left open is refused here.
         # A script sent to the host as a here-document is parsed on its own.
-        workflows = sorted((ROOT / '.github/workflows').glob('deploy*.yml'))
+        directory = ROOT / '.github/workflows'
+        workflows = sorted(directory.glob('deploy*.yml'))
         self.assertTrue(workflows)
+        workflows.extend([directory / 'build-mainnet.yml', directory / 'mainnet-build-fit.yml'])
         heredocs = 0
         for workflow in workflows:
             for line, script in run_blocks(workflow):

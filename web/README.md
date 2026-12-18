@@ -900,15 +900,13 @@ proofs are stubs and this unaudited wallet is for test funds only.
 
 ## Deploy
 
-No merge deploys anything: `wallet.shieldedcsv.com` becomes the Bitcoin
-mainnet wallet at launch, with real users from then on. Until then, dispatch
-`Deploy` from `main` by hand (`gh workflow run deploy.yml --ref main`) to
-deploy both Mutinynet wallets and their faucet services. The Mutinynet main
-wallet shuts down at launch and `Deploy` is not dispatched after it; a stray
-dispatch fails at the pinned host key or at the job's refusal of a host that
-has the mainnet network installed. Staging keeps running and is upgraded by
-dispatching `Deploy staging` alone
-([mainnet runbook](../deploy/mainnet/README.md#one-cutover)).
+The public wallet and faucet names already point to the new mainnet VPS
+under HTTPS maintenance. Keep the legacy Mutinynet `Deploy` workflow
+idle. Staging keeps its own host and can be upgraded by manually
+dispatching `Deploy staging`. The private mainnet uses separate build
+and deploy dispatches for initial startup behind maintenance and for
+public cutover. [Mainnet launch sequence](../deploy/mainnet/README.md#launch-sequence)
+
 The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
 verifies their HTTPS endpoints, then calls the reusable staging workflow for
 dev-wallet and `dev-faucet.shieldedcsv.com` from the same commit. Main failure
@@ -1168,6 +1166,10 @@ public proof family and tests the native network ID with the same file
 that the wallet fetches from `/morps-keys.bin`. SDK clients read the copy
 under `/sdk/`. Staging checks the validator and installs the public proof
 file at `/etc/glass-faucet-test/morps-keys.bin` before moving any state.
+The mainnet release build sets `GLASS_BUILD_CLI` to the staged native
+executable. The web bundler uses it to check or generate the MORPS key
+directory, and the release archive contains that same executable. Standalone
+web builds use the locked Cargo release build when `GLASS_BUILD_CLI` is unset.
 A Mock network has a different identity. Record rehearsal evidence, save
 old wallets and obtain explicit reset authorization before switching.
 Afterwards verify the served config and file, create a wallet, transfer

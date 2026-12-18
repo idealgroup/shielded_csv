@@ -39,9 +39,7 @@ def monitor_sources():
 def render(out, network, build):
     host = required("WALLET_HOST", HOST)
     faucet = required("FAUCET_HOST", HOST)
-    withdrawals = os.environ.get("MAINNET_WITHDRAWALS", "providers")
-    if withdrawals not in ("providers", "deferred"):
-        raise SystemExit("invalid MAINNET_WITHDRAWALS")
+    withdrawals = required("WITHDRAWALS", r"providers|deferred")
     validator = required("VALIDATOR_SERVICE_KEY", r"[a-fA-F0-9]{98}").lower()
     sources = monitor_sources()
     height = required("SCAN_START_HEIGHT", r"[1-9][0-9]{0,9}")

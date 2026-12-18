@@ -1,80 +1,65 @@
 # Public Bitcoin mainnet launch
 
-The [mainnet workflow](../../.github/workflows/deploy-mainnet.yml) installs
-one validator network, its wallet and SDK, courier and encrypted backups,
-faucet with GitHub and X sign-in, X names and tips, and withdrawal discovery.
-Discovery can stay closed until two independent payout services are ready.
-The DA node publishes witness batches
-through Bitcoin Core. This template pins MORPS recursive proofs.
+Build and deploy are separate manual dispatches on a frozen `main` in the
+original private repository (ID `1179041667`, renamed
+`idealgroup/archive_shielded_csv` at freeze). The build publishes an
+artifact for offline review. Installation requires a second dispatch and
+a one-use host approval for the exact reviewed bytes. **Launch is on hold
+pending operator authorization and infrastructure verification.**
+
+The release includes one validator network, its wallet and SDK, courier
+and encrypted backups, faucet with GitHub and X sign-in, X names and tips,
+and withdrawal discovery. The DA node publishes witness batches through
+Bitcoin Core. This template pins MORPS recursive proofs.
+
 **Demo issuance has no
 BTC backing. This software is unaudited and for test funds only.** A network
 check or a post on X cannot secure a real payout pool against unbacked
 issuance. Operators must accept and bound that risk independently.
 
-## One cutover
+## Launch sequence
 
-1. Land the Bitcoin Core backend and launch services on `main`. Complete any
-   in-place staging rehearsal on a compatible build before landing the
-   version-1 reset. The reset changes network identity even with the same
-   staging configuration. Start mainnet with fresh wallets and data directories.
-   Before any SSH step, the workflow checks consensus, wallet/backup,
-   ledger sidecar, publisher index, bridge store and Lightning log versions.
-   A future format bump needs explicit compatibility review and an updated
-   release check. A matching number alone cannot identify a network.
-2. Mainnet takes over `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`,
-   which today name the Mutinynet wallet's host, 89.167.40.38. Its `Deploy`
-   job runs only by hand, so no merge redeploys it, and it is not
-   dispatched once the names move. Leave `DEPLOY_HOST` and
-   `DEPLOY_HOST_KEY` as they are: a stray dispatch would reach the mainnet
-   host by name, but ssh refuses its key, which is not the pinned
-   `DEPLOY_HOST_KEY`, and the job's first remote step stops at the mainnet
-   files. **Skip both `Deploy/reset_network` and `Deploy
-   staging/reset_staging_network`.** Neither starts the Bitcoin network. No
-   push runs the mainnet job.
-3. Prepare the host, its validator key and the [payout policy](#payout-services).
-   To start without providers, select [deferred withdrawals](#deferred-withdrawals)
-   for both first start and cutover. Otherwise prepare both services.
-   Verify the public values from the exact release offline. Separately
-   approve the runner, launch, operator budgets and funding. Lower both names' DNS TTL a day ahead.
-4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
-   from `main` with `first_start=true` once, while the names still point at
-   the Mutinynet host. Review and authorize the exact artifact on the host
-   as described below, then approve the environment. The installer starts and checks every service on
-   loopback, then the job's last step, which checks the public origins by
-   name over HTTPS, fails: they still answer from the Mutinynet host, and
-   Caddy cannot get the new host's certificates before DNS points at it.
-   Confirm the installer reached `Public services checked`. Users still
-   see the Mutinynet wallet.
-5. Point both names' A/AAAA records at the new host. Until cached records
-   expire some visitors still reach the Mutinynet wallet; the new host's
-   first requests wait for certificates. Then dispatch again with
-   `first_start=false` (routine upgrades always do): its public checks must
-   pass. For a deferred launch, confirm the log reports withdrawals
-   deliberately deferred. For a provider launch before Dec 25 at
-   08:00 UTC, confirm the log reports both
-   providers ready and withdrawals scheduled. A provider outage during
-   a routine upgrade produces a warning and needs investigation. Once
-   the window opens, verify both withdrawal routes. No job resets data.
-6. The Mutinynet demo networks shut down after launch. Their coins are
-   unbacked test coins and do not carry over: no Mutinynet balance appears
-   in the mainnet wallet. Announce the shutdown before step 5's DNS change.
-   Browser storage stays with the origin, the mainnet app cannot read a
-   Mutinynet keyfile, and a wallet created there can replace the stored
-   copy, so ask anyone who wants to keep their test wallet to save its file
-   first (Hold to backup, then Save wallet file). Do not promise that the
-   file or the words restore it at another origin: that needs the
-   Mutinynet network still running, its encrypted backups and a compatible
-   build. Stop the Mutinynet wallet's services on 89.167.40.38 after the
-   DNS change. The staging rehearsal (`dev-wallet.shieldedcsv.com` and
-   `dev-faucet.shieldedcsv.com`, on its own host) is not part of this
-   shutdown and keeps running; upgrade it with a `Deploy staging` dispatch
-   alone.
-7. Check the current invocation of `glasscoins-node-mainnet` on the host.
-   Confirm the publisher address against the independently controlled DA
-   key. The watch-only wallet imports it without a rescan. Only payments
-   arriving after import are seen. DA fee funding requires its own approval.
-   Confirm publication and subsequent confirmations separately. HTTPS and
-   readiness checks establish neither publication nor payment.
+1. Land the coordinated version-1 format reset before freezing the reviewed
+   full commit on protected `main`. Both workflows enforce the consensus,
+   wallet keyfile, ledger sidecar, publisher index, bridge and Lightning
+   format baseline before proceeding. Keep the original
+   repository private through launch and afterward. Only the separate,
+   one-commit source repository is eligible for manual publication after
+   launch. Confirm the release builder and Environment settings below,
+   host receiver version, validator state, budgets and independent host
+   admin access. These are operator decisions. A passing build grants no
+   authority to install, sign, spend or publish.
+2. DNS for both public names already points to the new VPS. Confirm the
+   existing HTTPS maintenance service on **both** names and the dedicated
+   [Caddy include](#maintenance-ingress) with its owner. Preserve that
+   service throughout private first start. Keep the legacy demo and
+   staging dispatches separate. Neither reset workflow starts this network.
+3. Set `MAINNET_WITHDRAWALS=deferred` and the matching host policy.
+   [Build, review, approve and install](#authorize-each-build-once) with
+   `first_start=true`. This authorizes first ledger creation once. Require
+   local readiness, the receiver's first-start result, and HTTP 503 at both
+   public roots before and after installation. A failed check leaves the
+   launch on hold. Inspect partial creation privately before any retry.
+4. Keep the same frozen SHA, configuration, build profile and deferred
+   withdrawal setting. With `first_start=false`, **build a new artifact**.
+   Repeat the offline review, host approval and deploy dispatch for that
+   artifact. Cutover makes the candidate available for external acceptance.
+   Require both origins, wallet/network identity, public services, closed
+   withdrawal discovery and the outsider metrics 404 to pass. A failed
+   cutover restores maintenance. Inspect the installed ledger and ingress
+   state before a new cutover review. Keep DNS pointed at the VPS.
+5. Shut down the old Mutinynet demo separately. Give users time to save any
+   test wallets before using their browser wallets at the same origin
+   (Hold to backup, then Save wallet file). Mutinynet balances do not
+   transfer. Recovery at another origin depends on the old network, its
+   encrypted backups and a compatible build. The rehearsal at
+   `dev-wallet.shieldedcsv.com` and `dev-faucet.shieldedcsv.com` stays
+   independent.
+6. Confirm the node's current publisher address against the independently
+   controlled DA key. Its watch-only import skips a rescan. Fund it only
+   after import and separate budget approval. Verify publication and
+   confirmations independently. Withdrawals require a later
+   [provider activation](#deferred-withdrawals).
 
 The launch uses marker `5c08`, its own fixed nonce, validator sequencing
 and 2-second blocks. Witness carriage, the 2–20 sat/vB fee range, target
@@ -87,7 +72,7 @@ and the main-chain request family (`scsv1…`) before packaging.
 
 ## Campaign and wallet
 
-The campaign launches **December 18, 2026 at 00:00 PT (08:00 UTC)**.
+The configured campaign window starts **December 18, 2026 at 00:00 PT (08:00 UTC)**.
 Claims, enrolment capacity and the daily welcome allowance reset at
 midnight Pacific each day. The seventh day ends **December 25 at 00:00 PT
 (08:00 UTC)**, when Bitcoin and Lightning withdrawals may open.
@@ -122,27 +107,77 @@ select the deployed `https://<wallet>/sdk/` source explicitly.
 
 ## Environment and host
 
-Restrict the `bitcoin-mainnet` GitHub Environment to reviewed deployments
-from `main`. The current self-hosted `zerosync` runner needs Linux, Nix,
-Node.js 22, Python 3.9+, Rust and the WASM toolchain. The build uses
-public repository variables for the two public names, validator service
-key, scan height and OAuth client IDs. Move these out of environment scope.
-Only the protected job on a fresh GitHub-hosted runner needs the deployment
-host, its host key and a constrained SSH credential. Confirm it can reach
-the SSH endpoint and require an independent reviewer before release.
-Supply independent values for every role. Never reuse staging, demo or
-public test credentials.
+Use the original private repository's numeric ID and the solo operator's
+numeric GitHub user ID. The build and deploy jobs check the repository, dispatch actor,
+`refs/heads/main` and first attempt before requesting a runner. Protect
+`main`, release workflow code and repository settings against unauthorized
+changes. In the `bitcoin-mainnet` Environment choose **Selected branches
+and tags**, allow the branch `main` only, and add no tag pattern. Store
+the SSH credential only in that Environment. GitHub Team supports this
+branch rule on private repositories. Finish the offline review before issuing the deploy dispatch. [Environment protection rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+
+The build runs on a fresh standard GitHub-hosted `ubuntu-24.04` x64 VM.
+Before checkout it checks the hosting environment, OS and architecture.
+Build and rehearsal use the same tool setup. It installs
+Rust from `rust-toolchain.toml` with its WASM target, Nix 2.35.6 and
+Node 22.23.5. Both start without an Actions dependency cache.
+[Hosted build tool setup](../../.github/actions/mainnet-build-tools/action.yml)
+
+The private Team allocation for that label is 2 vCPUs, 8 GB RAM and
+14 GB SSD. Private builds consume included Actions minutes. Keep the
+organization's **$0 spending cap** in force and verify sufficient included
+minutes and artifact storage before authorizing a build. If the standard
+runner lacks capacity or quota, keep launch on hold. [Standard hosted
+runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+
+Before accepting a production build, require a successful
+[build-only capacity rehearsal](../../.github/workflows/mainnet-build-fit.yml)
+on the reviewed main revision, with the same `accelerated_x86` setting.
+Run it after the rehearsal workflow is on the default branch. Only the
+configured operator may dispatch it from main in the original private
+repository. The rehearsal uses synthetic public values and the
+release toolchain to
+compile the native CLI and both WASM modules, build the wallet and SDK,
+package the tar, and check the receiver's file list and public sidecars.
+The synthetic archive stays on the runner. Only the production workflow
+can supply an artifact to the manual deploy. The rehearsal can exercise
+packaging before the version-1 reset lands.
+
+Review the run's image and architecture, elapsed time, peak observed RAM
+use, minimum available RAM and free disk on each measured filesystem.
+The job has a 60-minute ceiling including setup. Account for the cold
+toolchain and dependency downloads, and allow time and storage for the
+artifact upload in the production build. A timed-out,
+cancelled or failed run, or missing measurements, leaves hosted fit
+unverified. Repeat the rehearsal when a toolchain, runner image or build
+profile change calls the previous measurement into question.
+
+Run the read-only settings check as the solo operator before a release and
+after the freeze rename. It compares the private repository ID, your
+authenticated user ID and the configured `MAINNET_OPERATOR_ID`, and checks
+the Environment's main-only branch policy. It needs read access to
+repository metadata, Actions variables and the Environment. Keep this
+operator access outside both workflows. The production build has no deploy
+Environment. Installation runs in a separate fresh hosted VM.
+
+```sh
+python3 deploy/mainnet/check-release-settings.py idealgroup/archive_shielded_csv
+```
 
 | Setting | Meaning |
 | --- | --- |
-| `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
-| `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
-| Repository variable `MAINNET_WITHDRAWALS` | `providers` (default) or `deferred`. The reviewed release and host policy must agree. The public check reads the mode from the approved archive. |
-| `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
-| `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
-| `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
-| `MAINNET_MONITOR_SOURCE_IPS` | The [external monitor](#external-monitoring)'s addresses, the staging host's (space-separated IPv4 or IPv6 addresses or networks, never everyone): the only ones Caddy serves the read-only Bitcoin metrics to |
-| Environment secret `MAINNET_DEPLOY_SSH_KEY` | Dedicated key for the forced command below |
+| Repository variable `MAINNET_OPERATOR_ID` | Trusted dispatcher's numeric GitHub user ID. A missing or different ID prevents both jobs from starting. |
+| Repository variable `MAINNET_WITHDRAWALS` | Set explicitly to `deferred` through private start and cutover. Use `providers` only for separately approved activation and subsequent provider releases. |
+| Repository variables `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, already on the HTTPS maintenance VPS. |
+| Repository variable `MAINNET_MONITOR_SOURCE_IPS` | Space-separated IPv4 or IPv6 addresses or networks for the independent monitor. Restrict these to its verified source addresses. |
+| Repository variable `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits) from independent verification on the host. |
+| Repository variable `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed for the lifetime of this network. |
+| Repository variables `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x`. |
+| Environment variables `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line. |
+| Environment secret `MAINNET_DEPLOY_SSH_KEY` | Dedicated release account key for the forced command below. |
+
+Keep operator administration separate from Actions. Supply independent
+credentials for mainnet, staging and demo.
 
 ### Provision the publisher credential on the host
 
@@ -172,18 +207,25 @@ The validator key stays in its separate host directory.
 As a host administrator, install reviewed copies of `ssh-entry.sh` as
 `/usr/local/libexec/scsv-ssh-entry` and `receive-release.py` as
 `/usr/local/sbin/scsv-mainnet-release`, root-owned mode 0755 under
-root-controlled directories. Use Python 3.9+ and executable `/var/tmp`.
+root-controlled directories. Use Python 3.10+ and executable `/var/tmp`.
 Use a dedicated `scsv-deploy` account with a locked password, `/bin/sh`,
 a root-owned home and root-managed authorized keys. Prefix its only public
 key with `restrict,command="/usr/local/libexec/scsv-ssh-entry"`. Disable
-user environment overrides. Apply these sshd settings at the end of the
-configuration and validate with `sshd -t` before reloading from a separate
-admin session.
+user environment overrides. Keep the dedicated public key in
+`/etc/ssh/scsv-deploy.authorized_keys`, root-owned and readable by the
+account. Verify the SSH host key through a trusted admin connection and
+compare it with a previously verified pin. Append these settings to the end
+of the SSH server configuration. Validate with `sshd -t` before reloading
+and verify a fresh admin login from a separate session.
 
 ```text
 Match User scsv-deploy
     AuthenticationMethods publickey
+    AuthorizedKeysFile /etc/ssh/scsv-deploy.authorized_keys
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
     DisableForwarding yes
+    PermitTunnel no
     PermitTTY no
     PermitUserRC no
     ForceCommand /usr/local/libexec/scsv-ssh-entry
@@ -200,63 +242,134 @@ scsv-deploy ALL=(root) NOPASSWD: /usr/local/sbin/scsv-mainnet-release ""
 Check denial of shell, SCP/SFTP, forwarding, arbitrary commands and
 unapproved releases on a disposable host. Keep operator login separate.
 
-The receiver accepts exactly the files it lists, so a release that adds or
-drops a file needs the reviewed receiver from that release installed first,
-the same way. The release that adds the Bitcoin metrics
-(`bitcoin-metrics.py`, `glass-mainnet-metrics.service`) is one: an older
-receiver refuses it before installing anything.
-
 ### Authorize each build once
 
-Before approving `bitcoin-mainnet`, independently inspect the build
-artifact offline as an unprivileged user. Verify the exact main commit,
-`release.id`, rendered identity, app, binaries, scripts, site and units
-against trusted release inputs. The approved installer runs as root and
-the node reads the publisher key. A compromised approved release can
-access funds. If provenance or contents cannot be verified, stop.
+1. Dispatch [Build the Bitcoin mainnet release](../../.github/workflows/build-mainnet.yml)
+   from the frozen main tip with the intended `first_start` value. Leave
+   `accelerated_x86` off for portable builds. Enable it only if **every**
+   builder and target CPU supports PCLMULQDQ, SSE4.1, SSSE3 and SSE3.
+   Build and install check CPU support. Install a portable release before
+   moving to different CPUs. An upgrade executes the old binary to verify
+   the installed network.
+2. Wait for a successful first attempt. Record the full commit, mode,
+   build run ID, artifact ID and raw `release.tar` SHA-256 from its
+   summary. Verify that the successful first-attempt build used the
+   standard GitHub-hosted `ubuntu-24.04` x64 runner. Download the exact
+   artifact by ID. It expires after one day.
+   On a trusted machine, as an unprivileged user, inspect the release
+   offline against trusted source and public configuration. Verify
+   `release.id`, native and wallet network IDs, MORPS family and wallet
+   sidecars, binaries, scripts, Caddy policy, metrics and systemd units.
+   Check the CPU guard in accelerated packages. The installer runs as root.
+   Calculate `shasum -a 256 release.tar` locally and compare with the
+   summary. The outer artifact ZIP has a different digest.
+3. After explicit approval for that release, use the independent admin
+   session to create root-owned mode 0600 `/etc/glasscoins/release.allow`
+   atomically without overwriting any existing approval. Its single line
+   contains the full lowercase commit, literal `true` or `false`, and the
+   locally computed lowercase raw tar SHA-256, separated by spaces. Only
+   the host admin may write it.
+4. Manually dispatch [Deploy the Bitcoin mainnet network](../../.github/workflows/deploy-mainnet.yml)
+   at the same frozen tip with `build_run_id`, `artifact_id`, the locally
+   computed `release_sha256` and matching `first_start`. The deploy checks
+   the completed build and artifact by ID, both repository IDs, actor,
+   workflow, event, branch, attempt, SHA, artifact ownership and expiry.
+   It verifies the raw bytes, release identity, network and sidecars and
+   withdrawal policy. It rechecks the live main tip immediately before
+   opening the pinned SSH connection. There is no rebuild during install.
 
-For a Linux x86-64 launch host with PCLMULQDQ and SSE4.1, select
-`accelerated_x86` when dispatching the build. This enables the pinned MORPS
-implementation’s carry-less multiplication kernels, which also use SSE4.1,
-in the native binary. Both the build host and the destination must
-advertise both features on every CPU, along with SSSE3 and SSE3, which the
-compiler enables with SSE4.1.
-The accelerated artifact’s installer starts with the hardware check from
-`require-pclmulqdq.sh`. Review that preamble with the rest of the bundle.
-The check runs only when a release is installed. The services do not repeat
-it when they start, and an accelerated binary stops with an illegal
-instruction on a CPU without all of them. Install a portable release
-before resizing, migrating or restoring the host onto different CPUs.
-Afterwards is too late: an upgrade runs the installed binary to confirm
-the installed network before replacing it, so once that binary cannot run,
-a portable release is refused as well. Return the host to CPUs with these
-features, then install the portable release.
-Leaving the input off builds the portable binary.
+The forced SSH command accepts only the reviewed receiver's framed
+`install` request. The receiver checks the digest before parsing the tar,
+verifies the exact file set and release identity, and consumes approval
+before installation. For first start and cutover it waits for external
+acceptance within the same session. Keep the reviewed receiver in sync
+with the build
+(including `ingress.sh` and the Bitcoin metrics service).
 
-Calculate SHA-256 of the raw `release.tar` locally after inspection.
-The artifact ZIP hash and a digest copied from CI alone are insufficient.
-As root, atomically place a new root-only 0600 `/etc/glasscoins/release.allow`
-containing one line with the full lowercase commit, `true` for the first
-start or `false` for a redeploy, and the lowercase tar SHA-256, separated
-by spaces. Approve the matching environment job. SSH accepts only `install`
-with this archive on stdin. The receiver checks the digest before parsing,
-then the exact file set and identity, and consumes the authorization before
-running the installer. On success it prints `install=first`,
-`install=activation` or `install=routine`, the result the installer wrote
-to the private stage; the job fails without one and checks the public
-origins strictly unless the install was routine. Remove unused approvals if a run is cancelled or
-rejected. Inspect `/var/log/scsv-mainnet-install.log` privately on failure.
-Every retry needs review and a new authorization. Never repeat first
-start if the ledger has already been created.
+If a release expires, changes, is cancelled, fails, or is retried, cancel
+any pending deploy and inspect the host privately. As host admin remove
+any **matching unused** `release.allow` before creating another approval.
+A consumed approval cannot be replayed. Require a fresh build, offline
+review and one-use approval. Never repeat first start on an initialized
+ledger. Check `/var/log/scsv-mainnet-install.log` for the installation
+result before choosing a recovery action.
+
+### Maintenance ingress
+
+Before first start the host administrator and Caddy owner must verify that
+the existing maintenance vhost is the sole owner of both names. Under
+`/etc/caddy/Caddyfile` use one standalone
+`import /etc/caddy/conf.d/*.caddy`. Caddy loads its configuration one
+way only: its systemd unit reading these files on disk, at start or on
+`systemctl reload caddy`. The installer never loads a configuration itself.
+Disable startup with `--resume`, which can restore an autosaved
+configuration instead. Verify that `systemd-run` can arm a transient timer.
+Use the dedicated, root-owned regular
+file `/etc/caddy/conf.d/glass-mainnet.caddy` with one link and no
+group or other write permission. Its reviewed private contents for these
+origins follow. Indent the response line by one tab.
+
+```caddyfile
+wallet.shieldedcsv.com, faucet.shieldedcsv.com {
+	respond "Maintenance" 503
+}
+```
+
+Reconcile any other or differently named maintenance vhost **with its
+owner** before release. Confirm both public HTTPS roots still return 503.
+Keep other sites intact.
+
+The first installer reloads Caddy and checks both roots return 503 before
+starting the listeners, and leaves the include in place. Its ingress record
+at `/etc/glasscoins/ingress-mainnet` holds the state, commit and the
+SHA-256 of the staged Caddy site, rendered config and installer script
+(which differs between the portable and accelerated build profiles). A
+cutover requires all of them to match. The record's states are `starting`
+(first start under way), `private` (maintenance, ready for cutover),
+`trial` (public site on disk, not yet accepted) and `public`.
+
+The cutover trial is the real site. After independent approval the
+installer checks that the installed rollback tool
+(`/usr/local/lib/glass-mainnet/ingress-state.py`) and the enabled boot unit
+`glass-mainnet-ingress-rollback.service` match the release. It reloads Caddy
+and checks both roots return 503, keeps a copy of the maintenance include in
+`/etc/glasscoins`, and writes `trial`. It then arms the rollback timer
+`glass-mainnet-cutover` for 240 s, replaces the include with the public site
+and reloads Caddy. After external acceptance and HTTP 200 at both roots, the
+commit writes `public` and drops the copy. Nothing Caddy reads changes
+after acceptance, and no reload follows it.
+
+Until that commit, one rollback restores maintenance: the copy goes back in
+place, Caddy reloads unless it is stopped, and only then is the record
+`private` again. Three things run it: the installer when the cutover fails,
+the timer if the installer is killed, and the boot unit, which runs before
+Caddy starts, so a reboot mid-trial comes back in maintenance. Commit and
+rollback each decide from the record under one lock: a timer that fires
+before the commit wins and the commit is refused, and one that fires after
+it does nothing. A later installer that finds `trial` clears the old timer
+and rolls back first.
+
+If a rollback cannot confirm 503 at both roots, the installer reports
+"Verify the running Caddy configuration and restore maintenance on the
+host" and leaves the timer armed; the record is still `trial` if the
+rollback itself failed. As host admin,
+inspect the include, the copy and the record. Run
+`/usr/bin/python3 -I /usr/local/lib/glass-mainnet/ingress-state.py rollback
+/etc/glasscoins /etc/caddy/conf.d/glass-mainnet.caddy` once Caddy can
+reload, and confirm both roots return 503 before any new cutover. If the
+final SSH response was lost after the commit, the site is public even though
+Actions reports failure. Read the record before retrying.
+
+### Host prerequisites
 
 Use a dedicated Linux host. Install and sync Bitcoin Core 28+ as
 `bitcoind.service` using [mainnet-bitcoin.conf](../mainnet-bitcoin.conf).
 Check the chain, end of initial sync, pruned height and cookie access for
 group `bitcoin`. Retain every block from the scan start for the network's
-lifetime. Install systemd, Python 3.9+, Bash, iproute2, curl, Node.js 22 at
+lifetime. Install systemd (including systemd-run), Python 3.10+, Bash, iproute2, curl, Node.js 22 at
 `/usr/bin/node`, and Caddy on PATH. Its active `/etc/caddy/Caddyfile` must
-import `/etc/caddy/conf.d/*.caddy`. Provide the directory and open the
-public HTTPS sites. Keep Core RPC and service listeners private. Check that
+import `/etc/caddy/conf.d/*.caddy`. Provide the directory and confirm the public HTTPS
+maintenance sites. Keep Core RPC and service listeners private. Check that
 `systemctl show caddy -p LimitNOFILE` is at least 65536, as the node, app,
 faucet and payout status units set: at 1024, bursts of new wallets ran out.
 
@@ -271,8 +384,8 @@ Install these host-only files there before the first dispatch.
 - Optional `app-mainnet.env` (root, 0600) holds dedicated [reporting
   credentials](../../web/README.md#report-an-issue). Without these, reports
   are off. The captcha and its IP list timer are independent.
-- `payouts-mainnet.json` (root, 0644) holds public pins and either a
-  deferral or provider limits. Verify the pins independently as described below.
+- `payouts-mainnet.json` (root, 0644) holds public pins and limits only.
+  Establish them independently with each operator as described below, or use the two-field deferred policy for launch.
   No payout key, LND credential or OAuth secret belongs in Git or this file.
 - The validator's key file `/var/lib/glasscoins/mainnet-validator-key/validator.key`
   (`glass-mainnet-node`, 0600, in a directory of its own that the node may
@@ -282,7 +395,12 @@ Install these host-only files there before the first dispatch.
 
 The validator signs roots, blocks and receipts with one stateful XMSS
 service key ([The validator key](../../docs/consensus.md#the-validator-key)).
-Generate it once, on this host, before the first dispatch, with a `glass`
+If generation has started, preserve that single job and its state.
+Before setting the public pin, check the existing signer against the
+reviewed release, including its range, storage format, paths and caches.
+Stop on mismatch. Use separate signers and stores for all rehearsals.
+
+For a fresh host with no key or signing state, generate the key once with a `glass`
 built from the release for this host's system (as for the identity below)
 and copied there for the purpose. Keygen builds the eighty subtrees one
 after another on one thread, about 100 minutes, and prints the key last, so
@@ -303,9 +421,9 @@ It prints `service_key = "<98 hex digits>"` last. Set
 `MAINNET_VALIDATOR_SERVICE_KEY` to the digits alone, then delete the copied
 binary, and delete the `GLASS_MAINNET_VALIDATOR_SECRET` repository secret if
 one was ever set: nothing reads it. The seed exists only in that command's
-environment: keep it nowhere. If keygen is interrupted after it wrote the key
-file and before it printed the key, that key has signed nothing: delete the
-key file and the data directory's `subtree-*` files and run it again.
+environment: keep it nowhere. If generation is interrupted, preserve the files and
+verify the state before any recovery decision. Never rerun generation over
+an existing signer.
 
 **Leaf budget.** `--leaves` must be `service_leaves` in the config, and the
 network's identity names the key, so its range is the network's lifetime.
@@ -358,7 +476,9 @@ leaf stores on its own host; never reuse them here.
 
 To derive the identity offline, set the public rendering variables in a
 clean build of the combined release. Use a temporary copy of the wallet
-settings. Compare the resulting ID privately with both operators.
+settings. Pin the independently derived ID in the host policy for
+deferred launch. At provider activation, compare it privately with both
+provider operators.
 
 ```sh
 python3 deploy/mainnet/check-baseline.py
@@ -384,8 +504,8 @@ deploy and requires investigation.
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
 paying BTC. The bundled `glass lightning` refuses mainnet too. **This
-release includes no mainnet payout signer.** The default `providers` mode
-requires both services before ledger creation. A staging binary or recording
+release includes no mainnet payout signer.** Launch requires `deferred`. Later activation of
+`providers` requires both services. A staging binary or recording
 bridge cannot satisfy the checks. A failed provider check never selects
 deferred mode automatically.
 
@@ -421,8 +541,8 @@ deferred mode automatically.
    Review the new archive, then install the matching host policy and authorize
    the upgrade. Activation checks both providers before stopping services.
    The [receiver](#restrict-the-release-account) reports the install as an
-   activation, and the job's public check is then as strict as a first
-   start's. The job fails without that report: install the reviewed receiver
+   activation. The public check requires both providers. Install the
+   reviewed receiver
    from this release before any dispatch of it. The original network resumes
    without a new permit. Verify discovery on
    both sides of the time gate with a simulated clock and recheck an existing
@@ -438,11 +558,10 @@ activation, and a deferred release may repair a failed activation while the
 installed site is still deferred. A completed activation adds its release
 commit as a second line, so re-dispatching that release, for example after
 its public check failed, repeats the strict checks; any other provider
-release is routine and drops the line. The installer replaces the site
-whole and syncs it before reloading Caddy. A deferred release needs the
-installed site to be absent or to begin `# withdrawals=deferred`. Any other
-site may have exposed provider routes: inspect it before any deferred
-release. A site from a release before the mode line, without
+release is routine and drops the line. The installer syncs the site before
+reloading Caddy. An installed site that begins `# withdrawals=providers`
+without that record may have exposed provider routes: inspect it before
+any deferred release. A site from a release before the mode line, without
 the record, counts as activated if it proxies both providers; the installer
 records that before replacing it. After
 activation, pause new payouts at the providers while retaining claim and
@@ -582,7 +701,8 @@ under `/var/lib/glass-mainnet-faucet`. Keep the wallet, ledger, queues,
 backups, and each names registry's `names.json`, `used.bin` and `escrow/`
 together. Retain the installed configuration, node credentials and root
 record `/etc/glasscoins/network-mainnet` of the network ID, genesis amount
-and faucet address, and `/etc/glasscoins/payouts-mainnet-mode`. The validator's key file, its used marker and its
+and faucet address, plus `/etc/glasscoins/payouts-mainnet-mode` and the
+ingress record. The validator's key file, its used marker and its
 leaf stores stay on this host as they are: a lost leaf store cannot be restored from a backup,
 since an older one would sign its used leaves again; lost, this network's
 validator signs no more. Block 1 binds that address to its issuance. Keep the
@@ -622,6 +742,6 @@ Test the release locally with `python3 -m unittest discover -s deploy/tests`,
 `scripts/build-wasm.sh web/client/pkg` and
 `node --test deploy/mainnet/payouts.test.mjs`. After separately authorized
 deployment, verify both public origins, the names login return, a fresh
-wallet, welcome, backup and restore, confirmation and expected discovery
-mode. Verify the gate and payout/refund reconciliation with the operators
-when activating providers. Live spending needs separate approval.
+wallet, welcome, backup and restore, confirmation and deferred discovery.
+Verify provider gates and payout/refund reconciliation when activating
+providers. Live spending needs separate approval.

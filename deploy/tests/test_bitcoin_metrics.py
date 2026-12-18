@@ -129,7 +129,8 @@ class BitcoinMetrics(unittest.TestCase):
             with urllib.request.urlopen(self.url + path, timeout=10) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
+            with error:
+                return error.code, json.loads(error.read())
 
     def test_metrics_report_the_tip_and_the_da_balance_in_sats(self):
         status, metrics = self.get()

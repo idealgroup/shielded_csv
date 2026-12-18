@@ -22,6 +22,7 @@ CONFIG = 'glass_coins_mainnet.toml'
 NETWORK, RECIPIENT = 'ab' * 32, 'cd' * 32
 COMMIT, OTHER = '1f' * 20, '2e' * 20
 DEFERRED = json.dumps({'withdrawals': 'deferred'})
+MAINTENANCE = 'wallet.example, faucet.example {\n\trespond "Maintenance" 503\n}\n'
 
 # Every path used by a service points into HOST. The real rendered TOML is
 # unchanged so identity.py checks the same paths as on a deployment.
@@ -29,10 +30,15 @@ COMMAND = r'''#!/usr/bin/env bash
 set -eu
 case ${0##*/} in
   getent|id|sleep) ;;
-  sync) echo "sync $*" >> "$HOST/calls" ;;
+  sync)
+    echo "sync $*" >> "$HOST/calls"
+    # Stops the installer abruptly once a replaced site is in place.
+    if [[ -n ${INTERRUPT_SITE:-} && $* == */conf.d ]]; then kill -KILL "$PPID"; exit 1; fi ;;
+  systemd-run) echo "$*" >> "$HOST/timers" ;;
   caddy)
-    # Stops the installer abruptly once the site is in place.
-    if [[ -n ${INTERRUPT_CADDY:-} && $* != *--adapter* ]]; then kill -KILL "$PPID"; exit 1; fi ;;
+    # The installer parses only its own staged site.
+    [[ $1 == validate && $* == *'--adapter caddyfile'* && ${!#} == */site.caddy ]] || exit 2
+    echo "$*" >> "$HOST/caddy-runs" ;;
   date)
     [[ $* == "-u +%FT%T+00:00" ]] || exit 2
     echo "${TODAY:-2026-12-17}T${HOUR:-00}:00:00+00:00" ;;
@@ -80,6 +86,30 @@ case ${0##*/} in
     esac ;;
   systemctl)
     echo "$*" >> "$HOST/calls"
+    site=$HOST/etc/caddy/conf.d/glass-mainnet.caddy
+    if [[ "$*" == "reload caddy" ]]; then
+      # Caddy refuses a site that matches FAIL_RELOAD_MATCH; a stale reload
+      # leaves the running configuration as it was.
+      if [[ -n ${FAIL_RELOAD_MATCH:-} ]] && grep -qF -- "$FAIL_RELOAD_MATCH" "$site"; then exit 1; fi
+      # FAIL_ROLLBACK_RELOAD refuses only the reload that restores maintenance
+      # from a trial record.
+      if [[ -n ${FAIL_ROLLBACK_RELOAD:-} ]] && grep -q Maintenance "$site" &&
+         grep -q '^trial ' "$HOST/etc/glasscoins/ingress-mainnet" 2>/dev/null; then exit 1; fi
+      [[ -n ${STALE_RELOAD:-} ]] || cp "$site" "$HOST/live-site"
+      # Kills the installer once Caddy serves the trial.
+      if [[ -n ${KILL_IN_TRIAL:-} ]] && ! grep -q Maintenance "$site"; then
+        kill -KILL "$PPID" "$(/bin/ps -o ppid= -p "$PPID" | tr -d ' ')"
+      fi
+      exit 0
+    fi
+    if [[ "$*" == "is-active caddy" ]]; then
+      if [[ -n ${CADDY_INACTIVE:-} ]]; then echo inactive; exit 3; fi
+      echo "${CADDY_STATE:-active}"; exit
+    fi
+    if [[ "$*" == "is-enabled --quiet glass-mainnet-ingress-rollback" ]]; then
+      [[ -z ${ROLLBACK_DISABLED:-} ]]; exit
+    fi
+    if [[ $1 == stop && $2 == glass-mainnet-cutover.timer ]]; then exit 0; fi
     if [[ $1 == stop ]]; then
       # systemd refuses to stop a unit it has no file for.
       for unit in "${@:2}"; do
@@ -125,6 +155,21 @@ case ${0##*/} in
       PAYOUTS_CLOSED='{"bridge":"test","gate":{"key":"02"},"opens_at":"2026-12-25T08:00:00Z"}'
     fi
     case ${!#} in
+      https://wallet.example/|https://faucet.example/)
+        echo "${!#}" >> "$HOST/maintenance-probes"
+        if [[ ${FAIL_MAINTENANCE:-} == "${!#}" ]] ||
+           [[ ${FAIL_POST_MAINTENANCE:-} == 1 && -e $HOST/starts ]] ||
+           ! grep -q 'respond "Maintenance" 503' "$HOST/live-site"; then
+          status=200
+        else status=503; fi
+        # The rollback timer fires once, after the trial's last public check.
+        if [[ -n ${FIRE_TIMER_AT_PROBE:-} && $status == 200 && ${!#} == https://faucet.example/ &&
+              ! -e $HOST/fired ]]; then
+          touch "$HOST/fired"
+          timer=$(tail -1 "$HOST/timers")
+          python3 ${timer#*/usr/bin/python3 } >&2
+        fi
+        echo "$status" ;;
       http://127.0.0.3:9580/health) echo '{"chain":"main"}' ;;
       http://127.0.0.3:*/health) ;;
       http://127.0.0.3:9561/lightning/status)
@@ -169,10 +214,12 @@ class MainnetInstall(unittest.TestCase):
         for path in (self.stage, commands, self.etc, self.binary.parent, caddy / 'conf.d',
                      self.host / 'etc/systemd/system', dist / 'sdk/abc'):
             path.mkdir(parents=True)
+        self.site.write_text(MAINTENANCE)
+        (self.host / 'live-site').write_text(MAINTENANCE)
         (caddy / 'Caddyfile').write_text(f'import {caddy}/conf.d/*.caddy\n')
         (self.etc / 'faucet-mainnet.env').write_text('GLASS_FAUCET_GITHUB_SECRET=test\nGLASS_FAUCET_X_SECRET=test\n')
         self.policy = self.etc / 'payouts-mainnet.json'
-        self.policy.write_text(json.dumps({'network_id': NETWORK}))
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
         (self.stage / 'network-id').write_text(NETWORK + '\n')
         self.release(COMMIT)
         self.publisher = self.etc / 'node-mainnet.env'
@@ -184,7 +231,7 @@ class MainnetInstall(unittest.TestCase):
         checker = (DEPLOY / 'mainnet/check-publisher-key.py').read_text()
         (self.stage / 'check-publisher-key.py').write_text(
             'import os\n' + checker.replace('st_uid != 0', 'st_uid != os.getuid()'))
-        for name in 'getent id sync sleep caddy install ss ps runuser systemctl curl node date'.split():
+        for name in 'getent id sync sleep systemd-run caddy install ss ps runuser systemctl curl node date'.split():
             path = commands / name
             path.write_text(COMMAND)
             path.chmod(0o755)
@@ -201,6 +248,7 @@ class MainnetInstall(unittest.TestCase):
                      DEPLOY / 'glasscoins-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
                      DEPLOY / 'mainnet/check-faucet-records.py', DEPLOY / 'mainnet/check-discovery.py',
                      DEPLOY / 'mainnet/payouts.mjs', DEPLOY / 'mainnet/bitcoin-metrics.py',
+                     DEPLOY / 'mainnet/ingress.sh', DEPLOY / 'mainnet/ingress-state.py',
                      *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
             shutil.copy(path, self.stage)
@@ -213,30 +261,38 @@ class MainnetInstall(unittest.TestCase):
             'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
         # Public proof file installation is exercised separately with a fake CLI.
         (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
-        self.render('providers')
+        self.render('deferred')
         (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
 
-    def render(self, mode):
+    def render(self, mode, github='github'):
         network = self.host / 'dist/network.json'
         shutil.copy(ROOT / 'web/client/network.json', network)
         subprocess.run([sys.executable, DEPLOY / 'mainnet/render.py', self.stage, network, 'a1b2c3d'],
                        env=dict(os.environ, MAINNET_WALLET_HOST='wallet.example',
                                 MAINNET_FAUCET_HOST='faucet.example', MAINNET_SCAN_START_HEIGHT='880000',
-                                MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID='github',
+                                MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID=github,
                                 MAINNET_X_CLIENT_ID='x', MAINNET_MONITOR_SOURCE_IPS='192.0.2.7',
                                 MAINNET_WITHDRAWALS=mode), check=True)
 
     def release(self, commit):
         (self.stage / 'release.id').write_text(f'{commit} false\n')
 
-    def deploy(self, first=False, refuse=False, **env):
+    def deploy(self, first=False, refuse=False, decision='accept\n', **env):
         self.calls.write_text('')
         outcome = self.stage / 'install-result'
         outcome.unlink(missing_ok=True)
+        if (self.stage / 'release.id').exists():
+            # A production artifact binds the requested boolean in release.id.
+            release_id = (self.stage / 'release.id').read_text().split()
+            if len(release_id) == 2:
+                (self.stage / 'release.id').write_text(f'{release_id[0]} {str(first).lower()}\n')
+        if 'PAYOUTS_CLOSED' not in env and self.config.exists() and \
+                (self.stage / 'site.caddy').read_text().startswith('# withdrawals=deferred'):
+            env['PAYOUTS_CLOSED'] = DEFERRED
         result = subprocess.run(['bash', self.script, self.stage, str(first).lower()],
-                                env={**self.env, **env}, capture_output=True, text=True, timeout=20)
+                                env={**self.env, 'CUTOVER_REPLY_FD': '1', 'CUTOVER_DECISION_FD': '0', **env}, input=decision, capture_output=True, text=True, timeout=20)
         if refuse:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(outcome.exists())
@@ -244,13 +300,25 @@ class MainnetInstall(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr + self.calls.read_text())
             self.result = outcome.read_text()
-            self.assertIn(self.result, ('first\n', 'activation\n', 'routine\n'))
+            self.assertIn(self.result, ('first\n', 'cutover\n', 'activation\n', 'routine\n'))
             self.result = self.result.strip()
         return result.stderr
 
     def unchanged(self):
-        self.assertNotRegex(self.calls.read_text(), r'(?m)^(stop|start|restart|reload|enable) ')
+        # A reload of the unchanged files on disk changes nothing.
+        calls = self.calls.read_text()
+        self.assertNotRegex(calls, r'(?m)^(stop|start|restart|enable) |^reload (?!caddy$)')
+        if 'reload caddy' in calls.splitlines():
+            self.assertEqual((self.host / 'live-site').read_bytes(), self.site.read_bytes())
         self.assertFalse(self.permit.exists())
+
+    def fire_timer(self, **env):
+        """Run what the transient rollback timer would run."""
+        timer = (self.host / 'timers').read_text().splitlines()[-1]
+        self.assertIn(' --unit=glass-mainnet-cutover --on-active=240s ', f' {timer} ')
+        command = timer.split('/usr/bin/python3 ', 1)[1].split()
+        return subprocess.run([sys.executable, *command], env={**self.env, **env},
+                              capture_output=True, text=True)
 
     def test_publisher_credential_is_local_and_pinned(self):
         for path in (self.publisher, self.pin):
@@ -269,6 +337,7 @@ class MainnetInstall(unittest.TestCase):
         self.unchanged()
         self.deploy(first=True)
         self.assertEqual(self.result, 'first')
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
         self.assertEqual(self.record.read_text().splitlines(), [NETWORK, '2390000', RECIPIENT])
         self.assertTrue(f'recipient = "{RECIPIENT}"' in (self.etc / CONFIG).read_text())
         self.assertEqual(self.record.stat().st_mode & 0o777, 0o600)
@@ -281,6 +350,8 @@ class MainnetInstall(unittest.TestCase):
         backup.write_text('saved')
         self.deploy(first=True, refuse=True)
         self.unchanged()
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
         (self.stage / 'glass').write_text(COMMAND + '# next build\n')
         self.deploy(LISTENER='9510', OWNER='glasscoins-node-mainnet.service')
         self.assertEqual(self.result, 'routine')
@@ -291,32 +362,265 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(backup.read_text(), 'saved')
         self.assertFalse(self.permit.exists())
 
-    def test_upgrade_from_a_release_without_the_metrics(self):
+    def test_private_first_start_requires_both_maintenance_origins_and_preserves_ingress(self):
+        for host in ('wallet.example', 'faucet.example'):
+            with self.subTest(host=host):
+                self.deploy(first=True, refuse=True, FAIL_MAINTENANCE=f'https://{host}/')
+                self.unchanged()
+                self.assertFalse(self.record.exists())
+        self.render('providers')
+        self.assertIn('deferred', self.deploy(first=True, refuse=True))
+        self.unchanged()
+        self.render('deferred')
+        original = self.site.read_bytes()
+        (self.host / 'maintenance-probes').unlink()
         self.deploy(first=True)
-        self.ledger.write_text('running ledger')
-        (self.host / 'etc/systemd/system/glass-mainnet-metrics.service').unlink()
+        self.assertEqual(self.result, 'first')
+        self.assertEqual(self.site.read_bytes(), original)
+        self.assertEqual((self.host / 'live-site').read_bytes(), original)
+        self.assertEqual(self.calls.read_text().splitlines().count('reload caddy'), 2)
+        self.assertLess(self.calls.read_text().index('reload caddy'),
+                        self.calls.read_text().index('start glasscoins-node-mainnet'))
+        self.assertEqual((self.host / 'maintenance-probes').read_text().splitlines(),
+                         ['https://wallet.example/', 'https://faucet.example/'] * 2)
+
+    def test_duplicate_caddy_import_blocks_first_start_before_host_state(self):
+        config = self.host / 'etc/caddy/Caddyfile'
+        config.write_text(config.read_text() * 2)
+        self.assertIn('exactly once', self.deploy(first=True, refuse=True))
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.node.exists())
+        self.assertFalse((self.host / 'key-checks').exists())
+        self.unchanged()
+
+    def test_first_start_with_failed_final_maintenance_check_cannot_open_or_repeat(self):
+        self.deploy(first=True, refuse=True, FAIL_POST_MAINTENANCE='1')
+        self.assertTrue(self.ledger.exists())
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        self.assertIn('Private launch did not complete', self.deploy(refuse=True))
+        self.unchanged()
+        self.deploy(first=True, refuse=True)
+        self.unchanged()
+        self.assertEqual((self.host / 'starts').read_text(), 'initialized\n')
+
+    def test_failed_outside_first_check_never_marks_private_launch_ready(self):
+        self.assertIn('Outside first acceptance failed', self.deploy(first=True, refuse=True, decision=''))
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('starting '))
+        self.assertIn('Private launch did not complete', self.deploy(refuse=True))
+        self.assertEqual((self.host / 'starts').read_text(), 'initialized\n')
+
+    def test_cutover_requires_frozen_deferred_site_and_acceptance_then_leaves_ledger_running(self):
+        self.deploy(first=True)
+        frozen = (self.stage / 'site.caddy').read_bytes()
+        record = self.etc / 'ingress-mainnet'
+        private = record.read_bytes()
+        self.release(OTHER)
+        self.assertIn('private launch commit', self.deploy(refuse=True))
+        self.unchanged()
+        self.release(COMMIT)
+        self.stage_providers()
+        self.assertIn('private launch commit', self.deploy(refuse=True))
+        self.unchanged()
+        self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
+        with (self.stage / 'site.caddy').open('ab') as file:
+            file.write(b'# different configuration\n')
+        self.assertIn('private launch commit', self.deploy(refuse=True))
+        self.unchanged()
+        (self.stage / 'site.caddy').write_bytes(frozen)
+        for reply in ('', 'reject\n', 'accept-extra\n'):
+            with self.subTest(reply=reply):
+                self.assertIn('Outside cutover acceptance failed', self.deploy(refuse=True, decision=reply))
+                self.assertEqual(self.site.read_text(), MAINTENANCE)
+                self.assertEqual((self.host / 'live-site').read_text(), MAINTENANCE)
+                self.assertEqual(record.read_bytes(), private)
+                self.assertNotIn('stop glass-mainnet-faucet', self.calls.read_text())
         self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        self.assertEqual((self.host / 'starts').read_text(), 'initialized\n')
+        self.assertEqual(self.site.read_bytes(), frozen)
+        self.assertTrue(record.read_text().startswith('public ' + COMMIT + ' '))
+        self.assertFalse(self.permit.exists())
+
+    def test_cutover_requires_the_first_starts_config_and_build_profile(self):
+        self.deploy(first=True)
+        record = self.etc / 'ingress-mainnet'
+        private = record.read_bytes()
+        digests = [hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in (self.stage / 'site.caddy', self.config, self.script)]
+        self.assertEqual(private.decode(), ' '.join(['private', COMMIT, *digests]) + '\n')
+        # The same commit rendered with another OAuth client.
+        self.render('deferred', github='another-client')
+        self.assertIn('private launch commit', self.deploy(refuse=True))
+        self.unchanged()
+        self.render('deferred')
+        # The same commit packaged with the accelerated build's CPU guard.
+        portable = self.script.read_text()
+        self.script.write_text(portable.replace('set -euo pipefail\n', 'set -euo pipefail\n# CPU guard\n', 1))
+        self.assertIn('private launch commit', self.deploy(refuse=True))
+        self.unchanged()
+        self.assertEqual(record.read_bytes(), private)
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        self.script.write_text(portable)
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        self.assertEqual(record.read_text(), ' '.join(['public', COMMIT, *digests]) + '\n')
+
+    def trial(self):
+        """A private first start, then a cutover killed while the trial is live."""
+        self.deploy(first=True)
+        self.private = (self.etc / 'ingress-mainnet').read_bytes()
+        self.deploy(refuse=True, KILL_IN_TRIAL='1')
+        self.assertEqual(self.site.read_bytes(), (self.stage / 'site.caddy').read_bytes())
+        self.assertNotIn('Maintenance', (self.host / 'live-site').read_text())
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('trial '))
+
+    def assert_private(self):
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        self.assertEqual((self.etc / 'ingress-mainnet').read_bytes(), self.private)
+        self.assertFalse((self.etc / 'ingress-maintenance.caddy').exists())
+
+    def test_cutover_trial_is_the_public_site_then_only_the_record_commits(self):
+        self.deploy(first=True)
+        record = self.etc / 'ingress-mainnet'
+        frozen = (self.stage / 'site.caddy').read_bytes()
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        self.assertEqual(self.site.read_bytes(), frozen)
+        self.assertEqual((self.host / 'live-site').read_bytes(), frozen)
+        self.assertTrue(record.read_text().startswith('public '))
+        self.assertFalse((self.etc / 'ingress-maintenance.caddy').exists())
         calls = self.calls.read_text().splitlines()
-        stop = next(c for c in calls if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
-        self.assertNotIn('glass-mainnet-metrics', stop)
-        self.assertIn('enable glasscoins-node-mainnet glass-mainnet-faucet glass-mainnet-app '
-                      'glass-mainnet-payouts glass-mainnet-metrics glass-mainnet-ip-intel.timer', calls)
-        self.assertTrue(any(c.startswith('start glass-mainnet-faucet') and 'glass-mainnet-metrics' in c
-                            for c in calls))
-        # Once installed, an upgrade stops it with the rest.
+        # The leftover timer is cleared, maintenance kept and the trial record
+        # written before the timer is armed and the site replaced; nothing
+        # Caddy reads changes after acceptance.
+        sync_copy = calls.index(f'sync {self.etc}/ingress-maintenance.caddy {self.etc}')
+        self.assertLess(calls.index('stop glass-mainnet-cutover.timer glass-mainnet-cutover.service'), sync_copy)
+        self.assertLess(sync_copy, calls.index(f'sync {record} {self.etc}'))
+        self.assertLess(calls.index(f'sync {self.site}.new'), len(calls) - 1 - calls[::-1].index('reload caddy'))
+        self.assertEqual(calls[-1], 'reset-failed glass-mainnet-cutover.timer glass-mainnet-cutover.service')
+        self.assertEqual(calls.count('reload caddy'), 2)
+        # The rollback timer runs the installed tool; once committed it does nothing.
+        self.assertEqual(self.fire_timer().returncode, 0)
+        self.assertEqual(self.site.read_bytes(), frozen)
+        self.assertTrue(record.read_text().startswith('public '))
+
+    def test_a_refused_public_site_or_failed_check_rolls_back(self):
+        self.deploy(first=True)
+        self.private = (self.etc / 'ingress-mainnet').read_bytes()
+        for env in ({'FAIL_RELOAD_MATCH': 'reverse_proxy'}, {'STALE_RELOAD': '1'}):
+            with self.subTest(env=env):
+                self.deploy(refuse=True, **env)
+                self.assert_private()
+                if 'STALE_RELOAD' not in env:
+                    self.assertEqual((self.host / 'live-site').read_text(), MAINTENANCE)
+        # A rollback that cannot confirm maintenance leaves the trial for the operator.
+        error = self.deploy(refuse=True, decision='', FAIL_ROLLBACK_RELOAD='1')
+        self.assertIn('Verify the running Caddy configuration and restore maintenance', error)
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('trial '))
+        # Cleared once before arming, never after: the timer stays armed.
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls.count('stop glass-mainnet-cutover.timer glass-mainnet-cutover.service'), 1)
+        self.assertEqual(calls[-1], 'reload caddy')
+
+    def test_the_timer_rolls_back_a_killed_trial_once(self):
+        self.trial()
+        result = self.fire_timer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_private()
+        self.assertEqual((self.host / 'live-site').read_text(), MAINTENANCE)
+        self.assertEqual(self.fire_timer().returncode, 0)
+        self.assert_private()
+
+    def test_a_timer_before_the_commit_wins(self):
+        self.deploy(first=True)
+        self.private = (self.etc / 'ingress-mainnet').read_bytes()
+        self.assertIn('ended before it was committed', self.deploy(refuse=True, FIRE_TIMER_AT_PROBE='1'))
+        self.assert_private()
+        self.assertEqual((self.host / 'live-site').read_text(), MAINTENANCE)
+
+    def test_rollback_reloads_a_caddy_that_is_mid_reload(self):
+        # Only a stopped Caddy skips the reload.
+        self.trial()
+        self.calls.write_text('')
+        tool = self.host / 'usr/local/lib/glass-mainnet/ingress-state.py'
+        result = subprocess.run([sys.executable, '-I', str(tool), 'rollback', str(self.etc), str(self.site)],
+                                env={**self.env, 'CADDY_STATE': 'reloading'}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_private()
+        self.assertEqual(self.calls.read_text(), 'is-active caddy\nreload caddy\n')
+
+    def test_a_later_installer_rolls_back_a_trial_first(self):
+        self.trial()
         self.deploy()
-        stop = next(c for c in self.calls.read_text().splitlines()
-                    if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
-        self.assertIn('glass-mainnet-metrics', stop)
+        self.assertEqual(self.result, 'cutover')
+        calls = self.calls.read_text().splitlines()
+        # Old timer cleared, then the rollback's reload, then the new trial.
+        self.assertLess(calls.index('stop glass-mainnet-cutover.timer glass-mainnet-cutover.service'),
+                        calls.index('reload caddy'))
+        self.assertEqual(calls.count('reload caddy'), 3)
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('public '))
+
+    def test_the_boot_unit_rolls_back_before_caddy_starts(self):
+        self.trial()
+        unit = (self.stage / 'glass-mainnet-ingress-rollback.service').read_text()
+        self.assertIn('\nBefore=caddy.service\n', unit)
+        self.assertIn('\nWantedBy=multi-user.target\n', unit)
+        command = re.search(r'(?m)^ExecStart=/usr/bin/python3 (.*)$', unit)[1]
+        command = re.sub(r'(?<!\w)/(etc|usr/local)/', rf'{self.host}/\1/', command).split()
+        self.calls.write_text('')
+        result = subprocess.run([sys.executable, *command], env={**self.env, 'CADDY_INACTIVE': '1'},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_private()
+        self.assertEqual(self.calls.read_text(), 'is-active caddy\n')
+        # The unit is installed and enabled with the rest.
+        self.assertEqual((self.host / 'etc/systemd/system/glass-mainnet-ingress-rollback.service').read_text(), unit)
+
+    def test_cutover_needs_the_installed_rollback(self):
+        self.deploy(first=True)
+        tool = self.host / 'usr/local/lib/glass-mainnet/ingress-state.py'
+        unit = self.host / 'etc/systemd/system/glass-mainnet-ingress-rollback.service'
+        self.assertIn('glass-mainnet-ingress-rollback', [line for line in self.calls.read_text().splitlines()
+                                                          if line.startswith('enable ')][0])
+        for path in (tool, unit):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n')
+                self.assertIn('rollback tool and boot unit', self.deploy(refuse=True))
+                self.unchanged()
+                path.write_bytes(original)
+        self.assertIn('rollback tool and boot unit', self.deploy(refuse=True, ROLLBACK_DISABLED='1'))
+        self.unchanged()
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('private '))
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+
+    def test_upgrades_rely_on_caddys_reload_and_restore_the_previous_site(self):
+        self.launch_deferred()
+        self.stage_providers()
+        site = self.site.read_bytes()
+        mode = self.mode.read_bytes()
+        self.assertIn('Caddy refused the mainnet site', self.deploy(refuse=True, FAIL_RELOAD_MATCH=':9560'))
+        self.assertEqual(self.site.read_bytes(), site)
+        self.assertEqual(self.mode.read_bytes(), mode)
+        # The installer parses only the staged site itself.
+        self.assertEqual({line.split()[-1] for line in (self.host / 'caddy-runs').read_text().splitlines()},
+                         {f'{self.stage}/site.caddy'})
+        self.deploy()
+        self.assertEqual(self.result, 'activation')
 
     def test_deferred_launch_then_strict_activation_on_the_original_ledger(self):
         deferred = json.dumps({'withdrawals': 'deferred'})
         pins = json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'})
         self.render('deferred')
+        self.policy.write_text(json.dumps({'network_id': NETWORK}))
         self.deploy(first=True, refuse=True)
         self.unchanged()
         self.policy.write_text(pins)
         self.deploy(first=True, PAYOUTS_CLOSED=deferred)
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
         site = self.site
         self.assertNotRegex(site.read_text(), r':(9560|9575)')
         self.assertEqual(self.mode.read_text(), 'deferred\n')
@@ -338,6 +642,7 @@ class MainnetInstall(unittest.TestCase):
         self.deploy(refuse=True, FAIL_PAYOUTS='1')
         self.unchanged()
         self.assertNotRegex(site.read_text(), r':(9560|9575)')
+        earlier = len(self.calls.read_text().splitlines())
         self.deploy()
         self.assertIn(':9560', site.read_text())
         self.assertIn(':9575', site.read_text())
@@ -345,7 +650,7 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(self.result, 'activation')
         self.assertEqual(self.mode.read_text(), f'providers\n{COMMIT}\n')
         # The provider site and its directory are durable before Caddy loads them.
-        calls = self.calls.read_text().splitlines()
+        calls = self.calls.read_text().splitlines()[earlier:]
         self.assertLess(calls.index(f'sync {site}.new'), calls.index(f'sync {site.parent}'))
         self.assertLess(calls.index(f'sync {site.parent}'), calls.index('reload caddy'))
         self.assertFalse(Path(f'{site}.new').exists())
@@ -368,6 +673,8 @@ class MainnetInstall(unittest.TestCase):
         self.render('deferred')
         self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
         self.deploy(first=True, PAYOUTS_CLOSED=DEFERRED)
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
 
     def stage_providers(self):
         self.render('providers')
@@ -402,15 +709,6 @@ class MainnetInstall(unittest.TestCase):
         self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
         self.assertIn('may have exposed payout routes', self.deploy(refuse=True, PAYOUTS_CLOSED=DEFERRED))
         self.unchanged()
-        # Nor does a site that lost its mode line show it is still deferred.
-        provider_site = self.site.read_text()
-        for damaged in ('', provider_site.split('\n', 1)[1], '# withdrawals=deferred'[:-1] + '\n'):
-            with self.subTest(site=damaged[:30]):
-                self.site.write_text(damaged)
-                self.assertIn('may have exposed payout routes',
-                              self.deploy(refuse=True, PAYOUTS_CLOSED=DEFERRED))
-                self.unchanged()
-        self.site.write_text(provider_site)
         self.stage_providers()
         self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
         self.assertEqual(self.checks.read_text().splitlines()[-1], 'first')
@@ -461,7 +759,11 @@ class MainnetInstall(unittest.TestCase):
                 self.unchanged()
 
     def test_a_legacy_provider_install_takes_its_first_upgrade(self):
-        self.deploy(first=True)
+        self.launch_deferred()
+        self.stage_providers()
+        self.deploy()
+        self.release(OTHER)
+        self.deploy()
         self.assertEqual(self.mode.read_text(), 'providers\n')
         # Installed by a release before the mode line and its record.
         self.mode.unlink()
@@ -493,17 +795,40 @@ class MainnetInstall(unittest.TestCase):
         self.unchanged()
 
     def test_an_interrupted_legacy_upgrade_keeps_its_mode(self):
-        self.deploy(first=True)
+        self.launch_deferred()
+        self.stage_providers()
+        self.deploy()
+        self.release(OTHER)
+        self.deploy()
         self.mode.unlink()
         self.site.write_text(self.site.read_text().split('\n', 1)[1])
         # Stopped after replacing the legacy site, before Caddy loaded it.
-        self.deploy(refuse=True, INTERRUPT_CADDY='1')
+        self.deploy(refuse=True, INTERRUPT_SITE='1')
         self.assertEqual(self.site.read_text().splitlines()[0], '# withdrawals=providers')
         self.assertEqual(self.mode.read_text(), 'providers\n')
         self.deploy(PAYOUTS_CLOSED='{}')
         self.assertEqual(self.result, 'routine')
         self.assertEqual(self.checks.read_text().splitlines()[-1], 'upgrade')
         self.assertEqual(self.mode.read_text(), 'providers\n')
+
+    def test_upgrade_from_a_release_without_the_metrics(self):
+        self.launch_deferred()
+        self.ledger.write_text('running ledger')
+        (self.host / 'etc/systemd/system/glass-mainnet-metrics.service').unlink()
+        self.deploy()
+        calls = self.calls.read_text().splitlines()
+        stop = next(c for c in calls if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
+        self.assertNotIn('glass-mainnet-metrics', stop)
+        self.assertIn('enable glasscoins-node-mainnet glass-mainnet-faucet glass-mainnet-app '
+                      'glass-mainnet-payouts glass-mainnet-metrics glass-mainnet-ip-intel.timer '
+                      'glass-mainnet-ingress-rollback', calls)
+        self.assertTrue(any(c.startswith('start glass-mainnet-faucet') and 'glass-mainnet-metrics' in c
+                            for c in calls))
+        # Once installed, an upgrade stops it with the rest.
+        self.deploy()
+        stop = next(c for c in self.calls.read_text().splitlines()
+                    if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
+        self.assertIn('glass-mainnet-metrics', stop)
 
     def test_unexpected_listener_and_mismatched_payout_policy_block_first_start(self):
         self.assertIn('listener', self.deploy(first=True, refuse=True, LISTENER='9550'))
@@ -562,7 +887,7 @@ class MainnetInstall(unittest.TestCase):
                 saved.rename(path)
 
     def test_candidate_changes_are_refused_before_stopping_any_service(self):
-        self.deploy(first=True)
+        self.launch_deferred()
         original = self.config.read_text()
         for field, replacement in [('scan_start_height', '880001'), ('marker', '"aaaa"'),
                                    ('amount', '1'), ('service_key', '"' + 'd3' * 49 + '"'),
@@ -601,14 +926,14 @@ class MainnetInstall(unittest.TestCase):
         self.deploy()
 
     def test_matching_configs_cannot_replace_the_recorded_genesis_amount(self):
-        self.deploy(first=True)
+        self.launch_deferred()
         for path in (self.config, self.etc / CONFIG):
             path.write_text(path.read_text().replace('amount = 2390000', 'amount = 1'))
         self.assertIn('genesis deposit', self.deploy(refuse=True))
         self.unchanged()
 
     def test_wrong_faucet_wallet_restores_service_without_installing(self):
-        self.deploy(first=True)
+        self.launch_deferred()
         self.wallet.write_text('ef' * 32)
         (self.stage / 'glass').write_text(COMMAND + '# must not install\n')
         self.assertIn('recipient', self.deploy(refuse=True))
@@ -623,7 +948,7 @@ class MainnetInstall(unittest.TestCase):
     def test_upgrades_refuse_incomplete_campaign_records_until_the_campaign_ends(self):
         # The faucet opens the campaign's window from its first start, so
         # the first install records that its records exist.
-        self.deploy(first=True)
+        self.launch_deferred()
         for name in ('welcomed.json', 'tokens.key', 'issued.json', 'spent.json'):
             self.assertTrue((self.records / name).is_file(), name)
         self.assertEqual(self.marker.read_text(), NETWORK + '\n')
@@ -685,15 +1010,18 @@ class MainnetInstall(unittest.TestCase):
 
 
     def test_routine_upgrades_proceed_while_payouts_are_closed(self):
-        self.assertIn('Check glass-mainnet-payouts',
-                      self.deploy(first=True, refuse=True, PAYOUTS_CLOSED='{}'))
-        self.assertEqual((self.host / 'payout-checks').read_text().splitlines(), ['first'])
+        self.launch_deferred()
+        self.stage_providers()
+        self.assertIn('Check glass-mainnet-payouts', self.deploy(refuse=True, PAYOUTS_CLOSED='{}'))
+        self.deploy()
+        self.release(OTHER)
+        self.checks.write_text('')
         recovery = json.dumps({'bridge': '33' * 32, 'gate': {'key': '02'}})
         for closed in ('{}', recovery):
             with self.subTest(closed=closed):
                 self.deploy(PAYOUTS_CLOSED=closed)
                 self.assertIn('reload caddy', self.calls.read_text())
-        self.assertEqual((self.host / 'payout-checks').read_text().splitlines()[1:], ['upgrade'] * 2)
+        self.assertEqual(self.checks.read_text().splitlines(), ['upgrade'] * 2)
         # A closed bridge may answer only `{}` or the recovery fields.
         self.assertIn('Check glass-mainnet-payouts',
                       self.deploy(refuse=True, PAYOUTS_CLOSED=json.dumps({'bridge': '33' * 32, 'min_value': 1})))

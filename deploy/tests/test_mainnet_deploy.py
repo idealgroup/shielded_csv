@@ -4,12 +4,14 @@ height."""
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 from deploy_test_support import ROOT
 
+BUILD = ROOT / '.github/workflows/build-mainnet.yml'
 WORKFLOW = ROOT / '.github/workflows/deploy-mainnet.yml'
 TEMPLATE = ROOT / 'deploy/glass_coins_mainnet.toml'
 SERVICE_KEY = 'ab' * 49
@@ -35,9 +37,35 @@ def render(height, template=TEMPLATE):
 
 class MainnetDeploy(unittest.TestCase):
     def test_only_a_manual_dispatch_runs_it(self):
-        source = WORKFLOW.read_text()
-        events = re.search(r'(?ms)^on:\n(.*?)^\S', source).group(1)
-        self.assertEqual(re.findall(r'(?m)^  (\w+):', events), ['workflow_dispatch'])
+        for workflow in [BUILD, WORKFLOW]:
+            source = workflow.read_text()
+            events = re.search(r'(?ms)^on:\n(.*?)^\S', source).group(1)
+            self.assertEqual(re.findall(r'(?m)^  (\w+):', events), ['workflow_dispatch'])
+
+    def test_the_deploy_reuses_a_reviewed_build_and_verifies_before_ssh(self):
+        build, deploy = BUILD.read_text(), WORKFLOW.read_text()
+        for forbidden in ['environment:', 'MAINNET_DEPLOY_', 'ssh ', 'actions: write']:
+            self.assertNotIn(forbidden, build)
+        self.assertIn('name: mainnet-${{ github.run_id }}-${{ github.run_attempt }}', build)
+        self.assertIn('retention-days: 1', build)
+        self.assertIn('ACCELERATED_X86: ${{ inputs.accelerated_x86 }}', build)
+        self.assertIn('bash deploy/mainnet/package-release.sh', build)
+        package = (ROOT / 'deploy/mainnet/package-release.sh').read_text()
+        self.assertIn('cat deploy/mainnet/require-pclmulqdq.sh deploy/install-mainnet-node.sh', package)
+        self.assertNotIn('accelerated_x86', deploy)
+        self.assertIn('runs-on: ubuntu-latest', deploy)
+        self.assertIn('actions: read', deploy)
+        for forbidden in ['cargo build', 'actions/upload-artifact', 'self-hosted']:
+            self.assertNotIn(forbidden, deploy)
+        self.assertIn('github-token: ${{ github.token }}', deploy)
+        self.assertIn('run-id: ${{ inputs.build_run_id }}', deploy)
+        self.assertIn('artifact-ids: ${{ inputs.artifact_id }}', deploy)
+        self.assertIn('RELEASE_SHA256: ${{ inputs.release_sha256 }}', deploy)
+        steps = ['Verify the build and artifact provenance', 'actions/download-artifact@',
+                 'Match the reviewed archive and release identity', 'secrets.MAINNET_DEPLOY_SSH_KEY',
+                 'Install one approved release', 'python3 -I deploy/mainnet/send-release.py']
+        indexes = [deploy.index(step) for step in steps]
+        self.assertEqual(indexes, sorted(indexes))
 
     def test_accelerated_installer_checks_every_cpu_before_running(self):
         guard = (ROOT / 'deploy/mainnet/require-pclmulqdq.sh').read_text()
@@ -72,14 +100,52 @@ class MainnetDeploy(unittest.TestCase):
                     self.assertEqual('installer-started' in result.stdout, ok)
 
     def test_the_native_build_ignores_the_runners_compiler_flags(self):
-        step = re.search(r'(?ms)^      - name: Build the selected native prover\n(.*?)^      - ',
-                         WORKFLOW.read_text()).group(1)
+        self.assertIn('bash deploy/mainnet/build-native.sh', BUILD.read_text())
+        step = (ROOT / 'deploy/mainnet/build-native.sh').read_text()
         commands = [line.strip() for line in step.splitlines() if not line.strip().startswith('#')]
         build = commands.index('cargo build --locked --release -p glass-cli')
         self.assertLess(commands.index('unset CARGO_ENCODED_RUSTFLAGS'), build)
         self.assertLess(commands.index('export RUSTFLAGS='), build)
         flags = [line for line in commands if 'RUSTFLAGS' in line]
         self.assertEqual(flags[2:], ['RUSTFLAGS="-C target-feature=+pclmulqdq,+sse4.1"'])
+
+    def test_packaging_keeps_the_selected_prover_after_cargos_target_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = root / 'stage'
+            inputs.mkdir()
+            (root / 'deploy').symlink_to(ROOT / 'deploy', target_is_directory=True)
+            tools = root / 'bin'
+            tools.mkdir()
+            # The CPU guard has its own per-CPU fixtures. Here only the chosen
+            # flags distinguish the accelerated binary produced by fake Cargo.
+            stubs = {
+                'bash': 'test "$1" = deploy/mainnet/require-pclmulqdq.sh',
+                'rustc': 'echo "host: x86_64-unknown-linux-gnu"',
+                'cargo': 'mkdir -p target/release; printf "%s" "$RUSTFLAGS" > target/release/glass',
+            }
+            for name, script in stubs.items():
+                path = tools / name
+                path.write_text('#!/bin/sh\n' + script + '\n')
+                path.chmod(0o755)
+            env = {**os.environ, 'PATH': str(tools) + ':' + os.environ['PATH'], 'INPUTS': str(inputs),
+                   'ACCELERATED_X86': 'true', 'GITHUB_SHA': 'a' * 40, 'FIRST_START': 'true',
+                   'GITHUB_OUTPUT': str(root / 'output')}
+            subprocess.run(['/bin/bash', ROOT / 'deploy/mainnet/build-native.sh'], cwd=root, env=env,
+                           check=True)
+            selected = b'-C target-feature=+pclmulqdq,+sse4.1'
+            self.assertEqual((inputs / 'glass').read_bytes(), selected)
+            (root / 'target/release/glass').write_bytes(b'later portable build')
+            for name in ['app.tar.gz', 'glass_coins_mainnet.toml', 'network-id', 'site.caddy']:
+                (inputs / name).write_text('fixture')
+            for name in ['web/client/network.json', 'web/dist/morps-keys.bin']:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text('fixture')
+            subprocess.run(['/bin/bash', ROOT / 'deploy/mainnet/package-release.sh'], cwd=root, env=env,
+                           check=True)
+            with tarfile.open(inputs / 'release.tar') as release:
+                self.assertEqual(release.extractfile('glass').read(), selected)
 
     def test_no_host_is_named_in_the_repository(self):
         source = WORKFLOW.read_text()
@@ -121,19 +187,18 @@ class MainnetDeploy(unittest.TestCase):
         self.assertEqual(top_level(rendered, 'nonce'), top_level(TEMPLATE.read_text(), 'nonce'))
 
     def test_the_validator_key_stays_on_the_host(self):
-        source = WORKFLOW.read_text()
-        build, deploy = source.split('\n  deploy:\n')
+        build, deploy = BUILD.read_text(), WORKFLOW.read_text()
         self.assertNotIn('secrets.', build)
         self.assertIn('environment: bitcoin-mainnet', deploy)
         for forbidden in ('GLASS_DA_SECRET', 'GLASS_MAINNET_DA_SECRET', 'node-mainnet.env',
                           'User root', 'scp ', 'MAINNET_STAGE'):
-            self.assertNotIn(forbidden, source)
+            self.assertNotIn(forbidden, build + deploy)
         self.assertIn('User scsv-deploy', deploy)
-        self.assertEqual([line.strip() for line in deploy.splitlines() if line.strip().startswith('ssh ')],
-                         ['ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"'
-                          ' | tee "$INPUTS/install.out"'])
-        self.assertIn('check-publisher-key.py', build)
-        self.assertIn('check-validator-key.py', source)
+        sender = (ROOT / 'deploy/mainnet/send-release.py').read_text()
+        self.assertIn('["ssh", "-T", "-F", str(inputs / "ssh/config"), "deploy", "install"]', sender)
+        package = (ROOT / 'deploy/mainnet/package-release.sh').read_text()
+        self.assertIn('check-publisher-key.py', package)
+        self.assertIn('check-validator-key.py', package)
         install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
         self.assertLess(install.index('check-validator-key.py'), install.index('systemctl stop'))
         mainnet = TEMPLATE.read_text()
@@ -148,34 +213,6 @@ class MainnetDeploy(unittest.TestCase):
         self.assertRegex(unit, r'(?m)^ExecStartPre=\+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/'
                                r'check-validator-key\.py /etc/glasscoins/glass_coins_mainnet\.toml '
                                r'glass-mainnet-node ')
-
-    def test_public_payout_check_follows_the_installed_release(self):
-        deploy = WORKFLOW.read_text().split('\n  deploy:\n')[1]
-        step = deploy.split('Install one approved release', 1)[1]
-        # The mode comes from the approved archive, read before installing.
-        mode = ("withdrawals=$(tar -xOf \"$INPUTS/release.tar\" site.caddy"
-                " | sed -n '1s/^# withdrawals=//p')")
-        self.assertIn(mode, step)
-        self.assertLess(step.index(mode), step.index('ssh '))
-        self.assertIn('[[ $withdrawals == providers || $withdrawals == deferred ]] || exit 1', step)
-        # The receiver reports the installer result. Without one, as from an
-        # older receiver, the job fails. Only a routine upgrade is lenient.
-        parse = "result=$(sed -n 's/^install=//p' \"$INPUTS/install.out\")"
-        self.assertIn(parse, step)
-        self.assertLess(step.index('| tee "$INPUTS/install.out"'), step.index(parse))
-        self.assertIn('[[ $result == first || $result == activation || $result == routine ]] || exit 1\n', step)
-        self.assertIn('[[ $result == first && $FIRST_START == true || $result != first && $FIRST_START == false ]]'
-                      ' || exit 1\n', step)
-        self.assertIn('strict=true\n          if [[ $result == routine ]]; then strict=false; fi\n', step)
-        self.assertNotIn('strict=$FIRST_START', step)
-        self.assertNotIn('Payout providers activated.', step)
-        self.assertIn('MAINNET_WITHDRAWALS="$withdrawals" python3 -I deploy/mainnet/check-discovery.py '
-                      '"$bridge" "$code" "$strict" ', step)
-        self.assertNotIn('"$FIRST_START" "$(date', step)
-        install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
-        receiver = (ROOT / 'deploy/mainnet/receive-release.py').read_text()
-        self.assertIn('printf \'%s\\n\' "$result" > "$stage/install-result"', install)
-        self.assertIn('print(f"install={result}")', receiver)
 
     def test_rendering_refuses_a_missing_height(self):
         for height in ['', 'tip', '-1']:

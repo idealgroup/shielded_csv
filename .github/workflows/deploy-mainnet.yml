@@ -1,155 +1,103 @@
-# Only the protected bitcoin-mainnet Environment can start the public network.
-# This job never invokes the Mutinynet demo, staging, or a payout signer.
-# The validator's key is no secret of this workflow: its key file and leaf
-# stores are made on the host by `glass node keygen` and never leave it
-# (deploy/mainnet/README.md); the job takes the public service key from the
-# MAINNET_VALIDATOR_SERVICE_KEY variable, and the installer checks the key
-# file against it before it stops a service.
+# A second manual dispatch after offline review. The host separately
+# requires a single-use approval for this commit, mode and release.tar.
 name: Deploy the Bitcoin mainnet network
 
 on:
   workflow_dispatch:
     inputs:
+      build_run_id:
+        description: Run ID of the successful mainnet build on main
+        type: string
+        required: true
+      artifact_id:
+        description: Immutable artifact ID from that build attempt
+        type: string
+        required: true
+      release_sha256:
+        description: Locally verified SHA-256 of the reviewed release.tar
+        type: string
+        required: true
       first_start:
         description: Authorize first ledger creation on a new mainnet host
         type: boolean
         default: false
-      accelerated_x86:
-        description: Use PCLMULQDQ and SSE4.1 for native MORPS on a supported x86-64 host
-        type: boolean
-        default: false
+        required: true
 
 permissions:
+  actions: read
   contents: read
-
-concurrency:
-  group: deploy-mainnet
-  cancel-in-progress: false
 
 env:
   MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
+  MAINNET_WITHDRAWALS: ${{ vars.MAINNET_WITHDRAWALS }}
   MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
-  MAINNET_WITHDRAWALS: ${{ vars.MAINNET_WITHDRAWALS || 'providers' }}
 
 jobs:
-  build:
-    if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, zerosync]
-    env:
-      ACCELERATED_X86: ${{ inputs.accelerated_x86 }}
-    outputs:
-      artifact: ${{ steps.package.outputs.artifact }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Require the publication baseline before connecting to the host
-        run: python3 deploy/mainnet/check-baseline.py
-
-      - name: Render the public wallet, node and site
-        env:
-          MAINNET_VALIDATOR_SERVICE_KEY: ${{ vars.MAINNET_VALIDATOR_SERVICE_KEY }}
-          MAINNET_SCAN_START_HEIGHT: ${{ vars.MAINNET_SCAN_START_HEIGHT }}
-          MAINNET_GITHUB_CLIENT_ID: ${{ vars.MAINNET_GITHUB_CLIENT_ID }}
-          MAINNET_X_CLIENT_ID: ${{ vars.MAINNET_X_CLIENT_ID }}
-          # The external monitor's addresses (the staging host's): the only
-          # ones Caddy serves the read-only Bitcoin metrics to.
-          MAINNET_MONITOR_SOURCE_IPS: ${{ vars.MAINNET_MONITOR_SOURCE_IPS }}
-        run: |
-          stage=$(mktemp -d "$RUNNER_TEMP/mainnet.XXXXXXXXXX")
-          echo "INPUTS=$stage" >> "$GITHUB_ENV"
-          python3 deploy/mainnet/render.py "$stage" web/client/network.json "${GITHUB_SHA::7}"
-
-      - uses: ./.github/actions/rust-toolchain
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: Build the selected native prover
-        run: |
-          set -euo pipefail
-          # Flags the runner carries (its environment or Cargo config) could
-          # select CPU features the installer check does not cover. RUSTFLAGS,
-          # even empty, replaces configured flags, and the encoded form would
-          # replace RUSTFLAGS.
-          unset CARGO_ENCODED_RUSTFLAGS
-          export RUSTFLAGS=
-          if [[ "$ACCELERATED_X86" == true ]]; then
-            bash deploy/mainnet/require-pclmulqdq.sh
-            rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu'
-            RUSTFLAGS="-C target-feature=+pclmulqdq,+sse4.1"
-          fi
-          cargo build --locked --release -p glass-cli
-      - name: Build the browser wallet
-        env:
-          NIX_CONFIG: experimental-features = nix-command flakes
-        run: scripts/build-wasm.sh web/client/pkg
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Verify the release identity and package the web app
-        working-directory: web
-        run: |
-          set -euo pipefail
-          python3 ../deploy/morps-release.py build ../target/release/glass "$INPUTS/glass_coins_mainnet.toml" client > "$INPUTS/network-id"
-          node ../deploy/mainnet/verify-wallet.mjs "$INPUTS/network-id"
-          npm ci
-          WALLET_TEST_GUIDE=0 npm run build
-          cmp client/network.json dist/network.json
-          npm prune --omit=dev
-          tar czf "$INPUTS/app.tar.gz" dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
-
-      - name: Package for independent operator review
-        id: package
-        env:
-          FIRST_START: ${{ inputs.first_start }}
-        run: |
-          set -euo pipefail
-          mkdir "$INPUTS/release"
-          cp web/client/network.json web/dist/morps-keys.bin "$INPUTS/"
-          cp target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,network-id} \
-            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,morps-release.py,node_config.py,check-validator-key.py} \
-            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py,bitcoin-metrics.py} "$INPUTS/release/"
-          if [[ "$ACCELERATED_X86" == true ]]; then
-            cat deploy/mainnet/require-pclmulqdq.sh deploy/install-mainnet-node.sh > "$INPUTS/release/install-mainnet-node.sh"
-          fi
-          printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START" > "$INPUTS/release/release.id"
-          (cd "$INPUTS/release" && tar -cf ../release.tar -- *)
-          sha256sum "$INPUTS/release.tar"
-          echo "artifact=mainnet-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ steps.package.outputs.artifact }}
-          retention-days: 1
-          if-no-files-found: error
-          path: |
-            ${{ env.INPUTS }}/release.tar
-            ${{ env.INPUTS }}/network.json
-            ${{ env.INPUTS }}/morps-keys.bin
-            ${{ env.INPUTS }}/network-id
-
-      - name: Clean build inputs
-        if: always() && env.INPUTS != ''
-        run: rm -rf -- "$INPUTS"
-
   deploy:
-    needs: build
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.event.repository.private == true &&
+      github.repository_id == '1179041667' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      vars.MAINNET_OPERATOR_ID != '' && github.actor_id == vars.MAINNET_OPERATOR_ID
+    concurrency:
+      group: deploy-mainnet
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment: bitcoin-mainnet
     env:
       FIRST_START: ${{ inputs.first_start }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      ARTIFACT_ID: ${{ inputs.artifact_id }}
+      RELEASE_SHA256: ${{ inputs.release_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Require the publication baseline
+        run: python3 deploy/mainnet/check-baseline.py
+
+      - name: Verify the build and artifact provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash deploy/mainnet/check-build.sh
+          echo "INPUTS=$RUNNER_TEMP/mainnet-inputs" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: ${{ needs.build.outputs.artifact }}
-          path: ${{ runner.temp }}/mainnet-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id }}
+          artifact-ids: ${{ inputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ env.INPUTS }}
+
+      - name: Match the reviewed archive and release identity
+        run: |
+          set -euo pipefail
+          cd "$INPUTS"
+          printf '%s  release.tar\n' "$RELEASE_SHA256" | sha256sum -c -
+          tar -xOf release.tar release.id | cmp - <(printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START")
+          tar -xOf release.tar network-id | cmp - network-id
+          for file in network.json morps-keys.bin; do
+            tar -xOf release.tar app.tar.gz | tar -xzOf - "dist/$file" | cmp - "$file"
+          done
+          tar -xOf release.tar app.tar.gz | tar -xzOf - dist/sdk/manifest.json > sdk-manifest.json
+          # The origins checked after installing must be the ones this build serves.
+          python3 -I -c '
+          import json, sys, urllib.parse
+          wallet, faucet = sys.argv[1:]
+          with open("network.json", encoding="utf-8") as file:
+              network = json.load(file)
+          url = urllib.parse.urlsplit(network["faucet"])
+          sys.exit(not (wallet and faucet and network["faucet_wallet_origin"] == "https://" + wallet
+                        and url.scheme == "https" and url.netloc == faucet))
+          ' "${MAINNET_WALLET_HOST:-}" "${MAINNET_FAUCET_HOST:-}"
+          [[ "$MAINNET_WITHDRAWALS" == deferred || "$MAINNET_WITHDRAWALS" == providers ]] || exit 1
+          [[ "$FIRST_START" == false || "$MAINNET_WITHDRAWALS" == deferred ]] || exit 1
+          marker=$(tar -xOf release.tar site.caddy | sed -n '1p')
+          [[ "$marker" == "# withdrawals=$MAINNET_WITHDRAWALS" ]] || exit 1
+
       - name: Set up ssh
         env:
           DEPLOY_SSH_KEY: ${{ secrets.MAINNET_DEPLOY_SSH_KEY }}
@@ -159,8 +107,6 @@ jobs:
           set -euo pipefail
           [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_HOST_KEY" ]] || exit 1
           umask 077
-          INPUTS="$RUNNER_TEMP/mainnet-inputs"
-          echo "INPUTS=$INPUTS" >> "$GITHUB_ENV"
           d="$INPUTS/ssh"
           mkdir "$d"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$d/key"
@@ -180,52 +126,16 @@ jobs:
           CFG
 
       - name: Install one approved release and verify the public origins
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The public check follows the approved artifact, not a variable
-          # that may have changed while the job waited for approval.
-          withdrawals=$(tar -xOf "$INPUTS/release.tar" site.caddy | sed -n '1s/^# withdrawals=//p')
-          [[ $withdrawals == providers || $withdrawals == deferred ]] || exit 1
-          ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar" | tee "$INPUTS/install.out"
-          # The receiver reports the installer result. A missing or unknown
-          # result, as from an older receiver, fails the job. Only a routine
-          # upgrade may pass while a provider is down.
-          result=$(sed -n 's/^install=//p' "$INPUTS/install.out")
-          [[ $result == first || $result == activation || $result == routine ]] || exit 1
-          [[ $result == first && $FIRST_START == true || $result != first && $FIRST_START == false ]] || exit 1
-          strict=true
-          if [[ $result == routine ]]; then strict=false; fi
-          wallet="https://$MAINNET_WALLET_HOST"
-          faucet="https://$MAINNET_FAUCET_HOST"
-          check() { curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$1"; }
-          check "$wallet/network.json" | cmp - "$INPUTS/network.json"
-          check "$wallet/morps-keys.bin" | cmp - "$INPUTS/morps-keys.bin"
-          check "$wallet/sdk/morps-keys.bin" | cmp - "$INPUTS/morps-keys.bin"
-          for path in publisher vrpc archive validator courier explorer-api; do
-            check "$wallet/$path/health" > /dev/null
-          done
-          # The Bitcoin metrics are the monitor's alone: this runner is not it.
-          [[ $(curl --silent --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/monitor/bitcoin") == 404 ]]
-          check "$faucet/" > /dev/null
-          check "$faucet/faucet/status" | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github", "x"})'
-          check "$faucet/faucet/names/status" | python3 -c '
-          import json, sys
-          status = json.load(sys.stdin)
-          sys.exit((status["network"], status["courier"], status["login"]) != (sys.argv[1], sys.argv[2], "login/x"))
-          ' "$(cat "$INPUTS/network-id")" "$wallet/courier"
-          discovery() {
-            local bridge code
-            bridge=$(check "$wallet/bridge/status") || return 1
-            code=$(curl --silent --show-error --retry 3 --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/lightning/status") || return 1
-            MAINNET_WITHDRAWALS="$withdrawals" python3 -I deploy/mainnet/check-discovery.py "$bridge" "$code" "$strict" "$(date -u +%FT%T+00:00)" "$wallet/lightning"
-          }
-          # Probes that straddle the withdrawal opening describe different
-          # sides of it, so refetch both together before failing.
-          for attempt in 1 2 3; do
-            discovery && break
-            (( attempt < 3 )) || exit 1
-            sleep 5
-          done
+          if [[ "$FIRST_START" == true ]]; then
+            bash deploy/mainnet/check-public.sh maintenance
+          fi
+          bash deploy/mainnet/check-build.sh
+          unset GH_TOKEN
+          python3 -I deploy/mainnet/send-release.py
 
       - name: Remove the local SSH key and release inputs
         if: always() && env.INPUTS != ''

@@ -7,7 +7,7 @@ import sys
 OPENING = "2026-12-25T08:00:00Z"
 
 
-def check(status, code, first, now, lightning=None, *, withdrawals="providers"):
+def check(status, code, first, now, lightning=None, *, withdrawals):
     if not isinstance(status, dict):
         return False
     if withdrawals == "deferred":
@@ -31,7 +31,7 @@ def check(status, code, first, now, lightning=None, *, withdrawals="providers"):
 if __name__ == "__main__":
     body, code, first, timestamp, *expected = sys.argv[1:]
     status = json.loads(body)
-    withdrawals = os.environ.get("MAINNET_WITHDRAWALS", "providers")
+    withdrawals = os.environ.get("MAINNET_WITHDRAWALS")
     if not check(status, code, first == "true", datetime.datetime.fromisoformat(timestamp),
                  *expected, withdrawals=withdrawals):
         raise SystemExit("Unexpected payout discovery state")

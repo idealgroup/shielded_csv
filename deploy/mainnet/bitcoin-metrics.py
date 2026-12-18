@@ -90,9 +90,10 @@ def call(options, method, params=(), wallet=None):
         except urllib.error.HTTPError as error:
             # bitcoind answers an RPC error with a status of 404 or 500 and
             # a JSON body naming it; 401 has none.
-            if error.code == 401:
-                raise RpcError("bitcoind refused the cookie (HTTP 401)") from None
-            body = error.read()
+            with error:
+                if error.code == 401:
+                    raise RpcError("bitcoind refused the cookie (HTTP 401)") from None
+                body = error.read()
     except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
         # Including an answer cut short (IncompleteRead): the call failed.
         raise RpcError(f"bitcoind could not be reached ({type(error).__name__})") from None
