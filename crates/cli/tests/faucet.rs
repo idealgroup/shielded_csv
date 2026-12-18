@@ -628,7 +628,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "request": status["request"]})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"]})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -823,7 +823,11 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     // and the token is not used up.
     // Carol took the third and last place: no one else can enrol, and the
     // faucet says so.
-    assert_eq!(browser.status().await["places"], 0);
+    let status = browser.status().await;
+    assert_eq!(
+        (&status["places"], &status["enrolled"]),
+        (&0.into(), &3.into())
+    );
     let dave = wallet(&nodes.network).await;
     assert_eq!(
         browser.join(&dave, 5).await,
@@ -1031,6 +1035,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
     let status = browser.status().await;
     assert!(status["campaign"].is_null());
     assert_eq!(status["token_keys"], serde_json::json!([]));
+    assert!(status["enrolled"].is_null());
     assert_eq!(
         closed(browser.clone()).await,
         "https://app.test/?faucet=closed"
@@ -1738,6 +1743,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         1
     );
     assert_eq!(late.balance(), Value(WELCOME));
+    // The status counts what the four welcomes paid.
+    let paid_status: serde_json::Value = reqwest::get(format!("{public}/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paid_status["welcomed"].as_u64(), Some(4 * WELCOME));
 
     // A request naming another courier, or another amount, is refused; so
     // is any once the faucet holds less than a welcome.

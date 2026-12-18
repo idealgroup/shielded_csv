@@ -1121,6 +1121,14 @@ struct StatusBody {
     created_before: Option<String>,
     welcome_amount: Option<u64>,
     welcome_available: bool,
+    /// What welcomes have paid in all, settled batches only: welcomes
+    /// made so far are this over `welcome_amount`, while it is unchanged.
+    /// A faucet restored without its `welcomed.json` counts every payout
+    /// its wallet made, claims included, so it can only be too high.
+    welcomed: u64,
+    /// How many accounts have enrolled in the campaign or window under
+    /// way; `null` when none is open.
+    enrolled: Option<u64>,
     /// A request for any amount that pays the faucet.
     request: String,
 }
@@ -3252,13 +3260,22 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         Some(live) => live.keys.clone(),
         None => Vec::new(),
     };
-    let places = match &live {
-        Some(live) if live.window.runs(today) && faucet.enrolment != Enrolment::default() => Some(
-            faucet
-                .enrolment
-                .allowed(&live.window, today)
-                .saturating_sub(live.issuer.enrolled().await as u32),
-        ),
+    // Read once, so `places` and `enrolled` agree.
+    let enrolled = match &live {
+        Some(live) => Some(live.issuer.enrolled().await as u64),
+        None => None,
+    };
+    let places = match (&live, enrolled) {
+        (Some(live), Some(enrolled))
+            if live.window.runs(today) && faucet.enrolment != Enrolment::default() =>
+        {
+            Some(
+                faucet
+                    .enrolment
+                    .allowed(&live.window, today)
+                    .saturating_sub(enrolled as u32),
+            )
+        }
         _ => None,
     };
     let repeat = faucet.schedule.is_some_and(|schedule| schedule.repeat);
@@ -3287,6 +3304,8 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         balance: faucet.balance.load(Ordering::Relaxed),
         providers: faucet.providers.iter().map(|p| p.name).collect(),
         welcome_amount: faucet.welcome_addr.map(|_| faucet.welcome_amount.0),
+        welcomed: faucet.welcome_settled.load(Ordering::Relaxed),
+        enrolled,
         request: faucet.request.clone(),
     })
 }
