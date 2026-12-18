@@ -6,9 +6,10 @@
 //! one Bitcoin transaction per withdrawal, from that key's own balance
 //! ([`crate::payout`]). That balance is whatever was sent to the key, not
 //! deposits the ledger accounts for.
-//! Claim validity still rests on stub PCD proofs. In particular, completed
-//! claims have no receipt: the stub accepts a prepare proof of a pending
-//! tree without establishing that an account ever committed that tree.
+//! Claims are decided with the network's prover ([`Bridge::open_with_prover`]).
+//! On a Mock network that is the stub, which accepts a prepare proof of a
+//! pending tree without establishing that an account ever committed that
+//! tree; on a MORPS network the prepare proof is MORPS's `P`, which does.
 //!
 //! A sender withdraws by paying a coin to a withdrawal commitment and
 //! handing the bridge a [`WithdrawalClaim`]: the coin's ordinary handoff
@@ -117,6 +118,7 @@ use glass_core::claim::withdrawal::{
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
+use glass_core::parameters::{Consensus, ProofSystem};
 use glass_core::relations::coin::SentCoin;
 use glass_core::relations::landing::{Landing, next};
 use glass_core::relations::prepare::PrepareStatement;
@@ -946,22 +948,30 @@ pub type SharedBridge<S, P = Mock> = Arc<Bridge<S, P>>;
 impl<S: SigilStore> Bridge<S> {
     /// A bridge whose log lives under `dir`, reloading what it holds; in
     /// memory only without one. It holds the mock prover for `ledger`'s
-    /// consensus window. A node that knows its consensus passes its prover
-    /// itself ([`Bridge::open_with_prover`]).
+    /// consensus window, and is refused for a ledger whose proofs are not
+    /// Mock's: a node passes its network's prover itself
+    /// ([`Bridge::open_with_prover`]).
     pub async fn open(
         config: BridgeConfig,
         ledger: Arc<Mutex<VrpcService<S>>>,
         index: PublicationIndex,
         dir: Option<&Path>,
     ) -> io::Result<Self> {
-        let uniqueness_window = ledger_window(&ledger).await;
+        let consensus = ledger_consensus(&ledger).await;
+        if consensus.proof_system != ProofSystem::Mock {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this ledger's proofs are not Mock's: open its bridge with its network's prover",
+            ));
+        }
+        let uniqueness_window = consensus.uniqueness_window;
         Self::open_with_prover(config, Mock { uniqueness_window }, ledger, index, dir).await
     }
 }
 
-/// `ledger`'s consensus uniqueness window, read once its lock is free: a
-/// node's scanner may hold it while the bridge opens.
-async fn ledger_window<S: SigilStore>(ledger: &Mutex<VrpcService<S>>) -> u32 {
+/// `ledger`'s consensus, read once its lock is free: a node's scanner may
+/// hold it while the bridge opens.
+async fn ledger_consensus<S: SigilStore>(ledger: &Mutex<VrpcService<S>>) -> Consensus {
     ledger
         .lock()
         .await
@@ -970,7 +980,6 @@ async fn ledger_window<S: SigilStore>(ledger: &Mutex<VrpcService<S>>) -> u32 {
         .unwrap()
         .config()
         .consensus
-        .uniqueness_window
 }
 
 impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
@@ -990,7 +999,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         index: PublicationIndex,
         dir: Option<&Path>,
     ) -> io::Result<Self> {
-        let uniqueness_window = ledger_window(&ledger).await;
+        let uniqueness_window = ledger_consensus(&ledger).await.uniqueness_window;
         let store = Store::open(dir, &prover, uniqueness_window)?;
         // A claim held to a deadline has its replacements judged by their
         // carriers, whatever the window says now.
@@ -5029,6 +5038,35 @@ mod tests {
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.rejected, vec![claim.key()]);
         assert!(bridge.payouts().is_empty());
+    }
+
+    /// A ledger whose proofs are MORPS's opens no bridge with Mock.
+    #[tokio::test]
+    async fn a_morps_ledger_opens_no_mock_bridge() {
+        let vrpc_config = VrpcConfig {
+            uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: B,
+        };
+        let mut ledger_config = FullVrpc::ledger_config(vrpc_config);
+        ledger_config.consensus = ledger_config
+            .consensus
+            .with_proof_system(ProofSystem::Morps([7; 32]));
+        let vrpc = FullVrpc::with_ledger(
+            vrpc_config,
+            glass_core::ledger::share(Ledger::new(ledger_config)),
+        );
+        let opened = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(vrpc)),
+            PublicationIndex::default(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            opened.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
     }
 
     #[tokio::test]

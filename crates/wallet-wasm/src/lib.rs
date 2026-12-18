@@ -867,36 +867,70 @@ thread_local! {
     /// setup is built once a page, not once a call.
     static PROVER: RefCell<Option<(glass_core::parameters::Consensus, NetworkProver)>> =
         const { RefCell::new(None) };
+    /// The MORPS prover last built to read a keyfile at a window the page's
+    /// prover was not built for ([`keyfile_prover`]).
+    static KEYFILE_PROVER: RefCell<Option<NetworkProver>> = const { RefCell::new(None) };
 }
 
 /// The prover of `network`'s proof system ([`NetworkProver::new`]), over the
-/// key directory the page handed in.
+/// key directory the page handed in. A MORPS prover a keyfile read already
+/// built ([`keyfile_prover`]) under the network's family key and window is
+/// taken over, not built again.
 fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
+    use glass_core::relations::AccountProver;
     let consensus = network.consensus;
     if let Some((built, prover)) = PROVER.with_borrow(Clone::clone)
         && built == consensus
     {
         return Ok(prover);
     }
-    let keys = MORPS_KEYS.with_borrow(Clone::clone);
-    let prover = NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?;
+    let prover = match KEYFILE_PROVER.take() {
+        Some(NetworkProver::Morps(built))
+            if consensus.proof_system
+                == glass_core::parameters::ProofSystem::Morps(built.key())
+                && built.uniqueness_window() == consensus.uniqueness_window =>
+        {
+            NetworkProver::Morps(built)
+        }
+        other => {
+            KEYFILE_PROVER.set(other);
+            let keys = MORPS_KEYS.with_borrow(Clone::clone);
+            NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?
+        }
+    };
     PROVER.set(Some((consensus, prover.clone())));
     Ok(prover)
 }
 
 /// The prover a keyfile is read with where no network is known: the page's
-/// prover when its window is the keyfile's, else Mock at that window.
-fn keyfile_prover(window: u32) -> NetworkProver {
-    match PROVER.with_borrow(Clone::clone) {
-        Some((_, prover))
-            if glass_core::relations::AccountProver::uniqueness_window(&prover) == window =>
-        {
-            prover
-        }
-        _ => NetworkProver::Mock(glass_core::relations::Mock {
-            uniqueness_window: window,
-        }),
+/// prover when its window is the keyfile's; else, on a page that holds MORPS
+/// keys, MORPS at that window (never Mock: its keyfiles hold MORPS proofs);
+/// else Mock at that window. A window MORPS has no network for refuses the
+/// keyfile.
+fn keyfile_prover(window: u32) -> Result<NetworkProver, glass_wallet::WalletError> {
+    use glass_core::relations::AccountProver;
+    let held = [
+        PROVER.with_borrow(|p| p.as_ref().map(|(_, p)| p.clone())),
+        KEYFILE_PROVER.with_borrow(Clone::clone),
+    ];
+    if let Some(prover) = held
+        .into_iter()
+        .flatten()
+        .find(|p| p.uniqueness_window() == window)
+    {
+        return Ok(prover);
     }
+    let Some(keys) = MORPS_KEYS.with_borrow(Clone::clone) else {
+        return Ok(NetworkProver::Mock(glass_core::relations::Mock {
+            uniqueness_window: window,
+        }));
+    };
+    let prover = glass_morps::KeyDir::decode(&keys)
+        .and_then(|keys| glass_morps::MorpsProver::new(keys, window))
+        .map(NetworkProver::Morps)
+        .map_err(|_| glass_wallet::WalletError::BadKeyfile)?;
+    KEYFILE_PROVER.set(Some(prover.clone()));
+    Ok(prover)
 }
 
 fn page_is_leaving() -> bool {
@@ -1994,6 +2028,7 @@ impl GlassWallet {
     pub fn set_morps_keys(keys: Vec<u8>) {
         MORPS_KEYS.set(Some(keys.into()));
         PROVER.set(None);
+        KEYFILE_PROVER.set(None);
     }
 
     /// Build `network`'s prover now, as opening a wallet does: for an

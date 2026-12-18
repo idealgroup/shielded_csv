@@ -119,7 +119,10 @@ the [protocol specification](spec.md).
   authenticate a transition chain. On a MORPS network, the experimental
   adapter constructs and verifies recursive proofs under the configured
   family key and consensus window. The node, CLI and browser wallet
-  select the configured backend. The MORPS adapter refuses `mint`. The
+  select the configured backend, and on a MORPS network nothing falls back
+  to Mock: `Bridge::open` and the `WalletService` Mock constructors refuse
+  it, the browser wallet reads keyfiles with MORPS, and a gift's keys are
+  derived without a proof (`AccountKeys`). The MORPS adapter refuses `mint`. The
   node's bridge verifies handoffs under its configured prover and checks
   their window against its ledger. See the [proof boundary](relations.md#proof-boundary).
   Running relation and proof tests does not certify production security.

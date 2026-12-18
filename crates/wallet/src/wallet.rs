@@ -1797,11 +1797,7 @@ impl<P: AccountProver> Wallet<P> {
     /// The mailbox opening `(Q, b)` of the address at `index`: what the
     /// wallet shares in place of the bare address.
     pub fn opening_at(&self, index: u32) -> MailboxOpening {
-        let seed = IDSeed(self.seed);
-        MailboxOpening {
-            key: seed.mailbox_key(index).derive_pubkey(),
-            binding: Address::binding(&self.state.record().identity, &seed.address_blind(index)),
-        }
+        opening_at(&IDSeed(self.seed), &self.state.record().identity, index)
     }
 
     /// The secret mailbox key of the address at `index`: it signs the
@@ -1903,12 +1899,7 @@ impl<P: AccountProver> Wallet<P> {
                 "the identity is not this account's at a mailbox taking noted coins",
             ));
         }
-        PaymentRequest {
-            nonce: rand::make_rng::<StdRng>().random(),
-            signature: None,
-            ..request
-        }
-        .signed(&self.mailbox_key(index))
+        sign_with(request, &self.mailbox_key(index))
     }
 
     /// [`Self::signed_request`] for the address at `index` whether or not it
@@ -4637,8 +4628,10 @@ impl Wallet {
     /// account proof carries. Use [`crate::service::Network::check`] before
     /// using the wallet on a configured network.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        Self::from_keyfile_with(bytes, |window| Mock {
-            uniqueness_window: window,
+        Self::from_keyfile_with(bytes, |window| {
+            Ok(Mock {
+                uniqueness_window: window,
+            })
         })
     }
 
@@ -4692,18 +4685,18 @@ impl<P: AccountProver> Wallet<P> {
     /// Use [`crate::service::Network::check`] before using the wallet on a
     /// configured network.
     pub fn from_keyfile_with_prover(bytes: &[u8], prover: P) -> Result<Self, WalletError> {
-        Self::from_keyfile_with(bytes, |_| prover)
+        Self::from_keyfile_with(bytes, |_| Ok(prover))
     }
 
     /// [`Self::from_keyfile_with_prover`] with the prover chosen from the
     /// window the keyfile's account proof carries: for a reader that knows
-    /// no network.
+    /// no network. A window `prover` has none for refuses the keyfile.
     pub fn from_keyfile_with(
         bytes: &[u8],
-        prover: impl FnOnce(u32) -> P,
+        prover: impl FnOnce(u32) -> Result<P, WalletError>,
     ) -> Result<Self, WalletError> {
         Self::decode_keyfile(bytes).and_then(|p| {
-            let prover = prover(p.account.proof.uniqueness_window);
+            let prover = prover(p.account.proof.uniqueness_window)?;
             Self::build(p, prover)
         })
     }
@@ -4971,6 +4964,98 @@ impl<P: AccountProver> Wallet<P> {
 /// prover expands its own from. [`Mock`] ignores it.
 fn prover_seed() -> [u8; 32] {
     rand::make_rng::<StdRng>().random()
+}
+
+/// An account's keys, derived from its mnemonic and the ledger its ID is
+/// bound to alone: its addresses, mailbox keys and first nullifier, with no
+/// state and no proof. What a party that only names an account (a gift)
+/// needs; [`Wallet`] derives the same.
+#[derive(Debug, Clone)]
+pub struct AccountKeys {
+    id: ID,
+    identity: Digest,
+    network: NetworkId,
+}
+
+impl AccountKeys {
+    /// The keys of the account `mnemonic` makes with its ID bound to
+    /// `ledger`, on `network`, as [`Wallet::from_mnemonic_with_prover`]
+    /// makes it.
+    pub fn from_mnemonic(
+        mnemonic: &Mnemonic,
+        ledger: LedgerRef,
+        network: NetworkId,
+    ) -> Result<Self, WalletError> {
+        let id = ID {
+            randomness: IDSeed(seed_of(entropy_of(mnemonic)?)),
+            ledger,
+        };
+        let identity = id.identity();
+        Ok(Self {
+            id,
+            identity,
+            network,
+        })
+    }
+
+    /// The mailbox opening of the address at `index` ([`Wallet::opening_at`]).
+    pub fn opening_at(&self, index: u32) -> MailboxOpening {
+        opening_at(&self.id.randomness, &self.identity, index)
+    }
+
+    /// The first receiving address ([`Wallet::address`]).
+    pub fn address(&self) -> Address {
+        self.opening_at(0).address()
+    }
+
+    /// The secret mailbox key of the address at `index`.
+    pub fn mailbox_key(&self, index: u32) -> PrivateKey {
+        self.id.randomness.mailbox_key(index)
+    }
+
+    /// The nullifier the account's first spend publishes: a fresh account's
+    /// [`Wallet::next_nullifier`].
+    pub fn first_nullifier(&self) -> Nullifier {
+        Nullifier::from(self.id.ephemeral_privkey(0).derive_pubkey())
+    }
+
+    /// The root of a fresh account's anchor: the ledger its ID is bound to.
+    pub fn anchor(&self) -> StateRoot {
+        StateRoot::of(&self.id.ledger)
+    }
+
+    /// A request for the first address on `chain`, naming `courier`, signed
+    /// as [`Wallet::signed_request`] signs it.
+    pub fn signed_request(
+        &self,
+        chain: Chain,
+        courier: Option<String>,
+    ) -> Result<PaymentRequest, RequestError> {
+        let request = PaymentRequest {
+            courier,
+            ..PaymentRequest::new(chain, self.network, self.opening_at(0), [0; 16])
+        };
+        sign_with(request, &self.mailbox_key(0))
+    }
+}
+
+/// The mailbox opening `(Q, b)` of the address at `index` of the account of
+/// `seed` and `identity`.
+fn opening_at(seed: &IDSeed, identity: &Digest, index: u32) -> MailboxOpening {
+    MailboxOpening {
+        key: seed.mailbox_key(index).derive_pubkey(),
+        binding: Address::binding(identity, &seed.address_blind(index)),
+    }
+}
+
+/// `request` with a fresh nonce, signed by `key`.
+fn sign_with(request: PaymentRequest, key: &PrivateKey) -> Result<PaymentRequest, RequestError> {
+    PaymentRequest {
+        nonce: rand::make_rng::<StdRng>().random(),
+        signature: None,
+        ..request
+    }
+    .signed(key)
 }
 
 /// The wallet seed of BIP39 `entropy`: the first 32 bytes of the BIP39
@@ -5863,6 +5948,40 @@ mod tests {
         let again = Wallet::from_mnemonic(&mut rng, &words, LedgerRef::genesis());
         assert_eq!(again.identity(), w.identity());
         assert_eq!(again.address(), w.address());
+    }
+
+    /// An account's keys alone, with no prover, derive what a fresh wallet of
+    /// the same words and root derives, and sign a request it would sign.
+    #[test]
+    fn account_keys_are_a_fresh_wallets() {
+        let mut rng = rand::make_rng::<StdRng>();
+        let words = Mnemonic::from_entropy(&[5; 16]).unwrap();
+        let network = NetworkId::unbound();
+        let wallet = Wallet::from_mnemonic(&mut rng, &words, LedgerRef::genesis());
+        let keys = AccountKeys::from_mnemonic(&words, LedgerRef::genesis(), network).unwrap();
+        assert_eq!(keys.address(), wallet.address());
+        assert_eq!(keys.opening_at(3), wallet.opening_at(3));
+        assert_eq!(keys.mailbox_key(3), wallet.mailbox_key(3));
+        assert_eq!(keys.first_nullifier(), wallet.next_nullifier());
+        assert_eq!(keys.anchor(), wallet.anchor());
+        let request = keys
+            .signed_request(Chain::Test, Some("https://c.test".into()))
+            .unwrap();
+        assert_eq!(request.verify_for(Chain::Test, network), Ok(()));
+        let expected = wallet
+            .signed_request(Chain::Test, 0, Some("https://c.test".into()), None, None)
+            .unwrap();
+        assert_eq!(
+            PaymentRequest {
+                nonce: expected.nonce,
+                signature: None,
+                ..request
+            },
+            PaymentRequest {
+                signature: None,
+                ..expected
+            }
+        );
     }
 
     #[test]
