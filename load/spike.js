@@ -48,12 +48,26 @@
 // fetched and deleted by its recipient, signed. Real proof sizes are not
 // known while PCD proofs are stubs; this stands in for them.
 //
+// With SPIKE_FIXTURES (load/profile.sh spike sets it), the list bodies, the
+// transactions and the proof reads' signatures come fresh from the
+// `load_data --serve-spike` helper instead: each polling VU holds one list
+// body of its own, and each POST /tx signs a sigil of its own at the
+// current vRPC anchor. Each fixture request (the helper's inputs and
+// receipt verdicts, the explorer refresh) is bounded by FIXTURE_TIMEOUT_SECS
+// (10), which should stay below GRACE_SECS, so that a stalled one fails as a
+// timed-out request rather than being cut off by gracefulStop.
+//
 // Thresholds per level: the canary's p99 under CANARY_P99_MS (250), each
 // route's p95 under P95_MS (500; the wasm P95_WASM_MS, 2000; /create
 // P95_CREATE_MS, 2500, the server's own queue of challenges), failed requests
 // under ERR_RATE (1%) with each route's expected statuses, every check
 // passed, no operational /create failure (create_failed), no full backup,
-// no data exhausted, and no dropped canary iterations (the canary is cheap and has VUs to spare, so drops
+// no data exhausted, with SPIKE_FIXTURES no transaction left unsettled
+// (receipts_unverified: counted from before its POST /tx until it is refused
+// or its receipt verified, so an iteration cut off by gracefulStop anywhere
+// between leaves it at 1) and no fixture request left outstanding
+// (fixtures_outstanding, likewise, for one cut off mid-request), and no
+// dropped canary iterations (the canary is cheap and has VUs to spare, so drops
 // there mean k6 itself, or every service, could not keep up). Dropped
 // iterations elsewhere are reported, not failed. The faucet pays welcomes at
 // about 50 a second, so its backlog passes 100 and the server's surge makes
@@ -65,8 +79,8 @@ import exec from 'k6/execution';
 import { check, sleep } from 'k6';
 import { Counter, Gauge, Trend } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
-import { U, DATA, prng, pick, unhex, get, chain, hex32 } from './lib.js';
-import { run as submit, sigils, first as FIRST_SIGIL } from './publisher.js';
+import { U, DATA, prng, pick, unhex, get, chain, chainSample, hex32 } from './lib.js';
+import { run as submit, postTransaction, diagnostics, sigils, first as FIRST_SIGIL } from './publisher.js';
 
 const levels = (__ENV.LEVELS || '25,50,100,200,400').split(',').map(Number);
 const STEP = Number(__ENV.STEP_SECS || 20);
@@ -98,11 +112,14 @@ const P95_WASM_MS = Number(__ENV.P95_WASM_MS || 2000);
 const P95_CREATE_MS = Number(__ENV.P95_CREATE_MS || 2500);
 const CANARY_P99_MS = Number(__ENV.CANARY_P99_MS || 250);
 const ERR_RATE = Number(__ENV.ERR_RATE || 0.01);
+// The bound on each fixture request; keep it below GRACE_SECS.
+const FIXTURE_TIMEOUT = `${Number(__ENV.FIXTURE_TIMEOUT_SECS || 10)}s`;
 
 const welcomes = new SharedArray('welcomes', () => JSON.parse(open(`${__ENV.FAUCET_DATA || DATA}/welcomes.json`)));
 // The 4 KiB first uploads (every fourth fill key), with their read signatures' order kept.
 const backups = new SharedArray('backups', () => JSON.parse(open(`${DATA}/fill.json`)).filter((row) => row[2] === 4096));
-const lists = new SharedArray('lists', () => JSON.parse(open(`${DATA}/signed.json`)).lists);
+const fixtures = __ENV.SPIKE_FIXTURES;
+const lists = fixtures ? [] : new SharedArray('lists', () => JSON.parse(open(`${DATA}/signed.json`)).lists);
 // Only a 4 KiB backup's worth per VU: thousands of VUs each hold a copy.
 const content = new Uint8Array(open(`${DATA}/content.bin`, 'b')).slice(0, 4096);
 const rand = prng(__VU);
@@ -127,6 +144,12 @@ const skipped = new Counter('backups_skipped');
 const backupsFull = new Counter('backups_full');
 const backupsLimited = new Counter('backups_rate_limited');
 const exhausted = new Counter('data_exhausted');
+// With fixtures: transactions submitted whose outcome is not settled, 1 from
+// before POST /tx until it is refused (non-200) or its receipt verified.
+const unverified = new Counter('receipts_unverified');
+// With fixtures: fixture requests sent less those that returned, so one cut
+// off by gracefulStop is left counted.
+const outstanding = new Counter('fixtures_outstanding');
 // The level's length, recorded for table.sh's rates.
 const stepSecs = new Gauge('step_secs');
 
@@ -149,7 +172,7 @@ let proofBase = 0;
 const TX_STRIDE = Math.ceil(TX_RATE * STEP) + 1;
 levels.forEach((level, i) => {
   const startTime = `${i * (STEP + GRACE + 2)}s`;
-  const common = { executor: 'constant-arrival-rate', timeUnit: '1s', duration: `${STEP}s`, startTime, gracefulStop: `${GRACE}s`, tags: { level: String(level) } };
+  const common = { executor: 'constant-arrival-rate', timeUnit: '1s', duration: `${STEP}s`, startTime, gracefulStop: `${GRACE}s`, tags: { level: String(level), target: 'service' } };
   // VUs made mid-run take k6 a while (each runs the init code), so a
   // scenario starts with those it expects to need at once, `ready`. VU
   // counts derived from rates and times are rounded up: k6 takes integers.
@@ -181,7 +204,15 @@ levels.forEach((level, i) => {
     thresholds[`http_reqs{level:${level},name:${route},status:429}`] = ['count>=0'];
   }
   // Correctness, per level: every check passed, no operational /create
-  // failure, no new wallet's backup refused full, and no level out of data.
+  // failure, no new wallet's backup refused full, and no level out of data;
+  // with fixtures, no transaction left unsettled and no fixture request
+  // left outstanding.
+  if (fixtures) {
+    thresholds[`http_req_failed{level:${level},target:service}`] = [`rate<${ERR_RATE}`];
+    thresholds[`http_req_failed{level:${level},target:fixture}`] = ['rate==0'];
+    t('receipts_unverified', ['count==0']);
+    t('fixtures_outstanding', ['count==0']);
+  }
   t('checks', ['rate==1']);
   for (const m of ['create_failed', 'backups_full', 'data_exhausted']) t(m, ['count==0']);
   // Exported for the table, with no bound.
@@ -198,7 +229,7 @@ levels.forEach((level, i) => {
 const short = [
   [welcomes.length, base, 'welcome requests', 'FAUCET_WELCOMES'],
   [proofRows.length, PROOFS ? proofBase : 0, 'stand-in proofs', 'SPIKE_PROOFS'],
-  [sigils.length, TX_RATE > 0 ? FIRST_SIGIL + levels.length * TX_STRIDE : 0, 'sigils', 'LOAD_SIGILS'],
+  [sigils.length, !fixtures && TX_RATE > 0 ? FIRST_SIGIL + levels.length * TX_STRIDE : 0, 'sigils', 'LOAD_SIGILS'],
 ].filter(([have, want]) => have < want);
 if (short.length) {
   throw new Error(`the plan needs more data than it has: ${short.map(([have, want, what, knob]) => `${want} ${what}, not ${have} (${knob})`).join('; ')}`);
@@ -237,6 +268,7 @@ const json = { 'Content-Type': 'application/json' };
 
 export function wallet(data) {
   const n = Number(__ENV.ROW_BASE) + exec.scenario.iterationInTest;
+  if (exec.scenario.iterationInTest === 0) console.log(`phase-start ${exec.scenario.name} ${exec.scenario.startTime}`);
   // Bodies are dropped undecoded (responseType none): the bytes a wallet
   // takes are what crossed the wire, data_received of its scenario.
   get(`${U.web}/`, 'web index', { headers: browser, responseType: 'none' });
@@ -404,7 +436,7 @@ function admission(request, from, n) {
   if (!answer.welcome && answer.error === 'full') return refused.add(1, { error: 'full' });
   if (!answer.welcome) return failed.add(1, { error: String(answer.error) });
   accepted.add(1);
-  console.log(`welcome-accepted ${n}`);
+  console.log(`welcome-accepted ${n} accepted_ms=${Date.now()} start_ms=${exec.scenario.startTime} level=${exec.scenario.name}`);
   if (rounds) solvedQueued.add(1);
   admitMs.add((Date.now() - started) / 1000);
 }
@@ -418,7 +450,8 @@ export function proof() {
   const p = Number(__ENV.ROW_BASE) + exec.scenario.iterationInTest;
   const row = proofRows[p];
   if (row === undefined) return exhausted.add(1);
-  const [n, id, fetch, remove] = row;
+  const [n, id] = row;
+  const [fetch, remove] = fixtures ? fixture(`/proof/${p}`, (v) => Array.isArray(v) && v.length === 2 && v.every((a) => typeof a === 'string' && a.length > 0)) : row.slice(2);
   const [mailbox, opening] = boxes[n];
   if (!proofBody) {
     proofBody = new Uint8Array(64 + PROOF_BYTES);
@@ -443,15 +476,91 @@ export function proof() {
   if (got.status === 200) proofsDone.add(1);
 }
 
+// The helper only supplies test inputs. Every scenario tags its requests
+// `target:service`; these override that with `target:fixture`, so successful
+// fixture requests cannot dilute the measured service error rate. The scenario
+// carries the tag, not options.tags, which a `--tag` on the command line
+// replaces. The body is parsed and checked against `valid` inside the check,
+// so a malformed input fails a check before the iteration stops. The request
+// is counted outstanding until it returns (no finally: one cut off by
+// gracefulStop stays counted) and bounded by FIXTURE_TIMEOUT, so a stall
+// fails as status 0.
+function fixture(path, valid) {
+  outstanding.add(1);
+  const res = http.get(`${fixtures}${path}`, { tags: { name: 'fixture input', target: 'fixture' }, timeout: FIXTURE_TIMEOUT });
+  outstanding.add(-1);
+  let value;
+  const ok = check(res, {
+    'fixture available': (r) => r.status === 200,
+    'fixture well-formed': (r) => {
+      if (r.status !== 200) return false;
+      try {
+        value = r.json();
+      } catch (_) {
+        return false;
+      }
+      return valid(value);
+    },
+  });
+  if (!ok) throw new Error(`fixture ${path} returned ${res.status} or a malformed body`);
+  return value;
+}
+const isHex = (v) => typeof v === 'string' && v.length > 0 && v.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(v);
+
+// With fixtures, each VU holds one list body (VUs spread over the
+// mailboxes), refreshed every two minutes: the helper re-signs bodies older
+// than a minute, so a body is at most three minutes old when sent, inside
+// the courier's five-minute window.
+let liveList;
+let refreshListAt = 0;
 export function poll() {
-  http.post(`${U.courier}/list`, unhex(lists[exec.scenario.iterationInTest % lists.length]).buffer, {
+  if (fixtures && Date.now() >= refreshListAt) {
+    liveList = unhex(fixture(`/lists/${__VU}`, isHex));
+    refreshListAt = Date.now() + 120000;
+  }
+  const body = fixtures ? liveList : unhex(lists[exec.scenario.iterationInTest % lists.length]);
+  http.post(`${U.courier}/list`, body.buffer, {
     tags: { name: 'courier POST list' },
   });
 }
 
 // A pending coin's proofs, as the cycle asks them while it waits to land.
+// With fixtures, the sample is refreshed from the explorer every 30 s, the
+// next refresh scheduled before this one is tried. A recent window with
+// nothing landed (or an explorer error status, which the fixture error
+// threshold fails) keeps the last good sample, setup's at first. A refresh
+// that throws or yields a sample that is not well formed (roots and
+// nullifiers non-empty lists of non-empty strings) fails the check
+// `pending chain sample well-formed` and also keeps the last good sample,
+// so the iteration's vRPC reads still run. A sample past the node's
+// retention then fails the vRPC reads visibly, through the error thresholds.
+// The refresh is bounded by FIXTURE_TIMEOUT and counted outstanding until
+// it returns, as fixture() is.
+let recentChain;
+let refreshChainAt = 0;
+const strings = (v) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === 'string' && s.length > 0);
+const wellFormedSample = (c) => c !== null && typeof c === 'object' && strings(c.roots) && strings(c.nullifiers);
+// The refreshed sample, or `previous` when the refresh yields none.
+function refreshedChain(previous) {
+  let sample;
+  outstanding.add(1);
+  try {
+    sample = chainSample(16, { name: 'fixture chain sample', tags: { target: 'fixture' }, soft: true, timeout: FIXTURE_TIMEOUT });
+  } catch (e) {
+    sample = undefined;
+  }
+  outstanding.add(-1);
+  if (sample === null) return previous;
+  const ok = sample !== undefined && wellFormedSample(sample);
+  check(null, { 'pending chain sample well-formed': () => ok });
+  return ok ? sample : previous;
+}
 export function pending(data) {
-  const c = data.chain;
+  if (fixtures && Date.now() >= refreshChainAt) {
+    refreshChainAt = Date.now() + 30000;
+    recentChain = refreshedChain(recentChain);
+  }
+  const c = (fixtures && recentChain) || data.chain;
   const r = rand();
   const fresh = hex32(Math.floor(rand() * 2 ** 48) + 2 ** 49);
   if (r < 0.4) get(`${U.vrpc}/inclusion/${pick(rand, c.nullifiers)}`, 'vrpc inclusion');
@@ -460,7 +569,30 @@ export function pending(data) {
 }
 
 export function tx() {
-  submit();
+  if (!fixtures) return submit();
+  const n = FIRST_SIGIL + Number(__ENV.LEVEL_BASE) + exec.scenario.iterationInTest;
+  const { transaction, anchor } = fixture(`/tx/${n}`, (v) => v !== null && typeof v === 'object' && isHex(v.transaction) && v.anchor !== null && typeof v.anchor === 'object');
+  // Unsettled from before the POST until the node refuses it (a non-200,
+  // which postTransaction's check has already failed) or the helper's
+  // verdict passes: an iteration interrupted by gracefulStop anywhere
+  // between, after the node may have accepted it, records no check but
+  // leaves this at 1. The publisher's every-tenth /status and /health come
+  // after the outcome, so they cannot delay it.
+  unverified.add(1);
+  const res = postTransaction(n, transaction, true);
+  if (res.status !== 200) {
+    unverified.add(-1);
+    diagnostics(n);
+    return;
+  }
+  const receipt = Array.from(new Uint8Array(res.body), b => b.toString(16).padStart(2, '0')).join('');
+  outstanding.add(1);
+  const verdict = http.post(`${fixtures}/receipt/${n}`, JSON.stringify({ anchor, receipt }), {
+    headers: json, tags: { name: 'fixture receipt verification', target: 'fixture' }, timeout: FIXTURE_TIMEOUT,
+  });
+  outstanding.add(-1);
+  if (check(verdict, { 'publisher receipt verifies for the submitted transaction': r => r.status === 204 })) unverified.add(-1);
+  diagnostics(n);
 }
 
 export function canary() {

@@ -12,6 +12,12 @@ import { U, DATA, unhex } from './lib.js';
 
 const sigils = new SharedArray('sigils', () => JSON.parse(open(`${DATA}/sigils.json`)));
 const count = Number(__ENV.SEED_SIGILS || 3000);
+// A short sigils.json would leave the last iterations without a sigil: they
+// would throw, which no threshold counts, and the run would start with less
+// history than asked.
+if (sigils.length < count) {
+  throw new Error(`the plan needs more data than it has: ${count} sigils, not ${sigils.length} (SEED_SIGILS, or LOAD_SIGILS to generate more)`);
+}
 
 export const options = {
   scenarios: { seed: { executor: 'shared-iterations', vus: 8, iterations: count, maxDuration: '10m' } },

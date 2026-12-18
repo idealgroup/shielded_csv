@@ -23,14 +23,31 @@ export const options = plan(['publisher POST /tx', 'publisher GET /status', 'pub
 
 export function run() {
   const n = first + Number(__ENV.LEVEL_BASE || 0) + exec.scenario.iterationInTest;
-  const res = http.post(`${U.publisher}/tx`, unhex(sigils[n % sigils.length][1]).buffer, {
+  postTransaction(n, sigils[n % sigils.length][1]);
+  diagnostics(n);
+}
+
+export function postTransaction(n, transaction, requireReceipt = false) {
+  const res = http.post(`${U.publisher}/tx`, unhex(transaction).buffer, {
     tags: { name: 'publisher POST /tx' },
-    responseCallback: http.expectedStatuses(200, 409, 429),
+    responseCallback: requireReceipt ? http.expectedStatuses(200) : http.expectedStatuses(200, 409, 429),
     responseType: 'binary',
   });
   if (res.status === 429) backlogged.add(1);
   else if (res.status === 409) resent.add(1);
-  else if (check(res, { [`accepted with a ${receiptBytes}-byte receipt`]: (r) => r.status === 200 && r.body.byteLength === receiptBytes })) accepted.add(1);
+  if (requireReceipt || ![409, 429].includes(res.status)) {
+    const correctLength = check(res, {
+      [`accepted with a ${receiptBytes}-byte receipt`]: (r) => r.status === 200 && r.body.byteLength === receiptBytes,
+    });
+    if (correctLength) accepted.add(1);
+  }
+  return res;
+}
+
+// For every tenth transaction, the publisher's /status and /health. The
+// spike asks them only after a transaction's receipt is verified, so that
+// they cannot delay its outcome.
+export function diagnostics(n) {
   if (n % 10 === 0) {
     get(`${U.publisher}/status`, 'publisher GET /status');
     get(`${U.publisher}/health`, 'publisher GET /health');

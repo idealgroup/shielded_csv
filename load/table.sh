@@ -5,11 +5,12 @@
 # thresholds held. A steady run: one row per request name.
 #   load/table.sh summary.json
 # A spike run (load/spike.js): one column per level, one row per route's p95
-# (the canary's p99), then the level's failures, outcomes and bytes; MB/s
-# over the level's length: the run's step_secs, as the script recorded it,
-# else STEP_SECS (default 20). A tabs run (load/tabs.js): one row per level,
-# with the lists a second served without failing over that length, and the
-# iterations k6 dropped.
+# (the canary's p99), then the level's failures (service requests only when
+# the run tagged them, with fixture-helper failures in a row of their own),
+# outcomes and bytes; MB/s over the level's length: the run's step_secs, as
+# the script recorded it, else STEP_SECS (default 20). A tabs run
+# (load/tabs.js): one row per level, with the lists a second served without
+# failing over that length, and the iterations k6 dropped.
 if jq -e '.metrics | keys | any(startswith("http_req_duration{level:"))' "$1" >/dev/null; then
   jq -r --argjson step "${STEP_SECS:-20}" '.metrics as $m
     | ($m.step_secs.value // $step) as $step
@@ -20,7 +21,10 @@ if jq -e '.metrics | keys | any(startswith("http_req_duration{level:"))' "$1" >/
       (["level"] + ($levels | map(tostring))),
       ($routes[] as $r | [if ($r | startswith("health")) then "\($r) p99" else "\($r) p95" end]
         + ($levels | map($m["http_req_duration{level:\(.),name:\($r)}"] | if . == null then "-" else (if ($r | startswith("health")) then .["p(99)"] else .["p(95)"] end | cell) end))),
-      (["failed %"] + ($levels | map($m["http_req_failed{level:\(.)}"].value * 10000 | round / 100 | tostring))),
+      # Service requests only when the run tagged them (fixture requests
+      # apart); older summaries have only the aggregate of the level.
+      (["failed %"] + ($levels | map(($m["http_req_failed{level:\(.),target:service}"] // $m["http_req_failed{level:\(.)}"]).value * 10000 | round / 100 | tostring))),
+      (["fixture failed %"] + ($levels | map($m["http_req_failed{level:\(.),target:fixture}"].value | if . == null then "-" else (. * 10000 | round / 100 | tostring) end))),
       (["thresholds"] + ($levels | map(. as $l | [$m | to_entries[] | select(.key | test("[{,]level:\($l)[,}]") or endswith("{scenario:canary\($l)}")) | .value.thresholds // {} | to_entries[] | .value] | if any then "over" else "ok" end))),
       (["wallets"] + ($levels | map($m["iterations{scenario:wallets\(.)}"].count // 0 | tostring))),
       (["dropped iterations"] + ($levels | map(. as $l | [$m | to_entries[] | select(.key | test("^dropped_iterations\\{scenario:[a-z]+\($l)\\}$")) | "\(.key | capture("scenario:(?<s>[a-z]+)").s) \(.value.count)" | select(endswith(" 0") | not)] | if length == 0 then "0" else join(", ") end))),
@@ -37,6 +41,8 @@ if jq -e '.metrics | keys | any(startswith("http_req_duration{level:"))' "$1" >/
       (["create: refused \(if ($m | keys | any(startswith("create_failed"))) then "full" else "(all)" end)"] + ($levels | map($m["create_refused{level:\(.)}"].count // 0 | tostring))),
       (["create: failed"] + ($levels | map($m["create_failed{level:\(.)}"].count // "-" | tostring))),
       (["checks failed"] + ($levels | map($m["checks{level:\(.)}"].fails // "-" | tostring))),
+      (["receipts unverified"] + ($levels | map($m["receipts_unverified{level:\(.)}"].count // "-" | tostring))),
+      (["fixtures outstanding"] + ($levels | map($m["fixtures_outstanding{level:\(.)}"].count // "-" | tostring))),
       (["proofs delivered / full"] + ($levels | map("\($m["proofs_delivered{level:\(.)}"].count // 0) / \($m["proofs_full{level:\(.)}"].count // 0)"))),
       (["backups skipped"] + ($levels | map($m["backups_skipped{level:\(.)}"].count // 0 | tostring))),
       (["backups full (507)"] + ($levels | map($m["backups_full{level:\(.)}"].count // 0 | tostring))),

@@ -234,8 +234,9 @@ the solver and k6, which share the host. The spike uses its own
 dataset, `load/runs/data-spike`, with `LOAD_FILL_KEYS` (64,000) fill keys
 for one backup upload a wallet and `LOAD_SIGILS` (100,000) sigils, and
 20,000 welcome requests (`FAUCET_WELCOMES`; the default levels take
-15,505). A plan that needs more welcome requests, stand-in proofs or
-sigils than there are stops before it starts, naming the count to raise.
+15,505). A plan that needs more welcome requests or stand-in proofs than
+the dataset contains stops before it starts. The seeding step still needs
+its own sigils.
 
 Each new wallet is one iteration, made at `LEVELS` a second (25, 50, 100,
 200, 400), each level for `STEP_SECS` (20), with its own thresholds. A
@@ -288,6 +289,50 @@ deleted with signatures `load_data` made (`--proofs`, `SPIKE_PROOFS`
 8,000). Real proof sizes are unknown while PCD proofs are stubs, so this
 stands in for them.
 
+For a sustained spike, `profile.sh` starts the `load_data --serve-spike`
+example on loopback port 18320 (plus `PORT_OFFSET`) and sets
+`SPIKE_FIXTURES` for k6. It reads the same synthetic dataset and rendered
+config as the seeder. Each polling VU fetches one four-mailbox list body
+(`/lists/{VU}`, so the VUs spread over the mailboxes) and refreshes it
+every two minutes. The helper re-signs the bodies on demand once they are
+a minute old, so a body sent is at most three minutes old, within the
+courier’s five-minute clock window. Stand-in proof fetches and deletes
+receive fresh signatures for their fixture row.
+
+Each publisher iteration uses its own row and signs its transaction at a
+verified current vRPC window proof (cached for at most one second).
+Pending reads refresh their explorer sample every 30 seconds, scheduling
+the next refresh before trying this one. A recent sample with nothing
+landed keeps the last good one (setup's at first). A refresh that throws
+or returns a malformed sample (roots and nullifiers must be non-empty
+lists of non-empty strings) fails the `pending chain sample well-formed`
+check and also keeps the last good one, so the vRPC reads continue. A
+sample past the node's retention then fails the vRPC reads through the
+error thresholds. The spike requires HTTP 200 and the sequencing mode’s
+receipt length for every fresh transaction: under `profile.sh spike` a
+`429` or `409` on `POST /tx` fails the level's checks, including in a
+`CADDY=1` shared-address run, where the node's per-caller limits can
+answer it. The standalone `publisher.js`, and direct k6 runs without
+`SPIKE_FIXTURES`, still count them apart. The helper verifies the
+returned signature against the pinned publisher key, the exact fixture
+sigil and its original anchor. `receipts_unverified` counts the
+transactions submitted whose outcome is not settled: each is counted
+before its `POST /tx` and taken back when the node refuses it (a non-200,
+already a failed check) or the helper's verdict is `204`, so an accepted
+transaction left unverified fails the level, including when `gracefulStop`
+interrupts the iteration anywhere in between without recording a check.
+The publisher's every-tenth `/status` and `/health` follow the verdict.
+`fixtures_outstanding` counts fixture requests (helper inputs, receipt
+verdicts, explorer refreshes) sent but not returned, and must also end
+each level at 0. Each is bounded by `FIXTURE_TIMEOUT_SECS` (default 10),
+which should stay below `GRACE_SECS`, so a stalled one fails as a
+timed-out request rather than vanishing in an interrupted iteration.
+Fixture requests carry `target:fixture`
+and must all succeed. The service error threshold also runs on
+`target:service`, so extra generator requests cannot dilute it. The
+helper is stopped with the run. Direct k6 invocations without
+`SPIKE_FIXTURES` use the static, time-limited dataset.
+
 A level holds when the canary's p99 is under `CANARY_P99_MS` (250), every
 route's p95 under `P95_MS` (500), the wasm under `P95_WASM_MS` (2,000),
 `/create` under `P95_CREATE_MS` (2,500), fewer than `ERR_RATE` (1%) of
@@ -315,8 +360,12 @@ Deployed, a level-5 counter is drawn from 240 to 480 (15 to 30 at level 1,
 would take the CPU it is measuring. After k6, `profile.sh` reports how many welcomes
 were paid while the load ran and how many were still queued.
 `load/table.sh` prints one column a level: each route's p95, the canary's
-p99, failures, `/create` outcomes, checks failed, backups full, KB a wallet
-and MB/s over the level's length (`step_secs`, which the run records).
+p99, failures, `/create` outcomes, checks failed, receipts unverified and
+fixtures outstanding (`-` without fixtures), backups full, KB a wallet
+and MB/s over the level's length (`step_secs`, which the run records). Its
+`failed %` row counts `target:service` requests when the run has fixtures
+(all of the level's requests otherwise, and in older summaries), and
+`fixture failed %` the fixture helper's.
 
 ```sh
 cargo build --release --locked -p glass-cli --bin glass --example load_data --example faucet_data
@@ -331,19 +380,25 @@ On a target host, run `profile.sh` there with all processes on the one
 host. k6 then competes with the services for CPU. To keep it off the host,
 run k6 on a second machine and point `PUBLISHER`, `VRPC`, `ARCHIVE`,
 `COURIER`, `VALIDATOR`, `EXPLORER`, `FAUCET_URL`, `WELCOME_URL`, `WEB`,
-`CREATE_URL` and `SOLVER` at it. The data must still come from that node's config (`load_data --reuse
---config`, and `faucet_data` against its faucet), within the signed reads'
-ten minutes. Caddy keeps its own client address in `X-Forwarded-For`
-unless the k6 host is in its `trusted_proxies`. Without that, every wallet
-is one address, and `/create`'s per-address limits answer instead.
+`CREATE_URL` and `SOLVER` at it. Use fixtures from the same rendered node
+config. For a sustained external run, forward the helper’s loopback port
+over the private test connection and set `SPIKE_FIXTURES` to the
+forwarded URL on the generator. Static signed reads expire and
+genesis-anchored transactions age out. Caddy keeps its own client address
+in `X-Forwarded-For` unless the k6 host is in its `trusted_proxies`.
+Without that, every wallet is one address, and `/create`'s per-address
+limits answer instead.
 
 With `CADDY=1`, k6 reaches the node's services, the faucet (`/faucet`) and
 the web app (`/`) through Caddy (`deploy/Caddyfile`'s paths and timeouts).
 Seeding and `POST /create` still go direct. On one host every request then
 reaches the node as one address, `127.0.0.1`, and its per-caller limits
 answer most requests `429`. That is what a shared address does, so the run
-measures Caddy's cost for the static app and not capacity. The single-host faucet sends sealed
-payment uploads directly to the local courier by default. Set
+measures Caddy's cost for the static app and not capacity. A
+`profile.sh spike` run fails its levels' checks on any `429` or `409` to
+`POST /tx`, so there publisher throttling shows as failure. The
+single-host faucet sends sealed payment uploads directly to the local
+courier by default. Set
 `FAUCET_LOCAL_DELIVERY=false` to measure delivery through the proxy
 instead. macOS has only `127.0.0.1` on
 loopback, so k6's `--local-ips` cannot spread the clients here. A capacity
@@ -371,6 +426,9 @@ WEB=1 load/profile.sh spike -e LEVELS=10,25 -e STEP_SECS=12 -e GRACE_SECS=12 -e 
 Compare `delivered` and `faucet courier HTTP 429 responses` independently
 of `backups_rate_limited` and the publisher's `backlogged` count. The
 spike checks every public backup and still fails on throttled uploads.
+Under `profile.sh spike` a `429` or `409` on `POST /tx` also fails the
+level's checks, so a `backlogged` count above zero there means the spike
+failed; the standalone `publisher.js` counts them apart.
 For a low-rate control use `LEVELS=1,2`, `TABS=20` and `TX_RATE=1`.
 Keep the shared-address test as a pressure check. Confirm capacity with
 independent client addresses and the intended Linux services before launch.

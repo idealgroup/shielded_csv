@@ -46,6 +46,9 @@ use glass_core::testing::sigil_anchored;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_node::config::Config;
 
+#[path = "load_data/spike.rs"]
+mod spike;
+
 const CONTENT_BYTES: usize = 1024 * 1024;
 /// Backup sizes of the fill keys, cycled: 4 KiB, 32 KiB, 256 KiB, 1 MiB.
 const FILL_SIZES: [usize; 4] = [4 << 10, 32 << 10, 256 << 10, CONTENT_BYTES];
@@ -77,6 +80,9 @@ struct Args {
     /// courier URL.
     #[arg(long)]
     reuse: bool,
+    /// Serve fresh spike fixtures on this loopback port using the rendered test config.
+    #[arg(long)]
+    serve_spike: Option<u16>,
     /// Courier mailboxes in `signed.json`.
     #[arg(long, default_value_t = 500)]
     mailboxes: u64,
@@ -102,6 +108,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         seed,
         config,
         reuse,
+        serve_spike,
         mailboxes,
         proofs,
         proof_bytes,
@@ -118,6 +125,25 @@ fn generate(args: Args) -> anyhow::Result<()> {
     let network = NetworkArgs::default().network(&file)?;
     network.consensus.check_bounds()?;
     network.require_identity()?;
+    if let Some(port) = serve_spike {
+        let addr: std::net::SocketAddr = file
+            .vrpc
+            .addr
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture vRPC address"))?
+            .parse()?;
+        anyhow::ensure!(
+            addr.ip().is_loopback(),
+            "spike fixtures require a loopback vRPC"
+        );
+        let vrpc = glass_wallet::vrpc::VrpcClient::new(format!("http://{addr}"), network.consensus);
+        let publisher = network
+            .pinned_publisher()
+            .ok_or_else(|| anyhow::anyhow!("missing publisher verification key"))?;
+        return tokio::runtime::Runtime::new()?.block_on(spike::serve(
+            port, vrpc, publisher, courier, seed, mailboxes, &out,
+        ));
+    }
     let genesis = network.genesis();
     fs::create_dir_all(&out)?;
     let lock = fs::File::options()
@@ -132,12 +158,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
         hex::encode(StateRoot::of(&genesis).digest())
     );
     // A key's seed is its place under the run's seed.
-    let key_of = |n: u64| {
-        let mut bytes = [0u8; 32];
-        bytes[..8].copy_from_slice(&seed.to_le_bytes());
-        bytes[8..16].copy_from_slice(&n.to_le_bytes());
-        IDSeed(bytes)
-    };
+    let key_of = |n| fixture_key(seed, n);
     if !(reuse
         && fs::read_to_string(&stamp).ok().as_deref() == Some(expected.as_str())
         && ["content.bin", "sigils.json", "cas.json", "fill.json"]
@@ -291,30 +312,7 @@ fn signed_reads(
             row
         })
         .collect();
-    // The same mailboxes, LIST_BATCH to a body, signed over `POST /list`.
-    let list_message = mailbox_message(
-        &courier.origin,
-        "POST",
-        &format!("{}/list", courier.prefix),
-        t,
-    );
-    let lists: Vec<String> = (0..mailboxes)
-        .collect::<Vec<_>>()
-        .chunks(LIST_BATCH)
-        .map(|chunk| {
-            let mut body = t.to_be_bytes().to_vec();
-            for &n in chunk {
-                let key = key_of(2 << 32 | n).mailbox_key(0);
-                let opening = MailboxOpening {
-                    key: key.derive_pubkey(),
-                    binding: hash(Untagged, &[&[seed, n].map(u64::to_le_bytes).concat()]),
-                };
-                body.extend_from_slice(&opening.to_bytes());
-                body.extend_from_slice(&sign(&key, &list_message).0.serialize());
-            }
-            hex::encode(body)
-        })
-        .collect();
+    let lists = signed_lists(courier, seed, mailboxes, t);
     // Proofs spread over the mailboxes, each numbered (so its own id), with
     // the reads its recipient signs.
     anyhow::ensure!(
@@ -367,6 +365,45 @@ fn signed_reads(
     Ok(())
 }
 
+fn fixture_key(seed: u64, n: u64) -> IDSeed {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    bytes[8..16].copy_from_slice(&n.to_le_bytes());
+    IDSeed(bytes)
+}
+
+fn fixture_mailbox(seed: u64, n: u64) -> (PrivateKey, MailboxOpening) {
+    let key = fixture_key(seed, 2 << 32 | n).mailbox_key(0);
+    let opening = MailboxOpening {
+        key: key.derive_pubkey(),
+        binding: hash(Untagged, &[&[seed, n].map(u64::to_le_bytes).concat()]),
+    };
+    (key, opening)
+}
+
+fn signed_lists(courier: &PublicUrl, seed: u64, mailboxes: u64, t: u64) -> Vec<String> {
+    // The same mailboxes, LIST_BATCH to a body, signed over `POST /list`.
+    let list_message = mailbox_message(
+        &courier.origin,
+        "POST",
+        &format!("{}/list", courier.prefix),
+        t,
+    );
+    (0..mailboxes)
+        .collect::<Vec<_>>()
+        .chunks(LIST_BATCH)
+        .map(|chunk| {
+            let mut body = t.to_be_bytes().to_vec();
+            for &n in chunk {
+                let (key, opening) = fixture_mailbox(seed, n);
+                body.extend_from_slice(&opening.to_bytes());
+                body.extend_from_slice(&sign(&key, &list_message).0.serialize());
+            }
+            hex::encode(body)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +441,7 @@ mod tests {
                 seed,
                 config: config.clone(),
                 reuse: true,
+                serve_spike: None,
                 mailboxes: 1,
                 proofs: 0,
                 proof_bytes: 1,
@@ -464,6 +502,7 @@ mod tests {
                 seed: 1,
                 config: config.clone(),
                 reuse: true,
+                serve_spike: None,
                 mailboxes: 1,
                 proofs: 0,
                 proof_bytes: 1,
