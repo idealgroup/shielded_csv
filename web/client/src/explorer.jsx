@@ -17,7 +17,8 @@
 // the block alone until one does.
 
 import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingKeys, pendingState, standsOpen, readPublications, walletPublication, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { witnessMatches } from "./explorer-witness.js";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
@@ -248,7 +249,7 @@ function TxLink({ txid }) {
 function YoursMark({ nullifiers, mine }) {
   const count = nullifiers.filter((n) => mine.has(n)).length;
   if (!count) return null;
-  return <span className="text-[12px] font-semibold">{count === 1 ? "Wallet key match" : `${count} wallet key matches`}</span>;
+  return <span className="text-[12px] font-semibold">{count === 1 ? "Wallet nullifier match" : `${count} wallet nullifier matches`}</span>;
 }
 
 // A framed list that scrolls inside, like the wallet's history.
@@ -308,6 +309,46 @@ const OPS = {
   OP_IF: "Opens a branch that never runs, so the data in it costs nothing to validate.",
   OP_ENDIF: "Closes the branch.",
 };
+
+// Each excerpt comes from the node's raw witness element. A script push
+// header can interrupt a sigil, so leave it unmarked but keep it in the
+// copied string: Find on the Bitcoin explorer sees the header too.
+function RawWitness({ bundle, mine, focus }) {
+  const matches = useMemo(() => witnessMatches(bundle, focus ? new Set([focus]) : mine), [bundle, mine, focus]);
+  if (!matches.length) return null;
+  const hex = bundle.witness_hex;
+  const slice = (start, end) => hex.slice(start * 2, end * 2);
+  return (
+    <section aria-label="Raw witness" className="mt-3 rounded-[9px] border border-current p-3 text-[12px]">
+      <h3 className="font-semibold">Raw witness</h3>
+      <p>Input 0 · Witness item {bundle.witness_index + 1} · {bundle.carrier === "annex" ? "Taproot annex" : "Taproot script"}</p>
+      {matches.map(({ nullifier, spans }) => {
+        const start = spans[0].start;
+        const end = spans.at(-1).end;
+        return (
+          <div key={start} className="mt-2 border-t border-current pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>Bytes {formatDigits(start)}–{formatDigits(end - 1)}{!focus && <> · <Short hex={nullifier} /></>}</span>
+              <CopyButton label="Copy witness hex" value={slice(start, end)} className="h-7! px-2! text-[12px]!" />
+            </div>
+            <code className="mt-2 block select-text break-all text-[12px] leading-relaxed" dir="ltr">
+              {slice(Math.max(0, start - 8), start)}
+              {spans.map((span, i) => (
+                <Fragment key={span.start}>
+                  {i > 0 && slice(spans[i - 1].end, span.start)}
+                  <mark className="bg-black text-white dark:bg-white dark:text-black">{slice(span.start, span.end)}</mark>
+                </Fragment>
+              ))}
+              {slice(end, end + 8)}
+            </code>
+          </div>
+        );
+      })}
+      <p className="mt-2">The highlight marks the sigil bytes. Use Find on page to locate the copied hex in the transaction’s Witness field.</p>
+      {matches.some(({ spans }) => spans.length > 1) && <p>Unhighlighted bytes between sigil fragments are script push headers. The copy includes them.</p>}
+    </section>
+  );
+}
 
 // A transaction's publication (a bundle or a batch) as the DA chain carried
 // it, read by the node, or a validator-sequenced block no batch carries yet;
@@ -402,6 +443,7 @@ function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open, 
         {open && bundle !== undefined && (
           <Collapse key="publication">
             {publicationNotice(bundle) && <p className="mt-2 text-[12px]">{publicationNotice(bundle)}</p>}
+            <RawWitness bundle={bundle} mine={mine} />
             <Publication bundle={bundle} mine={mine} />
           </Collapse>
         )}
@@ -636,6 +678,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
                 {shown(n) && ready(n) && (
                   <Collapse key="sigil">
                     {publicationNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{publicationNotice(bundles[pathOf(n)])}</p>}
+                    <RawWitness bundle={bundles[pathOf(n)]} focus={n} />
                     <Parts parts={sigilParts(n, bundles[pathOf(n)])} />
                   </Collapse>
                 )}

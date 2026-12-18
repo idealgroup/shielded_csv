@@ -45,7 +45,7 @@
 //! - `GET /bundle/{txid}` — the publication a DA transaction carried,
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
 //!   signature, response, groups: [{ anchor, count, sigils: [{ nullifier,
-//!   commitment, anchor, nonce }] }], bytes }`, `response` the bundle's one
+//!   pubkey, commitment, anchor, nonce, tag }] }], bytes }`, `response` the bundle's one
 //!   BIP 458 aggregate and `nonce` each sigil's public nonce; a batch:
 //!   `{ kind: "batch", carrier, framing, count, response, blocks: [<block>],
 //!   bytes }`, `response` the batch's one BIP 458 aggregate over every sigil
@@ -55,7 +55,9 @@
 //!   validator sequencing the validator is the publisher. Hex
 //!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
-//!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
+//!   `bytes` the annex's or the leaf script's length. For Bitcoin transactions
+//!   `witness_hex` is that element and `witness_index` its index in input 0.
+//!   On Mutinynet read from
 //!   the chain, so `404` for a transaction without our marker or
 //!   publication, `502` if the backend cannot be read, and `429` once the
 //!   node's budget of backend lookups is spent (answers are remembered for a
@@ -91,7 +93,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
-use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart};
+use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart, WitnessElement};
 use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
@@ -302,7 +304,7 @@ const LOOKUP_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The memory a remembered answer keeps allocated: its payload, its framing
 /// parts (one per data push of a reveal, however short the push), and the
-/// framing's hex strings. An absence holds none.
+/// framing and witness hex strings. An absence holds none.
 fn held_bytes(answer: &Option<Carried>) -> usize {
     let Some(carried) = answer else {
         return 0;
@@ -321,6 +323,10 @@ fn held_bytes(answer: &Option<Carried>) -> usize {
         })
         .sum();
     carried.payload.capacity()
+        + carried
+            .witness
+            .as_ref()
+            .map_or(0, |w| w.witness_hex.capacity())
         + carried.framing.capacity() * std::mem::size_of::<FramingPart>()
         + strings
 }
@@ -460,6 +466,7 @@ pub fn bundles_from_memory(da: MemoryDa) -> BundleSource {
             };
             Ok(Some(Carried {
                 carrier: Carrier::Annex,
+                witness: None,
                 framing: vec![
                     FramingPart::AnnexPrefix {
                         hex: ANNEX_PREFIX.into(),
@@ -908,9 +915,11 @@ struct GroupView {
 #[derive(Serialize)]
 struct CompactSigilView {
     nullifier: String,
+    pubkey: String,
     commitment: String,
     anchor: String,
     nonce: String,
+    tag: String,
 }
 
 #[derive(Serialize)]
@@ -918,6 +927,8 @@ struct BundleView {
     verification: &'static str,
     kind: &'static str,
     carrier: Carrier,
+    #[serde(flatten)]
+    witness: Option<WitnessElement>,
     framing: Vec<FramingPart>,
     publisher: String,
     signature: String,
@@ -980,9 +991,11 @@ fn group_views(sigils: &[PublishedSigil]) -> Vec<GroupView> {
                 .iter()
                 .map(|s| CompactSigilView {
                     nullifier: s.nullifier().to_string(),
+                    pubkey: hex::encode(s.pubkey.to_bytes()),
                     commitment: hex::encode(s.msg.0),
                     anchor: hex::encode(s.anchor.to_le_bytes()),
                     nonce: hex::encode(s.nonce),
+                    tag: hex::encode(s.t),
                 })
                 .collect(),
         })
@@ -994,6 +1007,8 @@ struct BatchView {
     verification: &'static str,
     kind: &'static str,
     carrier: Carrier,
+    #[serde(flatten)]
+    witness: Option<WitnessElement>,
     framing: Vec<FramingPart>,
     count: usize,
     /// The batch's BIP 458 aggregate response over all its sigils.
@@ -1030,6 +1045,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
             verification: "not_checked",
             kind: "bundle",
             carrier: carried.carrier,
+            witness: carried.witness,
             framing: carried.framing,
             publisher: hex::encode(bundle.publisher.to_bytes()),
             signature: hex::encode(bundle.sig.0.serialize()),
@@ -1046,6 +1062,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
             verification: "not_checked",
             kind: "batch",
             carrier: carried.carrier,
+            witness: carried.witness,
             framing: carried.framing,
             count: batch.blocks.len(),
             response: hex::encode(batch.response),
@@ -1116,6 +1133,7 @@ mod tests {
     fn carried(len: usize) -> Carried {
         Carried {
             carrier: Carrier::Annex,
+            witness: None,
             framing: Vec::new(),
             payload: vec![0; len],
             bytes: len + 2,
@@ -1207,7 +1225,14 @@ mod tests {
         // A standard-size reveal: about 400 000 one-byte empty pushes.
         let empty_pushes = |pushes: usize| Carried {
             carrier: Carrier::Witness,
-            framing: vec![FramingPart::Data { bytes: 0 }; pushes],
+            witness: None,
+            framing: vec![
+                FramingPart::Data {
+                    bytes: 0,
+                    offset: 0
+                };
+                pushes
+            ],
             payload: Vec::new(),
             bytes: pushes,
         };
@@ -1240,8 +1265,12 @@ mod tests {
         with_hex.framing = vec![FramingPart::ControlBlock {
             hex: "ab".repeat(500),
         }];
+        with_hex.witness = Some(WitnessElement {
+            witness_index: 1,
+            witness_hex: "ff".repeat(4000),
+        });
         lookups.remember(txid(1), Some(with_hex), start);
-        assert!(lookups.bytes >= 1000);
+        assert!(lookups.bytes >= 9000);
 
         // A non-standard reveal can be larger than the whole bound: it is
         // served, not kept, and evicts nothing.
@@ -1379,6 +1408,8 @@ mod tests {
         let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(view["kind"], "bundle");
         assert_eq!(view["carrier"], "annex");
+        assert!(view.get("witness_hex").is_none());
+        assert!(view.get("witness_index").is_none());
         assert_eq!(view["bytes"], payload.len() + 2);
         assert_eq!(
             view["groups"][0]["sigils"][0]["nullifier"],
@@ -1832,7 +1863,11 @@ mod tests {
                     let payload = payload.clone();
                     Box::pin(async move {
                         Ok(Some(Carried {
-                            bytes: payload.len(),
+                            bytes: 2 + payload.len(),
+                            witness: Some(WitnessElement {
+                                witness_index: 1,
+                                witness_hex: format!("5000{}", hex::encode(&payload)),
+                            }),
                             payload,
                             carrier: Carrier::Annex,
                             framing: Vec::new(),
@@ -1851,6 +1886,19 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(value["kind"], kind.unwrap());
             assert_eq!(value["verification"], "not_checked");
+            assert_eq!(value["witness_index"], 1);
+            let groups = if kind == Some("batch") {
+                &value["blocks"][0]["groups"]
+            } else {
+                &value["groups"]
+            };
+            let sigil = &groups[0]["sigils"][0];
+            let entry: String = ["pubkey", "commitment", "nonce", "tag"]
+                .iter()
+                .map(|field| sigil[*field].as_str().unwrap())
+                .collect();
+            assert_eq!(entry.len(), 2 * 112);
+            assert!(value["witness_hex"].as_str().unwrap().contains(&entry));
             assert!(value.get("state").is_none());
             // The aggregate is the bundle's under L1 sequencing and the
             // batch's under validator sequencing, never a carried block's.

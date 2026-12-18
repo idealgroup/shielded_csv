@@ -55,7 +55,19 @@ pub(super) fn script(key: &XOnlyPublicKey, data: &[u8]) -> ScriptBuf {
 /// The parts of an envelope leaf script: its key and its data pushes, in order.
 pub(super) struct Envelope<'a> {
     pub key: &'a [u8],
-    pub pushes: Vec<&'a [u8]>,
+    /// Byte ranges of the data in the original script, after each push prefix.
+    pub pushes: Vec<std::ops::Range<usize>>,
+    script: &'a Script,
+}
+
+impl Envelope<'_> {
+    pub fn payload(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(self.pushes.iter().map(|push| push.len()).sum());
+        for push in &self.pushes {
+            data.extend_from_slice(&self.script.as_bytes()[push.clone()]);
+        }
+        data
+    }
 }
 
 /// The parts of an envelope leaf script. `None` for any script that is not
@@ -83,23 +95,27 @@ pub(super) fn parse(script: &Script) -> Option<Envelope<'_>> {
     }
     let mut pushes = Vec::new();
     loop {
-        match next()? {
-            Instruction::PushBytes(chunk) => pushes.push(chunk.as_bytes()),
+        match instructions.next()?.ok()? {
+            Instruction::PushBytes(chunk) => {
+                let end = script.len() - instructions.as_script().len();
+                pushes.push(end - chunk.len()..end);
+            }
             Instruction::Op(OP_ENDIF) => break,
             Instruction::Op(_) => return None,
         }
     }
     // Nothing may follow, not even bytes that do not parse.
-    instructions
-        .next()
-        .is_none()
-        .then_some(Envelope { key, pushes })
+    instructions.next().is_none().then_some(Envelope {
+        key,
+        pushes,
+        script,
+    })
 }
 
 /// The payload of an envelope leaf script: its data pushes concatenated.
 #[cfg(test)]
 pub(super) fn payload(script: &Script) -> Option<Vec<u8>> {
-    parse(script).map(|envelope| envelope.pushes.concat())
+    parse(script).map(|envelope| envelope.payload())
 }
 
 #[cfg(test)]
