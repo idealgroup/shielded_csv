@@ -16,7 +16,7 @@ use glass_core::{
         BlockCommitment, HistoricalNonInclusion, LedgerRef, SigilInclusion,
         accumulator::{HistoryExtension, ReceivedAbsence},
         sigil_log::SigilRecord,
-        tree::{CountedPath, GapProof, Path},
+        tree::{CountedPath, Frontier, GapProof, Path},
     },
     parameters::SEND_SLOTS,
     relations::{
@@ -73,6 +73,13 @@ fn siblings<const D: usize>(path: &Path) -> Result<Siblings<D>, RelationError> {
         .as_slice()
         .try_into()
         .map_err(|_| RelationError::Violated("a path is not of its tree's depth"))
+}
+
+/// The first free position's path of a tree an append extends; a full
+/// tree takes none.
+fn frontier<const D: usize>(tree: &Frontier<D>) -> Result<&Path, RelationError> {
+    tree.path()
+        .ok_or(RelationError::Violated("the tree is full"))
 }
 
 fn ledger_ref(l: &LedgerRef) -> object::LedgerRef {
@@ -324,7 +331,7 @@ pub fn send<P: AccountProver>(
     let w = t::Send::from_frontier(
         account(&state.state, state.blind()),
         coins.map(|c| out_coin(&c)),
-        &siblings(&state.state.pending.path)?,
+        &siblings(frontier(&state.state.pending)?)?,
         next.to_le_bytes(),
     );
     let children = [state.proof.commitment.0, [0; 32]];
@@ -428,7 +435,7 @@ pub fn ratchet(
     let w = t::Ratchet::new(
         prepared(statement, landing)?,
         account(finalised, blind),
-        &siblings(&finalised.finalisations.path)?,
+        &siblings(frontier(&finalised.finalisations)?)?,
         ratcheted.next_slot,
         next.to_le_bytes(),
     );

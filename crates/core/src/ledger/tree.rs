@@ -14,8 +14,8 @@
 //!   `H_LEDGER(root ‖ N)` ([`bound_root`]): the history's root is the
 //!   [`StateRoot`](super::StateRoot) a validator signs. One root extends
 //!   another by a [`PrefixProof`], and an append needs the tree's
-//!   [`Frontier`], the path of its first free position. It holds fewer than
-//!   `4^D` leaves, so that position always exists.
+//!   [`Frontier`], the path of its first free position. It holds at most
+//!   `4^D` leaves; a full one takes no append.
 //! - An [`IndexedTree`] is a tree of gap leaves `H_GAP(key ‖ next ‖ head)`
 //!   over the 32-byte keys in byte order, with sentinels `0^32` and `1^256`:
 //!   leaf 0 is the sentinel gap, and each insert rewrites the gap holding the
@@ -73,6 +73,11 @@ fn digit(index: u64, level: usize) -> usize {
 /// Whether `index` is a position of a tree of depth `D`.
 fn in_range<const D: usize>(index: u64) -> bool {
     2 * D >= 64 || index >> (2 * D) == 0
+}
+
+/// Whether a tree of depth `D` holds `n` leaves: `n ≤ 4^D`.
+fn holds<const D: usize>(n: u64) -> bool {
+    n == 0 || in_range::<D>(n - 1)
 }
 
 /// The four children of a node: `siblings` in slot order around `at` in
@@ -453,7 +458,7 @@ pub fn bound_root(root: &Digest, n: u64) -> Digest {
 }
 
 /// A [`Tree`] whose root binds its leaf count ([`bound_root`]), verified from
-/// root to root; it holds fewer than `4^D` leaves.
+/// root to root; it holds at most `4^D` leaves.
 #[derive(Debug, Clone, Default)]
 pub struct CountedTree<const D: usize>(Tree<D>);
 
@@ -511,58 +516,69 @@ impl PrefixProof {
     }
 }
 
-/// A [`CountedTree`] reduced to the path of its first free position: what
-/// appending needs beside the root, and a prover's append witness. The
-/// default is the empty tree's.
+/// A [`CountedTree`] reduced to what appending needs beside the root, and
+/// a prover's append witness: the path of its first free position, or once
+/// it holds `4^D` leaves and takes no append, its raw root. The default is
+/// the empty tree's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Frontier<const D: usize> {
-    /// The first free position's path: its index is the tree's count.
-    pub path: Path,
+pub enum Frontier<const D: usize> {
+    /// Fewer than `4^D` leaves: the first free position's path, whose index
+    /// is the count.
+    Open(Path),
+    /// `4^D` leaves: the raw root.
+    Full(Digest),
 }
 
 impl<const D: usize> Default for Frontier<D> {
     fn default() -> Self {
-        Self {
-            path: Path {
-                index: 0,
-                siblings: (0..D).map(|k| [empty_root(k); 3]).collect(),
-            },
-        }
+        Self::Open(Path {
+            index: 0,
+            siblings: (0..D).map(|k| [empty_root(k); 3]).collect(),
+        })
     }
 }
 
 impl<const D: usize> Frontier<D> {
     /// The tree's raw root.
     fn raw_root(&self) -> Digest {
-        self.path.root(&ZERO_DIGEST)
+        match self {
+            Self::Open(path) => path.root(&ZERO_DIGEST),
+            Self::Full(root) => *root,
+        }
     }
 
     /// The tree's raw root and leaf count: the pair its bound root is the
     /// hash of, as [`CountedTree::reference_at`] gives it.
     pub fn reference(&self) -> (Digest, u64) {
-        (self.raw_root(), self.path.index)
+        (self.raw_root(), self.leaf_count())
     }
 
     /// The tree's root, bound to its count ([`bound_root`]).
     pub fn root(&self) -> Digest {
-        bound_root(&self.raw_root(), self.path.index)
+        bound_root(&self.raw_root(), self.leaf_count())
     }
 
     /// The tree's leaf count.
     pub fn leaf_count(&self) -> u64 {
-        self.path.index
+        match self {
+            Self::Open(path) => path.index,
+            Self::Full(_) => 1 << (2 * D),
+        }
     }
 
-    /// The frontier once `leaf` is appended; `None` when the tree would then
-    /// hold `4^D` leaves.
-    pub fn append(&self, leaf: &Digest) -> Option<Self> {
-        let n = self.path.index;
-        let next = n.checked_add(1)?;
-        if !in_range::<D>(next) || self.path.siblings.len() != D {
-            return None;
+    /// The first free position's path; `None` once the tree is full.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Open(path) => Some(path),
+            Self::Full(_) => None,
         }
-        let mut siblings = self.path.siblings.clone();
+    }
+
+    /// The frontier once `leaf` is appended; `None` when the tree is full.
+    pub fn append(&self, leaf: &Digest) -> Option<Self> {
+        let path = self.path().filter(|path| path.siblings.len() == D)?;
+        let n = path.index;
+        let mut siblings = path.siblings.clone();
         let mut current = *leaf;
         for (level, slot) in siblings.iter_mut().enumerate() {
             let d = digit(n, level);
@@ -571,17 +587,16 @@ impl<const D: usize> Frontier<D> {
                 // Position `n + 1` sits in the next slot of this node; the
                 // levels below it start empty subtrees.
                 *slot = siblings_of(&c, d + 1);
-                break;
+                return Some(Self::Open(Path {
+                    index: n + 1,
+                    siblings,
+                }));
             }
             *slot = [empty_root(level); 3];
             current = node(&c);
         }
-        Some(Self {
-            path: Path {
-                index: next,
-                siblings,
-            },
-        })
+        // Every digit was 3: `leaf` filled the last position.
+        Some(Self::Full(current))
     }
 }
 
@@ -592,7 +607,7 @@ impl<const D: usize> CountedTree<D> {
     }
 
     pub(crate) fn check_files(dir: &FsPath, leaves: u64, nodes: u64) -> io::Result<()> {
-        if !in_range::<D>(leaves) {
+        if !holds::<D>(leaves) {
             return Err(inconsistent());
         }
         Tree::<D>::check_files(dir, leaves, nodes)
@@ -605,7 +620,7 @@ impl<const D: usize> CountedTree<D> {
 
     /// Truncate back to a checkpoint ([`Tree::truncate`]).
     pub fn truncate(&mut self, leaves: u64, nodes: u64) -> io::Result<()> {
-        if !in_range::<D>(leaves) {
+        if !holds::<D>(leaves) {
             return Err(inconsistent());
         }
         self.0.truncate(leaves, nodes)
@@ -626,11 +641,11 @@ impl<const D: usize> Accumulator for CountedTree<D> {
 
     /// # Panics
     ///
-    /// When the tree would then hold `4^D` leaves; callers refuse that first.
+    /// When the tree is full; callers refuse that first.
     fn append(&mut self, item: Digest) {
         assert!(
-            in_range::<D>(self.0.leaf_count() + 1),
-            "a counted tree holds fewer than 4^D leaves"
+            in_range::<D>(self.0.leaf_count()),
+            "a counted tree holds at most 4^D leaves"
         );
         self.0.append(item);
     }
@@ -660,7 +675,7 @@ impl<const D: usize> InclusionAccumulator for CountedTree<D> {
     fn verify_inclusion(root: &Digest, item: &Digest, proof: &CountedPath) -> bool {
         proof.path.index < proof.n
             && proof.path.siblings.len() == D
-            && in_range::<D>(proof.n)
+            && holds::<D>(proof.n)
             && bound_root(&proof.path.root(item), proof.n) == *root
     }
 
@@ -704,26 +719,22 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
         if !Self::proves_newest(newest) {
             return None;
         }
-        let frontier = Frontier::<D> {
-            path: newest.path.clone(),
-        }
-        .append(leaf)?;
+        let frontier = Frontier::<D>::Open(newest.path.clone()).append(leaf)?;
+        let siblings = &frontier.path()?.siblings;
         Some(PrefixProof {
             from: newest.n,
             to: newest.n,
-            old: frontier.path.siblings.clone(),
-            new: frontier.path.siblings,
+            old: siblings.clone(),
+            new: siblings.clone(),
             next: empty_root(0),
         })
     }
 
     fn frontier(&self) -> Frontier<D> {
         let n = self.0.leaf_count();
-        Frontier {
-            path: self
-                .0
-                .path_at(n, n)
-                .expect("a counted tree has a free position"),
+        match self.0.path_at(n, n) {
+            Some(path) => Frontier::Open(path),
+            None => Frontier::Full(self.0.root()),
         }
     }
 
@@ -1294,9 +1305,10 @@ mod tests {
         }
     }
 
+    /// A counted tree may fill its last position, and its leaves open
+    /// there; a prefix proof reaches only a tree with a free position.
     #[test]
-    fn counted_proofs_require_a_free_position() {
-        // A plain tree may fill its last position. A counted tree cannot.
+    fn a_full_counted_tree_opens_but_extends_nothing() {
         let mut tree = Tree::<1>::default();
         for i in 0..4 {
             tree.append(leaf(i));
@@ -1306,9 +1318,14 @@ mod tests {
             n: 4,
             path: tree.path_at(3, 4).unwrap(),
         };
-        assert!(!CountedTree::<1>::verify_inclusion(
+        assert!(CountedTree::<1>::verify_inclusion(
             &full,
             &leaf(3),
+            &opening
+        ));
+        assert!(!CountedTree::<1>::verify_inclusion(
+            &full,
+            &leaf(2),
             &opening
         ));
 
@@ -1321,7 +1338,7 @@ mod tests {
     }
 
     /// An append through the frontier is the tree's, every step of the way,
-    /// and the last position stays free.
+    /// up to the last position.
     #[test]
     fn frontier_appends_match_the_tree() {
         let mut tree = CountedTree::<2>::default();
@@ -1332,7 +1349,6 @@ mod tests {
             assert_eq!(frontier.root(), tree.get_root());
             assert_eq!(frontier, tree.frontier());
         }
-        assert_eq!(frontier.append(&leaf(15)), None);
         let root = frontier.root();
         let opening = tree.get_inclusion_proof(&14).unwrap();
         assert!(CountedTree::<2>::verify_tip_inclusion(
@@ -1354,6 +1370,14 @@ mod tests {
             13,
             &older
         ));
+        // The last leaf fills the tree, which then takes no append.
+        let full = frontier.append(&leaf(15)).unwrap();
+        tree.append(leaf(15));
+        assert_eq!(full.leaf_count(), 16);
+        assert_eq!(full.root(), tree.get_root());
+        assert_eq!(full, tree.frontier());
+        assert_eq!(full.path(), None);
+        assert_eq!(full.append(&leaf(16)), None);
         tree.truncate_to(9).unwrap();
         assert_eq!(tree.get_root(), tree.frontier().root());
         assert_eq!(tree.frontier().leaf_count(), 9);

@@ -1917,6 +1917,13 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 29 states the account relations as the MORPS circuit
+does: an append tree holds up to `4^D` leaves, so a Send may fill the
+pending tree's last position and a Ratchet the finalisations', and
+ReceiveDeposit requires an anchor holding a block; the circuit pins the
+deposit leaf `H_SIGIL(d ‖ 0 ‖ 0)`'s two other slots to zero, as the clear
+relation already did, which changes the MORPS key. Ingest is unchanged. Wallet
+keyfile format 56 holds an account's frontiers as open or full.
 Consensus version 28 makes a published sigil's leaf `H_PUBL`, kind `0x46`,
 over its pair, its publisher and its nullifier's list head after its block.
 Ledger sidecar format 29 holds each sigil record's head in place of its

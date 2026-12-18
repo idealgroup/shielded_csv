@@ -14,6 +14,8 @@
 //!   disproves with `own`, prepares at the `within` form, and Bob and her
 //!   own Ratchet accept it.
 //!
+//! [`filled_pending`] has Alice fill her pending tree instead.
+//!
 //! Spam is signed under her nullifier's key with a tag that is not her MAC.
 
 use glass_core::{
@@ -548,4 +550,21 @@ pub fn spam_within<P: AccountProver>(prover: &P, window: u32) -> Outcome<P> {
         prepared: vec![stale, prepared],
         received,
     }
+}
+
+/// Alice Sends until her pending tree holds `4^D_P` coins, the last Send
+/// filling its last position, and the Send after it is refused: the
+/// tree's count.
+pub fn filled_pending<P: AccountProver>(prover: &P, window: u32) -> u64 {
+    let (_, mut alice, ..) = funded(prover, window);
+    while let Ok(coins) = alice.state.send(&[]) {
+        let claimed = alice.record();
+        alice.account = prover
+            .send(alice.account, claimed, &coins, BLIND, SEED)
+            .unwrap();
+    }
+    let fillers = alice.record().coins_for(&[]);
+    let refused = prover.send(alice.account.clone(), alice.record(), &fillers, BLIND, SEED);
+    assert!(refused.is_err(), "a Send past a full pending tree");
+    alice.record().pending_root().n
 }

@@ -144,8 +144,10 @@ who moves.
   publisher zero, and a published sigil's is `H_PUBL(auth ‖ publisher ‖
   head)` (`0x46`, `object::publ`, whose head the landing reads), not
   `hash_bytes(vk ‖ sig)` (compat doc §3.5, `object::sigil::SD`); the block
-  leaf's `daHeight` is the block's ordinal under validator sequencing. No
-  constraint reads the withdrawal commitment, `sd` or `daHeight`.
+  leaf's `daHeight` is the block's ordinal under validator sequencing. The
+  deposit publication pins `sd` and publisher to zero
+  (`gadget::published`); no constraint reads the withdrawal commitment or
+  `daHeight`.
 - Reserve or drop `coin_stmt` (`0x0D`) and `coin` (`0x18`): shielded_csv has
   no coin proof. The deposit objects stay live: `coin_id::DEP` (`0x12`),
   `dep_nf` (`0x16`) and `ReceiveDeposit` are the spec's deposit construction

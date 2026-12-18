@@ -105,7 +105,12 @@ pub const DISPROVE_ENTRIES: usize = 56;
 // publisher ‖ head)` (kind 0x46), binding the head of its nullifier's list
 // after its block and no part of its signature, and the deposit sigil's
 // `H_SIGIL(d ‖ 0 ‖ 0)`.
-pub const CONSENSUS_VERSION: u32 = 28;
+// Version 29 states the relations as the MORPS circuit does: an append tree
+// holds up to `4^D` leaves, so a Send may fill the pending tree's last
+// position and a Ratchet the finalisations', and ReceiveDeposit requires an
+// anchor holding a block; the circuit pins the deposit leaf's two other
+// slots to zero, as the clear relation already did.
+pub const CONSENSUS_VERSION: u32 = 29;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

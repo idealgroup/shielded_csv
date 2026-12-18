@@ -5516,6 +5516,10 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 56 holds an account's append-tree
+frontiers as open or full; it belongs to consensus version 29, and no
+earlier format is read.
+
 Wallet keyfile and backup format 53 keeps the coins of failed incoming
 payments (`Wallet::failed_incoming`), without their proofs or sigils; it
 belongs to consensus version 28, and no earlier format is read.

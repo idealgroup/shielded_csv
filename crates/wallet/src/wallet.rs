@@ -337,6 +337,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 56 holds an account's append-tree frontiers as open or full
+// (consensus version 29).
 // Format 55 holds sigils and list entries with a 16-byte tag.
 // Format 54 holds sigils anchored by their anchor's leaf count, 8 bytes,
 // in place of its 32-byte root (consensus version 28).
@@ -431,7 +433,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 55;
+const KEYFILE_FORMAT: u32 = 56;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -7197,8 +7199,8 @@ mod tests {
                 ))
             ),
             (
-                4242,
-                "0fa67244f549af3fb07f8c6662c91455b0d52b5869edccfcbe531da09c8d05b8".to_string()
+                4244,
+                "85f40cc9862efa435ae803f931cb392ee15493e8b24b6e3186438bcde1458bc1".to_string()
             )
         );
     }

@@ -431,6 +431,16 @@ const COMMON: [Kind; 6] = [
 /// (a) The uncontested history fills every transition as glass-core
 /// states it, the finalised Prepare after the Ratchet and the Receive of
 /// the coin it re-delivers among them.
+/// The Send that fills the pending tree's last position fills as Mock
+/// accepts it, and the Send after it is refused by both.
+#[test]
+fn a_send_filling_the_pending_tree_fills_as_glass_core_states_it() {
+    let capacity = 1 << (2 * glass_core::parameters::PENDING_DEPTH);
+    assert_eq!(history::filled_pending(&Shadow, B), capacity);
+    let sends = FILLED.with(|f| f.borrow().iter().filter(|k| **k == Kind::Send).count());
+    assert_eq!(sends as u64, capacity / SEND_SLOTS as u64);
+}
+
 #[test]
 fn an_uncontested_history_fills_as_glass_core_states_it() {
     let outcome = history::uncontested(&Shadow, B);

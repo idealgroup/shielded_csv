@@ -223,7 +223,7 @@ which any holder of the block can serve.
 | Send | 33 | 35 | 3 | 2,004 |
 | Ratchet | 93 | 97 | 2 | 1,478 |
 | Receive | 159 | 163 | 3 | 3,079 |
-| ReceiveDeposit | 132 | 132 | 3 | 2,428 |
+| ReceiveDeposit | 132 | 132 | 3 | 2,432 |
 | Disprove (new, `A` index 6) | — | 179 | 51 | 2,882 |
 | Prepare (`P`) | 18 | 23 | 1 | 309 |
 
