@@ -680,3 +680,11 @@ network:
 ```sh
 npm test
 ```
+
+### MORPS networks
+
+When the network description sets `morps_key`, the browser and Node SDK
+load `morps-keys.bin` beside `manifest.json` before wallet use. Include it
+when mirroring a source locally. The wallet checks the public directory
+against the network's family. Keep the network pin with your trusted
+configuration when pinning a module build.

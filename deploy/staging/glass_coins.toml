@@ -1,6 +1,6 @@
 # Network configuration template for
 # .github/workflows/deploy-staging.yml: a wallet on a network of its own
-# that differs from the demo network (deploy/glass_coins.toml) in five ways.
+# that differs from the demo network (deploy/glass_coins.toml) and uses MORPS.
 # The validator sequences it (`sequencing`, [validator] block_time_ms), as
 # a rehearsal of the mainnet network, with its 2 s block time and its
 # commit-reveal witness carrier (`da_publish`, as on the demo network); the
@@ -51,6 +51,11 @@ nonce = "9384b8016e2e3668a4c05934bd0975be59576402b68c3222727cb39fe7634b2b"
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
 sequencing = "validator"
 
+# Public proof family, part of the network ID. The native services use
+# the same public directory the browser gets from /morps-keys.bin.
+morps_key = "fec149a0b3ef79b6084db6a9d067fda1c8502d22c4373ef98de7c38883711d57"
+morps_keys = "/etc/glass-faucet-test/morps-keys.bin"
+
 # The genesis deposit, which funds the faucet: block 1 pays it to the
 # faucet's address (docs/wallet.md, Faucet). On each reset the host makes
 # the new network's faucet wallet in [faucet] data_dir and puts its address
@@ -92,12 +97,9 @@ enable = true
 addr = "127.0.0.1:9520"
 # The validator's one key, an XMSS service key (hex, 49 bytes): it signs
 # roots, blocks and receipts (under validator sequencing it is the
-# publisher), and wallets pin it. PLACEHOLDER: no key exists for this network
-# yet. Generate one offline with `glass node keygen --data-dir <data_dir>`
-# (docs/consensus.md, The validator key) and put the 98 hex digits it prints
-# here;
-# until then the node refuses to run the validator, and an app built from
-# this file stops at the build.
+# publisher), and wallets pin it. The workflow fills this placeholder
+# from the staging Environment's public STAGING_VALIDATOR_SERVICE_KEY.
+# Generate the matching signer offline on staging (docs/consensus.md).
 service_key = "STAGING_VALIDATOR_SERVICE_KEY"
 # The key file keygen wrote, on this host alone (mode 600), the leaves it was
 # generated over, and the duties' leaf stores, which must outlive every

@@ -215,6 +215,8 @@ class MainNode(unittest.TestCase):
         (self.stage / 'node.env').write_text('GLASS_DA_SECRET=00\n')
         for name in STAGED:
             (self.stage / name).write_text((ROOT / 'deploy' / name).read_text())
+        # Public proof file installation is exercised in test_morps_release.
+        (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
         self.host.state.write_text(json.dumps(dict(calls=[], clock=0, curls=0, restarts=0,
                                                    running=True, faucet_active=faucet_active)))
         self.log.write_text('')

@@ -4,7 +4,8 @@ The [mainnet workflow](../../.github/workflows/deploy-mainnet.yml) installs
 one validator network, its wallet and SDK, courier and encrypted backups,
 faucet with GitHub and X sign-in, X names and tips, and a read-only check
 of two independent payout services. The DA node publishes witness batches
-through Bitcoin Core. **Recursive proofs are stubs. Demo issuance has no
+through Bitcoin Core. This template pins MORPS recursive proofs.
+**Demo issuance has no
 BTC backing. This software is unaudited and for test funds only.** A network
 check or a post on X cannot secure a real payout pool against unbacked
 issuance. Operators must accept and bound that risk independently.
@@ -325,8 +326,18 @@ cargo build --release --locked -p glass-cli
 stage=$(mktemp -d)
 cp web/client/network.json "$stage/network.json"
 python3 deploy/mainnet/render.py "$stage" "$stage/network.json" "$(git rev-parse --short HEAD)"
-target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network > "$stage/network-id"
+python3 deploy/morps-release.py build target/release/glass "$stage/glass_coins_mainnet.toml" "$stage" > "$stage/network-id"
 ```
+
+The release helper generates the public MORPS directory locally and checks
+its family against the node and wallet pins. The host installs the same
+public file from the app archive at `/etc/glasscoins/morps-keys.bin`.
+Update the root-owned release receiver to accept `morps-release.py` before
+dispatch. The wallet, SDK, faucet, bridge follower and Lightning wallet
+must all use the pinned family. Check both providers with real proofs and
+verify rejection of malformed proofs before approving launch. Changing the
+family changes the network ID. An installed directory mismatch stops a
+deploy and requires investigation.
 
 ## Payout services
 

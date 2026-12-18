@@ -14,22 +14,35 @@ fn faucet_network_prints_the_configs_network_identity() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-network-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let config = std::fs::read_to_string(
+    let template = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
     )
-    .unwrap()
-    .replace("/var/lib/glasscoins/", &format!("{}/", dir.display()))
-    .replace(
-        "\"VALIDATOR_SERVICE_KEY\"",
-        &format!(
-            "\"{}\"",
-            hex::encode(
-                glass_core::testing::test_service_key(5)
-                    .public_key()
-                    .to_bytes()
-            )
-        ),
-    );
+    .unwrap();
+    // The faucet loads the network's prover, so the config's MORPS
+    // directory must be the one its `morps_key` names.
+    let keys = dir.join("morps-keys.bin");
+    let keygen = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+        .args(["morps", "keygen"])
+        .arg(&keys)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success());
+    let family = String::from_utf8(keygen.stdout).unwrap();
+    assert!(template.contains(&format!("morps_key = \"{}\"", family.trim_end())));
+    let config = template
+        .replace("/etc/glasscoins/morps-keys.bin", keys.to_str().unwrap())
+        .replace("/var/lib/glasscoins/", &format!("{}/", dir.display()))
+        .replace(
+            "\"VALIDATOR_SERVICE_KEY\"",
+            &format!(
+                "\"{}\"",
+                hex::encode(
+                    glass_core::testing::test_service_key(5)
+                        .public_key()
+                        .to_bytes()
+                )
+            ),
+        );
     let identity = |config: &str| {
         let path = dir.join("glass_coins.toml");
         std::fs::write(&path, config).unwrap();

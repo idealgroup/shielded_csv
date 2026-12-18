@@ -50,6 +50,7 @@ deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first")
 # service key, and outside what the installer replaces. The node's unit
 # runs the same check, installed in $lib, before every start.
 python3 -I "$stage/check-validator-key.py" "$stage/$config" glass-mainnet-node "$node_dir" "$faucet_dir" "$root"
+python3 -I "$stage/morps-release.py" install "$stage/glass" "$stage/$config" "$stage/app.tar.gz"
 network=$(cat "$stage/network-id")
 [[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
 if [[ $first == true ]]; then

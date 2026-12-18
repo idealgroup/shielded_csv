@@ -64,6 +64,9 @@ class StagingSite(unittest.TestCase):
         # The names service the faucet serves under /names, on its own host.
         self.assertEqual(network['names'], 'https://faucet.staging.example.org/faucet/names')
         self.assertEqual(network['chain'], 'test')
+        self.assertRegex(network['morps_key'], '^[a-f0-9]{64}$')
+        self.assertIn(f'morps_key = "{network["morps_key"]}"', config)
+        self.assertNotIn('morps_keys', network)
         self.assertEqual(network['sequencing'], 'validator')
         # The app copies the marker from the deployed node configuration.
         top = config.split('\n[', 1)[0]

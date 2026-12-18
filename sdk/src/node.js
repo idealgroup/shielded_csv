@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { moduleHash, pinnedFiles } from "./engine.js";
+import { loadMorps, moduleHash, pinnedFiles } from "./engine.js";
 import { DEFAULT_SOURCE, ShieldedWallet as Wallet, WalletInUseError } from "./index.js";
 
 // What the browser entry exports, its error classes included; `ShieldedWallet` is this file's.
@@ -816,6 +816,7 @@ async function prepare(options) {
             throw new Error(`the wallet module at ${source} does not take a storage yet: it cannot run outside a browser`);
           }
           await module.default({ module_or_path: wasm });
+          await loadMorps(module.GlassWallet, network, () => read(source, "morps-keys.bin"));
           return {
             module,
             source,

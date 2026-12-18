@@ -1137,11 +1137,24 @@ normal release when the stored state remains compatible.
 [The app's network.json generator](../deploy/staging/network-json.py)
 uses the prepared node config for the network settings and public service
 URLs. The workflow runs on the `chat-demo` runner in the `staging` GitHub
-Environment, which supplies `DEPLOY_HOST`, `DEPLOY_HOST_KEY` and
-`DEPLOY_SSH_KEY`. The host keeps the node and OAuth secrets in
+Environment, which supplies `DEPLOY_HOST`, `DEPLOY_HOST_KEY`,
+`DEPLOY_SSH_KEY` and the public `STAGING_VALIDATOR_SERVICE_KEY` (98 hex digits).
+Generate the matching validator key and leaf stores on staging before
+dispatch using the paths and range in the staging template. Never copy a
+signer from another network. The host keeps the node and OAuth secrets in
 `/etc/glass-faucet-test/node.env` and `/etc/glass-faucet-test/faucet.env`.
 The workflow expects the `glass-faucet-test` user and a Caddyfile that
 imports `/etc/caddy/conf.d/*.caddy`.
+
+Staging and the mainnet template use MORPS. The release helper checks the
+public proof family and tests the native network ID with the same file
+that the wallet fetches from `/morps-keys.bin`. SDK clients read the copy
+under `/sdk/`. Staging checks the validator and installs the public proof
+file at `/etc/glass-faucet-test/morps-keys.bin` before moving any state.
+A Mock network has a different identity. Record rehearsal evidence, save
+old wallets and obtain explicit reset authorization before switching.
+Afterwards verify the served config and file, create a wallet, transfer
+test coins and check receipt and proof verification on the recipient.
 
 To intentionally replace staging, dispatch `Deploy staging` with
 `reset_staging_network=true`. [The reset script](../deploy/staging/fresh-network.py)
