@@ -100,26 +100,37 @@ export function hex32(n) {
 }
 
 export function get(url, name, params = {}, codes = [200]) {
-  return http.get(url, { responseCallback: http.expectedStatuses(...codes), ...params, tags: { name } });
+  return http.get(url, { responseCallback: http.expectedStatuses(...codes), ...params, tags: { ...params.tags, name } });
 }
 
 // What the chain holds, from the explorer: blocks' roots, the nullifiers they
-// accepted and the transactions that carried them, up to 100 blocks, paged
-// with `before` (the validator's listing can answer short pages). Seed the
-// node first (`k6 run load/seed.js`).
-export function chain() {
+// accepted and the transactions that carried them, up to `limit` blocks, paged
+// with `before` (the validator's listing can answer short pages, so each
+// page asks only for what is still missing). Seed the
+// node first (`k6 run load/seed.js`). With `soft`, a sample with no landed
+// block returns null instead of failing, and a page that is not a list of
+// block objects (each with an integer `number`) throws, so a caller can tell
+// a malformed answer from an empty one; `name` and `tags` label its requests,
+// and `timeout` (a k6 duration such as '10s') bounds each of them.
+export function chainSample(limit, { name = 'setup', tags = {}, soft = false, timeout } = {}) {
   const blocks = [];
   let page = '';
-  while (blocks.length < 100) {
-    const res = get(`${U.explorer}/blocks?limit=100${page}`, 'setup');
+  while (blocks.length < limit) {
+    const res = get(`${U.explorer}/blocks?limit=${limit - blocks.length}${page}`, name, timeout === undefined ? { tags } : { tags, timeout });
     const got = res.status === 200 ? res.json() : [];
+    if (soft && !(Array.isArray(got) && got.every((b) => b !== null && typeof b === 'object' && Number.isInteger(b.number)))) {
+      throw new Error('the explorer answered a malformed block page');
+    }
     if (got.length === 0) break;
     blocks.push(...got);
     const oldest = got[got.length - 1].number;
     if (oldest <= 1) break;
     page = `&before=${oldest}`;
   }
-  if (blocks.length < 1) fail('the node has no blocks: run `k6 run load/seed.js` first');
+  if (blocks.length < 1) {
+    if (soft) return null;
+    fail('the node has no blocks: run `k6 run load/seed.js` first');
+  }
   // Under validator sequencing a block lists its nullifiers itself, and has
   // no DA transactions until its batch is posted; the explorer indexes its
   // publications once the batch has landed (`l1_confirmed`). Only landed
@@ -133,7 +144,15 @@ export function chain() {
     nullifiers: nullifiers.length ? nullifiers : txs.flatMap((t) => t.nullifiers),
   };
   if (c.txids.length < 1 || c.nullifiers.length < 1) {
+    if (soft) return null;
     fail('no block has landed with its publications indexed: seed the node (`k6 run load/seed.js` waits for that)');
   }
   return c;
+}
+
+// The chain as a script's setup: up to 100 blocks, failing when there is
+// nothing to ask about. It takes no arguments, since the scripts that export
+// it as `setup` are called by k6 with arguments of its own.
+export function chain() {
+  return chainSample(100);
 }

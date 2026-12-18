@@ -113,7 +113,9 @@ RUN_DIR=$(cd "$RUN_DIR" && pwd)
 # Before any data is made, the offset's reservation (ready.sh), held to the
 # end of the run, and then its ports: a run on these ports shares its dataset.
 reserve "$RUN_DIR" || { [ -z "$made_run_dir" ] || rmdir "$RUN_DIR"; exit 1; }
-ports_free "${SERVICE_PORTS[@]}" ${CADDY:+18400} ${FAUCET:+18140 18141 18150} ${WEB:+18300 18310} || exit 1
+fixture_ports=()
+[ "$script" != spike ] || fixture_ports=(18320)
+ports_free "${SERVICE_PORTS[@]}" ${fixture_ports[@]+"${fixture_ports[@]}"} ${CADDY:+18400} ${FAUCET:+18140 18141 18150} ${WEB:+18300 18310} || exit 1
 host_line
 [ ! -e "$RUN_DIR/validator.key" ] && [ ! -e "$RUN_DIR/validator.key.used" ] && [ ! -e "$RUN_DIR/validator" ] ||
   { echo "use a fresh RUN_DIR for the test signer" >&2; exit 1; }
@@ -206,7 +208,7 @@ launch=("$GLASS")
 cd "$RUN_DIR"
 (ulimit -n "${NOFILE:-1024}"; exec "${launch[@]}" node --config node.toml) >node.log 2>&1 &
 launcher=$!
-cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${faucet:-}" "${mock:-}" "${web:-}" "${solver:-}" "${sampler:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
+cleanup() { for p in "${pid:-${launcher:-}}" "${caddy:-}" "${faucet:-}" "${mock:-}" "${web:-}" "${solver:-}" "${sampler:-}" "${fixtures:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; }
 
 wait_for_services "$launcher"
 if [ -n "${CADDY:-}" ]; then
@@ -345,9 +347,24 @@ k6=(k6 run -q --no-usage-report -e "SEQUENCING=${SEQUENCING:-l1}")
 flood_urls=(--publisher "$PUBLISHER" --vrpc "$VRPC" --archive "$ARCHIVE" --validator "$VALIDATOR" --explorer "$EXPLORER"
   --courier "$(awk -F'"' '/^\[/{s=$0} s=="[courier]" && /^url = /{print $2}' node.toml)")
 if [ -z "${NOSEED:-}" ] && [ "$script" = flood ]; then
-  "$FLOOD" seed "${flood_urls[@]}" --first-sigil 0 --count "${SEED_SIGILS:-3000}" --data "$DATA" >seed.log 2>&1
+  "$FLOOD" seed "${flood_urls[@]}" --first-sigil 0 --count "${SEED_SIGILS:-3000}" --data "$DATA" >seed.log 2>&1 \
+    || { echo "seeding failed; see $RUN_DIR/seed.log" >&2; exit 1; }
 elif [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier ] && [ "$script" != backup ] && [ "$script" != web ] && [ "$script" != faucet ] && [ "$script" != tabs ]; then
-  "${k6[@]}" -e SEED_SIGILS="${SEED_SIGILS:-3000}" "$here/seed.js" >seed.log 2>&1
+  "${k6[@]}" -e SEED_SIGILS="${SEED_SIGILS:-3000}" "$here/seed.js" >seed.log 2>&1 \
+    || { echo "seeding failed; see $RUN_DIR/seed.log" >&2; exit 1; }
+fi
+if [ "$script" = spike ]; then
+  export SPIKE_FIXTURES=http://127.0.0.1:$(port 18320)
+  (cd "$root" && exec cargo run -q --release --locked -p glass-cli --example load_data -- \
+    --serve-spike "$(port 18320)" --config "$RUN_DIR/node.toml" "$DATA" "${data_args[@]}") >fixtures.log 2>&1 &
+  fixtures=$!
+  deadline=$((SECONDS + ${STARTUP_TIMEOUT:-30}))
+  until curl -sf -o /dev/null "$SPIKE_FIXTURES/health"; do
+    kill -0 "$fixtures" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] || { echo "spike fixtures unavailable: see fixtures.log" >&2; exit 1; }
+    sleep 0.2
+  done
+  curl -fsS -o /dev/null "$SPIKE_FIXTURES/lists/0" &&
+    curl -fsS -o /dev/null "$SPIKE_FIXTURES/tx/0" || { echo "cannot generate signed spike fixtures" >&2; exit 1; }
 fi
 sleep 2
 echo "rss at start: $(awk -F, 'NR==2{printf "%.0f MiB", $2/1024}' samples.csv)"
