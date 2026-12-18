@@ -4,6 +4,10 @@ use super::*;
 
 pub async fn run(args: LightningArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
+    anyhow::ensure!(
+        !(args.skip_lnd_history && file.lightning.provider.is_some()),
+        "mainnet payouts require complete LND history"
+    );
     let network = args.network.network(&file)?;
     let payouts = Arc::new(Payouts::open(network, &file).await?);
     if args.skip_lnd_history {
@@ -83,7 +87,7 @@ async fn health(State(payouts): State<Arc<Payouts>>) -> Response {
         )
             .into_response();
     }
-    match payouts.hold() {
+    match payouts.discovery_hold() {
         None => "OK".into_response(),
         Some(reason) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -111,6 +115,10 @@ async fn fee_quote(State(s): State<Arc<Payouts>>, Json(q): Json<QuoteRequest>) -
         return (StatusCode::SERVICE_UNAVAILABLE, "Try again shortly").into_response();
     };
     let quote = async {
+        if let Some(p) = &s.provider {
+            p.check(s.policy.window, s.now())?;
+            anyhow::ensure!(s.hold().is_none(), "provider is paused");
+        }
         let net = s.payments.network();
         let now = s.now();
         anyhow::ensure!(
@@ -122,6 +130,14 @@ async fn fee_quote(State(s): State<Arc<Payouts>>, Json(q): Json<QuoteRequest>) -
             "Amount outside payout limits"
         );
         let address = lnurl::parse_address(&q.to).is_some();
+        let target = s
+            .provider
+            .as_ref()
+            .and_then(|p| p.rehearsal_target.as_ref());
+        anyhow::ensure!(
+            !address || target.is_none(),
+            "rehearsal requires a pinned invoice"
+        );
         let mut probe = q.sats.min(s.policy.max_sats);
         let mut limits = s.policy.min_sats..=s.policy.max_sats;
         let invoice = if address {
@@ -139,6 +155,10 @@ async fn fee_quote(State(s): State<Arc<Payouts>>, Json(q): Json<QuoteRequest>) -
             q.to
         };
         let info = parse_lightning_invoice(&invoice, Some(net), now)?;
+        anyhow::ensure!(
+            target.is_none_or(|t| *t == hex::encode(info.payment_hash)),
+            "wrong rehearsal invoice"
+        );
         let fixed = !address && info.amount_msat.is_some();
         if fixed {
             info.check_amount(Value(q.sats))?;
@@ -164,6 +184,13 @@ async fn fee_quote(State(s): State<Arc<Payouts>>, Json(q): Json<QuoteRequest>) -
             limits.contains(&recipient),
             "Recipient amount outside payout limits after routing fee"
         );
+        if let Some(p) = &s.provider {
+            anyhow::ensure!(
+                s.book.lock().unwrap().reserved() + u128::from(recipient) + u128::from(cap)
+                    <= u128::from(p.budget_sats),
+                "lifetime budget reserved"
+            );
+        }
         Ok::<_, anyhow::Error>(serde_json::json!({"fee_cap_sats":cap}))
     }
     .await;

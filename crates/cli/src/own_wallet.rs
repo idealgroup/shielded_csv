@@ -199,7 +199,13 @@ async fn open_with(
     let record = matches!(unreadable, Unreadable::SetAsideRecorded)
         .then(|| data_dir.join(format!("{service}.set-aside")));
     let record = record.as_deref();
-    let set_aside_wallet = |why: &str| set_aside_wallet(&dir, service, why, record);
+    let set_aside_wallet = |why: &str| {
+        anyhow::ensure!(
+            !(service == "lightning" && network.chain == glass_wallet::request::Chain::Main),
+            "mainnet Lightning wallet {why}, stop and reconcile the wallet and log"
+        );
+        set_aside_wallet(&dir, service, why, record)
+    };
     let mut set_aside = None;
     let opened = if !keyfile.exists() {
         None
