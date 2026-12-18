@@ -99,8 +99,8 @@ pub mod tokens;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -842,6 +842,9 @@ pub struct Faucet {
     delivery_due: Notify,
     recovery_generation: AtomicU64,
     delivering: Mutex<()>,
+    /// Batches currently owned by a proof worker. Dropping the job on any
+    /// exit makes its unacknowledged transfers eligible for the retry pass.
+    fresh_deliveries: std::sync::Mutex<Vec<Weak<Vec<u64>>>>,
     welcome_amount: Value,
     welcome_addr: Option<SocketAddr>,
     /// Claims waiting to pay: welcomes give way to them.
@@ -1160,7 +1163,13 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
                 () = settling.welcomed.notified() => {}
             }
             settling.live(settling.clock.today()).await;
-            settling.settle_account().await;
+            settling
+                .settle_account(|wallet, confirmed| {
+                    if local.is_some() {
+                        settling.start_confirmed_delivery(wallet, confirmed);
+                    }
+                })
+                .await;
             settling.pay_welcomes().await;
         }
     });
@@ -1677,6 +1686,7 @@ impl Faucet {
             delivery_due: Notify::new(),
             recovery_generation: AtomicU64::new(0),
             delivering: Mutex::new(()),
+            fresh_deliveries: Default::default(),
             welcome_amount,
             welcome_addr,
             claiming: AtomicUsize::new(0),
@@ -2695,11 +2705,14 @@ impl Faucet {
     /// Carry the payouts on: publish what was made and not accepted, ratchet
     /// on the sigil once it lands, and deliver every proof not yet taken.
     pub async fn settle(&self) {
-        self.settle_account().await;
+        self.settle_account(|_, _| {}).await;
         self.deliver_pending().await;
     }
 
-    async fn settle_account(&self) {
+    async fn settle_account(
+        &self,
+        landed: impl FnOnce(&WalletService<NetworkProver>, &[Transfer]),
+    ) {
         let mut wallet = self.wallet.lock().await;
         let unpublished = wallet
             .history()
@@ -2710,10 +2723,12 @@ impl Faucet {
         {
             eprintln!("faucet: publishing payouts: {e}");
         }
-        if wallet.ratchet_pending()
-            && let Err(e) = wallet.ratchet().await
-        {
-            eprintln!("faucet: ratcheting: {e}");
+        if wallet.ratchet_pending() {
+            match wallet.ratchet().await {
+                Ok(RatchetOutcome::Landed(batch)) => landed(&wallet, &batch.confirmed),
+                Ok(_) => {}
+                Err(e) => eprintln!("faucet: ratcheting: {e}"),
+            }
         }
         // Coins sent to the faucet's request.
         if !wallet.ratchet_pending()
@@ -2726,6 +2741,63 @@ impl Faucet {
         // pending (a publish of a payout kept in memory): the balance is read
         // back once the cycle is over, whatever each step did.
         self.note_balance(&wallet);
+    }
+
+    /// Start first delivery while the confirmed witness is available and
+    /// before another welcome batch acquires the wallet. A busy worker may
+    /// be waiting to record its result when the next ratchet lands.
+    fn start_confirmed_delivery(
+        self: &Arc<Self>,
+        wallet: &WalletService<NetworkProver>,
+        confirmed: &[Transfer],
+    ) {
+        let mut active = self.fresh_deliveries.lock().unwrap();
+        active.retain(|batch| batch.strong_count() > 0);
+        if active.len() >= 2 {
+            return;
+        }
+        let ids: Vec<_> = confirmed
+            .iter()
+            .filter(|t| {
+                t.status == Status::Confirmed
+                    && t.courier.as_deref() == Some(self.courier.as_str())
+                    && wallet.delivery_due(t.id)
+            })
+            .map(|t| t.id)
+            .take(WELCOME_BATCH)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let job = match wallet.confirmed_delivery_job(&ids) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("faucet: preparing confirmed payouts: {e}");
+                return;
+            }
+        };
+        let ids = Arc::new(ids);
+        active.push(Arc::downgrade(&ids));
+        let faucet = self.clone();
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(job).await {
+                Ok(Ok(batch)) => {
+                    let outcomes = batch.post().await;
+                    let mut wallet = faucet.wallet.lock().await;
+                    if let Err(e) = wallet.record_courier_outcomes(&outcomes).await {
+                        eprintln!("faucet: recording confirmed payouts: {e}");
+                    }
+                    for (id, error) in outcomes.failures() {
+                        eprintln!("faucet: delivering payout {id}: {error}");
+                    }
+                    let pending = undelivered(&wallet);
+                    faucet.welcomes.lock().unwrap().undelivered = pending;
+                }
+                Ok(Err(e)) => eprintln!("faucet: preparing confirmed payouts: {e}"),
+                Err(e) => eprintln!("faucet: confirmed payout worker stopped: {e}"),
+            }
+            drop(ids);
+        });
     }
 
     /// Keep for `/status` the balance `wallet` has committed to its keyfile
@@ -2782,6 +2854,16 @@ impl Faucet {
                     .recovery_progress
                     .insert(address, RecoveryProgress::new(DeliveryBatch::new(ids)));
             }
+            let mut in_flight = HashSet::new();
+            for ids in self
+                .fresh_deliveries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                in_flight.extend(ids.iter().copied());
+            }
             DeliveryBatch::new(
                 wallet
                     .history()
@@ -2789,6 +2871,10 @@ impl Faucet {
                     .filter(|t| {
                         t.direction == Direction::Sent
                             && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
+                    })
+                    .filter(|t| {
+                        t.confirmation == glass_wallet::Confirmation::Confirmed
+                            && !in_flight.contains(&t.id)
                     })
                     .map(|t| t.id),
             )

@@ -143,6 +143,11 @@ impl<P: AccountProver> Default for DeliveryBatch<P> {
 #[derive(Clone)]
 struct PreparedDelivery<P: AccountProver> {
     proof: SentCoin<P>,
+    route: DeliveryRoute,
+}
+
+#[derive(Clone)]
+struct DeliveryRoute {
     client: CourierClient,
     opening: MailboxOpening,
     sender: Option<PrivateKey>,
@@ -150,6 +155,54 @@ struct PreparedDelivery<P: AccountProver> {
     card: Option<PaymentRequest>,
     /// The note that goes with the coin ([`Recipient::note`]).
     note: Option<Vec<u8>>,
+}
+
+impl<P: AccountProver> PreparedDelivery<P> {
+    async fn post(&self) -> Result<courier::Delivered, courier::ClientError> {
+        let message = handoff_message(
+            CoinHandoff::Coin(Box::new(self.proof.clone())),
+            self.route.card.clone(),
+            self.route.note.clone(),
+        );
+        self.route
+            .client
+            .send(&self.route.opening, self.route.sender.as_ref(), &message)
+            .await
+    }
+}
+
+/// Immutable handoffs from one newly confirmed sigil.
+pub struct ConfirmedDeliveries<P: AccountProver> {
+    instance: [u8; 16],
+    deliveries: Vec<(u64, PreparedDelivery<P>)>,
+}
+
+/// The courier results to record on the originating wallet.
+pub struct DeliveryOutcomes {
+    instance: [u8; 16],
+    posts: Vec<(u64, Result<courier::Delivered, courier::ClientError>)>,
+}
+
+impl DeliveryOutcomes {
+    pub fn failures(&self) -> impl Iterator<Item = (u64, &courier::ClientError)> {
+        self.posts
+            .iter()
+            .filter_map(|(id, result)| result.as_ref().err().map(|e| (*id, e)))
+    }
+}
+
+impl<P: AccountProver> ConfirmedDeliveries<P> {
+    /// Post each handoff without holding a wallet guard.
+    pub async fn post(self) -> DeliveryOutcomes {
+        let mut outcomes = Vec::with_capacity(self.deliveries.len());
+        for (id, prepared) in self.deliveries {
+            outcomes.push((id, prepared.post().await));
+        }
+        DeliveryOutcomes {
+            instance: self.instance,
+            posts: outcomes,
+        }
+    }
 }
 
 /// The message handing over `handoff`: with its payer's note if it has one
@@ -1090,6 +1143,8 @@ pub enum Error {
     NothingPending,
     /// No sent payment with this id.
     NoSuchPayment(u64),
+    /// Courier results captured from a different wallet instance.
+    ForeignDelivery,
     /// A bare coin code was handed over where only a coin proof credits.
     NeedsProof,
     /// The detached handoff cannot be read or opened by this wallet.
@@ -1417,6 +1472,7 @@ impl std::fmt::Display for Error {
             Error::NothingPending => {
                 write!(f, "nothing to ratchet on: no finalisation is pending")
             }
+            Error::ForeignDelivery => write!(f, "courier results belong to another wallet"),
             Error::NoSuchPayment(id) => write!(f, "no sent payment with id {id}"),
             Error::NeedsProof => write!(
                 f,
@@ -7511,17 +7567,79 @@ impl<P: AccountProver> WalletService<P> {
         previous: Option<&Prepared<P>>,
     ) -> Result<PreparedDelivery<P>, Error> {
         let transfer = self.transfer(id).ok_or(Error::NoSuchPayment(id))?;
-        let courier = transfer.courier.as_ref().ok_or(Error::NoCourier)?;
         Ok(PreparedDelivery {
+            route: self.delivery_route(&transfer)?,
+            proof: self.delivery_proof_reusing(id, previous)?,
+        })
+    }
+
+    fn delivery_route(&self, transfer: &Transfer) -> Result<DeliveryRoute, Error> {
+        let courier = transfer.courier.as_ref().ok_or(Error::NoCourier)?;
+        Ok(DeliveryRoute {
             client: self.delivery_client(courier)?,
             sender: transfer
                 .sender_card
                 .map(|index| self.wallet.mailbox_key(index)),
-            card: self.attached_card(&transfer)?,
-            opening: transfer.recipient_opening.ok_or(Error::NoOpening(id))?,
+            card: self.attached_card(transfer)?,
+            opening: transfer
+                .recipient_opening
+                .ok_or(Error::NoOpening(transfer.id))?,
             note: self.wallet.note(&transfer.coin).map(<[u8]>::to_vec),
-            proof: self.delivery_proof_reusing(id, previous)?,
         })
+    }
+
+    /// Snapshot a single ratcheted batch for a worker. Every route and witness
+    /// comes from the wallet. Proving, encryption and HTTP can run off-lock.
+    pub fn confirmed_delivery_job(
+        &self,
+        ids: &[u64],
+    ) -> Result<impl FnOnce() -> Result<ConfirmedDeliveries<P>, Error> + use<P>, Error> {
+        let instance = self.wallet.instance();
+        let mut seen = HashSet::new();
+        let mut routes = Vec::with_capacity(ids.len());
+        let mut codes = Vec::with_capacity(ids.len());
+        for &id in ids.iter().filter(|&&id| seen.insert(id)) {
+            let transfer = self
+                .transfer(id)
+                .filter(|t| {
+                    t.direction == Direction::Sent
+                        && t.status == Status::Confirmed
+                        && !t.proof_delivered
+                })
+                .ok_or(Error::NoSuchPayment(id))?;
+            codes.push(transfer.coin_code());
+            routes.push((id, self.delivery_route(&transfer)?));
+        }
+        let prove = self.wallet.finalised_batch_job(&codes)?;
+        Ok(move || {
+            let coins = prove()?;
+            Ok(ConfirmedDeliveries {
+                instance,
+                deliveries: routes
+                    .into_iter()
+                    .zip(coins)
+                    .map(|((id, route), proof)| (id, PreparedDelivery { route, proof }))
+                    .collect(),
+            })
+        })
+    }
+
+    /// Persist the per-recipient outcomes on the wallet that created the job.
+    pub async fn record_courier_outcomes(
+        &mut self,
+        outcomes: &DeliveryOutcomes,
+    ) -> Result<(), Error> {
+        if self.wallet.instance() != outcomes.instance {
+            return Err(Error::ForeignDelivery);
+        }
+        let mut statuses = Vec::with_capacity(outcomes.posts.len());
+        for (id, result) in &outcomes.posts {
+            statuses.push((*id, result.is_ok()));
+            if let Err(e) = result {
+                self.record_refusal(*id, e);
+            }
+        }
+        self.record_deliveries(&statuses).await
     }
 
     async fn deliver_groups<L, F, G, C, U>(
@@ -7578,34 +7696,23 @@ impl<P: AccountProver> WalletService<P> {
                 }
                 let prepared = batch.pending[&id].as_ref().expect("prepared");
                 on_upload();
-                let message = handoff_message(
-                    CoinHandoff::Coin(Box::new(prepared.proof.clone())),
-                    prepared.card.clone(),
-                    prepared.note.clone(),
-                );
-                let result = prepared
-                    .client
-                    .send(&prepared.opening, prepared.sender.as_ref(), &message)
-                    .await;
+                let result = prepared.post().await;
                 outcomes.push((id, result));
             }
             if outcomes.is_empty() {
                 continue;
             }
             let mut wallet = lock().await;
-            let mut statuses = Vec::with_capacity(outcomes.len());
-            for (id, result) in &outcomes {
-                statuses.push((*id, result.is_ok()));
-                if let Err(e) = result {
-                    wallet.record_refusal(*id, e);
-                }
-            }
-            if let Err(e) = wallet.record_deliveries(&statuses).await {
+            let outcomes = DeliveryOutcomes {
+                instance: wallet.wallet.instance(),
+                posts: outcomes,
+            };
+            if let Err(e) = wallet.record_courier_outcomes(&outcomes).await {
                 // All prepared handoffs remain available to retry this save.
-                failures.push((statuses[0].0, e));
+                failures.push((outcomes.posts[0].0, e));
                 continue;
             }
-            for (id, result) in outcomes {
+            for (id, result) in outcomes.posts {
                 match result {
                     Ok(_) => {
                         batch.pending.remove(&id);

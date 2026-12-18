@@ -5203,7 +5203,15 @@ ticks. The faucet visits transfers in history order and retains the most recent
 local prepare proof during a pass. A coin can reuse it only for the identical
 finalisation (pending root and count, publication root and count) and consensus
 window. Each recipient gets its own coin, opening and encrypted message.
-Normal delivery prepares up to 16 transfers under one wallet lock, releases
+When local delivery is enabled and a ratchet confirms a sigil, the faucet snapshots that sigil’s
+finalisation witness, coin openings and courier routes while it holds the
+wallet. Up to two batches for the configured faucet courier can be in flight.
+A worker prepares one proof for the batch and posts each coin separately.
+It reacquires the wallet to record the individual outcomes in one revision.
+While a worker owns a batch, the ordinary retry pass skips its IDs. A
+failed worker or a restart releases the reservation. Confirmed transfers
+without durable acknowledgements remain eligible for ordinary delivery.
+The ordinary retry pass prepares up to 16 transfers under one wallet lock, releases
 the lock for the courier calls, then saves their individual outcomes in one
 wallet revision. It checks for waiting recovery work before each upload.
 Explicit recovery handles one transfer at a time. Failed uploads keep their
