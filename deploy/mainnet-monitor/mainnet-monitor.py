@@ -6,7 +6,9 @@ One run checks the node once and exits; a systemd timer runs it every few
 minutes (glass-mainnet-monitor.timer). It holds no key: it reads the node's
 public endpoints and the mainnet host's read-only Bitcoin metrics (what its
 own bitcoind reports), and sends alerts through a Telegram bot or to an
-incoming webhook.
+incoming webhook. Every MONITOR_DIGEST_SECONDS it also sends a DIGEST: new
+wallets and sign-ins (from the faucet's /status), ledger blocks, and what the
+publisher spent (see track()).
 Every host, URL and address comes from the environment (monitor.env.example
 lists them; README.md says what each check means). Python 3.10+, stdlib only.
 
@@ -154,6 +156,10 @@ def load_config(need_sink):
         "health_urls": env_list("MONITOR_HEALTH_URLS"),
         "explorer": os.environ.get("MONITOR_EXPLORER_URL", "").strip().rstrip("/"),
         "metrics": os.environ.get("MONITOR_METRICS_URL", "").strip(),
+        # The faucet's base URL, whose /status gives the digest its counts.
+        "faucet": os.environ.get("MONITOR_FAUCET_URL", "").strip().rstrip("/"),
+        # How often the digest is sent; 0: never.
+        "digest_seconds": env_int("MONITOR_DIGEST_SECONDS", 3600),
         "min_balance": env_int("MONITOR_MIN_BALANCE_SATS", 1_000_000),
         "max_tip_age": env_int("MONITOR_MAX_TIP_AGE_SECONDS", 7200),
         "max_unconfirmed": env_int("MONITOR_MAX_UNCONFIRMED_BLOCKS", 6),
@@ -196,6 +202,7 @@ def load_config(need_sink):
     for setting, urls, base in [
             ("MONITOR_HEALTH_URLS", config["health_urls"], False),
             ("MONITOR_EXPLORER_URL", [config["explorer"]] if config["explorer"] else [], True),
+            ("MONITOR_FAUCET_URL", [config["faucet"]] if config["faucet"] else [], True),
             ("MONITOR_METRICS_URL", [config["metrics"]] if config["metrics"] else [], False)]:
         for url in urls:
             if not url_valid(url, base):
@@ -585,7 +592,23 @@ def empty_state():
             "sink": None,
             # Checks whose opening ALERT went to General while the alert
             # topic took no messages: what follows in the topic says so.
-            "telegram_general": []}
+            "telegram_general": [],
+            # What the digest counts from (see track()); null until the
+            # first run that keeps one.
+            "digest": None}
+
+
+DIGEST_COUNTS = ("since", "started", "spent", "funded", "spent_total", "funded_total")
+DIGEST_MARKS = ("balance", "blocks", "welcomed", "enrolled", "campaign")
+
+
+def valid_digest(digest):
+    return (isinstance(digest, dict)
+            and all(is_count(digest.get(key)) for key in DIGEST_COUNTS)
+            and all(digest.get(key) is None or is_count(digest.get(key)) for key in DIGEST_MARKS)
+            and isinstance(digest.get("recent"), list)
+            and all(isinstance(entry, list) and len(entry) == 2 and all(map(is_count, entry))
+                    for entry in digest["recent"]))
 
 
 def valid_history(history):
@@ -617,6 +640,8 @@ def load_state(path):
                                if isinstance(moved, dict) else {})
     if not valid_history(state["history"]):
         state["history"] = []
+    if not valid_digest(state["digest"]):
+        state["digest"] = None
     hold = state["hold"]
     state["hold"] = {key: hold[key] if isinstance(hold, dict) and is_count(hold.get(key)) else None
                      for key in ("height",)}
@@ -692,7 +717,7 @@ def valid_metrics(metrics):
                      for key in ("confirmed", "pending"))))
 
 
-def check_bitcoind(config, now, results):
+def check_bitcoind(config, now, results, observed):
     """The mainnet host's bitcoind, through its read-only metrics: whether it
     is on mainnet, synced and current, and the DA balance. Returns its tip
     height, or None when the metrics could not be read. The monitor has no
@@ -743,6 +768,8 @@ def check_bitcoind(config, now, results):
         results["balance"] = f"bitcoind gives no DA balance: {metrics['da_error'][:200]}"
     else:
         total = balance["confirmed"] + balance["pending"]
+        # For the digest's spend: read only from a current bitcoind.
+        observed["balance"] = total
         results["balance"] = None if total >= config["min_balance"] else (
             f"DA balance {btc(total)} is below {btc(config['min_balance'])} "
             f"({balance['confirmed']} sats confirmed, {balance['pending']} sats unconfirmed)")
@@ -796,7 +823,7 @@ def valid_publication(publication, listed):
             and 1 <= count <= newest - oldest["ordinal"] + 1)
 
 
-def check_explorer(config, state, tip, now, results):
+def check_explorer(config, state, tip, now, results, observed):
     base = config["explorer"]
     if not base:
         return
@@ -814,6 +841,8 @@ def check_explorer(config, state, tip, now, results):
     if not isinstance(status, dict):
         results["explorer"] = unexpected
         return
+    if is_count(status.get("shielded_blocks")):
+        observed["blocks"] = status["shielded_blocks"]
 
     # 5. Scan lag: how far the node's scan is behind its bitcoind's tip.
     if tip is not None:
@@ -955,11 +984,149 @@ def check_unconfirmed(config, state, publication, scanned, results):
 
 
 def run_checks(config, state, now):
-    results = {}
+    """The checks' results, and what the digest reads from the same
+    answers: `balance`, the DA balance (confirmed and unconfirmed) when
+    bitcoind is current, and `blocks`, the ledger blocks /status lists."""
+    results, observed = {}, {}
     check_endpoints(config, results)
-    tip = check_bitcoind(config, now, results)
-    check_explorer(config, state, tip, now, results)
-    return results
+    tip = check_bitcoind(config, now, results, observed)
+    check_explorer(config, state, tip, now, results, observed)
+    return results, observed
+
+
+# --- Digest -----------------------------------------------------------------
+# Every MONITOR_DIGEST_SECONDS one DIGEST message: the wallets welcomed and
+# the GitHub/X sign-ins (from the faucet's /status), the ledger blocks, and
+# what the publisher spent (from its DA balance). Spend is read off the
+# balance: each run's drop from the last reading is spent (fees: a commit's
+# change and a reveal's output go back to the same address). A rise of
+# FUNDING_MIN_SATS or more is funding. A smaller one is spend given back,
+# and comes off what was spent: a reveal's output seen a run after its
+# commit, or pending transactions bitcoind dropped, whose fees are paid
+# again when they are sent again. It counts from the first run that keeps a
+# digest, not from the network's start.
+
+# The smallest rise in the balance taken for funding (0.0005 BTC): well
+# above the fees of every transaction the publisher can have pending, well
+# below any top-up worth sending.
+FUNDING_MIN_SATS = 50_000
+
+# How far back the days-left figure averages the spend.
+RATE_SECONDS = 24 * 3600
+
+
+def faucet_counts(config):
+    """The faucet's counts as of now: {"welcomed", "welcome_amount",
+    "enrolled", "campaign"}, each a count or None when it gives none, or
+    {"error"}. None with no faucet configured."""
+    if not config["faucet"]:
+        return None
+    try:
+        status = fetch_json(config["faucet"] + "/status", config)
+    except FetchError as error:
+        return {"error": str(error)}
+    if not isinstance(status, dict):
+        return {"error": "the answer is not an object"}
+    campaign = status.get("campaign")
+
+    def count(value):
+        return value if is_count(value) else None
+
+    return {"welcomed": count(status.get("welcomed")),
+            "welcome_amount": count(status.get("welcome_amount")),
+            "enrolled": count(status.get("enrolled")),
+            "campaign": count(campaign.get("start")) if isinstance(campaign, dict) else None}
+
+
+def open_window(digest, now, observed, faucet):
+    """Start the next window at `now`, from the counts as they are."""
+    faucet = faucet if faucet and "error" not in faucet else {}
+    digest.update({"since": now, "spent": 0, "funded": 0, "blocks": observed.get("blocks"),
+                   "welcomed": faucet.get("welcomed"), "enrolled": faucet.get("enrolled"),
+                   "campaign": faucet.get("campaign")})
+
+
+def track(config, state, observed, now):
+    """Count this run's spend and return the digest message when one is due."""
+    if not config["digest_seconds"]:
+        return []
+    digest, balance = state["digest"], observed.get("balance")
+    if digest is None:
+        digest = state["digest"] = {"started": now, "spent_total": 0, "funded_total": 0,
+                                    "balance": balance, "recent": []}
+        open_window(digest, now, observed, faucet_counts(config))
+        return []
+    if balance is not None:
+        if digest["balance"] is not None:
+            change = balance - digest["balance"]
+            if change >= FUNDING_MIN_SATS:
+                digest["funded"] += change
+                digest["funded_total"] += change
+            else:
+                # A small rise gives back no more than is counted as spent.
+                digest["spent"] = max(digest["spent"] - change, 0)
+                digest["spent_total"] = max(digest["spent_total"] - change, 0)
+        digest["balance"] = balance
+    if now - digest["since"] < config["digest_seconds"]:
+        return []
+    faucet = faucet_counts(config)
+    text = digest_text(digest, observed, faucet, now)
+    digest["recent"].append([now - digest["since"], digest["spent"]])
+    while sum(seconds for seconds, _ in digest["recent"][1:]) >= RATE_SECONDS:
+        del digest["recent"][0]
+    open_window(digest, now, observed, faucet)
+    return [{"kind": "DIGEST", "key": "digest", "text": text}]
+
+
+def grown(start, now):
+    """`now` less `start`, two counts, when both are known and `now` is not
+    the lower."""
+    return now - start if start is not None and now is not None and now >= start else None
+
+
+def digest_text(digest, observed, faucet, now):
+    parts = []
+    if faucet is not None and "error" in faucet:
+        parts.append(f"faucet counts unknown ({faucet['error'][:120]})")
+    elif faucet is not None:
+        welcomed, amount = faucet["welcomed"], faucet["welcome_amount"]
+        if welcomed is None or not amount:
+            parts.append("the faucet does not report its welcomes")
+        else:
+            new = grown(digest["welcomed"], welcomed)
+            total = f"{welcomed // amount:,} in all"
+            parts.append(f"{new // amount:,} new wallets ({total})" if new is not None
+                         else f"wallets: {total}")
+        enrolled = faucet["enrolled"]
+        if enrolled is not None:
+            same = digest["campaign"] == faucet["campaign"]
+            new = grown(digest["enrolled"], enrolled) if same else None
+            parts.append(f"{new:,} GitHub/X sign-ins ({enrolled:,} this campaign)" if new is not None
+                         else f"GitHub/X sign-ins: {enrolled:,} this campaign")
+    blocks = observed.get("blocks")
+    new = grown(digest["blocks"], blocks)
+    if new is not None:
+        parts.append(f"{new:,} ledger blocks ({blocks:,} in all)")
+    elif blocks is not None:
+        parts.append(f"ledger blocks: {blocks:,} in all")
+    started = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(digest["started"]))
+    spend = f"publisher spent {digest['spent']:,} sats"
+    if digest["funded"]:
+        spend += f" and received {digest['funded']:,}"
+    spend += f" ({digest['spent_total']:,} spent since {started})"
+    balance = digest["balance"]
+    if balance is None:
+        spend += "; its balance is unknown"
+    else:
+        spend += f"; balance {balance:,} sats"
+        seconds = sum(s for s, _ in digest["recent"]) + now - digest["since"]
+        spent = sum(sats for _, sats in digest["recent"]) + digest["spent"]
+        if spent and seconds:
+            days = balance * seconds / spent / 86400
+            spend += f", about {days:,.1f} days at the rate of the last {max(round(seconds / 3600), 1)} h"
+    parts.append(spend)
+    minutes = round((now - digest["since"]) / 60)
+    return f"DIGEST past {minutes} min: " + "; ".join(parts)
 
 
 # --- Alerting ---------------------------------------------------------------
@@ -1036,7 +1203,8 @@ def hand_over(outbox):
     for message in outbox:
         if message["kind"] == "ALERT":
             alerted.add(message["key"])
-        elif message["key"] not in alerted and not message.get("handed_over"):
+        elif (message["kind"] in ("STILL FAILING", "RESOLVED") and message["key"] not in alerted
+              and not message.get("handed_over")):
             message = {**message, "handed_over": True,
                        "text": message["text"] + " [first reported before alerts came here]"}
         result.append(message)
@@ -1066,9 +1234,10 @@ def general_notes(config, outbox, general):
 def queue(outbox, messages):
     """Add `messages` to the undelivered `outbox`, keeping one reminder per
     check (the newest) and at most MAX_OUTBOX messages. Past it, reminders
-    go first, then the oldest episode (an ALERT with its RESOLVED) of a
-    check with more than one queued, then the oldest episode, then the
-    oldest message: a flapping check cannot push out another's alert."""
+    go first, then digests (the oldest first), then the oldest episode (an
+    ALERT with its RESOLVED) of a check with more than one queued, then the
+    oldest episode, then the oldest message: a flapping check cannot push
+    out another's alert."""
     for message in messages:
         if message["kind"] == "STILL FAILING":
             outbox = [m for m in outbox if not (m["kind"] == "STILL FAILING"
@@ -1076,6 +1245,8 @@ def queue(outbox, messages):
         outbox = outbox + [message]
     while len(outbox) > MAX_OUTBOX:
         reminder = next((i for i, m in enumerate(outbox) if m["kind"] == "STILL FAILING"), None)
+        if reminder is None:
+            reminder = next((i for i, m in enumerate(outbox) if m["kind"] == "DIGEST"), None)
         if reminder is not None:
             del outbox[reminder]
             continue
@@ -1204,7 +1375,7 @@ def main(argv=None):
     path = config["state_dir"] / STATE_FILE if config["state_dir"] else None
     state = load_state(path)
     now = int(time.time())
-    results = run_checks(config, state, now)
+    results, observed = run_checks(config, state, now)
     for key, failure in sorted(results.items()):
         if isinstance(failure, Skipped):
             print(f"skip {key}: not judged this run: {failure}")
@@ -1217,7 +1388,8 @@ def main(argv=None):
     if (config["webhook"] or config["telegram_token"]) and state["sink"] != sink_identity(config):
         state["outbox"] = announce(config, state, results, now) + hand_over(state["outbox"])
         state["sink"] = sink_identity(config)
-    state["outbox"] = queue(state["outbox"], transitions(config, state, results, now))
+    state["outbox"] = queue(state["outbox"], transitions(config, state, results, now)
+                            + track(config, state, observed, now))
 
     if args.dry_run:
         if state["outbox"]:

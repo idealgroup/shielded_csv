@@ -67,6 +67,8 @@ class Fake:
         self.tg_closed = set()      # topics that refuse messages
         self.tg_close_once = set()  # topics that refuse the next message, then reopen
         self.tg_drip_refusal = False  # a 401 whose body comes a byte every 0.1 s
+        # The faucet's /status (/f/status): what the digest counts.
+        self.welcomed, self.welcome_amount, self.enrolled, self.campaign = 20, 2, 5, 100
 
     def set_blocks(self, states):
         """states[i] is ledger block i + first's state."""
@@ -153,6 +155,10 @@ def handler(fake):
                                          'shielded_blocks': len(fake.blocks), 'publisher': True,
                                          'sequencing': fake.sequencing,
                                          'publication': fake.publication()})
+            if path == '/f/status':
+                return self.answer(200, {'amount': 230, 'welcome_amount': fake.welcome_amount,
+                                         'welcomed': fake.welcomed, 'enrolled': fake.enrolled,
+                                         'campaign': {'start': fake.campaign, 'days': 7}})
             if path == '/x/pending':
                 return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
                                          'in_flight': None, 'additional_in_flight': [],
@@ -256,6 +262,7 @@ class MainnetMonitor(unittest.TestCase):
             'MONITOR_HEALTH_URLS': f'{base}/h1/health {base}/h2/health',
             'MONITOR_EXPLORER_URL': f'{base}/x',
             'MONITOR_METRICS_URL': f'{base}/m/bitcoin',
+            'MONITOR_FAUCET_URL': f'{base}/f',
             'MONITOR_TIMEOUT_SECONDS': '5',
             'MONITOR_WEBHOOK_URL': f'{base}/hook/{SECRET}',
             'STATE_DIRECTORY': str(self.state),
@@ -1318,6 +1325,92 @@ class MainnetMonitor(unittest.TestCase):
         self.assertIn('could not find the chosen group @old_name', result.stderr)
         self.assertEqual(result.stdout, '')
         self.assertNotIn('TOPIC_ID', result.stderr)
+
+    def digest_due(self, seconds=3600):
+        """Move the digest's window back, as if `seconds` had passed."""
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        state['digest']['since'] -= seconds
+        path.write_text(json.dumps(state))
+
+    def test_digest_counts_wallets_sign_ins_blocks_and_spend(self):
+        self.assertIsNone(self.sent(), 'the first run only starts counting')
+        self.fake.confirmed = 1_990_000
+        self.assertIsNone(self.sent())
+        self.fake.confirmed = 2_490_000  # funded
+        self.assertIsNone(self.sent())
+        self.fake.pending, self.fake.confirmed = 485_000, 2_000_000  # 5,000 in fees
+        self.fake.welcomed, self.fake.enrolled = 28, 8
+        self.fake.set_blocks(['l1_confirmed'] * 5)
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('[test net] DIGEST past 60 min: 4 new wallets (14 in all); '
+                      '3 GitHub/X sign-ins (8 this campaign); 2 ledger blocks (5 in all); '
+                      'publisher spent 15,000 sats and received 500,000 (15,000 spent since ', text)
+        self.assertIn('; balance 2,485,000 sats, about 6.9 days at the rate of the last 1 h', text)
+        self.assertIsNone(self.sent(), 'the next window has just begun')
+        # A new campaign window starts its sign-ins again; spend starts at 0.
+        self.fake.enrolled, self.fake.campaign = 2, 107
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('0 new wallets (14 in all); GitHub/X sign-ins: 2 this campaign; '
+                      '0 ledger blocks (5 in all); publisher spent 0 sats (15,000 spent since ', text)
+        self.assertIn('about 13.8 days at the rate of the last 2 h', text)
+
+    def test_digest_says_what_the_faucet_does_not_give(self):
+        self.run_monitor()
+        self.fake.raw['/f/status'] = {'amount': 230, 'welcome_amount': 2}
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('DIGEST past 60 min: the faucet does not report its welcomes; '
+                      '0 ledger blocks (3 in all); publisher spent 0 sats', text)
+        self.assertNotIn('days at the rate', text, 'no days left without spend')
+        self.fake.down.add('f')
+        self.digest_due()
+        self.assertIn('DIGEST past 60 min: faucet counts unknown (HTTP 500); 0 ledger blocks',
+                      self.sent())
+        # Bitcoin metrics unread: the spend waits for the next reading.
+        del self.fake.raw['/f/status']
+        self.fake.down = {'m'}
+        self.digest_due()
+        self.assertIn('publisher spent 0 sats', self.sent())
+        self.fake.down.clear()
+        self.fake.confirmed = 1_999_000
+        self.digest_due()
+        self.assertIn('publisher spent 1,000 sats', self.sent())
+
+    def test_a_small_rise_is_spend_given_back_not_funding(self):
+        self.run_monitor()
+        self.fake.confirmed = 1_990_000
+        self.run_monitor()
+        # A reveal's output a run after its commit, then dropped transactions.
+        self.fake.pending = 330
+        self.run_monitor()
+        self.fake.pending = 49_999
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('publisher spent 0 sats (0 spent since ', text)
+        self.assertNotIn('received', text)
+        self.fake.pending = 99_999
+        self.digest_due()
+        self.assertIn('publisher spent 0 sats and received 50,000 (0 spent since ', self.sent())
+        # Without an earlier count the total still shows.
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        state['digest']['blocks'] = None
+        path.write_text(json.dumps(state))
+        self.digest_due()
+        self.assertIn('; ledger blocks: 3 in all; ', self.sent())
+
+    def test_digest_off_and_alerts_go_with_it(self):
+        self.run_monitor(MONITOR_DIGEST_SECONDS='0')
+        self.assertIsNone(json.loads((self.state / 'state.json').read_text())['digest'])
+        self.run_monitor()
+        self.fake.down.add('/h2/health')
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('ALERT endpoint', text)
+        self.assertIn('DIGEST past 60 min', text)
 
     def test_telegram_settings_are_checked(self):
         both = self.run_monitor('--test-alert', code=2, **self.telegram(MONITOR_WEBHOOK_URL=f'{self.base}/hook/{SECRET}'))

@@ -68,7 +68,7 @@ If a send fails, the messages not yet taken stay queued and go out with the
 next run's, the failure is logged (never the URL or the token), and the run exits 1, so the unit shows
 as failed. The one exception to at-least-once delivery is the queue's cap of
 50 messages: a check keeps only its newest queued `STILL FAILING`, and past
-50, reminders are dropped first, then the oldest `ALERT` with its `RESOLVED`
+50, reminders are dropped first, then digests, then the oldest `ALERT` with its `RESOLVED`
 of a check that has more than one such episode queued, then the oldest
 episode, then the oldest message. An `ALERT` is lost only when over 50 remain
 with no reminder and no check holding two episodes, which takes at least 17
@@ -77,6 +77,30 @@ host, a bot token that is not one, or both sinks set is a configuration
 error (exit 2), reported without the secret's value. The state file
 (`/var/lib/glass-mainnet-monitor/state.json`) is replaced atomically; delete it
 to start afresh.
+
+## Digest
+
+Every `MONITOR_DIGEST_SECONDS` (default 3600; 0 turns it off) the monitor
+also sends one `DIGEST` message through the same queue, whatever the checks
+found:
+
+    [shielded CSV mainnet] DIGEST past 60 min: 4 new wallets (88 in all); 2 GitHub/X sign-ins (41 this campaign); 23 ledger blocks (1,321 in all); publisher spent 14,200 sats (210,000 spent since 2026-12-18 20:40 UTC); balance 790,000 sats, about 2.3 days at the rate of the last 24 h
+
+- Wallets come from the faucet's `/status` (`MONITOR_FAUCET_URL`): its
+  `welcomed`, what welcomes have paid in all, over `welcome_amount`.
+  Sign-ins are its `enrolled`, the accounts enrolled in the campaign window
+  under way; a new window starts that count again. A faucet that cannot be
+  read, or one released before these fields, makes the line say so.
+- Ledger blocks are the explorer's `shielded_blocks`.
+- Spend is read off the `balance` check's DA balance, confirmed plus
+  unconfirmed: each run's drop from the last reading is spent (fees). A rise
+  of 50,000 sats or more is funding (`received`); a smaller one is spend
+  given back and comes off what was spent (a reveal's output seen a run
+  after its commit, or pending transactions bitcoind dropped, which pay
+  their fees again when sent again). It counts from the first run that keeps a
+  digest, not from the network's start, and only from readings of a current
+  bitcoind. The days left divide the balance by the spend of up to the last
+  24 hours.
 
 ## Limitations
 
@@ -125,7 +149,8 @@ example uses the wallet's public
 `explorer_api` URL (`https://<wallet>/explorer-api`) for `MONITOR_EXPLORER_URL`.
 The monitor appends `/status` and `/pending` to that base.
 `MONITOR_METRICS_URL` is `https://<wallet>/monitor/bitcoin`, which answers
-only the staging host.
+only the staging host. `MONITOR_FAUCET_URL` is the faucet's public base,
+`https://<wallet>/faucet`, whose `/status` the digest reads.
 
 The `validator` and `unconfirmed` checks need a node whose `/status` carries
 `publication` (added with this monitor). The monitor timer can run before that
@@ -223,8 +248,8 @@ Each check's settings must be present: `MONITOR_HEALTH_URLS` (the endpoint
 checks) and `MONITOR_METRICS_URL` (the `bitcoind`, `balance` and `scan lag`
 checks). To run without one, name it in `MONITOR_OPTIONAL_CHECKS` in
 the example (`endpoints`, `metrics`), so a missing line cannot turn a
-check off unnoticed. Every health, explorer and metrics URL must be http or
-https with a host and a numeric port, the explorer's with no query or
+check off unnoticed. Every health, explorer, metrics and faucet URL must be http or
+https with a host and a numeric port, the explorer's and faucet's with no query or
 fragment, and the run's budget must fit the unit's timeout: the check
 refuses any value the running service could not use.
 
