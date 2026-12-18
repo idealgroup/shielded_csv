@@ -82,8 +82,8 @@ use glass_core::ledger::{
 };
 use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::{
-    Consensus, ConsensusMismatch, EXCLUSION_TILES, InvalidWindowBounds, NetworkId, Sequencing,
-    check_da_marker,
+    Consensus, ConsensusMismatch, EXCLUSION_TILES, InvalidWindowBounds, NetworkId, ProofSystem,
+    Sequencing, check_da_marker,
 };
 use glass_core::relations::landing::{Landing, next};
 use glass_core::relations::prepare::{PrepareStatement, Prepared};
@@ -9906,9 +9906,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
-        let prover = Mock {
-            uniqueness_window: network.consensus.uniqueness_window,
-        };
+        let prover = mock_of(&network)?;
         Self::create_with_prover(network, transport, storage, prover).await
     }
 
@@ -9919,6 +9917,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
+        mock_of(&network)?;
         Self::open_loaded(network, transport, storage, Wallet::from_keyfile).await
     }
 
@@ -9931,6 +9930,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
+        mock_of(&network)?;
         let mut service =
             Self::open_loaded(network, transport, storage, Wallet::from_faucet_keyfile).await?;
         // A write can fail before replacing the old keyfile. Read it back
@@ -9952,6 +9952,7 @@ impl WalletService {
         storage: Box<dyn Storage>,
         words: &str,
     ) -> Result<Self, Error> {
+        mock_of(&network)?;
         Self::restore_loaded(network, transport, storage, words, Wallet::from_backup).await
     }
 
@@ -9963,9 +9964,7 @@ impl WalletService {
         storage: Box<dyn Storage>,
         gift: &Gift,
     ) -> Result<Self, Error> {
-        let prover = Mock {
-            uniqueness_window: network.consensus.uniqueness_window,
-        };
+        let prover = mock_of(&network)?;
         Self::open_gift_loaded(
             network,
             transport,
@@ -9984,11 +9983,22 @@ impl WalletService {
         transport: SharedTransport,
         gift: &Gift,
     ) -> Result<GiftStatus, Error> {
-        let prover = Mock {
-            uniqueness_window: network.consensus.uniqueness_window,
-        };
+        let prover = mock_of(network)?;
         Self::gift_status_with_prover(network, transport, gift, prover).await
     }
+}
+
+/// The mock prover at `network`'s window, for the [`Mock`] constructors
+/// above: refused on a network whose proofs are not Mock's.
+fn mock_of(network: &Network) -> Result<Mock, Error> {
+    if network.consensus.proof_system != ProofSystem::Mock {
+        return Err(Error::MissingConfig(
+            "this network's proofs are not Mock's: use its prover (the `_with_prover` constructors)",
+        ));
+    }
+    Ok(Mock {
+        uniqueness_window: network.consensus.uniqueness_window,
+    })
 }
 
 fn check_courier_url(url: &str) -> Result<(), Error> {
@@ -10558,6 +10568,50 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    /// The [`Mock`] constructors refuse a network whose proofs are MORPS's,
+    /// before storage is read or written.
+    #[tokio::test]
+    async fn the_mock_constructors_refuse_a_morps_network() {
+        let mut network = service().network.clone();
+        network.consensus = network
+            .consensus
+            .with_proof_system(ProofSystem::Morps([7; 32]));
+        let refused = |r: Result<(), Error>| matches!(r, Err(Error::MissingConfig(_)));
+        let storage = || Box::new(MemoryStorage::new());
+        let transport = ReqwestTransport::shared;
+        let gift = Gift::generate(&service().network);
+        assert!(refused(
+            WalletService::create(network.clone(), transport(), storage())
+                .await
+                .map(drop)
+        ));
+        assert!(refused(
+            WalletService::open(network.clone(), transport(), storage())
+                .await
+                .map(drop)
+        ));
+        assert!(refused(
+            WalletService::open_faucet(network.clone(), transport(), storage())
+                .await
+                .map(drop)
+        ));
+        assert!(refused(
+            WalletService::restore(network.clone(), transport(), storage(), "words")
+                .await
+                .map(drop)
+        ));
+        assert!(refused(
+            WalletService::open_gift(network.clone(), transport(), storage(), &gift)
+                .await
+                .map(drop)
+        ));
+        assert!(refused(
+            WalletService::gift_status(&network, transport(), &gift)
+                .await
+                .map(drop)
+        ));
     }
 
     #[tokio::test]

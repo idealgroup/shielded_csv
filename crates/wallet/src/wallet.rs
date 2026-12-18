@@ -4637,8 +4637,10 @@ impl Wallet {
     /// account proof carries. Use [`crate::service::Network::check`] before
     /// using the wallet on a configured network.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        Self::from_keyfile_with(bytes, |window| Mock {
-            uniqueness_window: window,
+        Self::from_keyfile_with(bytes, |window| {
+            Ok(Mock {
+                uniqueness_window: window,
+            })
         })
     }
 
@@ -4692,18 +4694,18 @@ impl<P: AccountProver> Wallet<P> {
     /// Use [`crate::service::Network::check`] before using the wallet on a
     /// configured network.
     pub fn from_keyfile_with_prover(bytes: &[u8], prover: P) -> Result<Self, WalletError> {
-        Self::from_keyfile_with(bytes, |_| prover)
+        Self::from_keyfile_with(bytes, |_| Ok(prover))
     }
 
     /// [`Self::from_keyfile_with_prover`] with the prover chosen from the
     /// window the keyfile's account proof carries: for a reader that knows
-    /// no network.
+    /// no network. A window `prover` has none for refuses the keyfile.
     pub fn from_keyfile_with(
         bytes: &[u8],
-        prover: impl FnOnce(u32) -> P,
+        prover: impl FnOnce(u32) -> Result<P, WalletError>,
     ) -> Result<Self, WalletError> {
         Self::decode_keyfile(bytes).and_then(|p| {
-            let prover = prover(p.account.proof.uniqueness_window);
+            let prover = prover(p.account.proof.uniqueness_window)?;
             Self::build(p, prover)
         })
     }
