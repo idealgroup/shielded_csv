@@ -8,7 +8,11 @@ unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS=
 if [[ "$ACCELERATED_X86" == true ]]; then
   bash deploy/mainnet/require-pclmulqdq.sh
-  rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu'
+  # Read all of rustc's output before matching: grep -q leaves at its
+  # first match, and under pipefail rustc dying on the closed pipe (141)
+  # would fail the build.
+  rustc_version=$(rustc -vV)
+  grep -qx 'host: x86_64-unknown-linux-gnu' <<<"$rustc_version"
   RUSTFLAGS="-C target-feature=+pclmulqdq,+sse4.1"
 fi
 cargo build --locked --release -p glass-cli

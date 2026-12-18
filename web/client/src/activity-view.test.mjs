@@ -20,6 +20,7 @@ test("each row is in one segment: requests, received or sent", () => {
   assert.equal(activityKind(received()), "received");
   assert.equal(activityKind(sent()), "sent");
   assert.equal(activityKind({ failedIncoming: true }), "received");
+  assert.equal(activityKind({ id: "arriving-tip:e1", amount: 5, arrivingTip: { handle: "bob", escrow: "e1" } }), "received");
   assert.equal(activityKind({ direction: "OUTGOING", status: "GIFT", gift: {} }), "sent");
   assert.equal(activityKind({ direction: "OUTGOING", status: "QUEUED", queued: {} }), "sent");
 });
@@ -64,6 +65,7 @@ test("each received row lands under its type chips", () => {
     [received({ giftReturned: true }), ["gifts"]],
     [received({ receivedTip: { handle: "me", claimed: false } }), ["tips"]],
     [received({ receivedTip: { handle: null, claimed: true } }), ["tips"]],
+    [{ id: "arriving-tip:e1", amount: 5, arrivingTip: { handle: "me", escrow: "e1" } }, ["tips"]],
     // A payment to the wallet's own payment link paid a request of its own.
     [received({ ownRequest: { request: "r" } }), ["requests"]],
     // Faucet coins.
@@ -213,6 +215,7 @@ const cases = [
   ["a payment preconfirmed, not in the balance", { direction: "INCOMING", status: "PRECONFIRMED" }, "others"],
   ["a payment received", { direction: "INCOMING", status: "COMPLETED" }, null],
   ["an incoming payment that failed", { failedIncoming: true }, "others"],
+  ["a claimed tip whose payout is on its way", { amount: 5, arrivingTip: { handle: "bob", escrow: "e1" } }, "others"],
   ["a payment still being sent", { direction: "OUTGOING", status: "PENDING" }, "others"],
   ["a payment sent", { direction: "OUTGOING", status: "COMPLETED" }, null],
   ["a withdrawal still being sent", withdrawal("unclaimed", { status: "PENDING" }), "others"],

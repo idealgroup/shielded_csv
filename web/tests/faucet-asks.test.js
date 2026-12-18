@@ -1153,6 +1153,131 @@ test("interrupted and failed recovery attempts are not acknowledged as accepted 
   }
 });
 
+test("an unanswered welcome recovery is paid only by a received payment of the welcome amount", () => {
+  const welcomeIds = helpers.faucetPaymentIds(received(), address);
+  const unanswered = { faucet: true, provider: null, recovery: true, payment_coins: null, address, amount: 5 };
+  for (const state of ["asked", "interrupted"]) {
+    for (const before of [[], welcomeIds]) {
+      const ask = { ...unanswered, state, before };
+      assert.equal(helpers.faucetAskUnanswered(ask), true);
+      assert.equal(helpers.faucetAskPayment(ask, received())?.coin, coinId("welcome-coin"),
+        "a recovery asks about a welcome already paid, so one held from before the ask answers it");
+      assert.equal(helpers.faucetAskPayment(ask, preconfirmed()), null, "a preconfirmation is not the proof");
+      assert.equal(helpers.faucetAskPayment(ask, received("daily-claim")), null, "a daily claim is not the welcome");
+      assert.equal(helpers.faucetAskPayment(ask, atAddress(received(), "other-address")), null);
+      assert.equal(helpers.faucetAskPayment({ ...ask, amount: null }, received()), null, "without its amount it waits for Retry");
+      assert.equal(helpers.faucetAskPayment({ ...ask, ambiguous: true }, received()), null);
+    }
+  }
+  // An answered recovery names its coins: only those settle it.
+  for (const state of ["recovering", "asked", "interrupted"]) {
+    const named = { ...unanswered, state, before: [], payment_coins: [coinId("missing-welcome")] };
+    assert.equal(helpers.faucetAskUnanswered(named), false);
+    assert.equal(helpers.faucetAskPayment(named, received()), null, "a welcome-sized coin it did not name cannot answer it");
+    assert.equal(helpers.faucetAskPayment(named, received("missing-welcome", 8))?.coin, coinId("missing-welcome"));
+  }
+  // A failed ask, or one not about a held welcome, keeps its own rules.
+  assert.equal(helpers.faucetAskUnanswered({ ...unanswered, state: "failed" }), false);
+  const fresh = { faucet: true, provider: null, recovery: false, address, amount: 5, state: "interrupted", before: welcomeIds };
+  assert.equal(helpers.faucetAskUnanswered(fresh), false);
+  assert.equal(helpers.faucetAskPayment(fresh, received()), null, "an older payment cannot answer a new welcome ask");
+  // A new admission clears the coins a repeat ask kept.
+  assert.equal(helpers.faucetAdmissionPatch({ ...unanswered, payment_coins: [coinId("welcome-coin")] }, "new").payment_coins, null);
+});
+
+test("a repeat welcome ask keeps the coins the faucet named, so its lost answer still settles", async () => {
+  dom.window.localStorage.clear();
+  let calls = 0;
+  const first = await harness({ submit: () => (++calls === 1 ? receipt("redelivering", ["welcome-coin"]) : new Promise(() => {})) });
+  await first.ask();
+  assert.equal(first.state().ask.state, "recovering");
+  // Asked again, and the page goes away before the faucet answers.
+  await first.beginAsk();
+  const pending = storedRows(first.storage).find((entry) => entry.faucet);
+  assert.equal(pending.state, "asked");
+  assert.deepEqual(pending.payment_coins, [coinId("welcome-coin")]);
+  const tabSession = first.tabSession;
+  await first.close();
+  const reloaded = await harness({ tabSession, navigationType: "reload", transfers: [] });
+  try {
+    assert.equal(reloaded.state().ask.state, "interrupted");
+    assert.deepEqual([...reloaded.state().ask.payment_coins], [coinId("welcome-coin")]);
+    await reloaded.history(received("other-welcome", 8));
+    assert.equal(reloaded.state().ask.state, "interrupted", "only the named coin settles it");
+    await reloaded.history(received());
+    assert.equal(reloaded.state().ask, null);
+    assert.equal(Boolean(reloaded.state().welcomed), true);
+    assert.equal(reloaded.submitted.length, 0);
+  } finally { await reloaded.close(); }
+});
+
+test("a stored welcome recovery whose answer was lost settles once the welcome is received", async () => {
+  const shapes = [
+    // Asked again by itself, then asked once more and cut short before any
+    // payment showed.
+    { welcomed: null, before: [], auto: true },
+    // Asked again after a paid welcome, with that welcome in its baseline.
+    { welcomed: "2026-01-01T00:00:00.000Z", before: ["0", ...helpers.faucetPaymentIds(received(), address)] },
+  ];
+  for (const { welcomed, before, auto } of shapes) {
+    for (const state of ["interrupted", "asked"]) {
+      dom.window.localStorage.clear();
+      // Saved before its amount was filled in: the welcome offer supplies it.
+      const row = { faucet: true, provider: null, state, recovery: true, payment_coins: null, request, address,
+        attempt: `lost-${state}`, before, created: "2026-01-01T00:00:00.000Z", ...(auto ? { auto } : {}) };
+      const app = await harness({ rows: [row], welcomed, transfers: preconfirmed() });
+      try {
+        assert.equal(app.state().ask.state, state, "a preconfirmation does not settle it");
+        await app.history(received("daily-claim", 8));
+        assert.equal(app.state().ask.state, state, "a daily claim at this address does not settle it");
+        await app.history([...received(), ...received("daily-claim", 8)]);
+        assert.equal(app.state().ask, null, "the received welcome settles the row");
+        assert.equal(Boolean(app.state().welcomed), true);
+        if (welcomed) assert.equal(app.state().welcomed, welcomed, "an existing welcome time is kept");
+        assert.equal(app.submitted.length, 0);
+        assert.equal(app.state().notice?.title === "Proof redelivery requested", false);
+      } finally { await app.close(); }
+    }
+  }
+});
+
+test("a welcome recovery under submission is not settled from history until it is answered", async () => {
+  dom.window.localStorage.clear();
+  let finish;
+  const app = await harness({ welcomed: "2026-01-01T00:00:00.000Z", transfers: received(),
+    submit: () => new Promise((resolve) => { finish = resolve; }) });
+  try {
+    const pending = await app.beginAsk();
+    assert.equal(app.state().busy, true);
+    assert.equal(app.state().ask.recovery, true);
+    await app.history(received());
+    assert.equal(app.state().ask?.state, "asked", "the submission under way answers its own ask");
+    finish(receipt("redelivering", ["welcome-coin"]));
+    await pending.finish();
+    assert.equal(app.state().ask, null);
+  } finally { await app.close(); }
+});
+
+test("an answered recovery and a fresh ask keep their rules against a held welcome-sized payment", async () => {
+  const rows = [
+    { faucet: true, provider: null, state: "recovering", recovery: true, payment_coins: [coinId("missing-welcome")],
+      request, address, attempt: "named-recovery", before: [], amount: 5, created: "2026-01-01T00:00:00.000Z" },
+    { faucet: true, provider: null, state: "interrupted", recovery: false, payment_coins: null,
+      request, address, attempt: "fresh-interrupted", before: helpers.faucetPaymentIds(received(), address), amount: 5,
+      created: "2026-01-01T00:00:00.000Z" },
+  ];
+  for (const row of rows) {
+    dom.window.localStorage.clear();
+    const app = await harness({ rows: [row], transfers: received() });
+    try {
+      await app.settle();
+      assert.equal(app.state().ask?.attempt, row.attempt);
+      assert.equal(app.state().ask.state, row.state);
+      assert.equal(app.welcomeUpdates.length, 0);
+    } finally { await app.close(); }
+  }
+});
+
 test("missing or incomplete Web Locks disables faucet submissions instead of silently dropping the cross-tab guard", async () => {
   let lockOperations = 0;
   const partialManagers = [

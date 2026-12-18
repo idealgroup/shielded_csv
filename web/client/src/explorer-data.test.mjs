@@ -452,3 +452,31 @@ test('a stopped lookup run sends no further nullifier', async () => {
   assert.deepEqual(sent, ['/publication/a']);
   assert.equal(read, 1, 'the answer already asked for is kept');
 });
+
+test('status and blocks are applied while /pending is still waiting, and every read carries the poll signal', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const signals = [];
+  const applied = [];
+  const signal = new AbortController().signal;
+  const get = (path, given) => {
+    signals.push([path.replace(/\?.*/, ''), given]);
+    if (path === '/pending') return held;
+    return Promise.resolve(path === '/status' ? {shielded_blocks:2} : rows(2));
+  };
+  let finished = false;
+  const poll = refreshExplorer({
+    get, signal, refreshBlocks: createBlockRefresh(get,20), loaded: [],
+    onStatus: () => applied.push('status'),
+    onBlocks: () => applied.push('blocks'),
+    onPending: () => applied.push('pending'),
+  }).then(() => { finished = true; });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.deepEqual(applied.sort(), ['blocks','status']);
+  assert.equal(finished, false, 'the poll stays in flight until /pending settles');
+  release({queued:[]});
+  await poll;
+  assert.deepEqual(applied.at(-1), 'pending');
+  assert.deepEqual(signals.map(([path]) => path).sort(), ['/blocks','/pending','/status']);
+  assert.equal(signals.every(([, given]) => given === signal), true);
+});

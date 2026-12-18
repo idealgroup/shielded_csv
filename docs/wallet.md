@@ -1196,7 +1196,15 @@ courier goes to a recipient-sealed file or download. The web app publishes
 the payment first and prepares the sealed file for the share action in the
 payment's history row. The CLI also accepts sealed handoff text, for example
 from `deliver <id> -`. A sender can export a sealed handoff for a payment
-the current wallet holds. Resolve outstanding handoffs on their original
+the current wallet holds. The web app offers that file for every finalised
+sent payment, courier payments included: `prepare_handoff`
+(`WalletService::detached_handoff_for`) rebuilds the coin proof from the
+keyfile with the network's prover and seals it, so nothing the courier holds
+is needed. A coin carrying a note has no file (`InvalidNote`). Only a
+payment with no courier is marked delivered when its file is shared
+(`mark_handoff_shared`); a courier payment's delivery state is left to its
+courier, and a payee importing a coin it already received is refused
+(`AlreadyReceived`) with its wallet unchanged. Resolve outstanding handoffs on their original
 network before a reset. A payer may also choose a file over the request's
 courier: the payment's `courier` (where it delivers on its own) is then
 empty, and `request_courier` keeps the request's for a later `deliver` that

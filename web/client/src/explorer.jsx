@@ -62,8 +62,27 @@ function stateLabel(block) {
   }
 }
 
-async function get(path) {
-  const res = await fetch(`${API}${path}`);
+// Every request ends after REQUEST_MS: one that never answered would hold the
+// poll guard, and with it every later poll, for good. It is under POLL_MS, so
+// a poll held up by one hung request is over before the next is due.
+const REQUEST_MS = 8000;
+
+// One signal that ends when either does. `AbortSignal.any` is missing from
+// older browsers this page still opens in (Safari before 17.4), where one
+// controller follows both instead.
+function either(a, b) {
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+  const both = new AbortController();
+  for (const signal of [a, b]) {
+    if (signal.aborted) both.abort(signal.reason);
+    else signal.addEventListener("abort", () => both.abort(signal.reason), { once: true });
+  }
+  return both.signal;
+}
+
+async function get(path, signal) {
+  const timeout = AbortSignal.timeout(REQUEST_MS);
+  const res = await fetch(`${API}${path}`, { signal: signal ? either(signal, timeout) : timeout });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
@@ -148,72 +167,102 @@ function useExplorer() {
   const loadedRef = useRef([]);
   const refreshBlocks = useRef(null);
   if (!refreshBlocks.current) refreshBlocks.current = createBlockRefresh(get, PAGE);
-  const polling = useRef(false);
+  // The poll and the Older blocks read in flight, each as the AbortController
+  // that can end it, or null: the guards that keep one of each at a time.
+  const polling = useRef(null);
+  const loading = useRef(null);
   const queuedMore = useRef(false);
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
+  // Until `/blocks` first answers, whether any block has landed is not known.
+  const [blocksRead, setBlocksRead] = useState(false);
   // Until `/pending` first answers, what is pending is not known.
   const [pending, setPending] = useState({ queued: [], in_flight: null, unread: true });
   const [more, setMore] = useState(true);
   const [catchingUp, setCatchingUp] = useState(false);
   const [error, setError] = useState("");
 
+  // A failed or timed-out read changes nothing shown but the error line. A
+  // poll abandoned for a newer one (see `pageshow` below) no longer sets
+  // status, pending or the error; a block refresh it completed is still
+  // applied, since its cursors have already moved (see `refreshExplorer`).
   const poll = useCallback(async () => {
     if (polling.current || loading.current) return;
-    polling.current = true;
+    const run = new AbortController();
+    polling.current = run;
+    const { signal } = run;
     try {
       await refreshExplorer({
-        get, refreshBlocks: refreshBlocks.current, loaded: loadedRef.current,
-        onStatus: (s) => setStatus(unlessSame(s)),
+        get, signal, refreshBlocks: refreshBlocks.current, loaded: loadedRef.current,
+        onStatus: (s) => signal.aborted || setStatus(unlessSame(s)),
         onBlocks: ({ blocks: b, catchingUp }) => {
           setCatchingUp(catchingUp);
           const firstPage = loadedRef.current.length === 0;
           setMore((current) => (firstPage || current) && b.length > 0 && b.at(-1).number > 1);
           loadedRef.current = b;
           setBlocks(unlessSame(b));
+          setBlocksRead(true);
         },
         // Without a publisher here, nothing is pending.
-        onPending: (p) => setPending(unlessSame(p ?? { queued: [], in_flight: null })),
+        onPending: (p) => signal.aborted || setPending(unlessSame(p ?? { queued: [], in_flight: null })),
       });
-      setError("");
+      if (!signal.aborted) setError("");
     } catch (e) {
-      setError(`The explorer service did not answer (${e.message})`);
+      if (!signal.aborted) setError(`The explorer service did not answer (${e.message})`);
     } finally {
-      polling.current = false;
-      if (queuedMore.current) { queuedMore.current = false; loadMore(); }
+      if (polling.current === run) {
+        polling.current = null;
+        if (queuedMore.current) { queuedMore.current = false; loadMore(); }
+      }
     }
   }, []);
 
+  // A page restored from the back/forward cache may hold a request from
+  // before it was cached that will never answer: it is abandoned and a fresh
+  // poll starts at once.
   useEffect(() => {
     poll();
     const timer = setInterval(poll, POLL_MS);
-    return () => clearInterval(timer);
+    const restored = (event) => {
+      if (!event.persisted) return;
+      polling.current?.abort();
+      polling.current = null;
+      loading.current?.abort();
+      loading.current = null;
+      poll();
+    };
+    window.addEventListener("pageshow", restored);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pageshow", restored);
+    };
   }, [poll]);
 
   // One page at a time.
-  const loading = useRef(false);
   const loadMore = async () => {
     if (polling.current) { queuedMore.current = true; return; }
     if (loading.current) return;
-    loading.current = true;
+    const run = new AbortController();
+    loading.current = run;
     try {
       const before = loadedRef.current.at(-1)?.number;
-      const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
+      const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`, run.signal);
       const loaded = loadedRef.current;
       const merged = [...loaded, ...page.filter((b) => !loaded.some((l) => blockKey(l) === blockKey(b)))];
       // Publish the new floor before releasing the guard; React may defer
       // its state update until after the next poll or Older blocks press.
       loadedRef.current = merged;
       setBlocks(unlessSame(merged));
+      setBlocksRead(true);
       setMore(page.length > 0 && page.at(-1).number > 1);
     } catch (e) {
-      setError(`The explorer service did not answer (${e.message})`);
+      if (!run.signal.aborted) setError(`The explorer service did not answer (${e.message})`);
     } finally {
-      loading.current = false;
+      if (loading.current === run) loading.current = null;
     }
   };
 
-  return { status, blocks, pending, error, more, loadMore, catchingUp };
+  return { status, blocks, blocksRead, pending, error, more, loadMore, catchingUp };
 }
 
 // The whole transaction id, which wraps: it is what a reader compares. As a
@@ -470,7 +519,7 @@ function Opener({ open, onToggle, children }) {
 // Tapping a block opens its publications and closes the one open before.
 // Under validator sequencing the blocks are the ledger's, each with where it
 // stands, and one no batch carries yet opens as the block itself.
-function Landed({ blocks, mine, more, onMore, validator, catchingUp, target, missing }) {
+function Landed({ blocks, read, mine, more, onMore, validator, catchingUp, target, missing }) {
   const [open, setOpen] = useState(null);
   const found = target && blocks.find((block) => block.root === target.root);
   const foundKey = found && blockKey(found);
@@ -479,7 +528,8 @@ function Landed({ blocks, mine, more, onMore, validator, catchingUp, target, mis
     setOpen(foundKey);
     document.getElementById(`block-${target.root}`)?.scrollIntoView({ block: "center" });
   }, [foundKey]);
-  if (!blocks.length) return <Frame><Empty>{validator ? "No blocks yet" : "No sigils have landed yet"}</Empty></Frame>;
+  // Empty is said only once `/blocks` has answered.
+  if (!blocks.length) return <Frame><Empty>{!read ? "Loading…" : validator ? "No blocks yet" : "No sigils have landed yet"}</Empty></Frame>;
   return (
     <Frame>
       {catchingUp && <p className="py-2 text-[12px]" role="status">Loading newer blocks…</p>}
@@ -524,7 +574,7 @@ function Pending({ pending, mine }) {
   const { bundles } = pendingSummary(pending);
   const [open, setOpen] = useState(null);
   if (!queued.length && !bundles.length) {
-    return <Frame><Empty>Nothing pending</Empty></Frame>;
+    return <Frame><Empty>{pending.unread ? "Loading…" : "Nothing pending"}</Empty></Frame>;
   }
   return (
     <Frame>
@@ -732,7 +782,7 @@ function useWalletBackSwipe() {
 
 function Explorer() {
   useWalletBackSwipe();
-  const { status, blocks, pending, error, more, loadMore, catchingUp } = useExplorer();
+  const { status, blocks, blocksRead, pending, error, more, loadMore, catchingUp } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil. A
   // received payment links as #block=<root> (the ledger root of the block that
@@ -791,7 +841,7 @@ function Explorer() {
           <AnimatePresence initial={false} mode="wait">
             <Pane key={tab}>
               {tab === "landed" && (
-                <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} target={target} missing={target && blocks.length > 0 && !found && !searching} />
+                <Landed catchingUp={catchingUp} blocks={blocks} read={blocksRead} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} target={target} missing={target && blocks.length > 0 && !found && !searching} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
               {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} sequencing={status?.sequencing} />}

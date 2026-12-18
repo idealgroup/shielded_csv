@@ -1,12 +1,15 @@
-// A successful stateful block refresh must be applied even when status or
-// pending fails: its history cursor or catch-up range has already advanced.
-// Keep all reads settled before the hook releases its poll guard.
-export async function refreshExplorer({ get, refreshBlocks, loaded, onStatus, onBlocks, onPending }) {
-  const results = await Promise.allSettled([get("/status"), refreshBlocks(loaded), get("/pending")]);
-  const [status, blocks, pending] = results;
-  if (status.status === "fulfilled") onStatus(status.value);
-  if (blocks.status === "fulfilled") onBlocks(blocks.value);
-  if (pending.status === "fulfilled") onPending(pending.value);
+// Status, blocks and pending are each applied the moment they answer, so a
+// slow or failed one holds back neither of the others. A successful stateful
+// block refresh must be applied even when status or pending fails: its
+// history cursor or catch-up range has already advanced. Keep all reads
+// settled before the hook releases its poll guard. `signal` goes with every
+// request, so the hook can abandon a poll (see `useExplorer`).
+export async function refreshExplorer({ get, refreshBlocks, loaded, signal, onStatus, onBlocks, onPending }) {
+  const results = await Promise.allSettled([
+    get("/status", signal).then(onStatus),
+    refreshBlocks(loaded, signal).then(onBlocks),
+    get("/pending", signal).then(onPending),
+  ]);
   const failed = results.find((result) => result.status === "rejected");
   if (failed) throw failed.reason;
 }
@@ -18,7 +21,9 @@ export async function refreshExplorer({ get, refreshBlocks, loaded, onStatus, on
 export function createBlockRefresh(get, pageSize) {
   let historyBefore;
   let catchup;
-  const read = (before) => get(`/blocks?limit=${pageSize}${before == null ? "" : `&before=${before}`}`);
+  // Every read settles before this refresh changes its cursors, so one ended
+  // by `signal` (or a timeout) leaves them where they were.
+  const reader = (signal) => (before) => get(`/blocks?limit=${pageSize}${before == null ? "" : `&before=${before}`}`, signal);
   const merge = (loaded, page, before, oldest) => {
     const bottom = page.at(-1)?.number ?? oldest;
     return [
@@ -26,7 +31,8 @@ export function createBlockRefresh(get, pageSize) {
       ...page.filter((b) => b.number >= oldest),
     ].sort((a, b) => b.number - a.number);
   };
-  return async (loaded) => {
+  return async (loaded, signal) => {
+    const read = reader(signal);
     let requests = 0;
     const oldest = loaded.at(-1)?.number;
     let blocks = loaded;

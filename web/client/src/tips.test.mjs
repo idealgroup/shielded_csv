@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   claim, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
   notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLinkHandle, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
-  afterBackgroundClaim, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, withClaim,
+  afterBackgroundClaim, arrivingTipRows, markArrivingTips, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, withClaim, withListedPayouts,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
   accountHandles, alreadyLinkedMessage, faucetNamesReturn, faucetOffer, faucetTipOffer, namesOrigin, OTHER_SERVICE_TIP, isAccountId, LINK_CAP_MESSAGE, linkFull, linkPrivacy, MAX_LINKED_HANDLES, overCapMessage, restoreOverCap, RESTORE_TOO_MANY, signInFragment, walletLinkUrl,
 } from "./tips.js";
@@ -274,7 +274,7 @@ test("a tip this wallet claimed before, its payout not in yet, is arriving and c
   const done = await claim(names, "carol");
   assert.ok(names.calls.some((c) => c[0] === "claimTips"), "the claim collects the payout");
   assert.deepEqual(done.rows, [
-    { escrow: "e1", amount: 10, state: "arriving" },
+    { escrow: "e1", amount: 10, state: "arriving", to: "addr-old" },
     { escrow: "e2", amount: null, state: "claimed" },
   ]);
   assert.equal(claimSummary("carol", done.rows, (n) => `₿ ${n}`), "1 tip, ₿ 10, arriving");
@@ -955,4 +955,85 @@ test("xContactBook keeps the contacts, the handles removed until saved again, an
   assert.deepEqual(JSON.parse(kept), { contacts: [{ handle: "therealyingtong" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], removed: ["robin_linus"], list: null });
   assert.deepEqual(xContactBook(kept), removed, "what is kept reads back the same");
   assert.deepEqual(xContactBook(JSON.parse(kept)), removed, "as text or as parsed");
+});
+
+test("a claim's tips on their way show in Activity until each is credited", () => {
+  const coin = "c0ffee";
+  // Right after a claim: one arriving, one closed, one not claimed.
+  const rows = claimRows([{ escrow: "e1", amount: 30, state: "waiting" }, { escrow: "e2", amount: 9, state: "expired" }, { escrow: "e3", amount: 4, state: "waiting" }], {
+    attempts: [{ escrow: "e1", amount: 30, claimed: 30, coin }, { escrow: "e3", amount: 4, claimed: null, error: "no answer" }],
+  });
+  const view = { step: "claimed", handle: "alice", id: "1", rows };
+  assert.deepEqual(arrivingTipRows(view), [{ id: "arriving-tip:e1", amount: 30, arrivingTip: { handle: "alice", escrow: "e1" } }]);
+  // Once the wallet holds its coin the row is confirmed, and nothing is arriving.
+  assert.deepEqual(arrivingTipRows({ ...view, rows: withReceived(rows, [coin]) }), []);
+  // Only a claim's outcome has rows to show.
+  assert.deepEqual(arrivingTipRows({ step: "claiming", handle: "alice" }), []);
+  assert.deepEqual(arrivingTipRows(null), []);
+});
+
+test("a payout the wallet already lists is the tip's one row, marked as the tip", () => {
+  // Each claim names an address of its own; the wallet's history names a
+  // coin by another value than a payout does, so the address joins them.
+  const rows = claimRows([{ escrow: "e1", amount: 30, state: "waiting" }, { escrow: "e2", amount: 7, state: "waiting" }], {
+    attempts: [{ escrow: "e1", amount: 30, claimed: 30, coin: "c0ffee", address: "AB12" }, { escrow: "e2", amount: 7, claimed: 7, address: "cd34" }],
+  });
+  assert.deepEqual(rows.map((r) => r.to), ["AB12", "cd34"]);
+  const view = { step: "claimed", handle: "alice", id: "1", rows };
+  // Handed over, kept until its sigil lands: the wallet's own row for it.
+  const kept = { id: "incoming-1d", coin: "1d", direction: "INCOMING", status: "PRECONFIRMED", amount: 30, counterparty: "ab12", memo: "Not yet in balance" };
+  const other = { id: "incoming-beef", coin: "beef", direction: "INCOMING", status: "PRECONFIRMED", amount: 2, counterparty: "ee55" };
+  const sent = { id: "3", coin: "9a", direction: "OUTGOING", status: "COMPLETED", amount: 30, counterparty: "ab12" };
+  const transfers = [kept, other, sent];
+  // That tip has no row of its own; one whose payment is not listed has.
+  assert.deepEqual(arrivingTipRows(view, transfers).map((r) => r.id), ["arriving-tip:e2"]);
+  assert.deepEqual(arrivingTipRows(view, [other, sent]).map((r) => r.id), ["arriving-tip:e1", "arriving-tip:e2"]);
+  assert.deepEqual(arrivingTipRows(view).map((r) => r.id), ["arriving-tip:e1", "arriving-tip:e2"]);
+  assert.deepEqual(markArrivingTips(transfers, view), [{ ...kept, receivedTip: { handle: "alice", claimed: true } }, other, sent]);
+  // Credited a moment before the claim's row hears of it: the history's
+  // own row, already marked, is the one row too.
+  const credited = { id: "9", coin: "1d", direction: "INCOMING", status: "COMPLETED", amount: 30, counterparty: "ab12", receivedTip: { handle: "alice", claimed: true } };
+  assert.deepEqual(arrivingTipRows(view, [credited]).map((r) => r.id), ["arriving-tip:e2"]);
+  assert.equal(markArrivingTips([credited], view)[0], credited);
+  // Nothing of the claim's among them, or no claim's outcome: as they are.
+  const plain = [other, sent];
+  assert.equal(markArrivingTips(plain, view), plain);
+  assert.equal(markArrivingTips(transfers, null), transfers);
+  assert.equal(markArrivingTips(transfers, { step: "claiming", handle: "alice" }), transfers);
+  // A row with no address known (a claim's answer that named none) matches nothing.
+  const bare = { ...view, rows: rows.map(({ to, ...row }) => row) };
+  assert.equal(arrivingTipRows(bare, transfers).length, 2);
+  assert.equal(markArrivingTips(transfers, bare), transfers);
+  // Once confirmed, nothing is marked from the claim: the history's own mark stands.
+  assert.equal(markArrivingTips(transfers, { ...view, rows: withReceived(rows, ["c0ffee"]) }), transfers);
+});
+
+test("a listing that claimed nothing shows the payouts the service still lists as arriving", () => {
+  const entry = { handle: "alice", id: "1" };
+  const payout = { to: "aa", amount: 30, coin: "c1" };
+  const waiting = [{ escrow: "e1", amount: 30, state: "claimed", payout }, { escrow: "e2", amount: 5, state: "waiting" }];
+  // After a reload: no claim shown, so the listed payout becomes one; a tip
+  // still waiting is left to the claim, not shown as not claimed.
+  const fresh = withListedPayouts(null, entry, waiting);
+  assert.deepEqual(fresh, { step: "claimed", handle: "alice", id: "1", linked: true, rows: [{ escrow: "e1", amount: 30, state: "arriving", coin: "c1", to: "aa" }] });
+  assert.equal(arrivingTipRows(fresh).length, 1);
+  // Nothing listed with a payout: nothing changes.
+  assert.equal(withListedPayouts(null, entry, [waiting[1]]), null);
+  // This claim's rows shown already gain only what they lack.
+  const same = withListedPayouts(fresh, entry, waiting, { same: true });
+  assert.equal(same, fresh);
+  const more = withListedPayouts(fresh, entry, [...waiting, { escrow: "e3", amount: 7, state: "claimed", payout: { ...payout, amount: 7, coin: "c3" } }], { same: true });
+  assert.deepEqual(more.rows.map((r) => [r.escrow, r.state]), [["e1", "arriving"], ["e3", "arriving"]]);
+  // Another handle's claim still on its way, or the dialog open on another
+  // claim, is left as it is; a settled one gives way.
+  const other = { step: "claimed", handle: "bob", id: "2", rows: [{ escrow: "b1", amount: 3, state: "arriving", coin: "b" }] };
+  assert.equal(withListedPayouts(other, entry, waiting), other);
+  assert.equal(withListedPayouts(null, entry, waiting, { open: true }), null);
+  const settledOther = { ...other, rows: [{ ...other.rows[0], state: "confirmed" }] };
+  assert.equal(withListedPayouts(settledOther, entry, waiting).handle, "alice");
+});
+
+test("the tips' sync watches a claim on a quicker clock for a while", () => {
+  assert.ok(TIP_WATCH_MS < TIP_CHECK_MS);
+  assert.ok(TIP_WATCH_FOR_MS >= 60 * 1000);
 });
