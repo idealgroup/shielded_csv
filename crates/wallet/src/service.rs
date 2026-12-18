@@ -7355,11 +7355,21 @@ impl<P: AccountProver> WalletService<P> {
     /// Prepare an existing transfer's proof without network I/O. A caller
     /// may release its wallet lock while uploading this immutable proof.
     pub fn delivery_proof(&self, payment: u64) -> Result<SentCoin<P>, Error> {
+        self.delivery_proof_reusing(payment, None)
+    }
+
+    fn delivery_proof_reusing(
+        &self,
+        payment: u64,
+        previous: Option<&Prepared<P>>,
+    ) -> Result<SentCoin<P>, Error> {
         let transfer = self
             .transfer(payment)
             .filter(|t| t.direction == Direction::Sent)
             .ok_or(Error::NoSuchPayment(payment))?;
-        Ok(self.wallet.coin_proof(&transfer.coin_code())?)
+        Ok(self
+            .wallet
+            .coin_proof_reusing(&transfer.coin_code(), previous)?)
     }
 
     /// Persist the result of uploading a prepared proof. Transfer IDs are
@@ -7459,7 +7469,12 @@ impl<P: AccountProver> WalletService<P> {
         U: FnMut(),
     {
         let mut failures = Vec::new();
-        let ids: Vec<_> = batch.pending.keys().copied().collect();
+        // History IDs put payments from one sigil together. Keep only the
+        // last successful local preparation for this pass. The wallet checks
+        // the full finalisation before reuse, regardless of ordering.
+        let mut ids: Vec<_> = batch.pending.keys().copied().collect();
+        ids.sort_unstable();
+        let mut previous = None;
         for id in ids {
             if !may_upload() {
                 break;
@@ -7489,7 +7504,7 @@ impl<P: AccountProver> WalletService<P> {
                         .and_then(|t| wallet.wallet.note(&t.coin))
                         .map(<[u8]>::to_vec);
                     Ok::<_, Error>(PreparedDelivery {
-                        proof: wallet.delivery_proof(id)?,
+                        proof: wallet.delivery_proof_reusing(id, previous.as_ref())?,
                         client: wallet.delivery_client(&courier)?,
                         sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
                         card,
@@ -7538,7 +7553,11 @@ impl<P: AccountProver> WalletService<P> {
                 (_, Err(e)) => failures.push((id, e)),
                 (Err(e), _) => failures.push((id, e.into())),
                 (Ok(_), Ok(())) => {
-                    batch.pending.remove(&id);
+                    // Move the proof out only after the result is durable.
+                    // Failed uploads keep their own immutable retry payload.
+                    if let Some(Some(sent)) = batch.pending.remove(&id) {
+                        previous = Some(sent.proof.prepared);
+                    }
                 }
             }
         }

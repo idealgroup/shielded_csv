@@ -5199,10 +5199,15 @@ the transition and emit the event once.
 The set is in memory, so a restart before re-delivery needs another request.
 A dedicated delivery worker wakes immediately for recovery and also retries
 five seconds after the previous pass completes, without catching up missed timer
-ticks. It uses `WalletService::deliver_shared_observed` to prepare each proof under
-the wallet lock,
-releases the lock for the courier call, then briefly reacquires it to persist
-the result. Account settlement and welcome batching run separately, so slow
+ticks. `WalletService::deliver_shared_observed` visits transfers in history
+order. After a successful upload and durable acknowledgement it retains one
+local prepare proof for the rest of that pass, replacing it on the next
+success. A coin can reuse it only for the identical finalisation (pending
+root and count, publication root and count) and consensus window. Each
+recipient still gets its own coin, opening and encrypted message. Retries
+keep their individual prepared payloads. A fresh pass or restart can prove
+again without a persisted cache. Preparation takes the wallet lock, releases
+it for the courier call, then reacquires it to persist the result. Account settlement and welcome batching run separately, so slow
 recovery uploads do not hold up claims or new welcomes. A payout not yet
 finalized stays with ordinary delivery; an earlier finalized coin can be delivered
 while a later sigil is pending. The faucet keeps its
