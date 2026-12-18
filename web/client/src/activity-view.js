@@ -7,7 +7,9 @@ import { tipRevocable } from "./tips.js";
 // wallet's own (`asked`, a faucet ask among them), a request between it and
 // a contact (`contactRequest`), one an introduction carried, open
 // (`introduced`) or paid by this wallet (`introducedPaid`), or an incoming
-// payment that failed (`failedIncoming`).
+// payment that failed (`failedIncoming`), or a claimed tip whose payout is
+// on its way from the tip service (`arrivingTip`, tips.js
+// `arrivingTipRows`).
 
 // Which of Activity's segments lists a row. A paid request goes with the
 // payments: "sent" for one this wallet paid (a contact's, or one an
@@ -21,7 +23,7 @@ import { tipRevocable } from "./tips.js";
 // (payments, queued payments, withdrawals, gifts, tips); a failed incoming
 // payment is "received".
 export function activityKind(row) {
-  if (row.failedIncoming) return "received";
+  if (row.failedIncoming || row.arrivingTip) return "received";
   if (row.contactRequest?.state === "paid") return row.contactRequest.kind === "received" ? "sent" : "received";
   if (row.introducedPaid) return "sent";
   if (row.asked || row.contactRequest || row.introduced) return "requests";
@@ -82,8 +84,8 @@ const LIGHTNING_DONE = new Set(["paid", "refunded", "lost", "kept"]);
 // faucet ask but one that failed, a gift link not claimed yet that can
 // still be shared or taken back, a sent tip still in escrow, a withdrawal
 // or Lightning payment whose payout is still under way, its own payment
-// landed or not, a payment received but not in the balance yet, a payment
-// still being sent), null for a row that is settled. `requestStatus` is
+// landed or not, a payment received but not in the balance yet, a claimed
+// tip whose payout is on its way, a payment still being sent), null for a row that is settled. `requestStatus` is
 // the wallet's word on each of its own requests (`request_status`, by
 // request): only one it says is paid is settled. `faucet`: what this
 // browser can do with a faucet ask (`faucetAskState`).
@@ -95,6 +97,8 @@ export function pendingGroup(row, { requestStatus = {}, faucet = {} } = {}) {
   if (row.introducedPaid) return null;
   // A failed incoming payment waits on its sender to send it again.
   if (row.failedIncoming) return "others";
+  // A claimed tip's payout waits on the tip service to land it.
+  if (row.arrivingTip) return "others";
   if (row.contactRequest) {
     if (row.contactRequest.state !== "open") return null;
     return row.contactRequest.kind === "received" ? "you" : "others";
@@ -162,7 +166,7 @@ export const ACTIVITY_CHIPS = [
 // The type chips a row is listed under, one or more: a row of any of them
 // is shown when that chip is chosen. "gifts" for a gift link this wallet
 // made and for a gift claimed into it or taken back to it; "tips" for a tip
-// sent to an X handle or received through one; "contacts" for a payment to
+// sent to an X handle, received through one or arriving; "contacts" for a payment to
 // or from a contact, a payment queued to a contact's card, and a request
 // between this wallet and a contact; "requests" for a request (between this
 // wallet and a contact, one an introduction carried, open or paid, and a
@@ -176,7 +180,7 @@ export const ACTIVITY_CHIPS = [
 // contact a transfer is named for, if any (the App's `contactOfTransfer`).
 export function activityRowTypes(row, contactOf = () => undefined) {
   if (row.gift || row.giftClaimed || row.giftReturned) return ["gifts"];
-  if (row.tip || row.receivedTip) return ["tips"];
+  if (row.tip || row.receivedTip || row.arrivingTip) return ["tips"];
   if (row.withdrawal || row.lightning) return ["other"];
   if (row.queued) return [row.queuedTo ? "contacts" : "other"];
   if (row.asked) return [row.asked.faucet ? "other" : "requests"];

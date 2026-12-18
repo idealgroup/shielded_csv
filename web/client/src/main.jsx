@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -7916,6 +7916,23 @@ function failedIncomingRow(row) {
   };
 }
 
+// A claimed tip whose payout the tip service is still making
+// (`arrivingTip`, tips.js `arrivingTipRows`): shown until the wallet
+// credits it, when the received tip's own row takes its place.
+function arrivingTipRow(row) {
+  return {
+    title: receivedTipLabel(row.arrivingTip),
+    meta: ARRIVING_TIP,
+    right: (
+      <>
+        {amountOf(`+${formatBtc(row.amount)}`, "text-green-700 dark:text-[#4caf50]")}
+        {subOf(CLAIM_ROW_STATES.arriving)}
+      </>
+    ),
+    notes: <span className="text-[12px] leading-snug">{ARRIVING_TIP_NOTE}</span>,
+  };
+}
+
 // Add the sender of an introduced request as a contact under a name: Add
 // contact only, or Add and pay, which adds them and opens Send with the
 // request. `field`: its name field, which the tap that opens the form
@@ -8110,7 +8127,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // (the transfers kept in their order). One payment, one row: a request of
 // this wallet's own that was paid is the payment's row, and the transfer
 // that funds a gift is the gift's.
-function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], failedIncoming = [], contacts = [], paidRequests }) {
+function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], failedIncoming = [], arrivingTips = [], contacts = [], paidRequests }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -8202,8 +8219,9 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
   }
-  // Failed incoming payments carry no time: first, with the queued ones.
-  return [...waiting, ...failedIncoming.map((f) => ({ ...f, failedIncoming: true })), ...rows];
+  // Failed incoming payments and tips arriving carry no time: first, with
+  // the queued ones.
+  return [...waiting, ...arrivingTips, ...failedIncoming.map((f) => ({ ...f, failedIncoming: true })), ...rows];
 }
 
 // Activity's rows (`historyRows`), as `filter`, `types` and `query` leave
@@ -8270,6 +8288,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
       return { texts: ["Payment request", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
     }
     if (tx.failedIncoming) return { texts: ["Incoming payment failed"], amount: tx.amount, addresses: [tx.counterparty] };
+    if (tx.arrivingTip) return { texts: [receivedTipLabel(tx.arrivingTip), ARRIVING_TIP, tx.arrivingTip.handle && `@${tx.arrivingTip.handle}`], amount: tx.amount, addresses: [] };
     if (tx.introducedPaid) {
       const item = tx.introducedPaid;
       return { texts: ["Payment request", "Paid", item.memo], amount: item.amount, addresses: [item.card, item.mailbox] };
@@ -8349,6 +8368,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                   return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment, onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
                 }
                 if (tx.failedIncoming) return <HistoryRow key={tx.id} {...common} {...failedIncomingRow(tx)} />;
+                if (tx.arrivingTip) return <HistoryRow key={tx.id} {...common} {...arrivingTipRow(tx)} />;
                 if (tx.introducedPaid) return <HistoryRow key={tx.id} {...common} {...paidIntroducedRow(tx.introducedPaid, paymentOf(tx.introducedPaid.payments))} />;
                 if (tx.introduced) {
                   const { introduction, request } = tx.introduced;
@@ -9458,7 +9478,7 @@ export function App() {
   };
   // A wallet installed in the tab starts these afresh (the switch, below),
   // so a sync of the wallet before cannot time or skip the next one's.
-  const freshTipChecks = () => ({ checked: 0, collected: 0, toppedUp: 0, low: null, collectNow: false, arriving: false, tried: {} });
+  const freshTipChecks = () => ({ checked: 0, listed: 0, watchUntil: 0, collected: 0, toppedUp: 0, low: null, collectNow: false, arriving: false, tried: {} });
   const tipsChecked = useRef(freshTipChecks());
   // A wallet restored here whose user answered which X handles it linked
   // (`RestoreHandle`), on each tips' check until it is done, across
@@ -9579,10 +9599,14 @@ export function App() {
       if (asking) await asking;
       const checks = tipsChecked.current;
       const due = now - checks.checked >= TIP_CHECK_MS;
+      // Soon after a claim, the linked handles' tips are listed (and any
+      // that reached the service since claimed) every TIP_WATCH_MS.
+      const listing = due || (now < checks.watchUntil && now - checks.listed >= TIP_WATCH_MS);
       const arrivingDue = checks.arriving && now - checks.collected >= PAYOUT_CHECK_MS;
-      if (due || checks.collectNow || arrivingDue) {
+      if (listing || checks.collectNow || arrivingDue) {
         checks.collectNow = false;
         checks.collected = now;
+        if (listing) checks.listed = now;
         if (due) {
           checks.checked = now;
           await finishRestore(session);
@@ -9601,7 +9625,7 @@ export function App() {
           // collection, or, with none claimed, collected as any handle's
           // only when the listing shows one.
           const linked = linkedAccount(handles, entry.id)?.handle === entry.handle;
-          const found = due && linked ? await claimInBackground(session, entry) : null;
+          const found = listing && linked ? await claimInBackground(session, entry) : null;
           const payouts = found?.payouts ?? (found && !found.waiting.some((t) => t.payout) ? [] : await names.collect(entry.handle, entry.id).catch(async (e) => {
             // Owed nothing there: that entry alone leaves the owed list,
             // as saved when it is written (`settled`); kept if that fails.
@@ -9666,7 +9690,10 @@ export function App() {
     const due = claimableTips(waiting, checks.tried, now);
     const shown = claimViewRef.current;
     const dialogBusy = claimOpenRef.current && !(shown?.step === "claimed" && sameSession(shown.session, session) && shown.handle === handle && shown.id === id);
-    if (!due.length || claimTurn.current || dialogBusy || !current()) return { waiting, payouts: null };
+    if (!due.length || claimTurn.current || dialogBusy || !current()) {
+      if (current()) showListedPayouts(session, { handle, id }, waiting);
+      return { waiting, payouts: null };
+    }
     let claims = null;
     try {
       claims = await oneClaim(() => names.claimTips(handle, id));
@@ -9704,11 +9731,24 @@ export function App() {
       return { step: "claimed", handle, id, linked: true, rows, session };
     });
     if (!open && brought) setBackupAsked(false);
-    // As after the dialog's claim: collect at once, so the service is told.
+    // As after the dialog's claim: collect at once, so the service is told,
+    // and keep watching while the payout is made.
     if (claims.attempts.length) {
       tipsChecked.current.collectNow = true;
+      tipsChecked.current.watchUntil = Date.now() + TIP_WATCH_FOR_MS;
       setTimeout(() => refreshRef.current?.(), 0);
     }
+  };
+  // A listing that claimed nothing still shows the tips this wallet claimed
+  // before whose payout the service lists as not yet in (tips.js,
+  // `withListedPayouts`): after a reload, say, they show as arriving in
+  // Activity and the claim's rows, and move on as any claim's rows do.
+  const showListedPayouts = (session, entry, waiting) => {
+    setClaimView((prev) => {
+      const same = !!prev?.rows && sameSession(prev.session, session) && prev.handle === entry.handle && prev.id === entry.id;
+      const next = withListedPayouts(prev, entry, waiting, { same, open: claimOpenRef.current });
+      return next === prev || same ? next : { ...next, session };
+    });
   };
   checkTipsRef.current = checkTips;
   // Takes back the one tip a row shows, by its escrow, in the wallet whose
@@ -9825,6 +9865,9 @@ export function App() {
     // once, so the service is told, rather than a sync interval later.
     if (state.step === "claimed") {
       tipsChecked.current.collectNow = true;
+      // Tips still on their way, and any reaching the service just after
+      // this claim looked, are listed and collected every few seconds.
+      tipsChecked.current.watchUntil = Date.now() + TIP_WATCH_FOR_MS;
       setTimeout(() => refreshRef.current?.(), 0);
     }
     setClaimView({ ...state, ...(registered ? { registered: true } : {}), session });
@@ -10032,6 +10075,15 @@ export function App() {
       if (now - refreshedAt.current >= WALLET_FALLBACK_POLL_MS) refresh();
       else if (NAMES && refreshedAt.current && now - tipsChecked.current.checked >= TIP_CHECK_MS && savedTipHandles().links.length) checkTipsRef.current?.();
     }, NAMES ? TIP_CHECK_MS / 2 : WALLET_FALLBACK_POLL_MS);
+    // Soon after a claim, and while a payout is arriving, the tips' sync
+    // runs on a quicker clock (TIP_WATCH_MS), one run at a time.
+    let watching = null;
+    const tipWatch = NAMES && setInterval(() => {
+      if (document.visibilityState === "hidden" || watching || !refreshedAt.current) return;
+      const checks = tipsChecked.current;
+      if (Date.now() >= checks.watchUntil && !checks.arriving) return;
+      watching = Promise.resolve(checkTipsRef.current?.()).finally(() => { watching = null; });
+    }, TIP_WATCH_MS / 2);
     // An open Lightning payment settles in seconds, sooner than the wallet
     // has reason to refresh: it is asked about on its own clock, for the
     // wallet Activity last showed.
@@ -10042,6 +10094,7 @@ export function App() {
       cancelled = true;
       unsubscribe();
       clearInterval(poll);
+      if (tipWatch) clearInterval(tipWatch);
       clearInterval(lightningPoll);
       clearTimeout(timer);
     };
@@ -11500,12 +11553,18 @@ export function App() {
       )}
     </div>
   );
-  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length || book.failedIncoming?.length);
+  // The claim's tips on their way, for the wallet shown (`arrivingTipRows`).
+  // One row a tip: a payout the wallet already lists (handed over, not in
+  // the balance yet) is that row, marked as the tip (`markArrivingTips`).
+  const arrivingClaim = shownClaim?.session?.current() ? shownClaim : null;
+  const arrivingTips = arrivingClaim ? arrivingTipRows(arrivingClaim, shownTransfers) : [];
+  const activityTransfers = useMemo(() => (arrivingClaim ? markArrivingTips(shownTransfers, arrivingClaim) : shownTransfers), [shownTransfers, arrivingClaim]);
+  const haveHistory = Boolean(arrivingTips.length || transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length || book.failedIncoming?.length);
   // Activity's rows, for its list, Home's preview and the chips offered.
   const activityRows = historyRows({
-    transfers: shownTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
+    transfers: activityTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
     walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null,
-    requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, failedIncoming: book.failedIncoming, contacts: book.contacts, paidRequests: contactRequests.paid,
+    requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, failedIncoming: book.failedIncoming, arrivingTips, contacts: book.contacts, paidRequests: contactRequests.paid,
   });
   // What Pending's rule reads besides the rows (`pendingGroup`): the
   // wallet's word on its requests, and what this browser can do with a

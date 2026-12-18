@@ -8933,10 +8933,11 @@ function claimingNames(calls, payout = { credited: true }) {
     register: async () => { calls.push(["register"]); return { account: { handle: "max" } }; },
     topUp: async handle => { calls.push(["topUp", handle]); },
     // Waiting for @max until the claim is answered, then listed with its
-    // payout; none for any other handle.
+    // payout (until a collection acknowledges it credited, where the test
+    // asks for that: `acknowledges`); none for any other handle.
     waitingTips: async handle => {
       calls.push(["waitingTips", handle]);
-      if (handle !== "max") return [];
+      if (handle !== "max" || payout.acknowledged) return [];
       return calls.some(c => c[0] === "claimed") ? [{ escrow, amount: 35, state: "claimed", payout: { to: "a".repeat(64), amount: 35, coin: "c".repeat(64) } }] : [{ escrow, amount: 35, state: "waiting" }];
     },
     // Answered after the wallet's first sync has collected.
@@ -8951,6 +8952,7 @@ function claimingNames(calls, payout = { credited: true }) {
     collect: async handle => {
       calls.push(["collect", handle]);
       const claimed = calls.some(c => c[0] === "claimTips");
+      if (claimed && payout.credited && payout.acknowledges) payout.acknowledged = true;
       return claimed ? [{ escrow, address: "a".repeat(64), amount: 35, state: payout.credited ? "credited" : "arriving" }] : [];
     },
   };
@@ -8974,10 +8976,12 @@ test("real App: a claim's payout is collected, and so acknowledged, right after 
 // A payout still arriving after the claim (its coin pending its sigil) is
 // collected again on a refresh seconds later (`PAYOUT_CHECK_MS`), until it
 // is credited: the wallet event of its landing brings the acknowledgement,
-// not a later sync interval.
+// not a later sync interval. The service lists the payout no more once it
+// is acknowledged, so the quicker listing that follows a claim
+// (`TIP_WATCH_MS`) collects nothing more either.
 test("real App: a payout arriving after a claim is collected within seconds until credited", async () => {
   const calls = [];
-  const payout = { credited: false };
+  const payout = { credited: false, acknowledges: true };
   const names = claimingNames(calls, payout);
   let later = 0;
   const app = await signedInAs("max", { names, clock: () => Date.now() + later });
@@ -8997,6 +9001,85 @@ test("real App: a payout arriving after a claim is collected within seconds unti
     before = collected();
     later += 6000; await app.emit();
     assert.equal(collected(), before, "nothing more until the next sync interval");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claimed tip whose payout is still on its way shows in Activity, with
+// the claim's dialog closed, as an Arriving row under Pending's waiting on
+// others; the row goes once the wallet credits the payout.
+test("real App: a tip on its way after the claim shows in Activity as Arriving until credited", async () => {
+  const calls = [];
+  const payout = { credited: false, acknowledges: true };
+  let later = 0;
+  const app = await signedInAs("max", { names: claimingNames(calls, payout), clock: () => Date.now() + later });
+  const arriving = () => rowOf(app, /Claimed · paying out/);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /1 tip, .*arriving/);
+    await app.click("Close Claim tips");
+    assert.ok(arriving(), "shown with the dialog closed");
+    assert.match(arriving().textContent, /Tip via @max/);
+    assert.match(arriving().textContent, /Arriving/);
+    payout.credited = true;
+    later += 6000; await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.equal(arriving(), undefined, "gone once credited");
+    assert.match(app.host.textContent, /Your tips arrived/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// Right after a link, the sync lists the handle's tips every few seconds
+// (`TIP_WATCH_MS`), not a sync interval later: a tip that reaches the tip
+// service just after the claim looked is claimed, and shown arriving,
+// within seconds.
+test("real App: a tip reaching the service just after the link is claimed within seconds", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  // Its payout is not in yet: listed, and collected as arriving.
+  names.collect = async handle => {
+    calls.push(["collect", handle]);
+    return [...names.tips].filter(([, t]) => t.state === "claimed").map(([escrow, t]) => ({ escrow, handle, address: "a".repeat(64), coin: "c".repeat(64), amount: t.amount, state: "arriving" }));
+  };
+  let later = 0;
+  const app = await signedInAs("max", { names, clock: () => Date.now() + later });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(claims(calls), 0, "nothing to claim yet");
+    await app.click("Close Claim tips");
+    names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
+    later += 5000; await app.emit();
+    assert.equal(claims(calls), 1, "claimed by the sync within seconds");
+    await app.emit({ type: "balance_update" }, 50);
+    assert.ok(rowOf(app, /Claimed · paying out/), "shown arriving in Activity");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// After a reload, a tip this wallet claimed before whose payout the service
+// still lists is shown arriving again, though no claim is made.
+test("real App: a payout the service still lists shows as Arriving after a reload", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  names.tips.set("e".repeat(64), { amount: 35, state: "claimed" });
+  names.collect = async handle => { calls.push(["collect", handle]); return [{ escrow: "e".repeat(64), handle, address: "a".repeat(64), coin: "c".repeat(64), amount: 35, state: "arriving" }]; };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    assert.equal(claims(calls), 0, "nothing claimed again");
+    assert.ok(rowOf(app, /Claimed · paying out/), "shown arriving in Activity");
+    // Once the wallet holds the payout's coin, not in the balance until its
+    // sigil lands, it lists the coin itself (by another value than the
+    // payout's coin id), paid to the address the claim named: that row is
+    // the tip's one row, named as the tip.
+    app.wallet.getHistory = async () => ({ requested: app.book.requested, sentRequests: app.book.sent, receivedRequests: app.book.received, contacts: app.book.contacts, introductions: app.book.introductions, paidIntroduced: app.book.paidIntroduced, publicationFailure: null, transfers: [{ id: `incoming-${"d".repeat(64)}`, coin: "d".repeat(64), direction: "INCOMING", status: "PRECONFIRMED", type: "TRANSFER", amount: 35, counterparty: "a".repeat(64), memo: "Not yet in balance", created: null }] });
+    await app.emit(); await app.emit({ type: "balance_update" }, 50);
+    assert.equal(Boolean(rowOf(app, /Claimed · paying out/)), false, "no second row for the tip");
+    const kept = rowOf(app, /Not yet in balance/);
+    assert.ok(kept, "the wallet's row for the coin");
+    assert.match(kept.textContent, /Tip via @max/);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 

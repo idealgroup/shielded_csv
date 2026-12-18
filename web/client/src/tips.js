@@ -338,6 +338,14 @@ export const TOP_UP_MS = 60 * 1000;
 // still arriving (its coin pending its sigil): its landing is then told to
 // the service within seconds, not a TIP_CHECK_MS later.
 export const PAYOUT_CHECK_MS = 5 * 1000;
+// After a claim (the dialog's or the sync's), for TIP_WATCH_FOR_MS, and
+// while a payout collected is arriving, the tips' sync runs every
+// TIP_WATCH_MS rather than every TIP_CHECK_MS: it lists the linked
+// handles' tips (claiming any that reached the service since) and collects
+// their payouts, so a payout the service is still making, or a tip that
+// lands at the service just after the link, shows within seconds.
+export const TIP_WATCH_MS = 4 * 1000;
+export const TIP_WATCH_FOR_MS = 2 * 60 * 1000;
 // Top up once fewer than this share of the service's maximum are unused.
 export function topUpLow(maxBundles) {
   return Math.max(1, Math.ceil(Number(maxBundles || 0) / 2));
@@ -786,9 +794,10 @@ export async function claim(names, handle, onState = () => {}, { linked = false,
 // payouts }`, read from a listing of its own) claimed or collected, a tip
 // arriving between the two included. Many tips from one sender are a row
 // each: every tip is an escrow of its own. A row is `{ escrow, amount,
-// state, coin?, message? }`: `coin` the payout's coin (hex) once a claim's
-// answer or a listing named it, `message` why a `failed` row was not
-// claimed. Its state moves only by `claimRowAfter`, on these events:
+// state, coin?, to?, message? }`: `coin` the payout's coin (hex) once a
+// claim's answer or a listing named it, `to` the address of this wallet's
+// the claim named for the payout (hex), `message` why a `failed` row was
+// not claimed. Its state moves only by `claimRowAfter`, on these events:
 //
 // | event (what says it)                         | listed, claiming | failed   | arriving  | closed    | confirmed |
 // |----------------------------------------------|------------------|----------|-----------|-----------|-----------|
@@ -819,6 +828,8 @@ export function claimRowAfter(row, event) {
   if (row.state === "confirmed") return row;
   const open = row.state === "listed" || row.state === "claiming" || row.state === "failed";
   const coin = (value) => (typeof value === "string" && value ? { coin: value } : {});
+  // The address of this wallet's the claim named for the payout (hex).
+  const to = (value) => (typeof value === "string" && value ? { to: value } : {});
   const plain = ({ message, ...rest }) => rest;
   switch (event.type) {
     case "claiming":
@@ -826,7 +837,7 @@ export function claimRowAfter(row, event) {
     case "claimed": {
       if (!open) return row;
       const attempt = event.attempt;
-      if (attempt.claimed !== null && attempt.claimed !== undefined) return plain({ ...row, ...coin(attempt.coin), amount: Number(attempt.claimed), state: "arriving" });
+      if (attempt.claimed !== null && attempt.claimed !== undefined) return plain({ ...row, ...coin(attempt.coin), ...to(attempt.address), amount: Number(attempt.claimed), state: "arriving" });
       if (CLOSED.includes(attempt.namesCode)) return plain({ ...row, amount: null, state: attempt.namesCode });
       return { ...row, state: "failed", message: attempt.namesCode ? namesErrorMessage({ namesCode: attempt.namesCode }) : attempt.error || "Not claimed" };
     }
@@ -835,7 +846,7 @@ export function claimRowAfter(row, event) {
     case "payout": {
       const payout = event.payout;
       const state = payout.state === "credited" ? "confirmed" : "arriving";
-      return plain({ ...row, ...coin(payout.coin), amount: Number(payout.amount ?? row.amount), state });
+      return plain({ ...row, ...coin(payout.coin), ...to(payout.address ?? payout.to), amount: Number(payout.amount ?? row.amount), state });
     }
     case "received":
       return plain({ ...row, state: "confirmed" });
@@ -878,6 +889,69 @@ export function withClaim(rows, waiting, { attempts = [], payouts = [] } = {}) {
   const added = claimRows(waiting, { attempts, payouts }).filter((r) => !known.has(r.escrow));
   return added.length ? [...moved, ...added] : moved;
 }
+
+// The claim's state (`claimView` in main.jsx) once a tips' sync listed
+// `waiting` for the linked entry `{ handle, id }` and claimed nothing: a
+// tip claimed before whose payout the service still lists (`payout`, not
+// yet acknowledged; a reload in between, say) is shown arriving, as
+// `claimRows` reads it. Rows of this entry's claim shown already (`same`)
+// gain the tips not among them; another claim's rows still on their way,
+// or the dialog open on anything else (`open`), are left as they are.
+// `prev` itself when nothing changes; the caller adds its session.
+export function withListedPayouts(prev, { handle, id }, waiting, { same = false, open = false } = {}) {
+  const listed = (Array.isArray(waiting) ? waiting : []).filter((t) => t?.payout && typeof t.escrow === "string");
+  if (same) {
+    const rows = withClaim(prev.rows, listed);
+    return rows === prev.rows ? prev : { ...prev, rows };
+  }
+  if (open || !listed.length || (prev?.rows && !prev.rows.every(rowSettled))) return prev;
+  return { step: "claimed", handle, id, linked: true, rows: claimRows(listed) };
+}
+
+// Activity's rows for the tips of a claim (`view`, `claimView`) whose
+// payout is on its way (tips.js `claimRowAfter`: `arriving`), one per tip
+// (`{ id, amount, arrivingTip: { handle, escrow } }`): Pending lists them
+// with what waits on others until the wallet credits the payout, when the
+// row turns confirmed and the received tip's own row takes its place. One
+// row a tip: a payout the wallet already lists among `transfers` (handed
+// over and kept until its sigil lands, "Not yet in balance", or credited a
+// moment before the claim's row hears of it) has that row, marked as the
+// tip it is (`markArrivingTips`), and none here. The two are matched by
+// the address the claim named (`to`), which each claim issues afresh: the
+// wallet's history names a coin by another value than a payout does. This
+// decides only which row is shown, never that a payout is in (`received`).
+export function arrivingTipRows(view, transfers = []) {
+  if (view?.step !== "claimed" || !Array.isArray(view.rows)) return [];
+  const paid = new Set((Array.isArray(transfers) ? transfers : []).filter((tx) => tx?.direction === "INCOMING" && addressKey(tx.counterparty)).map((tx) => addressKey(tx.counterparty)));
+  return view.rows
+    .filter((row) => row.state === "arriving" && Number.isFinite(row.amount) && !paid.has(addressKey(row.to)))
+    .map((row) => ({ id: `arriving-tip:${row.escrow}`, amount: row.amount, arrivingTip: { handle: view.handle ?? null, escrow: row.escrow } }));
+}
+
+// Activity's transfers with each incoming payment to the address a tip of
+// the claim `view` still arriving named marked as a received tip, claimed
+// (`receivedTip`, as `markReceivedTips` marks one from the wallet's
+// history once it is credited): the row the wallet lists for a payout
+// handed over but not in the balance yet then reads "Tip via @handle",
+// and is the tip's only row (`arrivingTipRows`). The transfers themselves
+// when none is.
+export function markArrivingTips(transfers, view) {
+  if (view?.step !== "claimed" || !Array.isArray(view.rows)) return transfers;
+  const arriving = new Set(view.rows.filter((row) => row.state === "arriving" && addressKey(row.to)).map((row) => addressKey(row.to)));
+  if (!arriving.size) return transfers;
+  let changed = false;
+  const marked = transfers.map((tx) => {
+    if (tx.direction !== "INCOMING" || tx.receivedTip || !arriving.has(addressKey(tx.counterparty))) return tx;
+    changed = true;
+    return { ...tx, receivedTip: { handle: view.handle ?? null, claimed: true } };
+  });
+  return changed ? marked : transfers;
+}
+
+// An address as rows are compared by it (hex, any case); null for none.
+const addressKey = (address) => (typeof address === "string" && address ? address.toLowerCase() : null);
+export const ARRIVING_TIP = "Claimed · paying out";
+export const ARRIVING_TIP_NOTE = "The tip service is paying this tip out to this wallet. It shows as received once it lands, usually within a minute or two.";
 
 // Whether a claim row is settled: confirmed, or closed for this wallet.
 export function rowSettled(row) {
