@@ -1,0 +1,26 @@
+name: Install the hosted mainnet build tools
+description: Install the pinned tools for the production build
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        targets: wasm32-unknown-unknown
+    - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5, Nix 2.35.6
+      with:
+        github_access_token: ${{ github.token }}
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        # Match nodejs_22 in the nixpkgs revision in flake.lock.
+        node-version: 22.23.5
+    - name: Verify tool versions and host commands
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$(nix --version)" == 'nix (Nix) 2.35.6' && "$(node --version)" == v22.23.5 ]] || exit 1
+        rustup target list --installed | grep -Fx wasm32-unknown-unknown
+        rustc --version
+        cargo --version
+        npm --version
+        python3 --version
+        for tool in cc git sha256sum tar cmp; do command -v "$tool"; done

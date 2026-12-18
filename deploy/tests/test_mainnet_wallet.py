@@ -20,16 +20,18 @@ import node_config  # noqa: E402
 
 PUBLIC = DEPLOY / "mainnet"
 MONITOR = DEPLOY / "mainnet-monitor"
+BUILD = (ROOT / ".github/workflows/build-mainnet.yml").read_text()
 WORKFLOW = (ROOT / ".github/workflows/deploy-mainnet.yml").read_text()
 STAGING = (DEPLOY / "staging/glass_coins.toml").read_text()
 ENV = {
     "MAINNET_WALLET_HOST": "wallet.example",
     "MAINNET_FAUCET_HOST": "claims.example",
     "MAINNET_GITHUB_CLIENT_ID": "public-github",
+    "MAINNET_MONITOR_SOURCE_IPS": "192.0.2.7 2001:db8::7",
+    "MAINNET_WITHDRAWALS": "providers",
     "MAINNET_X_CLIENT_ID": "public-x",
     "MAINNET_SCAN_START_HEIGHT": "880000",
     "MAINNET_VALIDATOR_SERVICE_KEY": "b0" * 49,
-    "MAINNET_MONITOR_SOURCE_IPS": "192.0.2.7 2001:db8::7",
 }
 
 
@@ -41,12 +43,13 @@ class PublicWallet(unittest.TestCase):
         self.network = self.stage / "network.json"
         self.local = ROOT / "web/client/network.json"
 
-    def build(self, withdrawals="providers", **changes):
+    def build(self, *, valid=True, **changes):
         shutil.copyfile(self.local, self.network)
+        env = {**os.environ, **ENV, **changes}
+        env = {name: value for name, value in env.items() if value is not None}
         result = subprocess.run([sys.executable, PUBLIC / "render.py", self.stage, self.network, "ae03bf1"],
-                                env={**os.environ, **ENV, "MAINNET_WITHDRAWALS": withdrawals, **changes},
-                                capture_output=True, text=True)
-        if changes:
+                                env=env, capture_output=True, text=True)
+        if not valid:
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(self.network.read_bytes(), self.local.read_bytes())
             return
@@ -131,7 +134,7 @@ class PublicWallet(unittest.TestCase):
     def test_metrics_sources_are_required_and_never_everyone(self):
         for sources in ["", "staging.example", "0.0.0.0/0", "192.0.2.7 ::/0", "192.0.2.7/33"]:
             with self.subTest(sources=sources):
-                self.build(MAINNET_MONITOR_SOURCE_IPS=sources)
+                self.build(valid=False, MAINNET_MONITOR_SOURCE_IPS=sources)
 
     def test_one_week_at_staging_rates_with_separate_sign_ins(self):
         self.build()
@@ -166,25 +169,31 @@ class PublicWallet(unittest.TestCase):
             ("SCAN_START_HEIGHT", "0"), ("SCAN_START_HEIGHT", "4294967296"),
         ]:
             with self.subTest(key=key):
-                self.build(**{"MAINNET_" + key: value})
+                self.build(valid=False, **{"MAINNET_" + key: value})
 
     def test_deferral_changes_only_provider_routes(self):
         self.build()
         original = self.config, self.network.read_bytes()
-        self.build(withdrawals="deferred")
+        self.build(MAINNET_WITHDRAWALS="deferred")
         self.assertEqual((self.config, self.network.read_bytes()), original)
         self.assertNotRegex(self.site, r":(9560|9561|9575)")
         self.assertIn("@deferred path /bridge /bridge/* /lightning /lightning/*", self.site)
         self.assertIn("respond 503", self.site)
         self.assertIn("handle /bridge/status {", self.site)
         self.assertIn('respond `{"withdrawals":"deferred"}` 200', self.site)
-        self.build(MAINNET_WITHDRAWALS="unknown")
+        self.assertTrue(self.site.startswith("# withdrawals=deferred\n"))
+        self.assertIn("path /monitor/bitcoin", self.site)
+
+    def test_requires_explicit_withdrawal_mode(self):
+        for mode in [None, "", "unknown"]:
+            with self.subTest(mode=mode):
+                self.build(valid=False, MAINNET_WITHDRAWALS=mode)
 
     def test_only_the_checked_status_advertises_payouts(self):
         self.build()
         self.assertIs(node_config.boolean(self.config, "bridge", "enable"), False)
         self.assertNotIn(("bridge", "addr"), node_config.read(self.config))
-        self.assertNotIn("GLASS_BRIDGE_PAYOUT_SECRET", WORKFLOW)
+        self.assertNotIn("GLASS_BRIDGE_PAYOUT_SECRET", BUILD + WORKFLOW)
         self.assertNotIn("9541", self.site)
         self.assertNotIn("9570", self.site)
         self.assertNotIn("8332", self.site)
@@ -204,12 +213,14 @@ class PublicWallet(unittest.TestCase):
                 self.assertRegex(unit.read_text(), r"(?m)^LimitNOFILE=65536$")
 
     def test_only_a_version_one_main_release_may_start(self):
-        self.assertIn("if: github.ref == 'refs/heads/main'", WORKFLOW)
-        self.assertIn("environment: bitcoin-mainnet", WORKFLOW)
-        self.assertNotRegex(WORKFLOW, r"deploy-staging|reset_network|reset_staging_network|WALLET_TEST_GUIDE=1")
+        for workflow in [BUILD, WORKFLOW]:
+            self.assertIn("github.ref == 'refs/heads/main'", workflow)
+            self.assertNotRegex(workflow, r"deploy-staging|reset_network|reset_staging_network|WALLET_TEST_GUIDE=1")
+            self.assertRegex(workflow, r"first_start:\s+description: [^\n]+\s+type: boolean\s+default: false")
         self.assertLess(WORKFLOW.index("check-baseline.py"), WORKFLOW.index("Set up ssh"))
-        self.assertLess(WORKFLOW.index("verify-wallet.mjs"), WORKFLOW.index("Set up ssh"))
-        self.assertRegex(WORKFLOW, r"first_start:\s+description: [^\n]+\s+type: boolean\s+default: false")
+        self.assertLess(BUILD.index("check-baseline.py"), BUILD.index("deploy/mainnet/build-web.sh"))
+        self.assertLess(BUILD.index("deploy/mainnet/build-web.sh"), BUILD.index("actions/upload-artifact@"))
+        self.assertIn("node ../deploy/mainnet/verify-wallet.mjs", (PUBLIC / "build-web.sh").read_text())
         files = {"core/src/parameters.rs": "CONSENSUS_VERSION", "wallet/src/wallet.rs": "KEYFILE_FORMAT",
                  "core/src/ledger/mod.rs": "SIDECAR_FORMAT", "node/src/publisher/index.rs": "INDEX_FORMAT",
                  "node/src/bridge.rs": "STORE_FORMAT", "cli/src/lightning/mod.rs": "LOG_FORMAT"}

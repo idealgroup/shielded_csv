@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore mainnet maintenance after an unfinished cutover trial
+# Caddy then starts from the maintenance include, never from the trial.
+Before=caddy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/glass-mainnet/ingress-state.py rollback /etc/glasscoins /etc/caddy/conf.d/glass-mainnet.caddy
+
+[Install]
+WantedBy=multi-user.target

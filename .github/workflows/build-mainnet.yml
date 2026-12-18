@@ -1,0 +1,116 @@
+# Manual build only. The operator inspects the immutable artifact offline
+# before authorizing its exact bytes and mode on the host.
+name: Build the Bitcoin mainnet release
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_start:
+        description: Package for first ledger creation on a new mainnet host
+        type: boolean
+        default: false
+      accelerated_x86:
+        description: Use PCLMULQDQ and SSE4.1 for native MORPS on a supported x86-64 host
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
+  MAINNET_WITHDRAWALS: ${{ vars.MAINNET_WITHDRAWALS }}
+  MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
+
+jobs:
+  build:
+    if: >-
+      github.event.repository.private == true &&
+      github.repository_id == '1179041667' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      vars.MAINNET_OPERATOR_ID != '' && github.actor_id == vars.MAINNET_OPERATOR_ID
+    concurrency:
+      group: build-mainnet
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ACCELERATED_X86: ${{ inputs.accelerated_x86 }}
+    steps:
+      - name: Require the standard GitHub-hosted Linux x64 image
+        env:
+          HOST_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [[ "$HOST_ENV" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 &&
+             "$ID" == ubuntu && "$VERSION_ID" == 24.04 && "$(uname -m)" == x86_64 ]] || exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require the publication baseline
+        run: python3 deploy/mainnet/check-baseline.py
+
+      - name: Render the public wallet, node and site
+        env:
+          FIRST_START: ${{ inputs.first_start }}
+          MAINNET_MONITOR_SOURCE_IPS: ${{ vars.MAINNET_MONITOR_SOURCE_IPS }}
+          MAINNET_VALIDATOR_SERVICE_KEY: ${{ vars.MAINNET_VALIDATOR_SERVICE_KEY }}
+          MAINNET_SCAN_START_HEIGHT: ${{ vars.MAINNET_SCAN_START_HEIGHT }}
+          MAINNET_GITHUB_CLIENT_ID: ${{ vars.MAINNET_GITHUB_CLIENT_ID }}
+          MAINNET_X_CLIENT_ID: ${{ vars.MAINNET_X_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$MAINNET_WITHDRAWALS" == deferred || "$MAINNET_WITHDRAWALS" == providers ]] || exit 1
+          [[ "$FIRST_START" == false || "$MAINNET_WITHDRAWALS" == deferred ]] || exit 1
+          stage=$(mktemp -d "$RUNNER_TEMP/mainnet.XXXXXXXXXX")
+          echo "INPUTS=$stage" >> "$GITHUB_ENV"
+          python3 deploy/mainnet/render.py "$stage" web/client/network.json "${GITHUB_SHA::7}"
+
+      - uses: ./.github/actions/mainnet-build-tools
+      - name: Build the selected native prover
+        run: bash deploy/mainnet/build-native.sh
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - name: Verify the release identity and package the web app
+        working-directory: web
+        run: bash ../deploy/mainnet/build-web.sh
+
+      - name: Package for offline operator review
+        id: package
+        env:
+          FIRST_START: ${{ inputs.first_start }}
+        run: bash deploy/mainnet/package-release.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: mainnet-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.INPUTS }}/release.tar
+            ${{ env.INPUTS }}/network.json
+            ${{ env.INPUTS }}/morps-keys.bin
+            ${{ env.INPUTS }}/network-id
+
+      - name: Record identifiers for operator review
+        env:
+          RELEASE_SHA256: ${{ steps.package.outputs.release_sha256 }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          FIRST_START: ${{ inputs.first_start }}
+        run: |
+          echo "Commit \`$GITHUB_SHA\`, first start \`$FIRST_START\`, build run \`$GITHUB_RUN_ID\`, artifact \`$ARTIFACT_ID\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "Raw release.tar SHA-256: \`$RELEASE_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Withdrawals: $MAINNET_WITHDRAWALS" >> "$GITHUB_STEP_SUMMARY"
+          echo "Accelerated native build: $ACCELERATED_X86" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean build inputs
+        if: always() && env.INPUTS != ''
+        run: rm -rf -- "$INPUTS"
