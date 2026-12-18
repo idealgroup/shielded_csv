@@ -199,6 +199,7 @@ if (morpsKey) {
     throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
   }
   fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
+  fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
 }
 // The wallet for other sites' pages and for servers (the wallet SDK), which
 // the server lets any origin read: the wasm-bindgen pair as built, in a
@@ -216,6 +217,8 @@ const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex"
 const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
 fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
 fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
+// SDK clients read files inside their configured, CORS-enabled source.
+if (morpsKey) fs.copyFileSync(path.join(DIST, "morps-keys.bin"), path.join(DIST, "sdk", "morps-keys.bin"));
 fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
   glue: `${sdkPair}/glass_wallet.js`,
   wasm: `${sdkPair}/glass_wallet_bg.wasm`,

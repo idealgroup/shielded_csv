@@ -69,7 +69,7 @@ jobs:
         working-directory: web
         run: |
           set -euo pipefail
-          ../target/release/glass faucet --config "$INPUTS/glass_coins_mainnet.toml" network > "$INPUTS/network-id"
+          python3 ../deploy/morps-release.py build ../target/release/glass "$INPUTS/glass_coins_mainnet.toml" client > "$INPUTS/network-id"
           node ../deploy/mainnet/verify-wallet.mjs "$INPUTS/network-id"
           npm ci
           WALLET_TEST_GUIDE=0 npm run build
@@ -84,9 +84,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir "$INPUTS/release"
-          cp web/client/network.json "$INPUTS/"
+          cp web/client/network.json web/dist/morps-keys.bin "$INPUTS/"
           cp target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,network-id} \
-            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
+            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,morps-release.py,node_config.py,check-validator-key.py} \
             deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py} "$INPUTS/release/"
           printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START" > "$INPUTS/release/release.id"
           (cd "$INPUTS/release" && tar -cf ../release.tar -- *)
@@ -101,6 +101,7 @@ jobs:
           path: |
             ${{ env.INPUTS }}/release.tar
             ${{ env.INPUTS }}/network.json
+            ${{ env.INPUTS }}/morps-keys.bin
             ${{ env.INPUTS }}/network-id
 
       - name: Clean build inputs
@@ -159,6 +160,8 @@ jobs:
           faucet="https://$MAINNET_FAUCET_HOST"
           check() { curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$1"; }
           check "$wallet/network.json" | cmp - "$INPUTS/network.json"
+          check "$wallet/morps-keys.bin" | cmp - "$INPUTS/morps-keys.bin"
+          check "$wallet/sdk/morps-keys.bin" | cmp - "$INPUTS/morps-keys.bin"
           for path in publisher vrpc archive validator courier explorer-api; do
             check "$wallet/$path/health" > /dev/null
           done

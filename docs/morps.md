@@ -250,7 +250,10 @@ refuses a directory whose family key is not the network's. Its proofs carry
 their system, and a prover of one refuses the other's. The node and the CLI
 read the file `morps_keys` names; the browser wallet is handed the file the
 site serves at `/morps-keys.bin` (`GlassWallet.set_morps_keys`) and builds
-its prover once a page. Every network configured here is still Mock's.
+its prover once a page. The staging and Bitcoin mainnet templates pin MORPS.
+A network without this setting continues to use Mock. Changing the proof
+family changes the network identity. See the [staging procedure](../web/README.md)
+and [mainnet runbook](../deploy/mainnet/README.md).
 
 `glass-morps` builds for `wasm32-unknown-unknown`. MORPS's `Setup`,
 `Prover` and `Verifier` are `Send + Sync`.

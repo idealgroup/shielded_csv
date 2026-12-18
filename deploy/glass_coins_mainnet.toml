@@ -35,6 +35,11 @@ ledger_start_permit = "/var/lib/glasscoins/node-mainnet/first-start"
 uniqueness_window = 200
 max_anchor_age = 100
 sequencing = "validator"
+
+# Public proof family, part of the network ID. The native services use
+# the same public directory the browser gets from /morps-keys.bin.
+morps_key = "fec149a0b3ef79b6084db6a9d067fda1c8502d22c4373ef98de7c38883711d57"
+morps_keys = "/etc/glasscoins/morps-keys.bin"
 # The network's own marker, apart from the Mutinynet demos' "5c06" and "5c07".
 # Two bytes are mined into every reveal's txid (65536 hashes on average);
 # about one mainnet transaction in 65536 shares it by chance and is read and

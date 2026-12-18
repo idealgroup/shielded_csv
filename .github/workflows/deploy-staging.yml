@@ -9,7 +9,7 @@
 # The validator sequences it, the faucet runs a campaign with GitHub and X
 # sign-ins, and the gated bridge and Lightning payout service pay withdrawals.
 #
-# The host holds the keys, and the job never reads or writes them:
+# Signing secrets stay on the host. The release supplies public MORPS data.
 # /etc/glass-faucet-test/node.env (GLASS_DA_SECRET,
 # GLASS_BRIDGE_PAYOUT_SECRET), the validator's key file
 # /var/lib/glass-faucet-test/validator-key/validator-service.key (made
@@ -53,7 +53,8 @@
 #
 # Settings, all on the `staging` Environment so that this job can reach no
 # other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY
-# (its ssh-keyscan line) and the DEPLOY_SSH_KEY secret (a private key in
+# (the pinned host key), STAGING_VALIDATOR_SERVICE_KEY (public, 98 hex
+# digits) and the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys there). The job runs on the runner labelled
 # `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
 #
@@ -173,9 +174,11 @@ jobs:
 
       - name: Build the web app
         env:
+          STAGING_VALIDATOR_SERVICE_KEY: ${{ vars.STAGING_VALIDATOR_SERVICE_KEY }}
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
-          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+          [[ "$STAGING_VALIDATOR_SERVICE_KEY" =~ ^[0-9a-fA-F]{98}$ ]] || exit 1
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" -e "s#STAGING_VALIDATOR_SERVICE_KEY#$STAGING_VALIDATOR_SERVICE_KEY#g" \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy
           python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json "${GITHUB_SHA::7}"
 
@@ -183,7 +186,7 @@ jobs:
         env:
           RESET_STAGING: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_staging_network && 'true' || 'false' }}
         run: |
-          candidate=$(target/release/glass faucet --config deploy/staging/glass_coins.toml network)
+          candidate=$(python3 deploy/morps-release.py build target/release/glass deploy/staging/glass_coins.toml web/client)
           if [ "$RESET_STAGING" = false ] && [ "$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")" ]; then
             echo "::error::This build changes staging's network identity. For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
             exit 1
@@ -216,7 +219,7 @@ jobs:
           [[ "$stage" =~ ^/tmp/glass-staging\.[a-zA-Z0-9]+$ ]]
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass app-staging.tar.gz deploy/keep-sdk-builds.sh \
+            target/release/glass app-staging.tar.gz deploy/keep-sdk-builds.sh deploy/morps-release.py deploy/node_config.py deploy/check-validator-key.py \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
@@ -224,6 +227,11 @@ jobs:
             deploy/staging/glass-faucet-test-ip-intel.service deploy/staging/glass-faucet-test-ip-intel.timer \
             deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh deploy/staging/upgrade.sh \
             "deploy:$stage/"
+
+      - name: Check the signer and public proof file before an upgrade or reset
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "python3 -I '$STAGE/check-validator-key.py' '$STAGE/glass_coins.toml' glass-faucet-test /var/lib/glass-faucet-test/node-v12 /var/lib/glass-faucet-test/previous-network"
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "python3 -I '$STAGE/morps-release.py' install '$STAGE/glass' '$STAGE/glass_coins.toml' '$STAGE/app-staging.tar.gz'"
 
       - name: Upgrade the installed staging network
         if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
@@ -407,6 +415,15 @@ jobs:
           else
             echo "::warning::The staging Lightning payout service is unavailable over HTTPS. Check staging Lightning and LND."
           fi
+
+      - name: Verify the served wallet and proof directory
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          set -euo pipefail
+          for file in network.json morps-keys.bin sdk/morps-keys.bin; do
+            curl -fsS --max-time 30 "https://$DEPLOY_HOST/$file" | cmp - "web/dist/$file"
+          done
 
       # Whatever happened above, the host keeps no staged copy of the files ...
       - name: Remove the staged files from the host

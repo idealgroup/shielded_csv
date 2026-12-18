@@ -393,7 +393,8 @@ class DeployAutomation(unittest.TestCase):
         step = workflow_step('Build the web app', 'deploy-staging.yml')
         build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
         sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
-        env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
+        env = {'PATH': '/usr/bin:/bin', 'STAGING_VALIDATOR_SERVICE_KEY': SERVICE_KEY,
+               'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
                'FAUCET_HOST': faucet_host(self.dev), 'GITHUB_SHA': '65d314904aa1b2c3d4e5f60718293a4b5c6d7e8f'}
         import sys
         with tempfile.TemporaryDirectory() as temporary:
@@ -405,8 +406,6 @@ class DeployAutomation(unittest.TestCase):
             (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
             config = root / 'deploy/staging/glass_coins.toml'
-            config.write_text(config.read_text().replace(
-                'service_key = "STAGING_VALIDATOR_SERVICE_KEY"', f'service_key = "{SERVICE_KEY}"'))
             script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
             result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

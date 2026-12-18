@@ -84,6 +84,7 @@ export interface NetworkConfig {
   uniqueness_window: number;
   max_anchor_age: number;
   sequencing?: "l1" | "validator";
+  morps_key?: string;
   marker?: string;
   nonce?: string;
   explorer?: string;
@@ -1590,6 +1591,20 @@ export async function connect(given: ConnectOptions = {}): Promise<Sdk> {
 // `connect`'s options with the storage as `pageStorage` gives it.
 type Chosen = ConnectOptions & { storage?: WalletStorage };
 
+// WASM verifies the family when opening a wallet. Reinstalling its public
+// directory for every SDK call would discard its cached prover.
+const loadedFamily = new WeakMap<object, string>();
+
+export async function loadMorps(wallet: Raw, network: NetworkConfig, read: () => Promise<Uint8Array>): Promise<void> {
+  const family = network.morps_key;
+  if (family == null || loadedFamily.get(wallet) === family) return;
+  if (!/^[a-f0-9]{64}$/i.test(family) || typeof wallet.set_morps_keys !== "function") {
+    throw new Error("the network requires a MORPS family and a compatible wallet module");
+  }
+  wallet.set_morps_keys(await read());
+  loadedFamily.set(wallet, family);
+}
+
 // The module loaded for `connect`, checked and given the storage.
 async function checked(module: Raw, network: NetworkConfig | undefined, source: URL, options: Chosen): Promise<Sdk> {
   const GlassWallet = module.GlassWallet;
@@ -1618,6 +1633,7 @@ async function checked(module: Raw, network: NetworkConfig | undefined, source: 
   chosenStorage = { storage: options.storage };
   storageInUse = true;
   network ??= (await readManifest(source)).network;
+  await loadMorps(GlassWallet, network, () => fetched(new URL("morps-keys.bin", source)));
   const walletUrl = options.walletUrl ?? new URL("..", source).href;
   const storage = options.storage ?? globalThis.localStorage;
   return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, storage, options.name, local(options));

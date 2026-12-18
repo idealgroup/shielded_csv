@@ -68,7 +68,7 @@ class MainnetDeploy(unittest.TestCase):
     def test_it_holds_no_secret(self):
         mainnet = TEMPLATE.read_text()
         self.assertNotRegex(mainnet, r'(?m)^\s*(?:secret|payout_secret|password)\s*=')
-        self.assertEqual(len(re.findall(r'[0-9a-fA-F]{64}', mainnet)), 1, 'the nonce alone')
+        self.assertEqual(len(re.findall(r'[0-9a-fA-F]{64}', mainnet)), 2, 'the nonce and public proof family')
 
     def test_rendering_sets_the_key_and_the_required_height(self):
         result, rendered = render('880000')

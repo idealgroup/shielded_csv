@@ -18,7 +18,7 @@ MAX_BYTES = 512 * 1024 * 1024
 FILES = {
     "release.id", "glass", "app.tar.gz", "glass_coins_mainnet.toml", "site.caddy",
     "network-id", "install-mainnet-node.sh", "glasscoins-node-mainnet.service",
-    "keep-sdk-builds.sh", "node_config.py", "check-validator-key.py",
+    "keep-sdk-builds.sh", "morps-release.py", "node_config.py", "check-validator-key.py",
     "check-publisher-key.py", "check-faucet-records.py", "check-discovery.py",
     "identity.py", "payouts.mjs", "glass-mainnet-app.service",
     "glass-mainnet-faucet.service", "glass-mainnet-ip-intel.service",

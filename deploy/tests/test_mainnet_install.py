@@ -187,6 +187,8 @@ class MainnetInstall(unittest.TestCase):
             'import os, sys\n'
             'open(os.environ["HOST"] + "/key-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
             'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
+        # Public proof file installation is exercised separately with a fake CLI.
+        (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
         network = dist / 'network.json'
         shutil.copy(ROOT / 'web/client/network.json', network)
         subprocess.run([sys.executable, DEPLOY / 'mainnet/render.py', self.stage, network, 'a1b2c3d'],
