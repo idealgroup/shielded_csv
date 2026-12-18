@@ -5,10 +5,10 @@
 //! their messages. Everything here is persisted in the keyfile and its
 //! backup.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use shielded_csv_core::hash::Digest;
 use shielded_csv_core::resource::id::{Address, MailboxId, MailboxOpening, PublicKey};
 use shielded_csv_core::resource::value::Value;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use crate::request::PaymentRequest;
 

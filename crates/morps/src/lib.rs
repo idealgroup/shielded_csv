@@ -15,6 +15,12 @@ pub use morps::KeyDir;
 
 use std::{fmt, sync::Arc};
 
+use morps::{
+    Clear, Error, Pads, Prover, ProverSeed, Setup, Verifier,
+    app::{Filled, Step},
+};
+use morps_scsv::{A, LABEL, Network, P, Params};
+use serde::{Deserialize, Serialize};
 use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
@@ -32,12 +38,6 @@ use shielded_csv_core::{
         },
     },
 };
-use morps::{
-    Clear, Error, Pads, Prover, ProverSeed, Setup, Verifier,
-    app::{Filled, Step},
-};
-use morps_scsv::{A, LABEL, Network, P, Params};
-use serde::{Deserialize, Serialize};
 
 /// A MORPS proof file, an `A` or a `P`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,7 +11,10 @@ use super::*;
 
 /// A fresh directory for one test.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-leaf-store-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-leaf-store-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("roots.leaves")
@@ -116,9 +119,10 @@ fn the_root_range_is_exhausted_alone() {
     let duties = Duties::of(TEST_SERVICE_LEAVES).unwrap();
     assert_eq!(duties.roots.end, duties.blocks.start);
     // A root the ledger never had is refused before any leaf is touched.
-    let ledger = shielded_csv_core::ledger::Ledger::<shielded_csv_core::ledger::Pruned>::new_for_testing(
-        shielded_csv_core::ledger::LedgerConfig::new(4),
-    );
+    let ledger =
+        shielded_csv_core::ledger::Ledger::<shielded_csv_core::ledger::Pruned>::new_for_testing(
+            shielded_csv_core::ledger::LedgerConfig::new(4),
+        );
     assert!(matches!(
         key.attest(&ledger, &StateRoot([7; 32])),
         Err(RootError::Unknown)

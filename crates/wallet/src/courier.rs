@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::message::{CourierMessage, seal_message_for};
 use crate::transport::{Response, SharedTransport, TransportError};
+use serde::Deserialize;
 use shielded_csv_core::claim::sigil::Signature;
 use shielded_csv_core::courier::{
     PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
@@ -15,7 +16,6 @@ use shielded_csv_core::courier::{
 use shielded_csv_core::hash::Digest;
 use shielded_csv_core::relations::AccountProver;
 use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
-use serde::Deserialize;
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
 /// courier holds (512 KiB), and its largest backup. A payment request names its payee's courier, so

@@ -55,7 +55,9 @@ use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 
 use shielded_csv_core::claim::sigil::Signature;
-use shielded_csv_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use shielded_csv_core::courier::{
+    PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify,
+};
 use shielded_csv_core::hash::Digest;
 use shielded_csv_core::parameters::NetworkId;
 use shielded_csv_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey};

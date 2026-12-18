@@ -584,18 +584,20 @@ mod tests {
         };
         let (status, body) = sighting(1, tip).await;
         assert_eq!(status, 200);
-        let seen = shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
-            .unwrap()
-            .response;
+        let seen =
+            shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+                .unwrap()
+                .response;
         assert_eq!(
             seen.verify(&nullifier),
             Some((1, Sighting::Present { head: after_first }))
         );
         let (status, body) = sighting(0, tip).await;
         assert_eq!(status, 200);
-        let seen = shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
-            .unwrap()
-            .response;
+        let seen =
+            shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+                .unwrap()
+                .response;
         assert_eq!(seen.verify(&nullifier), Some((0, Sighting::Absent)));
         assert_eq!(sighting(4, tip).await.0, 404);
         assert_eq!(sighting(1, StateRoot([9; 32])).await.0, 404);
@@ -686,9 +688,10 @@ mod tests {
             assert_eq!(get(window_route(&pruned, end)).await.0, 404);
             let (status, body) = get(window_route(&archive, end)).await;
             assert_eq!(status, 200);
-            let seen = shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
-                .unwrap()
-                .response;
+            let seen =
+                shielded_csv_core::wire::decode_exact::<AttestedResponse<SightingResponse>>(&body)
+                    .unwrap()
+                    .response;
             assert_eq!(seen.root, end);
             assert_eq!(
                 seen.verify(&nullifier),
@@ -783,9 +786,11 @@ mod tests {
                 let status = response.status().as_u16();
                 let body = response.bytes().await.unwrap();
                 let landed = (status == 200).then(|| {
-                    shielded_csv_core::wire::decode_exact::<AttestedResponse<LandingResponse>>(&body)
-                        .unwrap()
-                        .response
+                    shielded_csv_core::wire::decode_exact::<AttestedResponse<LandingResponse>>(
+                        &body,
+                    )
+                    .unwrap()
+                    .response
                 });
                 (status, landed)
             }

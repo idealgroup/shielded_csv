@@ -80,7 +80,9 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use shielded_csv_core::claim::withdrawal::{L1Network, ScriptType, address_of_script, script_of_address};
+use shielded_csv_core::claim::withdrawal::{
+    L1Network, ScriptType, address_of_script, script_of_address,
+};
 use shielded_csv_core::lightning::parse_lightning_invoice;
 use shielded_csv_core::parameters::NetworkId;
 use shielded_csv_core::resource::value::Value;
@@ -193,7 +195,9 @@ impl Store {
         Ok(self
             .get(key)?
             .and_then(|stored| hex::decode(stored).ok())
-            .and_then(|bytes| shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .map(|wallet| hex::encode(wallet.identity())))
     }
 
@@ -661,7 +665,10 @@ fn service_error(e: shielded_csv_wallet::service::Error) -> JsValue {
     }
     // Refused before any coin was made: a request this payment had to find
     // open was paid, dismissed, or repeated in it.
-    if matches!(e, shielded_csv_wallet::service::Error::RequestAlreadySettled) {
+    if matches!(
+        e,
+        shielded_csv_wallet::service::Error::RequestAlreadySettled
+    ) {
         let _ = js_sys::Reflect::set(&value, &"requestAlreadySettled".into(), &true.into());
     }
     if matches!(e, shielded_csv_wallet::service::Error::TokenRefused(_)) {
@@ -889,7 +896,8 @@ fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
 fn keyfile_prover(window: u32) -> NetworkProver {
     match PROVER.with_borrow(Clone::clone) {
         Some((_, prover))
-            if shielded_csv_core::relations::AccountProver::uniqueness_window(&prover) == window =>
+            if shielded_csv_core::relations::AccountProver::uniqueness_window(&prover)
+                == window =>
         {
             prover
         }
@@ -1307,7 +1315,9 @@ impl From<&shielded_csv_wallet::Withdrawal> for WithdrawalView {
             script: hex::encode(w.opening.onchain_script()),
             address: None,
             reason: match &w.outcome {
-                Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => {
+                    Some(reason.clone())
+                }
                 _ => None,
             },
             state: w.state_name(),
@@ -1656,7 +1666,9 @@ impl Shared {
         })
     }
 
-    async fn fetch_lightning_statuses(&self) -> Vec<shielded_csv_wallet::service::LightningStatusAnswer> {
+    async fn fetch_lightning_statuses(
+        &self,
+    ) -> Vec<shielded_csv_wallet::service::LightningStatusAnswer> {
         let requests = {
             let _turn = self.turn.lock().await;
             self.service.borrow().lightning_status_requests()
@@ -1699,9 +1711,10 @@ impl Shared {
                 service: view.service,
                 id: view.id,
                 status: match view.error {
-                    Some(message) => {
-                        Err(shielded_csv_wallet::lightning::ClientError::Rejected { status: 0, message })
-                    }
+                    Some(message) => Err(shielded_csv_wallet::lightning::ClientError::Rejected {
+                        status: 0,
+                        message,
+                    }),
                     None => Ok(view.status),
                 },
             })
@@ -2052,8 +2065,8 @@ impl ShieldedCsvWallet {
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(None);
         };
-        let wallet =
-            shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).map_err(error)?;
+        let wallet = shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover)
+            .map_err(error)?;
         Ok(wallet.mnemonic().map(|m| m.to_string()))
     }
 
@@ -2135,7 +2148,9 @@ impl ShieldedCsvWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| hex::encode(wallet.identity())))
     }
@@ -2154,7 +2169,9 @@ impl ShieldedCsvWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| {
                 (0..wallet.addresses_issued())
@@ -4353,7 +4370,9 @@ impl ShieldedCsvWallet {
             .iter()
             .map(|w| {
                 let reason = match &w.outcome {
-                    Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                    Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => {
+                        Some(reason.clone())
+                    }
                     _ => None,
                 };
                 View {

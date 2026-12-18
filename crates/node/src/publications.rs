@@ -2172,7 +2172,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let partial = Batch::encode_blocks(
-            &[shielded_csv_core::testing::rebodied(&block, vec![block.sigils[0]])],
+            &[shielded_csv_core::testing::rebodied(
+                &block,
+                vec![block.sigils[0]],
+            )],
             &ledger,
         );
         assert!(
@@ -2424,7 +2427,8 @@ mod tests {
             );
         }
         let payload = Batch::encode_blocks(&blocks, &source);
-        let dir = std::env::temp_dir().join(format!("shielded-csv-pruned-index-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-pruned-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
         ledger.commit_block(9, [9; 32], [&payload]).unwrap();

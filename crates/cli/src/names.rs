@@ -2856,7 +2856,8 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -4328,7 +4329,10 @@ mod tests {
             &self,
         ) -> shielded_csv_wallet::transport::BoxFuture<
             '_,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         > {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4349,7 +4353,10 @@ mod tests {
             _: usize,
         ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         > {
             SlowProofs::request(self)
         }
@@ -4359,7 +4366,10 @@ mod tests {
             _: usize,
         ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         > {
             self.request()
         }
@@ -4371,7 +4381,10 @@ mod tests {
             _: usize,
         ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         > {
             self.request()
         }
@@ -4383,7 +4396,10 @@ mod tests {
             _: usize,
         ) -> shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         > {
             self.request()
         }

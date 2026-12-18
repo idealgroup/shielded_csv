@@ -50,7 +50,8 @@ fn genesis() -> shielded_csv_core::ledger::StateRoot {
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
-    let network = on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
+    let network =
+        on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
     let genesis = shielded_csv_core::ledger::LedgerRef::genesis_of(&network);
     Wallet::generate_at_with_prover(rng, genesis, PROVER)
         .unwrap()
@@ -83,7 +84,8 @@ fn filler(i: u8) -> Sigil {
         .sign_account_state(
             &AccountStateCommitment([i; 32]),
             &shielded_csv_core::ledger::LedgerRef::genesis_of(
-                &on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network(),
+                &on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW))
+                    .network(),
             ),
             [0; 16],
         )
@@ -133,9 +135,9 @@ async fn spawn_vrpc() -> (
         };
         FullVrpc::with_ledger(
             config,
-            shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
-                FullVrpc::ledger_config(config),
-            ))),
+            shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                on_the_binarys_network(FullVrpc::ledger_config(config)),
+            )),
         )
     }));
     let index = PublicationIndex::default();

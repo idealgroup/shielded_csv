@@ -5,6 +5,20 @@
 //! shielded-csv-core computes for the claimed output: the check that the two
 //! implementations of every record and tree agree.
 
+use morps::app::{Filled, Refused};
+use morps_scsv::{
+    ENTRIES, Network, Params,
+    gadget::{self, InsertProof, Sighting},
+    list::Entry,
+    object::{
+        self, Mode, Payload, auth, block, coins, excl, fin, gap, key_slot_of, keys, out_coin, prep,
+        publ, sigil, xi,
+    },
+    transition::{
+        self as t, CoinOpening, Credit, Delivered, Fold, Order, Output, Own, Prepared, Tile,
+    },
+    tree::{PrefixPath, Siblings},
+};
 use shielded_csv_core::{
     account::{AccountRecord, Finalisation, Mode as CoreMode},
     claim::{
@@ -26,20 +40,6 @@ use shielded_csv_core::{
         prepare::{Form, PrepareStatement, PrepareWitness},
         state_transition::{Account, deposit::DepositCoin, disprove::Disproof, exclude::Exclusion},
     },
-};
-use morps::app::{Filled, Refused};
-use morps_scsv::{
-    ENTRIES, Network, Params,
-    gadget::{self, InsertProof, Sighting},
-    list::Entry,
-    object::{
-        self, Mode, Payload, auth, block, coins, excl, fin, gap, key_slot_of, keys, out_coin, prep,
-        publ, sigil, xi,
-    },
-    transition::{
-        self as t, CoinOpening, Credit, Delivered, Fold, Order, Output, Own, Prepared, Tile,
-    },
-    tree::{PrefixPath, Siblings},
 };
 
 /// What a step is filled under: the family's constants and the network,

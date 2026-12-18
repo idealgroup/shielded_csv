@@ -18,8 +18,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("shielded-csv-ledger-start-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "shielded-csv-ledger-start-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let (dir, permit) = (root.join("ledger"), root.join("permit"));

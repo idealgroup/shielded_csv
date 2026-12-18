@@ -16,7 +16,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use shielded_csv_core::claim::sigil::PublisherKey;
-use shielded_csv_core::ledger::{Archival, Ledger, LedgerConfig, Pruned, SharedLedger, StateRoot, share};
+use shielded_csv_core::ledger::{
+    Archival, Ledger, LedgerConfig, Pruned, SharedLedger, StateRoot, share,
+};
 use shielded_csv_core::parameters::{Consensus, Sequencing};
 use shielded_csv_core::resource::value::Value;
 use shielded_csv_core::validator::ValidatorKey;
@@ -154,7 +156,10 @@ impl ValidatorNode {
             url
         };
         let network = Network {
-            publisher: spawn(shielded_csv_node::publisher::server::router(publisher.clone())).await,
+            publisher: spawn(shielded_csv_node::publisher::server::router(
+                publisher.clone(),
+            ))
+            .await,
             vrpc: Some(
                 spawn(link_availability(shielded_csv_node::vrpc::router(
                     node.clone(),
@@ -358,7 +363,8 @@ fn received_row(wallet: &WalletService) -> &shielded_csv_wallet::history::Transf
 
 #[tokio::test]
 async fn validator_sequencing_end_to_end() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-validator-e2e-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-validator-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
@@ -569,7 +575,8 @@ async fn validator_sequencing_end_to_end() {
 #[tokio::test]
 async fn unresolved_links_cannot_starve_another_transfer() {
     use shielded_csv_node::publications::PublishedTx;
-    let dir = std::env::temp_dir().join(format!("shielded-csv-link-fairness-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-link-fairness-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let da = MemoryDa::default();
@@ -626,8 +633,10 @@ async fn update_across_sessions(
 
 #[tokio::test]
 async fn unlinked_refresh_finishes_across_reopen_then_stops_saving() {
-    let dir =
-        std::env::temp_dir().join(format!("shielded-csv-reopen-link-fairness-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-reopen-link-fairness-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     da.mine(vec![]);
@@ -818,8 +827,10 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
 async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
     use shielded_csv_node::courier::{CourierLimits, CourierStore};
     use shielded_csv_wallet::courier::CourierClient;
-    let dir =
-        std::env::temp_dir().join(format!("shielded-csv-cursor-backup-order-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-cursor-backup-order-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let mut node = ValidatorNode::start(&da, &dir).await;
@@ -919,7 +930,10 @@ async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
         Box::new(storage)
     }
 
-    let dir = std::env::temp_dir().join(format!("shielded-csv-tab-backup-reload-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-tab-backup-reload-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let mut node = ValidatorNode::start(&da, &dir).await;

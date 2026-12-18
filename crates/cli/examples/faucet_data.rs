@@ -34,14 +34,14 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use clap::Parser;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use reqwest::header;
 use shielded_csv_cli::wallet::NetworkArgs;
 use shielded_csv_node::config::Config;
 use shielded_csv_wallet::Wallet;
 use shielded_csv_wallet::faucet_tokens::{self, DayKey};
 use shielded_csv_wallet::request::PaymentRequest;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use reqwest::header;
 
 /// The login the tokens are asked for: the mock provider stands in for it.
 const SLOT: &str = "github";

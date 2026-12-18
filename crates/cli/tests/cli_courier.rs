@@ -49,7 +49,8 @@ fn offline_flags() -> Vec<String> {
 /// root of the binary's network and recorded as made on it, so the binary
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet<NetworkProver> {
-    let network = on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
+    let network =
+        on_the_binarys_network(shielded_csv_core::ledger::LedgerConfig::new(WINDOW)).network();
     let genesis = shielded_csv_core::ledger::LedgerRef::genesis_of(&network);
     Wallet::generate_at_with_prover(rng, genesis, PROVER)
         .unwrap()
@@ -101,9 +102,9 @@ impl Nodes {
             };
             FullVrpc::with_ledger(
                 config,
-                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
-                    FullVrpc::ledger_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_binarys_network(FullVrpc::ledger_config(config)),
+                )),
             )
         }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
@@ -119,9 +120,13 @@ impl Nodes {
                 da.clone(),
                 config,
                 PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
-                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_binarys_network(
-                    Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_binarys_network(
+                        Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(
+                            config,
+                        ),
+                    ),
+                )),
             )
         }));
         let vrpc_url = serve(vrpc_server::router(
@@ -253,7 +258,13 @@ fn load(path: &Path) -> Wallet<NetworkProver> {
 /// payer is given in place of a bare address.
 fn request_to(wallet: &Wallet<NetworkProver>) -> String {
     wallet
-        .signed_request(shielded_csv_wallet::request::Chain::Local, 0, None, None, None)
+        .signed_request(
+            shielded_csv_wallet::request::Chain::Local,
+            0,
+            None,
+            None,
+            None,
+        )
         .unwrap()
         .encode()
         .unwrap()

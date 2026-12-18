@@ -17,7 +17,9 @@ use shielded_csv_core::ledger::StateRoot;
 use shielded_csv_core::ledger::accumulator::HistoryExtension;
 use shielded_csv_core::parameters::{Consensus, ConsensusMismatch};
 use shielded_csv_core::validator::AttestedResponse;
-use shielded_csv_core::vrpc::{LandingResponse, ListResponse, RootConsistencyResponse, SightingResponse};
+use shielded_csv_core::vrpc::{
+    LandingResponse, ListResponse, RootConsistencyResponse, SightingResponse,
+};
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]

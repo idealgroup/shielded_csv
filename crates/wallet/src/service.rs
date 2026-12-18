@@ -67,6 +67,7 @@ use crate::{
     LightningState, SentCoin, Status, Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
 pub use contacts::{IntroducedRequest, Introduction, RemovedContact};
+use proofs::{Onto, Proofs, Sought, WatchList};
 use shielded_csv_core::account::BalanceError;
 use shielded_csv_core::account::ExcludedPoint;
 use shielded_csv_core::backup::backup_digest;
@@ -74,7 +75,9 @@ use shielded_csv_core::claim::coin::{CoinHandoff, PendingCoin};
 use shielded_csv_core::claim::deposit::GenesisDeposit;
 use shielded_csv_core::claim::sigil::list::Entry;
 use shielded_csv_core::claim::sigil::{Nullifier, ReceiptKey, Sigil};
-use shielded_csv_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
+use shielded_csv_core::claim::withdrawal::{
+    PolicyError, WithdrawalOpening, verify_acknowledgement,
+};
 use shielded_csv_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use shielded_csv_core::ledger::{
     BlockCommitment, LedgerRef, StateRoot,
@@ -99,7 +102,6 @@ use shielded_csv_core::vrpc::{
     CandidateExpiryResponse, InclusionResponse, InclusionStart, RangeNonInclusionResponse,
 };
 use shielded_csv_core::xmss;
-use proofs::{Onto, Proofs, Sought, WatchList};
 
 /// The entry and the excluded point the pending prepare proof states.
 fn pending_statement<P: AccountProver>(wallet: &Wallet<P>) -> Option<(Entry, ExcludedPoint)> {
@@ -3705,10 +3707,9 @@ impl<P: AccountProver> WalletService<P> {
         ))?;
         let network = self.network.id();
         let genesis = LedgerRef::genesis_of(&network);
-        if self
-            .wallet
-            .has_received(&shielded_csv_core::claim::coin::Received::Deposit(deposit.coin(&network)).id())
-        {
+        if self.wallet.has_received(
+            &shielded_csv_core::claim::coin::Received::Deposit(deposit.coin(&network)).id(),
+        ) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
         let nullifier = shielded_csv_core::claim::deposit::nullifier(&genesis);
@@ -10346,8 +10347,8 @@ mod tests {
     use crate::request::Chain;
     use crate::storage::MemoryStorage;
     use crate::transport::ReqwestTransport;
-    use shielded_csv_core::claim::coin::Coin;
     use rand::rngs::StdRng;
+    use shielded_csv_core::claim::coin::Coin;
 
     /// A payout's status is taken as paid only for an invoice of the
     /// payment's network that names its amount (an address's) or is the very
@@ -10356,7 +10357,13 @@ mod tests {
     fn a_paid_status_is_bound_to_the_payment() {
         use shielded_csv_core::claim::withdrawal::L1Network;
         let invoice = |network, amount| {
-            shielded_csv_core::testing::lightning_invoice(network, [7; 32], 1_700_000_000, 3_600, amount)
+            shielded_csv_core::testing::lightning_invoice(
+                network,
+                [7; 32],
+                1_700_000_000,
+                3_600,
+                amount,
+            )
         };
         let payment = |to| LightningPayment {
             fee_cap_sats: 0,
@@ -11339,9 +11346,15 @@ mod tests {
         let seed = shielded_csv_core::resource::id::IDSeed([seed; 32]);
         let window = service.network.consensus.uniqueness_window;
         let publisher = shielded_csv_core::testing::test_publisher();
-        shielded_csv_core::testing::pending_coins(seed, &coins, window, LedgerRef::genesis(), &publisher)
-            .try_into()
-            .unwrap()
+        shielded_csv_core::testing::pending_coins(
+            seed,
+            &coins,
+            window,
+            LedgerRef::genesis(),
+            &publisher,
+        )
+        .try_into()
+        .unwrap()
     }
 
     #[test]
@@ -11355,7 +11368,10 @@ mod tests {
         assert_eq!(seen.verified(&shielded_csv_core::testing::sigil(0)), None);
         assert!(!seen.failed(&hash(Untagged, &[&0u128.to_le_bytes()])));
         let newest = PROOFS_REMEMBERED as u128;
-        assert!(seen.verified(&shielded_csv_core::testing::sigil(newest)).is_some());
+        assert!(
+            seen.verified(&shielded_csv_core::testing::sigil(newest))
+                .is_some()
+        );
         assert!(seen.failed(&hash(Untagged, &[&newest.to_le_bytes()])));
         assert_eq!(seen.verified.len(), PROOFS_REMEMBERED);
         assert_eq!(seen.failed.len(), PROOFS_REMEMBERED);

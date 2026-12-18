@@ -988,7 +988,8 @@ mod tests {
     /// A gate for a test, keeping its files in a directory named for `name`
     /// and looking posts up at `oembed`.
     fn test_gate(name: &str, tokens: usize, oembed: String) -> (Gate, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-gate-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-gate-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = GateConfig {
             issuer: "https://bridge.example".into(),
@@ -1059,9 +1060,9 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_claims_from_one_address_leaves_the_lookups_of_others() {
         use crate::bridge::{Bridge, BridgeConfig, router};
+        use secp256k1::SecretKey;
         use shielded_csv_core::claim::sigil::PublisherKey;
         use shielded_csv_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
-        use secp256k1::SecretKey;
 
         // An oEmbed endpoint with no posts, counting what it is asked.
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1090,7 +1091,9 @@ mod tests {
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),
             },
-            Arc::new(tokio::sync::Mutex::new(shielded_csv_core::testing::range_vrpc())),
+            Arc::new(tokio::sync::Mutex::new(
+                shielded_csv_core::testing::range_vrpc(),
+            )),
             Default::default(),
             Some(&dir),
         )
@@ -1136,7 +1139,8 @@ mod tests {
         // An endpoint that takes the connection and never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let dir = std::env::temp_dir().join(format!("shielded-csv-gate-cancel-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-gate-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gate = Arc::new(
             Gate::open(
@@ -1207,9 +1211,9 @@ mod tests {
     #[tokio::test]
     async fn after_the_close_a_batch_on_record_is_signed_again_and_no_new_one() {
         use crate::bridge::{Bridge, BridgeConfig, router};
+        use secp256k1::SecretKey;
         use shielded_csv_core::claim::sigil::PublisherKey;
         use shielded_csv_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
-        use secp256k1::SecretKey;
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
         // X, standing in: post 1 by alice and post 2 by bob, each carrying
@@ -1254,7 +1258,9 @@ mod tests {
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),
             },
-            Arc::new(tokio::sync::Mutex::new(shielded_csv_core::testing::range_vrpc())),
+            Arc::new(tokio::sync::Mutex::new(
+                shielded_csv_core::testing::range_vrpc(),
+            )),
             Default::default(),
             Some(&dir),
         )

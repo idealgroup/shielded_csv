@@ -9,6 +9,13 @@
 //! pending tree and history are empty, the one case a frontier is built
 //! from a root and count.
 
+use morps_scsv::{
+    object::{
+        Payload, account, auth, coins, core, ent, excl, fin, gap, id, key_commit as kc,
+        key_slot as ks, keys, occ, prep, publ, tag as tg, xi,
+    },
+    testing::{self, Record, Witness},
+};
 use shielded_csv_core::{
     account::{AccountRecord, ExcludedPoint, Finalisation, Mode},
     claim::{
@@ -26,13 +33,6 @@ use shielded_csv_core::{
         id::{ID, IDSeed, identity},
         value::Value,
     },
-};
-use morps_scsv::{
-    object::{
-        Payload, account, auth, coins, core, ent, excl, fin, gap, id, key_commit as kc,
-        key_slot as ks, keys, occ, prep, publ, tag as tg, xi,
-    },
-    testing::{self, Record, Witness},
 };
 
 fn ledger(p: &Payload, root: morps::app::Field, n: morps::app::Field) -> LedgerRef {

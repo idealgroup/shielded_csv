@@ -124,7 +124,10 @@ fn network() -> Network {
 }
 
 async fn serve_names(name: &str, profiles: Option<String>) -> String {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-profiles-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-profiles-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let names = Names::open(
         network(),

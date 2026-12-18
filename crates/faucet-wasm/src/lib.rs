@@ -1,7 +1,9 @@
 //! Claim tools for the faucet page's direct claims. No wallet or browser storage bindings.
 
 use shielded_csv_core::hash::Digest;
-use shielded_csv_core::parameters::{Consensus, NetworkId, ProofSystem, Sequencing, check_da_marker};
+use shielded_csv_core::parameters::{
+    Consensus, NetworkId, ProofSystem, Sequencing, check_da_marker,
+};
 use shielded_csv_core::resource::id::PublicKey;
 use shielded_csv_wallet::faucet_tokens::{self, DayKey};
 use shielded_csv_wallet::request::{Chain, PaymentRequest};

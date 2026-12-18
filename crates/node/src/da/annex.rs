@@ -80,7 +80,8 @@ const MAX_DATA_LEN: usize = 360_000;
 // A full bundle fits even when every sigil opens its own anchor group: a
 // 128-byte header, then a group header and the sigil (`encode_bundle`).
 const _: () = assert!(
-    128 + shielded_csv_core::ledger::batch::CARRIED_SIGIL_BYTES * crate::publisher::MAX_BUNDLE_SIGILS
+    128 + shielded_csv_core::ledger::batch::CARRIED_SIGIL_BYTES
+        * crate::publisher::MAX_BUNDLE_SIGILS
         <= MAX_DATA_LEN
 );
 const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
@@ -5377,7 +5378,8 @@ mod tests {
     #[tokio::test]
     async fn an_existing_publisher_log_gets_a_sidecar() {
         let (da, _chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-da-before-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-da-before-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("bundles.jsonl");
@@ -5397,7 +5399,8 @@ mod tests {
     #[tokio::test]
     async fn records_survive_a_restart() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-da-records-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-da-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let da = da.with_state(&dir).unwrap();
@@ -5616,7 +5619,8 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_sent_that_is_not_saved() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-da-unsaved-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-da-unsaved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = da.with_state(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -5785,7 +5789,8 @@ mod tests {
     #[tokio::test]
     async fn a_relanding_whose_writes_failed_recovers() {
         let (da, chain, server) = mock_da(Carrier::Annex).await;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-da-relanded-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-da-relanded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = da.with_state(&dir).unwrap();
         let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);

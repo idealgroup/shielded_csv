@@ -548,7 +548,9 @@ async fn request(wallet: &mut WalletService<NetworkProver>) -> String {
 
 /// The coin proof a courier post carries, if it is a handoff to a mailbox
 /// `request` issued: the opening, then the sealed message.
-fn posted_proof(body: &[u8]) -> Option<Box<shielded_csv_core::relations::coin::SentCoin<NetworkProver>>> {
+fn posted_proof(
+    body: &[u8],
+) -> Option<Box<shielded_csv_core::relations::coin::SentCoin<NetworkProver>>> {
     use shielded_csv_core::claim::coin::CoinHandoff;
     use shielded_csv_wallet::message::{CourierMessage, open_message_for};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
@@ -870,7 +872,8 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
 /// is taken only while there is a place for it today.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_token_pays_more_and_places_open_by_the_day() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-first-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-faucet-first-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 10_000).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -1065,7 +1068,8 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
 /// afresh; a restart within the window keeps them.
 #[tokio::test]
 async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-repeat-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-faucet-repeat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, None).await;
     let section = |name: &str, start: u32, repeat: Option<bool>| FaucetSection {
@@ -1254,7 +1258,10 @@ async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
 /// released each day of the campaign.
 #[tokio::test]
 async fn welcomes_stop_at_the_days_share_of_their_budget() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-budget-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-welcome-budget-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let section = |budget: u64| FaucetSection {
@@ -1353,7 +1360,10 @@ fn deployed_section(dir: &std::path::Path) -> FaucetSection {
 async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
     use shielded_csv_cli::faucet::WELCOME_BATCH;
 
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-drain-one-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-welcome-drain-one-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
@@ -1416,7 +1426,10 @@ async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
     use shielded_csv_cli::faucet::WELCOME_BATCH;
     use shielded_csv_wallet::service::Recipient;
 
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-drain-many-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-welcome-drain-many-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
@@ -1511,7 +1524,10 @@ async fn welcome_status(url: &str, request: &str) -> (StatusCode, serde_json::Va
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-status-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-welcome-status-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), WELCOME).await;
     let section = FaucetSection {
@@ -1531,9 +1547,12 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     let listener = spawn_router(shielded_csv_cli::faucet::welcome_router(faucet.clone())).await;
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let parsed =
-        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
-            .unwrap();
+    let parsed = shielded_csv_wallet::request::PaymentRequest::parse(
+        &to,
+        nodes.network.chain,
+        nodes.network.id(),
+    )
+    .unwrap();
     let private_only = reqwest::Client::new()
         .post(format!("{public}/welcome-status"))
         .json(&serde_json::json!({ "request": to }))
@@ -1807,7 +1826,10 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
 /// nothing is set aside and no other wallet made in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn faucet_address_never_sets_a_wallet_aside() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-address-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-address-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let data_dir = dir.join("faucet");
     // Bound, as a deployed network is, so that the marker is part of its
@@ -1893,7 +1915,8 @@ async fn faucet_address_never_sets_a_wallet_aside() {
 /// `data_dir`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposit() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-older-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-faucet-older-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let parent = dir.join("state");
     let data_dir = parent.join("faucet");
@@ -2062,9 +2085,12 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     let faucet = Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
         .await
         .unwrap();
-    let mut changed =
-        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
-            .unwrap();
+    let mut changed = shielded_csv_wallet::request::PaymentRequest::parse(
+        &to,
+        nodes.network.chain,
+        nodes.network.id(),
+    )
+    .unwrap();
     changed.memo = Some("retry with a different memo".into());
     let changed = recipient.resign(&changed).unwrap();
     // The undelivered state is rebuilt from persisted sent history.
@@ -2132,7 +2158,8 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
 /// a payee a claim paid since it was queued, and later retries are paid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-claim-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-welcome-claim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let total = AMOUNT + 2 * WELCOME;
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), total).await;
@@ -2199,7 +2226,10 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
 /// start, and pays a user from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-genesis-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-genesis-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * WELCOME).await;
     {
@@ -2261,7 +2291,10 @@ async fn the_genesis_deposit_funds_the_faucet_which_pays_a_user() {
 /// and repeated recovery never creates another transfer or credits it twice.
 #[tokio::test]
 async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-expiry-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-welcome-expiry-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let section = FaucetSection {
@@ -2274,10 +2307,13 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     };
     let mut recipient = wallet(&nodes.network).await;
     let to = request(&mut recipient).await;
-    let opening =
-        shielded_csv_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
-            .unwrap()
-            .opening;
+    let opening = shielded_csv_wallet::request::PaymentRequest::parse(
+        &to,
+        nodes.network.chain,
+        nodes.network.id(),
+    )
+    .unwrap()
+    .opening;
     let address = opening.mailbox();
     // The coin proof a stored envelope holds for the recipient.
     let proof_in =
@@ -2373,7 +2409,8 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
 async fn slow_recovery_upload_does_not_block_new_welcomes() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Notify;
-    let dir = std::env::temp_dir().join(format!("shielded-csv-slow-recovery-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-slow-recovery-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let gate = Arc::new(AtomicBool::new(false));
@@ -2606,7 +2643,10 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
 
 #[tokio::test]
 async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-recovery-priority-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-recovery-priority-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * WELCOME).await;
     let uploads = Arc::new(StdMutex::new(Vec::new()));
@@ -2693,7 +2733,8 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
 #[tokio::test]
 async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = std::env::temp_dir().join(format!("shielded-csv-normal-drain-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-normal-drain-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
     let slow_first = Arc::new(AtomicBool::new(true));
@@ -2807,7 +2848,8 @@ async fn serving(
 /// is not paid a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-killed-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-faucet-killed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -2931,7 +2973,10 @@ async fn a_claim_cut_short_while_publishing_is_not_paid_again_after_a_restart() 
 /// a token the record does not hold would be paid again after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-unrecorded-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-unrecorded-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
     let provider = spawn_router(provider_router(Provider::default())).await;
@@ -2978,7 +3023,10 @@ async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
 /// its courier and they count towards what it can pay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coins_paid_to_the_faucets_own_request_are_received() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-request-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-request-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3044,7 +3092,10 @@ async fn coins_paid_to_the_faucets_own_request_are_received() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
     use axum::response::IntoResponse;
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-partial-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-partial-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     // The faucet's courier, failing a fetch of the entry `blocked` names.
@@ -3156,7 +3207,10 @@ async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
 /// cycle whatever it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-pending-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-pending-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (nodes, deposit) = funded(&dir, &dir.join("faucet"), 1_000).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3201,9 +3255,11 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
     std::fs::write(&keyfile, &stored).unwrap();
     faucet.settle().await;
     assert_eq!(balance().await, 1_000 - WELCOME);
-    let saved =
-        shielded_csv_wallet::Wallet::from_keyfile_with_prover(&std::fs::read(&keyfile).unwrap(), PROVER)
-            .unwrap();
+    let saved = shielded_csv_wallet::Wallet::from_keyfile_with_prover(
+        &std::fs::read(&keyfile).unwrap(),
+        PROVER,
+    )
+    .unwrap();
     assert_eq!(saved.balance(), Value(1_000 - WELCOME));
     assert!(saved.ratchet_pending());
 

@@ -1222,7 +1222,8 @@ async fn recover_accounts(
     let mut accounts: Vec<(String, String)> = Vec::new();
     let mut failed = None;
     for handle in handles {
-        let shown = shielded_csv_wallet::names::normalise_handle(handle).unwrap_or_else(|| handle.clone());
+        let shown =
+            shielded_csv_wallet::names::normalise_handle(handle).unwrap_or_else(|| handle.clone());
         match wallet.own_account(handle).await {
             Ok(Some(account)) => {
                 if !accounts.iter().any(|(a, _)| *a == account) {
@@ -2179,7 +2180,8 @@ pub async fn pay_lightning(
     // terms below, not what it is about to pay.
     let made = intent.is_some_and(|intent| {
         wallet.lightning_payments().iter().any(|p| {
-            p.intent.as_deref() == Some(intent) && p.state != shielded_csv_wallet::LightningState::Recorded
+            p.intent.as_deref() == Some(intent)
+                && p.state != shielded_csv_wallet::LightningState::Recorded
         })
     });
     if !made {
@@ -2546,7 +2548,8 @@ pub async fn claim_withdrawals<P: AccountProver>(
         match claimed {
             Ok(_) => eprintln!("withdrawal {payment}: claim handed to the bridge"),
             Err(Error::Wallet(
-                shielded_csv_wallet::WalletError::NotFinalised | shielded_csv_wallet::WalletError::NoReceipt,
+                shielded_csv_wallet::WalletError::NotFinalised
+                | shielded_csv_wallet::WalletError::NoReceipt,
             )) => eprintln!(
                 "withdrawal {payment}: not claimed yet: its payment has no handoff until it is \
                  published with a receipt or ratcheted on"
@@ -3050,7 +3053,8 @@ fn parse_validator(s: &str) -> anyhow::Result<shielded_csv_core::xmss::PublicKey
     const WHAT: &str = "the validator's service key (--validator, else [validator] service_key) \
                         must be its 49-byte public key in hex";
     let bytes = hex::decode(s.trim()).context(WHAT)?;
-    shielded_csv_core::xmss::PublicKey::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{WHAT}: {e}"))
+    shielded_csv_core::xmss::PublicKey::from_bytes(&bytes)
+        .map_err(|e| anyhow::anyhow!("{WHAT}: {e}"))
 }
 
 fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {

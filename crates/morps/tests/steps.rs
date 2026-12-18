@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use morps_scsv::{Network, Params};
 use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
@@ -25,7 +26,6 @@ use shielded_csv_core::{
     resource::value::Value,
 };
 use shielded_csv_morps::step;
-use morps_scsv::{Network, Params};
 
 mod history;
 

@@ -5,6 +5,7 @@
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.
 
+use rand::{RngExt, rngs::StdRng};
 use shielded_csv_core::{
     ledger::LedgerRef,
     resource::{
@@ -13,7 +14,6 @@ use shielded_csv_core::{
     },
     state::account::Account,
 };
-use rand::{RngExt, rngs::StdRng};
 
 fn account(rng: &mut StdRng) -> Account {
     // The account's identity and genesis key both derive from the seed *and*

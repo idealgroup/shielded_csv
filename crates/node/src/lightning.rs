@@ -1199,8 +1199,10 @@ mod tests {
             }))
             .route("/block-height/5", get(move || { let hash = expected_hash.clone(); async move { hash } }))
         ).await;
-        let macaroon_file =
-            std::env::temp_dir().join(format!("shielded-csv-lnd-startup-{}.macaroon", std::process::id()));
+        let macaroon_file = std::env::temp_dir().join(format!(
+            "shielded-csv-lnd-startup-{}.macaroon",
+            std::process::id()
+        ));
         std::fs::write(&macaroon_file, b"test macaroon").unwrap();
         let config = LndConfig {
             endpoint: url.clone(),

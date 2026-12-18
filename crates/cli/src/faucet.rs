@@ -1851,7 +1851,10 @@ impl Faucet {
 
     /// Write out what welcomes have paid. Only [`Self::pay_welcomes`]
     /// calls it, under the wallet's lock, so writes do not cross.
-    async fn save_welcomed(&self, spent: u64) -> Result<(), shielded_csv_wallet::storage::StorageError> {
+    async fn save_welcomed(
+        &self,
+        spent: u64,
+    ) -> Result<(), shielded_csv_wallet::storage::StorageError> {
         self.welcomed_file
             .save(&serde_json::to_vec(&spent).expect("a number"))
             .await
@@ -3838,7 +3841,8 @@ mod tests {
         use shielded_csv_core::resource::id::IDSeed;
         use shielded_csv_wallet::names::{REGISTER_HANDLE, Signed};
         use std::future::Future;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-overtaken-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-overtaken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -3970,7 +3974,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_connections_and_requests_are_cut_off() {
         use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-        let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-slow-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-faucet-slow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -4064,8 +4069,8 @@ mod tests {
 
     #[test]
     fn welcomes_queue_lowest_level_first_with_levels_1_to_3_as_one() {
-        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut welcomes = Welcomes::default();
         // Each welcome's binding says when it came.
@@ -4089,8 +4094,8 @@ mod tests {
 
     #[test]
     fn a_welcome_passed_over_moves_up_until_a_batch_takes_it() {
-        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut came: u16 = 0;
         let mut request = || {
@@ -4139,8 +4144,8 @@ mod tests {
 
     #[test]
     fn a_welcome_behind_a_full_queue_is_taken_within_twenty_batches() {
-        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         use rand::SeedableRng;
+        use shielded_csv_core::resource::id::{MailboxOpening, PrivateKey};
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
         let mut came: u16 = 0;
         let mut request = || {
@@ -4413,7 +4418,8 @@ mod tests {
     #[tokio::test]
     async fn the_welcome_asked_the_lowest_level_is_paid_first() {
         use shielded_csv_wallet::storage::MemoryStorage;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-level-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-welcome-level-{}", std::process::id()));
         let (faucet, network) = offline_faucet(&dir).await;
         // Its wallet holds one welcome, so a batch pays one; three may queue.
         faucet.balance.store(15, Ordering::SeqCst);
@@ -4451,9 +4457,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_under_another_key_does_not_reach_a_paid_welcome() {
-        use shielded_csv_core::resource::id::PrivateKey;
         use rand::SeedableRng;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-welcome-key-{}", std::process::id()));
+        use shielded_csv_core::resource::id::PrivateKey;
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-welcome-key-{}", std::process::id()));
         let (faucet, paid) = paid_welcome(&dir).await;
         // Anyone can name the address a coin pays, under a key of their own.
         let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7));
@@ -4482,7 +4489,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn proof_preparation_failures_are_bounded_without_spending_upload_budget() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-proof-retry-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-proof-retry-{}", std::process::id()));
         let (faucet, request) = paid_welcome(&dir).await;
         // The coin exists but cannot be proven until it is finalized. There
         // is no upload to fail and no DeliveryFailed status to rescue it.

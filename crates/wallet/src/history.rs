@@ -189,8 +189,14 @@ mod tests {
         assert_eq!(shielded_csv_core::wire::encode(&Status::Pending), vec![0]);
         assert_eq!(shielded_csv_core::wire::encode(&Status::Published), vec![1]);
         assert_eq!(shielded_csv_core::wire::encode(&Status::Confirmed), vec![2]);
-        assert_eq!(shielded_csv_core::wire::encode(&Status::DeliveryFailed), vec![4]);
-        assert_eq!(shielded_csv_core::wire::encode(&Status::L2Confirmed), vec![5]);
+        assert_eq!(
+            shielded_csv_core::wire::encode(&Status::DeliveryFailed),
+            vec![4]
+        );
+        assert_eq!(
+            shielded_csv_core::wire::encode(&Status::L2Confirmed),
+            vec![5]
+        );
         assert_eq!(
             shielded_csv_core::wire::decode_exact::<Status>(&[2]),
             Some(Status::Confirmed)

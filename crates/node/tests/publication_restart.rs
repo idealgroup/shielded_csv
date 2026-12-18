@@ -35,7 +35,8 @@ fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
 }
 #[tokio::test]
 async fn reset_after_deep_reorg_republishes_orphaned_signed_batch() {
-    let base = std::env::temp_dir().join(format!("shielded-csv-restart-reset-{}", std::process::id()));
+    let base =
+        std::env::temp_dir().join(format!("shielded-csv-restart-reset-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("archive");
     let da = MemoryDa::default();
@@ -90,7 +91,8 @@ async fn reset_after_deep_reorg_republishes_orphaned_signed_batch() {
 #[tokio::test]
 async fn landing_logged_before_checkpoint_is_revalidated_on_restart() {
     use std::io::Write;
-    let base = std::env::temp_dir().join(format!("shielded-csv-restart-crash-{}", std::process::id()));
+    let base =
+        std::env::temp_dir().join(format!("shielded-csv-restart-crash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("archive");
     let da = MemoryDa::default();

@@ -1165,8 +1165,8 @@ struct SavedAccount<P: AccountProver, C = Contacts> {
 /// whole coins. Any other coin is saved whole, so the list read is the list
 /// written.
 mod saved_sent {
-    use shielded_csv_core::claim::coin::Coin;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use shielded_csv_core::claim::coin::Coin;
 
     #[derive(Serialize, Deserialize)]
     enum Saved {
@@ -3160,7 +3160,9 @@ impl<P: AccountProver> Wallet<P> {
             .incoming
             .iter()
             .enumerate()
-            .map(|(i, held)| shielded_csv_core::wire::encode(if i == at { &noted } else { held }).len())
+            .map(|(i, held)| {
+                shielded_csv_core::wire::encode(if i == at { &noted } else { held }).len()
+            })
             .sum::<usize>();
         if bytes > INCOMING_BYTES {
             return Err(WalletError::IncomingFull);
@@ -3641,7 +3643,8 @@ impl<P: AccountProver> Wallet<P> {
     pub fn set_withdrawal_token(&mut self, payment: u64, token: Vec<u8>) -> bool {
         match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
             Some(withdrawal) => {
-                let id = shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&token]);
+                let id =
+                    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&token]);
                 if !withdrawal.token_ids.contains(&id) {
                     withdrawal.token_ids.push(id);
                 }
@@ -4946,10 +4949,12 @@ impl<P: AccountProver> Wallet<P> {
             // It is an older one only if its leading format number says so;
             // anything else this wallet does not read is not a backup it can
             // tell apart from another.
-            return Err(match shielded_csv_core::wire::decode_prefix::<u32>(&plaintext) {
-                Some((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
-                _ => WalletError::BadBackup,
-            });
+            return Err(
+                match shielded_csv_core::wire::decode_prefix::<u32>(&plaintext) {
+                    Some((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
+                    _ => WalletError::BadBackup,
+                },
+            );
         };
         let prover = prover(backup.account.proof.uniqueness_window);
         Self::build(
@@ -5388,7 +5393,8 @@ mod tests {
             // Signed as a wallet signed before the bound, which `signed`
             // refuses now.
             let key = payee.mailbox_key(payee.addresses_issued() - 1);
-            let signature = shielded_csv_core::courier::sign(&key, &request.request_hash().unwrap());
+            let signature =
+                shielded_csv_core::courier::sign(&key, &request.request_hash().unwrap());
             PaymentRequest {
                 signature: Some(signature),
                 ..request
@@ -5915,9 +5921,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut w = Wallet::generate_at(
             &mut rng,
@@ -6388,7 +6394,10 @@ mod tests {
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, shielded_csv_core::testing::ledger_ref(&vrpc, &root1));
+        let mut w = Wallet::generate_at(
+            &mut rng,
+            shielded_csv_core::testing::ledger_ref(&vrpc, &root1),
+        );
         w.mint(Value(5)).unwrap();
         let (_, tx) = pay_on(&mut w, &vrpc, wallet(2).address(), Value(1));
         let nullifier = tx.sigil.nullifier();
@@ -6473,9 +6482,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut sender = wallet(3);
         sender.mint(Value(20)).unwrap();
@@ -6495,9 +6504,9 @@ mod tests {
         assert_eq!(w.state.finalised_sent().len(), 2 * SEND_SLOTS);
         archive.ingest_block(
             4,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                4,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(4),
+            ])],
         );
         catch_up(&mut w, &archive, archive.ledger().root()).unwrap();
         assert_eq!(w.anchor(), archive.ledger().root());
@@ -6518,9 +6527,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut w = wallet(3);
         w.mint(Value(200)).unwrap();
@@ -6647,9 +6656,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let root = archive.ledger().root();
         w.set_ledger_state(ledger_of(archive.ledger(), &root));
@@ -7800,9 +7809,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [shielded_csv_core::testing::bundle(&[shielded_csv_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let at_one = archive
             .inclusion(shielded_csv_core::testing::sigil(1).nullifier())
@@ -7864,7 +7873,8 @@ mod tests {
         assert!(bob.ratchet_pending());
         assert_eq!(*bob.state.record(), frozen);
 
-        let payload = shielded_csv_core::testing::bundle_on(&[tx_a.sigil, tx_b.sigil], archive.ledger());
+        let payload =
+            shielded_csv_core::testing::bundle_on(&[tx_a.sigil, tx_b.sigil], archive.ledger());
         archive.ingest_block(2, [payload]);
         let landing_a = landing(&alice, &archive);
         alice
@@ -8384,8 +8394,9 @@ mod tests {
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert!(bob.accepts_noted_at(1));
         assert_eq!(bob.note(&coin.seed), Some(note.as_slice()));
-        let persisted =
-            || -> Persisted<Mock> { shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
+        let persisted = || -> Persisted<Mock> {
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap()
+        };
         let mut changed_note = persisted();
         changed_note.account.incoming[0].note.as_mut().unwrap()[0] ^= 1;
         let mut changed_index = persisted();
@@ -8406,8 +8417,11 @@ mod tests {
         archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
         let proof = pending.complete(landing.clone(), &MOCK).unwrap();
-        let chain =
-            shielded_csv_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
+        let chain = shielded_csv_core::testing::chain_between(
+            &archive,
+            &bob.ledger(),
+            &proof.time().unwrap(),
+        );
         // A note that does not open it is not its note: the kept one is.
         let mut wrong = note.clone();
         wrong[1] ^= 1;
@@ -8532,8 +8546,11 @@ mod tests {
         archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
         let proof = pending.complete(landing.clone(), &MOCK).unwrap();
-        let tie =
-            shielded_csv_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
+        let tie = shielded_csv_core::testing::chain_between(
+            &archive,
+            &bob.ledger(),
+            &proof.time().unwrap(),
+        );
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
         assert_eq!(bob.receive_proof(&proof, &tie), refused);
         assert_eq!(
@@ -8678,8 +8695,9 @@ mod tests {
         assert_eq!(bob.kept_proofs().len(), KEPT_PROOFS - 1);
         assert!(!bob.keep_proof(own.clone()));
 
-        let persisted =
-            || -> Persisted<Mock> { shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
+        let persisted = || -> Persisted<Mock> {
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap()
+        };
         let mut copy = persisted();
         let first = copy.account.kept_proofs[0].clone();
         copy.account.kept_proofs.push(first);
@@ -9101,7 +9119,8 @@ mod tests {
         assert!(earlier.precedes(&later));
         let refused = |payees: Vec<TipPayee>| {
             let mut persisted: Persisted<Mock> =
-                shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             persisted.account.payees = payees;
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9148,7 +9167,8 @@ mod tests {
         );
         let refused = |change: fn(&mut Transfer)| {
             let mut persisted: Persisted<Mock> =
-                shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(persisted.account.history.last_mut().unwrap());
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9228,7 +9248,8 @@ mod tests {
         assert_eq!(reopened.upload_pending().unwrap().indexes, [3, 4, 9]);
         let refused = |change: &dyn Fn(&mut SavedAccount<Mock>)| {
             let mut persisted: Persisted<Mock> =
-                shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(&mut persisted.account);
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9351,7 +9372,8 @@ mod tests {
 
         let refused = |change: &dyn Fn(&mut SavedAccount<Mock>)| {
             let mut persisted: Persisted<Mock> =
-                shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(&mut persisted.account);
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9746,9 +9768,9 @@ mod tests {
 #[cfg(test)]
 mod contest_tests {
     use super::*;
+    use rand::SeedableRng;
     use shielded_csv_core::testing::{bundle, chain_between, range_vrpc, test_publisher};
     use shielded_csv_core::vrpc::FullVrpc;
-    use rand::SeedableRng;
 
     /// The vRPC's current root.
     fn root(vrpc: &FullVrpc) -> StateRoot {

@@ -92,7 +92,9 @@ use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
 use crate::rpc::reading;
-use shielded_csv_core::claim::sigil::{Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle};
+use shielded_csv_core::claim::sigil::{
+    Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle,
+};
 use shielded_csv_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use shielded_csv_core::ledger::{SigilStore, StateRoot};
 use shielded_csv_core::parameters::Sequencing;
@@ -1562,7 +1564,10 @@ mod tests {
             .sequence_block(&[sigil_anchored(2, ledger.tip())], &test_validator())
             .unwrap()
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("shielded-csv-follower-pages-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-follower-pages-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let index = PublicationIndex::open(&dir).unwrap();
         for (height, block) in [(1, &first), (2, &second), (3, &first)] {

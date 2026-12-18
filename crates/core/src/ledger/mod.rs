@@ -5312,8 +5312,10 @@ mod tests {
         assert_ne!(a.root, b.root);
         let at_five = Batch::encode_blocks(&[a], &genesis_roots);
         let at_six = Batch::encode_blocks(&[first, b.clone()], &genesis_roots);
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-equivocation-restart-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-equivocation-restart-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut live = Ledger::<Archival>::new(config);
         let mut restarted = Ledger::<Archival>::open(config, dir.clone()).unwrap();
@@ -6993,7 +6995,8 @@ mod tests {
     /// sighting the live window did (`docs/shielded-csv-sigil-mac.md` §9).
     #[test]
     fn the_window_and_its_heads_survive_a_reopen_and_a_snapshot() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-list-reopen-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-list-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::unbounded_retention(2);
         let a = [mac_sigil(1, 1, 1), mac_sigil(1, 1, 2), mac_sigil(1, 2, 3)];

@@ -671,7 +671,9 @@ impl<P: AccountProver> Store<P> {
 
 /// The anchor of the excluded point a pending coin's prepare proof states:
 /// a newer proof for the same sigil excludes through a later one.
-fn anchor_of<P: AccountProver>(pending: &PendingCoin<P>) -> Option<shielded_csv_core::ledger::LedgerRef> {
+fn anchor_of<P: AccountProver>(
+    pending: &PendingCoin<P>,
+) -> Option<shielded_csv_core::ledger::LedgerRef> {
     match pending.coin.prepared.statement {
         PrepareStatement::Sigil { excluded, .. } => Some(excluded.anchor),
         PrepareStatement::Finalised(_) => None,
@@ -2873,6 +2875,7 @@ where
 mod tests {
     use super::*;
     use crate::publications::{PublishedBlock, PublishedTx};
+    use secp256k1::SecretKey;
     use shielded_csv_core::account::ExcludedPoint;
     use shielded_csv_core::claim::coin::Coin;
     use shielded_csv_core::claim::sigil::Nullifier;
@@ -2891,7 +2894,6 @@ mod tests {
         sigil, sigil_anchored,
     };
     use shielded_csv_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
-    use secp256k1::SecretKey;
 
     const B: u32 = shielded_csv_core::parameters::UNIQUENESS_WINDOW;
     const MOCK: Mock = Mock {
@@ -3501,7 +3503,8 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-bridge-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

@@ -27,6 +27,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Serialize;
 use shielded_csv_core::backup::{backup_digest, verify_backup};
 use shielded_csv_core::claim::sigil::Signature;
 use shielded_csv_core::courier::{
@@ -34,7 +35,6 @@ use shielded_csv_core::courier::{
 };
 use shielded_csv_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
-use serde::Serialize;
 
 use crate::rpc::{OCTET_STREAM, parse_address};
 

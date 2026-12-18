@@ -35,8 +35,13 @@ const WINDOW: u32 = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
 /// Catch `w` up onto `to`: one Exclude step
 /// ([`shielded_csv_core::testing::catch_up`]).
 fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) {
-    let (ledger, tiles, chain) =
-        shielded_csv_core::testing::catch_up(ranges, w.next_nullifier(), &w.anchor(), &w.ledger(), &to);
+    let (ledger, tiles, chain) = shielded_csv_core::testing::catch_up(
+        ranges,
+        w.next_nullifier(),
+        &w.anchor(),
+        &w.ledger(),
+        &to,
+    );
     w.exclude(ledger, &tiles, chain).unwrap();
 }
 
@@ -159,7 +164,10 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .unwrap()
         .proof;
     recipient_wallet
-        .receive_proof(&proof, &shielded_csv_core::relations::Chain::Extends(itself))
+        .receive_proof(
+            &proof,
+            &shielded_csv_core::relations::Chain::Extends(itself),
+        )
         .unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 

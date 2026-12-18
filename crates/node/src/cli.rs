@@ -3138,7 +3138,9 @@ where
         // The publisher signs receipts: under validator sequencing that is
         // the validator.
         let receipt_key = match (s.validator_pubkey, s.publisher_key) {
-            (Some(validator), _) => shielded_csv_core::claim::sigil::ReceiptKey::Validator(validator),
+            (Some(validator), _) => {
+                shielded_csv_core::claim::sigil::ReceiptKey::Validator(validator)
+            }
             (None, Some(publisher)) => shielded_csv_core::claim::sigil::ReceiptKey::L1(publisher),
             (None, None) => unreachable!("L1 sequencing pins a publisher"),
         };
@@ -3724,7 +3726,8 @@ mod tests {
                 result.unwrap_err().to_string()
             }
         };
-        let needed = Payer::minimum_value_of(shielded_csv_core::claim::withdrawal::ScriptType::P2wpkh);
+        let needed =
+            Payer::minimum_value_of(shielded_csv_core::claim::withdrawal::ScriptType::P2wpkh);
         assert_eq!(
             start("low", "min_value = 400").await,
             format!(
@@ -3855,7 +3858,8 @@ enable = true
         // The validator's service key: a key file of a key no test key is,
         // read without building its bottom subtree, so its root there is
         // not the PRF's (it gets no further than the chain question).
-        let dir = std::env::temp_dir().join(format!("shielded-csv-node-mainnet-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-node-mainnet-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let key_file = dir.join("service.key");
@@ -4236,8 +4240,10 @@ payout_secret = "{}"
     #[tokio::test]
     async fn validator_sequencing_needs_the_validator_named_or_running() {
         let run_with = |config: &str, name: &str| {
-            let path =
-                std::env::temp_dir().join(format!("shielded-csv-node-{name}-{}.toml", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "shielded-csv-node-{name}-{}.toml",
+                std::process::id()
+            ));
             std::fs::write(&path, config).unwrap();
             let args = NodeArgs {
                 command: None,
@@ -4379,7 +4385,8 @@ payout_secret = "{}"
         // A small sparse key: reading a key file builds its listed leaves.
         let test_service_key =
             |byte| shielded_csv_core::xmss::SecretKey::sparse_for_testing(byte, 0..4).unwrap();
-        let dir = std::env::temp_dir().join(format!("shielded-csv-key-file-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-key-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("service.key");
@@ -4555,7 +4562,8 @@ payout_secret = "{}"
             let held = publisher.lock().await;
             for (bytes, generation) in &scope.live {
                 assert!(sent.contains(bytes));
-                let bid = shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[bytes]);
+                let bid =
+                    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[bytes]);
                 assert_eq!(*generation, held.generation(bid));
             }
             drop(held);
@@ -4769,13 +4777,14 @@ payout_secret = "{}"
         let da = MemoryDa::default();
         let follower = scanning_node_under(&da, consensus, Some(validator.service_key())).await;
 
-        let ledger =
-            shielded_csv_core::ledger::share(Ledger::<shielded_csv_core::ledger::Pruned>::new(LedgerConfig {
+        let ledger = shielded_csv_core::ledger::share(
+            Ledger::<shielded_csv_core::ledger::Pruned>::new(LedgerConfig {
                 consensus,
                 publisher: Some(test_publisher().public()),
                 validator: Some(validator.service_key()),
                 ..LedgerConfig::new(200)
-            }));
+            }),
+        );
         let mut publisher = Publisher::with_ledger(
             da.clone(),
             PublisherConfig {

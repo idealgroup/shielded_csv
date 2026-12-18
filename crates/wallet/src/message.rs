@@ -6,6 +6,8 @@
 //! ([`shielded_csv_core::wire`]): a variant tag, then its fields. A card or request
 //! is carried as its bech32m text, which holds its own signature.
 
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
 use shielded_csv_core::claim::coin::CoinHandoff;
 use shielded_csv_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
 use shielded_csv_core::hash::{Digest, Untagged, hash};
@@ -13,8 +15,6 @@ use shielded_csv_core::parameters::NetworkId;
 use shielded_csv_core::relations::{AccountProver, Mock};
 use shielded_csv_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use shielded_csv_core::wire;
-use rand::RngExt;
-use serde::{Deserialize, Serialize};
 
 use crate::request::PaymentRequest;
 
@@ -641,7 +641,8 @@ mod tests {
     }
 
     fn handoff() -> CoinHandoff {
-        let payment = shielded_csv_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
+        let payment =
+            shielded_csv_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
         CoinHandoff::Coin(Box::new(payment.coin(0)))
     }
 

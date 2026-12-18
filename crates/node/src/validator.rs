@@ -332,7 +332,11 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
         Err(response) => return response,
     };
     match shared.1.attest(&shared.0, &root).await {
-        Ok(attestation) => ([OCTET_STREAM], shielded_csv_core::wire::encode(&attestation)).into_response(),
+        Ok(attestation) => (
+            [OCTET_STREAM],
+            shielded_csv_core::wire::encode(&attestation),
+        )
+            .into_response(),
         Err(RootError::Unknown) => (
             StatusCode::NOT_FOUND,
             "the root is not in this validator's history; it may not have reached it yet",
@@ -427,7 +431,8 @@ mod tests {
                 .attested(&key.service_key(), &network)
                 .is_some()
         );
-        let earlier: RootAttestation = shielded_csv_core::wire::decode_exact(&get(genesis).await).unwrap();
+        let earlier: RootAttestation =
+            shielded_csv_core::wire::decode_exact(&get(genesis).await).unwrap();
         assert_eq!(earlier.signed.signature.leaf(), 1);
         let status: serde_json::Value = reqwest::get(format!("{base}/status"))
             .await

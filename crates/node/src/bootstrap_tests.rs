@@ -147,7 +147,8 @@ async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
 
 #[tokio::test]
 async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-unset-origin-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-unset-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.scan_start_height = None;
@@ -194,7 +195,10 @@ async fn unset_origin_on_an_empty_chain_scans_its_first_publication() {
 
 #[tokio::test]
 async fn unset_empty_origin_survives_restart_before_the_first_publication() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-empty-unset-origin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-empty-unset-origin-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.scan_start_height = None;
@@ -325,7 +329,10 @@ async fn a_configured_network_height_skips_earlier_publications() {
 
 #[tokio::test]
 async fn restart_replays_publications_mined_during_downtime() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-bootstrap-restart-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-bootstrap-restart-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let da = MemoryDa::default();
     let first = bundle(&[sigil(20)]);
@@ -748,7 +755,8 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
 /// is found again, at the cost of the whole chain. The node says so.
 #[tokio::test]
 async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-l2-no-origin-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-l2-no-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let key = std::sync::Arc::new(validator_key(5));
     let mut cfg = settings(0, Some(dir.clone()));
@@ -856,7 +864,8 @@ async fn a_fresh_validator_follower_requires_a_replay_origin() {
 async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
     use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
-    let dir = std::env::temp_dir().join(format!("shielded-csv-replay-reorg-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-replay-reorg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1496,8 +1505,9 @@ async fn chain_classification_preserves_fork_lag_stale_and_retry_boundaries() {
 async fn replay_reorg_before_explicit_origin(restart: bool) {
     use shielded_csv_core::ledger::batch::Batch;
     let da = MemoryDa::default();
-    let dir = restart
-        .then(|| std::env::temp_dir().join(format!("shielded-csv-replay-origin-{}", std::process::id())));
+    let dir = restart.then(|| {
+        std::env::temp_dir().join(format!("shielded-csv-replay-origin-{}", std::process::id()))
+    });
     if let Some(dir) = &dir {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2111,7 +2121,10 @@ async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
 /// for a block.
 #[tokio::test]
 async fn a_restart_at_the_tip_recovers_the_closing_point_evidence() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-restart-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-closing-restart-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);
@@ -2209,7 +2222,10 @@ impl NullifierDa for BodilessDa {
 /// still lets the bridge resolve its close at once.
 #[tokio::test]
 async fn a_restart_at_the_tip_dates_the_cursor_by_its_header() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-header-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-closing-header-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);
@@ -2251,7 +2267,10 @@ async fn a_restart_at_the_tip_dates_the_cursor_by_its_header() {
 #[tokio::test]
 async fn an_undated_legacy_index_is_dated_before_claims_are_judged() {
     use crate::bridge::SubmitError;
-    let dir = std::env::temp_dir().join(format!("shielded-csv-closing-legacy-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-closing-legacy-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let due = closing_due();
     let (early, early_sigil) = withdrawal_coin(1);

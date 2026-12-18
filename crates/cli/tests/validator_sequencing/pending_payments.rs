@@ -8,7 +8,9 @@ use shielded_csv_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
 use shielded_csv_node::courier::{CourierLimits, CourierStore};
 use shielded_csv_wallet::service::{Error, Handoff, Origin};
 use shielded_csv_wallet::storage::{MemoryStorage, Storage};
-use shielded_csv_wallet::transport::{BoxFuture, Response, SharedTransport, Transport, TransportError};
+use shielded_csv_wallet::transport::{
+    BoxFuture, Response, SharedTransport, Transport, TransportError,
+};
 use shielded_csv_wallet::{Confirmation, Wallet};
 use std::sync::atomic::AtomicUsize;
 
@@ -22,8 +24,10 @@ struct Payments {
 
 impl Payments {
     async fn start(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-l2-pending-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-l2-pending-{}-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let da = MemoryDa::default();
@@ -32,7 +36,8 @@ impl Payments {
             Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
         let refuse_delivery = Arc::new(AtomicBool::new(false));
         let refusal = refuse_delivery.clone();
-        let (listener, router, url) = shielded_csv_node::testing::courier_router(courier.clone()).await;
+        let (listener, router, url) =
+            shielded_csv_node::testing::courier_router(courier.clone()).await;
         let router = router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let refusal = refusal.clone();
@@ -150,13 +155,18 @@ impl Payments {
         let mut saved = Wallet::from_keyfile(&sender.wallet().to_keyfile()).unwrap();
         let sigil = *saved.pending_sigil().unwrap();
         saved.mark_published(&sigil.nullifier());
-        let Some(shielded_csv_core::relations::prepare::PrepareStatement::Sigil { sigil_anchor, .. }) =
-            saved.pending_prepared().map(|prepared| &prepared.statement)
+        let Some(shielded_csv_core::relations::prepare::PrepareStatement::Sigil {
+            sigil_anchor,
+            ..
+        }) = saved.pending_prepared().map(|prepared| &prepared.statement)
         else {
             panic!("a pending sigil");
         };
-        let d =
-            shielded_csv_core::claim::sigil::sigil_digest(&sigil.nullifier().0, &sigil.msg, sigil_anchor);
+        let d = shielded_csv_core::claim::sigil::sigil_digest(
+            &sigil.nullifier().0,
+            &sigil.msg,
+            sigil_anchor,
+        );
         saved.set_receipt(shielded_csv_core::claim::sigil::Receipt::Validator(
             self.node.key.receipt(&d, &sigil.t).unwrap(),
         ));
@@ -199,7 +209,10 @@ impl Payments {
     }
 }
 
-async fn pending(sender: &WalletService, id: u64) -> Box<shielded_csv_core::claim::coin::PendingCoin> {
+async fn pending(
+    sender: &WalletService,
+    id: u64,
+) -> Box<shielded_csv_core::claim::coin::PendingCoin> {
     let CoinHandoff::Pending(pending) = sender.handoff_for(id).await.unwrap() else {
         panic!("expected a pending handoff");
     };
@@ -661,7 +674,10 @@ async fn l2_full_queue_overflow_is_retried_and_credited_once_after_landing() {
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().deferred, 2);
     fixture.sequence().await;
     let receipts = bob.receive(Origin::Courier).await.unwrap();
-    assert_eq!(receipts.received.len(), shielded_csv_wallet::INCOMING_KEPT + 1);
+    assert_eq!(
+        receipts.received.len(),
+        shielded_csv_wallet::INCOMING_KEPT + 1
+    );
     assert_eq!(receipts.pending, 0);
     assert_eq!(
         bob.balance(),
@@ -723,7 +739,10 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     ));
     assert!(transport.hits.load(Ordering::SeqCst) > 0);
     assert_eq!(receiver.balance(), Value(0));
-    assert_eq!(receiver.incoming().count(), shielded_csv_wallet::INCOMING_KEPT);
+    assert_eq!(
+        receiver.incoming().count(),
+        shielded_csv_wallet::INCOMING_KEPT
+    );
     transport.active.store(false, Ordering::SeqCst);
     let receipts = receiver.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), 1);
@@ -752,7 +771,10 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
             .len(),
         1
     );
-    assert_eq!(manual.incoming().count(), shielded_csv_wallet::INCOMING_KEPT);
+    assert_eq!(
+        manual.incoming().count(),
+        shielded_csv_wallet::INCOMING_KEPT
+    );
     assert!(alice.ratchet_pending());
     // The pulls above deleted the pending handoff: it is posted again.
     let now = std::time::SystemTime::now()

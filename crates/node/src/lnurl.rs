@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::Network;
-use shielded_csv_core::lightning::parse_lightning_invoice;
-use shielded_csv_core::resource::value::Value as Sats;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use shielded_csv_core::lightning::parse_lightning_invoice;
+use shielded_csv_core::resource::value::Value as Sats;
 
 const MAX_BODY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);

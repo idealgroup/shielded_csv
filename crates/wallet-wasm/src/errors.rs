@@ -3,12 +3,16 @@
 
 pub(crate) fn publisher_code(error: &shielded_csv_wallet::service::Error) -> Option<&'static str> {
     match error {
-        shielded_csv_wallet::service::Error::Publisher(error) if error.is_persistence_required() => {
+        shielded_csv_wallet::service::Error::Publisher(error)
+            if error.is_persistence_required() =>
+        {
             Some("PersistenceRequired")
         }
         // A failure that names the payments it left in the wallet is still
         // the publisher's refusal underneath.
-        shielded_csv_wallet::service::Error::PaymentAfterSpend { cause, .. } => publisher_code(cause),
+        shielded_csv_wallet::service::Error::PaymentAfterSpend { cause, .. } => {
+            publisher_code(cause)
+        }
         _ => None,
     }
 }

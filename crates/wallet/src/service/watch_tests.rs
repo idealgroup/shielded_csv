@@ -44,7 +44,8 @@ impl Nodes {
             },
             test_publisher(),
         );
-        let dir = std::env::temp_dir().join(format!("shielded-csv-watch-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let courier = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
         let key = Arc::new(validator_key(5));
@@ -67,7 +68,9 @@ impl Nodes {
             chain: Chain::Local,
             validator: Some(key.service_key()),
             publisher_key: Some(test_publisher().public().0),
-            validator_url: Some(spawn_router(shielded_csv_node::validator::router(key, ledger)).await),
+            validator_url: Some(
+                spawn_router(shielded_csv_node::validator::router(key, ledger)).await,
+            ),
             consensus,
             marker: String::new(),
             unbound_for_testing: true,
@@ -108,7 +111,8 @@ impl Nodes {
         let mut vrpc = self.vrpc.lock().await;
         for height in from..=to {
             let tip = vrpc.ledger().lock().unwrap().tip();
-            let filler = shielded_csv_core::testing::sigil_anchored(u128::from(height) + 1_000, tip);
+            let filler =
+                shielded_csv_core::testing::sigil_anchored(u128::from(height) + 1_000, tip);
             assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
         }
     }

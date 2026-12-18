@@ -2393,8 +2393,10 @@ mod tests {
     /// on: see `a_block_drops_the_queued_sigils_it_leaves_dead` for that.
     fn advance(publisher: &mut Publisher<MemoryDa>, height: u32, blocks: u32) {
         for height in height..height + blocks {
-            let filler =
-                shielded_csv_core::testing::sigil_anchored(1_000 + u128::from(height), tip(publisher));
+            let filler = shielded_csv_core::testing::sigil_anchored(
+                1_000 + u128::from(height),
+                tip(publisher),
+            );
             let outcome = publisher
                 .validator()
                 .lock()
@@ -2410,18 +2412,21 @@ mod tests {
     /// receipts that can still be kept. A restart drops them too.
     #[tokio::test]
     async fn a_block_drops_the_queued_sigils_it_leaves_dead() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-dead-queue-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-dead-queue-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let key = shielded_csv_core::testing::test_publisher;
         let saved = |dir: &Path| -> Vec<Sigil> {
-            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap()
+            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap())
+                .unwrap()
         };
         let live = {
             let mut publisher =
                 Publisher::open(MemoryDa::default(), short(8), key(), dir.clone()).unwrap();
             publisher.submit(sigil(1)).unwrap();
             for height in 1..=3 {
-                let filler = shielded_csv_core::testing::sigil_anchored(1_000 + height, tip(&publisher));
+                let filler =
+                    shielded_csv_core::testing::sigil_anchored(1_000 + height, tip(&publisher));
                 publisher
                     .commit_block(height as u32, [height as u8; 32], [bundle(&[filler])])
                     .unwrap();
@@ -2503,7 +2508,8 @@ mod tests {
     /// its sigils refused.
     #[tokio::test]
     async fn a_dead_sigil_in_flight_gives_way_to_its_replacement() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-dead-flight-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-dead-flight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2573,8 +2579,11 @@ mod tests {
     #[tokio::test]
     async fn a_dead_bundle_landing_first_leaves_the_replacement_to_land() {
         let da = MemoryDa::default();
-        let mut publisher =
-            Publisher::new(da.clone(), short(8), shielded_csv_core::testing::test_publisher());
+        let mut publisher = Publisher::new(
+            da.clone(),
+            short(8),
+            shielded_csv_core::testing::test_publisher(),
+        );
         publisher.submit(sigil(1)).unwrap();
         publisher.flush().await.unwrap();
         advance(&mut publisher, 1, 4);
@@ -2644,7 +2653,8 @@ mod tests {
     /// evidence, only retained blocks could have shown it.
     #[tokio::test]
     async fn a_refused_bundle_keeps_its_evidence_after_pruning_and_a_restart() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-refused-whole-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-refused-whole-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2695,7 +2705,10 @@ mod tests {
     /// scanned again.
     #[tokio::test]
     async fn a_restart_below_an_accepted_landing_keeps_its_retry_first() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-orphan-restart-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-orphan-restart-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2745,7 +2758,8 @@ mod tests {
     /// refusal.
     #[tokio::test]
     async fn an_accepted_bundle_keeps_its_retry_first_after_its_block_is_pruned() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-orphan-pruned-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-orphan-pruned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2798,7 +2812,8 @@ mod tests {
     #[tokio::test]
     async fn startup_finds_a_mixed_anchor_bundles_acceptance_past_pruning() {
         use shielded_csv_core::testing::sigil_anchored;
-        let dir = std::env::temp_dir().join(format!("shielded-csv-mixed-anchor-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-mixed-anchor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2848,8 +2863,10 @@ mod tests {
     /// its block, the retry still keeps its priority.
     #[tokio::test]
     async fn signing_a_bundle_again_keeps_its_acceptance() {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-resigned-accept-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-resigned-accept-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -2932,8 +2949,11 @@ mod tests {
     #[tokio::test]
     async fn a_sigil_anchored_past_the_ledger_waits_in_the_queue() {
         let da = MemoryDa::default();
-        let mut publisher =
-            Publisher::new(da.clone(), short(8), shielded_csv_core::testing::test_publisher());
+        let mut publisher = Publisher::new(
+            da.clone(),
+            short(8),
+            shielded_csv_core::testing::test_publisher(),
+        );
         let ahead = LedgerRef {
             n: 2,
             ..tip(&publisher)
@@ -3127,7 +3147,8 @@ mod tests {
     /// are dropped unpublished.
     #[tokio::test]
     async fn a_smaller_bundle_size_on_restart_is_counted_against_the_queue() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-bundle-pin-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-bundle-pin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -3177,7 +3198,8 @@ mod tests {
         assert_eq!(smaller.queued_past_admission_bound(), 0);
         assert!(smaller.flush().await.unwrap().is_empty());
         let saved: Vec<Sigil> =
-            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
+            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap())
+                .unwrap();
         assert!(saved.is_empty(), "the queue file lost them too");
         let fresh = shielded_csv_core::testing::sigil_anchored(100, tip(&smaller));
         assert!(smaller.submit(fresh).is_ok());
@@ -3214,14 +3236,16 @@ mod tests {
         assert_eq!(bundle.sigils, vec![sigil(1).published()]);
         assert_eq!(publisher.pending(), 0);
         let saved: Vec<Sigil> =
-            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
+            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap())
+                .unwrap();
         assert!(saved.is_empty());
         // A queue of the forged sigil alone sends nothing, and keeps nothing.
         publisher.queue.push(forged);
         assert!(publisher.flush().await.unwrap().is_empty());
         assert_eq!(publisher.pending(), 0);
         let saved: Vec<Sigil> =
-            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap()).unwrap();
+            shielded_csv_core::wire::decode_exact(&std::fs::read(dir.join(QUEUE_FILE)).unwrap())
+                .unwrap();
         assert!(saved.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3307,7 +3331,10 @@ mod tests {
         let later = publisher.da.payloads(handles[1].height).unwrap();
         assert_eq!(publisher.ingest_block(0, later).accepted, 1);
         publisher
-            .submit(shielded_csv_core::testing::sigil_anchored(3, tip(&publisher)))
+            .submit(shielded_csv_core::testing::sigil_anchored(
+                3,
+                tip(&publisher),
+            ))
             .unwrap();
         assert!(
             publisher.flush().await.unwrap().is_empty(),
@@ -3666,7 +3693,8 @@ mod tests {
     /// publisher still holds every unconfirmed bundle across an index rebuild.
     #[tokio::test]
     async fn the_queue_and_log_survive_a_restart() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-publisher-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-publisher-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -3785,7 +3813,8 @@ mod tests {
     fn a_block_store_behind_the_ledger_refuses_to_sequence() {
         use shielded_csv_core::testing::{TEST_SERVICE_LEAVES, validator_key, validator_key_with};
         use shielded_csv_core::validator::Duties;
-        let base = std::env::temp_dir().join(format!("shielded-csv-block-store-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-block-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (leaves, copy) = (base.join("leaves"), base.join("copy"));
         std::fs::create_dir_all(&leaves).unwrap();
@@ -3875,7 +3904,8 @@ mod tests {
     /// the restart.
     #[tokio::test]
     async fn a_sequenced_block_survives_a_restart() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-sequencing-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-sequencing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (log, ledger_dir, lost) = (base.join("log"), base.join("ledger"), base.join("lost"));
         let da = MemoryDa::default();
@@ -3941,8 +3971,10 @@ mod tests {
     #[tokio::test]
     async fn a_publisher_starts_beside_the_ledger_s_own_block_one() {
         use shielded_csv_core::testing::sigil_anchored;
-        let base =
-            std::env::temp_dir().join(format!("shielded-csv-deposit-recovery-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "shielded-csv-deposit-recovery-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         let (log, ledger_dir) = (base.join("log"), base.join("ledger"));
         let da = MemoryDa::default();
@@ -4085,8 +4117,10 @@ mod tests {
     /// paged by ordinal.
     #[tokio::test]
     async fn sequenced_blocks_follow_each_block_to_its_batch_and_back() {
-        let base =
-            std::env::temp_dir().join(format!("shielded-csv-sequenced-blocks-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "shielded-csv-sequenced-blocks-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         // A block before the batch, so a reorganisation below it can drop it.
@@ -4222,8 +4256,10 @@ mod tests {
     /// is on the chain, and a restart replaying the log agrees.
     #[tokio::test]
     async fn a_landing_below_a_later_fork_keeps_the_bundle_on_chain() {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-publisher-forks-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-publisher-forks-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -4266,8 +4302,10 @@ mod tests {
     /// until checkpointed, and its sigils are removed from an older queue file.
     #[tokio::test]
     async fn a_restart_follows_the_ledger_and_trims_the_queue() {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-publisher-crash-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-publisher-crash-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -4325,8 +4363,10 @@ mod tests {
     /// would expire and hold back every later bundle.
     #[tokio::test]
     async fn a_restart_ingests_a_checkpointed_bundle_with_a_refused_sigil() {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-publisher-refused-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-publisher-refused-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -4348,7 +4388,10 @@ mod tests {
             publisher.queue.push(sigil(1));
             publisher
                 .queue
-                .push(shielded_csv_core::testing::sigil_anchored(2, tip(&publisher)));
+                .push(shielded_csv_core::testing::sigil_anchored(
+                    2,
+                    tip(&publisher),
+                ));
             assert_eq!(publisher.flush().await.unwrap().len(), 1);
             // The landing is logged and the block checkpointed; the process
             // dies before the ingestion event.
@@ -4383,7 +4426,10 @@ mod tests {
     /// publisher drops it and opens.
     #[tokio::test]
     async fn a_torn_last_log_line_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("shielded-csv-publisher-torn-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-publisher-torn-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -4411,8 +4457,10 @@ mod tests {
     /// write, and is reported rather than truncated.
     #[tokio::test]
     async fn a_corrupt_terminated_last_log_line_is_an_error() {
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-publisher-corrupt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-publisher-corrupt-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let da = MemoryDa::default();
         let key = shielded_csv_core::testing::test_publisher;
@@ -4586,7 +4634,8 @@ mod tests {
     #[tokio::test]
     async fn a_rebuilt_ledger_recovers_posted_and_unposted_signed_blocks() {
         use shielded_csv_core::testing::sigil_anchored;
-        let base = std::env::temp_dir().join(format!("shielded-csv-all-signed-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-all-signed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
@@ -4645,9 +4694,10 @@ mod tests {
     /// record serves.
     #[tokio::test]
     async fn a_logged_block_with_invalid_signatures_under_a_valid_aggregate_is_refused() {
-        use shielded_csv_core::claim::sigil::Signature;
         use secp256k1::{Scalar, SecretKey, schnorr};
-        let base = std::env::temp_dir().join(format!("shielded-csv-forged-log-{}", std::process::id()));
+        use shielded_csv_core::claim::sigil::Signature;
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-forged-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
@@ -4725,7 +4775,8 @@ mod tests {
     /// aggregate: one whose response is not that aggregate is refused.
     #[tokio::test]
     async fn a_logged_batch_with_another_aggregate_is_refused() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-forged-batch-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-forged-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
@@ -4786,8 +4837,10 @@ mod tests {
     #[tokio::test]
     async fn a_ledger_reset_preserves_signed_blocks_and_drops_queued_sigils_the_ledger_holds() {
         use shielded_csv_core::testing::sigil_anchored;
-        let base =
-            std::env::temp_dir().join(format!("shielded-csv-deploy-rebuild-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "shielded-csv-deploy-rebuild-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         let dir = base.join("archive");
         let da = MemoryDa::default();
@@ -4941,8 +4994,10 @@ mod tests {
     #[test]
     fn validator_setup_cannot_admit_or_persist_without_its_signing_key() {
         use shielded_csv_core::testing::test_validator;
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-validator-setup-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-validator-setup-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
@@ -5009,8 +5064,10 @@ mod tests {
             )
             .sequencing_with(std::sync::Arc::clone(key))
         }
-        let dir =
-            std::env::temp_dir().join(format!("shielded-csv-mode-equivalence-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-mode-equivalence-{}",
+            std::process::id()
+        ));
         let (memory_key, disk_key) = (
             std::sync::Arc::new(test_validator()),
             std::sync::Arc::new(test_validator()),
@@ -5127,7 +5184,8 @@ mod tests {
     #[tokio::test]
     async fn a_synced_log_tail_recovers_after_the_index_or_ledger_checkpoint_lags() {
         use shielded_csv_core::testing::{sigil_anchored, test_validator};
-        let base = std::env::temp_dir().join(format!("shielded-csv-index-tail-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-index-tail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
@@ -5253,7 +5311,8 @@ mod tests {
     /// leaves the log and the queue as found.
     #[tokio::test]
     async fn a_log_of_another_consensus_version_is_refused_as_such() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-log-version-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-log-version-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let dir = base.join("l1");
@@ -5467,7 +5526,8 @@ mod tests {
         use shielded_csv_core::ledger::LedgerConfig;
         use shielded_csv_core::parameters::Consensus;
         use shielded_csv_core::testing::test_validator;
-        let base = std::env::temp_dir().join(format!("shielded-csv-refused-log-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-refused-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
@@ -5542,7 +5602,8 @@ mod tests {
     #[tokio::test]
     async fn acceptance_under_another_history_is_recorded_again() {
         use shielded_csv_core::testing::sigil_anchored;
-        let base = std::env::temp_dir().join(format!("shielded-csv-stale-accept-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-stale-accept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let log = base.join("log");
@@ -5629,7 +5690,8 @@ mod tests {
     /// sent in a new transaction, and not a conflict in the log.
     #[tokio::test]
     async fn a_bundle_signed_again_with_the_same_bytes_is_published_again() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-same-bundle-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-same-bundle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (log, rebuilt) = (base.join("log"), base.join("rebuilt"));
         let da = MemoryDa::default();
@@ -5687,7 +5749,8 @@ mod tests {
     /// the bundle is still in flight and is sent.
     #[tokio::test]
     async fn a_restart_does_not_take_an_earlier_landing_for_a_bundle_signed_again() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-resigned-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-resigned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (log, rebuilt) = (base.join("log"), base.join("rebuilt"));
         let da = MemoryDa::default();
@@ -5726,7 +5789,8 @@ mod tests {
     /// ago: startup drops them, so a resubmission is answered as landed.
     #[tokio::test]
     async fn a_stale_queue_file_loses_what_the_ledger_already_holds() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-stale-queue-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-stale-queue-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = l1_publisher(&da, &base, &base).unwrap();
@@ -5761,7 +5825,8 @@ mod tests {
     /// checkpoint is cleared by a logged reconciliation on startup, once.
     #[tokio::test]
     async fn an_l1_restart_reconciles_landings_beyond_the_checkpoint() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-l1-reconcile-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-l1-reconcile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = l1_publisher(&da, &base, &base).unwrap();
@@ -5799,7 +5864,8 @@ mod tests {
     /// record: startup refuses it and leaves the log as found.
     #[tokio::test]
     async fn an_l1_log_holding_a_sequenced_block_is_refused() {
-        let base = std::env::temp_dir().join(format!("shielded-csv-l1-sequenced-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-l1-sequenced-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = l1_publisher(&da, &base, &base).unwrap();
@@ -5824,7 +5890,8 @@ mod tests {
     #[tokio::test]
     async fn explorer_pages_do_not_decode_historical_batches() {
         use shielded_csv_core::testing::sigil_anchored;
-        let base = std::env::temp_dir().join(format!("shielded-csv-indexed-pages-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("shielded-csv-indexed-pages-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let da = MemoryDa::default();
         let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));

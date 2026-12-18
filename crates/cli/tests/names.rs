@@ -91,9 +91,9 @@ impl Nodes {
             };
             FullVrpc::with_ledger(
                 config,
-                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_nodes_network(
-                    FullVrpc::ledger_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_nodes_network(FullVrpc::ledger_config(config)),
+                )),
             )
         }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
@@ -111,9 +111,13 @@ impl Nodes {
                 da.clone(),
                 config,
                 publisher_key.clone(),
-                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(on_the_nodes_network(
-                    Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_nodes_network(
+                        Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(
+                            config,
+                        ),
+                    ),
+                )),
             )
         }));
         let backups_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -663,7 +667,8 @@ fn faucet_section(url: &str, dir: &std::path::Path, x: &str, campaign: bool) -> 
 
 /// [`setup_with`], with a faucet campaign under way when `campaign`.
 async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool) -> Setup {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, ttl_secs).await;
     let x = spawn_router(x_router(X::default())).await;
@@ -722,7 +727,8 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
 /// faucet sets aside with its whole `wallet/` directory, moves it first.
 #[tokio::test]
 async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-names-overlap-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-names-overlap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let wallet_dir = dir.join("faucet/wallet");
     let names_dir = wallet_dir.join("names");
@@ -1033,10 +1039,9 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
     let refused = |result: Result<_, Error>| {
         matches!(
             result,
-            Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused {
-                status: 403,
-                ..
-            }))
+            Err(Error::Names(
+                shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+            ))
         )
     };
     assert!(refused(
@@ -1286,10 +1291,9 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
     let stranger = wallet(&network, &clock).await;
     assert!(matches!(
         stranger.waiting_tips("newuser", "7").await,
-        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     let claims = recipient.claim_tips("newuser", "7").await.unwrap();
     assert!(claims.payouts.is_empty());
@@ -1460,11 +1464,13 @@ async fn copy_on(
     clock: &Clock,
 ) -> WalletService<NetworkProver> {
     use shielded_csv_wallet::storage::Storage;
-    let keyfile =
-        shielded_csv_wallet::Wallet::from_keyfile_with_prover(&wallet.wallet().to_keyfile(), PROVER)
-            .unwrap()
-            .on_network(network.id())
-            .to_keyfile();
+    let keyfile = shielded_csv_wallet::Wallet::from_keyfile_with_prover(
+        &wallet.wallet().to_keyfile(),
+        PROVER,
+    )
+    .unwrap()
+    .on_network(network.id())
+    .to_keyfile();
     let storage = MemoryStorage::new();
     storage.save(&keyfile).await.unwrap();
     let mut copy = WalletService::open_with_prover(
@@ -1750,7 +1756,9 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
         new_sender
             .tip("carol", Value(10), None, Duration::ZERO, tokio::time::sleep)
             .await,
-        Err(Error::Names(shielded_csv_wallet::names::ClientError::Exhausted))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Exhausted
+        ))
     ));
     assert_eq!(new_sender.balance(), Value(1_000));
     assert!(new_sender.wallet().escrows().is_empty());
@@ -2100,7 +2108,10 @@ async fn a_cli_sign_in_ends_at_a_page_showing_the_register_command() {
     let response = browser
         .http
         .get(callback.replace(&state, &unmarked))
-        .header(header::COOKIE, format!("shielded_csv_faucet_state={unmarked}"))
+        .header(
+            header::COOKIE,
+            format!("shielded_csv_faucet_state={unmarked}"),
+        )
         .send()
         .await
         .unwrap();
@@ -2112,7 +2123,10 @@ async fn a_cli_sign_in_ends_at_a_page_showing_the_register_command() {
     let response = browser
         .http
         .get(callback.replace(&state, &marked))
-        .header(header::COOKIE, format!("shielded_csv_faucet_state={marked}"))
+        .header(
+            header::COOKIE,
+            format!("shielded_csv_faucet_state={marked}"),
+        )
         .send()
         .await
         .unwrap();
@@ -2698,7 +2712,10 @@ impl Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.fail_inclusion.load(Ordering::SeqCst)
             && url.starts_with(&format!("{}/inclusion/", self.vrpc))
@@ -2741,7 +2758,10 @@ impl Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if unforwarded {
             self.inner
@@ -2762,7 +2782,10 @@ impl shielded_csv_wallet::transport::Transport for Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.inner
             .request(method, url, authorization, body, max_body)
@@ -2774,7 +2797,10 @@ impl shielded_csv_wallet::transport::Transport for Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.fail_inclusion.load(Ordering::SeqCst)
             && url.starts_with(&format!("{}/inclusion/", self.vrpc))
@@ -2792,7 +2818,10 @@ impl shielded_csv_wallet::transport::Transport for Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.sent(false, url, content_type, body, max_body)
     }
@@ -2805,7 +2834,10 @@ impl shielded_csv_wallet::transport::Transport for Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.sent(true, url, content_type, body, max_body)
     }
@@ -2818,7 +2850,10 @@ impl shielded_csv_wallet::transport::Transport for Flaky {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.inner.put(url, content_type, body, max_body)
     }
@@ -2843,8 +2878,10 @@ impl shielded_csv_wallet::storage::Storage for Durable {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         *self.0.lock().unwrap() = Some(bytes.to_vec());
         Box::pin(async { Ok(()) })
     }
@@ -3179,7 +3216,9 @@ async fn age_past_every_anchor(nodes: &mut Nodes) {
 }
 
 /// The sweep the sender's first escrow record holds signed, if any.
-fn signed_sweep(sender: &WalletService<NetworkProver>) -> Option<shielded_csv_core::claim::sigil::Sigil> {
+fn signed_sweep(
+    sender: &WalletService<NetworkProver>,
+) -> Option<shielded_csv_core::claim::sigil::Sigil> {
     let account = sender
         .wallet()
         .escrow_account(&sender.wallet().escrows()[0])
@@ -3397,7 +3436,8 @@ async fn an_escrow_goes_only_to_the_names_service_it_was_escrowed_with() {
     } = setup("moved", CourierLimits::default().ttl_secs).await;
     let (other, seen) = recording_service().await;
     let keyfile = dir.join("sender.bin");
-    let escrowed_with = shielded_csv_wallet::names::service_origin(network.names.as_deref().unwrap());
+    let escrowed_with =
+        shielded_csv_wallet::names::service_origin(network.names.as_deref().unwrap());
     let mut sender = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
@@ -3624,7 +3664,8 @@ async fn an_escrow_is_acknowledged_only_once_the_service_credited_its_coin() {
     );
     assert_eq!(
         std::fs::read_dir(
-            shielded_csv_cli::names::registry_dir(&dir.join("lagging"), &network.id()).join("escrow")
+            shielded_csv_cli::names::registry_dir(&dir.join("lagging"), &network.id())
+                .join("escrow")
         )
         .unwrap()
         .count(),
@@ -4025,8 +4066,10 @@ impl shielded_csv_wallet::storage::Storage for Recorded {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         self.0.lock().unwrap().push(bytes.to_vec());
         Box::pin(async { Ok(()) })
     }
@@ -4080,7 +4123,8 @@ async fn a_take_back_delivered_before_its_record_cleared_completes_on_refresh() 
     assert!(sender.wallet().escrows()[0].sweep.is_none());
     // The last save with the sweep delivered and its record not yet cleared.
     let delivered = |keyfile: &Vec<u8>| {
-        let wallet = shielded_csv_wallet::Wallet::from_keyfile_with_prover(keyfile, PROVER).unwrap();
+        let wallet =
+            shielded_csv_wallet::Wallet::from_keyfile_with_prover(keyfile, PROVER).unwrap();
         wallet.escrows()[0].sweep.as_ref().is_some_and(|_| {
             let escrow = wallet.escrow_account(&wallet.escrows()[0]).unwrap();
             let sent: Vec<_> = escrow
@@ -4197,7 +4241,10 @@ impl Gate {
 
 type Answered = shielded_csv_wallet::transport::BoxFuture<
     'static,
-    Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+    Result<
+        shielded_csv_wallet::transport::Response,
+        shielded_csv_wallet::transport::TransportError,
+    >,
 >;
 
 fn out_of_reach() -> Answered {
@@ -4212,11 +4259,17 @@ impl Gate {
         url: &str,
         sent: shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         >,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("POST", url) {
             return out_of_reach();
@@ -4242,7 +4295,10 @@ impl shielded_csv_wallet::transport::Transport for Gate {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked(method, url) {
             return out_of_reach();
@@ -4274,7 +4330,10 @@ impl shielded_csv_wallet::transport::Transport for Gate {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("GET", url) {
             return out_of_reach();
@@ -4290,7 +4349,10 @@ impl shielded_csv_wallet::transport::Transport for Gate {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.gated(url, self.inner.post(url, content_type, body, max_body))
     }
@@ -4303,7 +4365,10 @@ impl shielded_csv_wallet::transport::Transport for Gate {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.gated(
             url,
@@ -4320,7 +4385,10 @@ impl shielded_csv_wallet::transport::Transport for Gate {
         max_body: usize,
     ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<shielded_csv_wallet::transport::Response, shielded_csv_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("PUT", url) {
             return out_of_reach();
@@ -5112,8 +5180,10 @@ impl shielded_csv_wallet::storage::Storage for Failing {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         if self.fail.load(Ordering::SeqCst) {
             return Box::pin(async { Err("the disk is full".into()) });
         }
@@ -5632,10 +5702,9 @@ async fn a_payout_is_collected_after_the_handle_moves_to_another_wallet() {
         .unwrap();
     assert!(matches!(
         first.top_up_bundles("max", "31", 1).await,
-        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     assert!(second.waiting_tips("max", "31").await.unwrap().is_empty());
     nodes.flush_and_scan().await;
@@ -5647,10 +5716,9 @@ async fn a_payout_is_collected_after_the_handle_moves_to_another_wallet() {
     // the service says so.
     assert!(matches!(
         first.collect_payouts("max", "31").await,
-        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     let _ = std::fs::remove_dir_all(dir);
 }

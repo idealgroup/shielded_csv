@@ -11,7 +11,10 @@
 /// for it, which the L1-sequenced identity does not cover.
 #[test]
 fn faucet_network_prints_the_configs_network_identity() {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-faucet-network-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-network-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let config = std::fs::read_to_string(

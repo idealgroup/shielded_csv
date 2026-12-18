@@ -62,8 +62,10 @@ fn sequencer(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
 
 #[tokio::test]
 async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reopened() {
-    let base =
-        std::env::temp_dir().join(format!("shielded-csv-pending-allocation-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "shielded-csv-pending-allocation-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("validator");
     let da = MemoryDa::default();

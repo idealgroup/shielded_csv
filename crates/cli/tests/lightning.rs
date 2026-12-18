@@ -405,7 +405,10 @@ struct Setup {
 }
 
 async fn setup(name: &str, policy: Policy) -> Setup {
-    let dir = std::env::temp_dir().join(format!("shielded-csv-lightning-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-lightning-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let nodes = Nodes::spawn(&dir).await;
@@ -789,8 +792,13 @@ async fn instructions_are_checked_on_receipt() {
         Some("not of the amount"),
     )
     .await;
-    let mainnet =
-        shielded_csv_core::testing::lightning_invoice(L1Network::Bitcoin, [4; 32], START, 3_600, None);
+    let mainnet = shielded_csv_core::testing::lightning_invoice(
+        L1Network::Bitcoin,
+        [4; 32],
+        START,
+        3_600,
+        None,
+    );
     check(
         &mut s,
         &mut alice,
@@ -1577,7 +1585,8 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     if services != Services::Current {
         let lagging = Lagging::default();
         let url = lagging.spawn(vrpc.clone()).await;
-        let early = shielded_csv_wallet::Wallet::from_keyfile_with_prover(&backup.0, PROVER).unwrap();
+        let early =
+            shielded_csv_wallet::Wallet::from_keyfile_with_prover(&backup.0, PROVER).unwrap();
         let path = format!(
             "{url}/non-inclusion-range/{}/{}",
             hex::encode(early.next_nullifier().0),
@@ -1644,7 +1653,9 @@ async fn older_than_its_last_refund(name: &str, services: Services) {
     alice
         .deliver(
             coin,
-            shielded_csv_wallet::service::Destination::Courier(s.nodes.network.courier.clone().unwrap()),
+            shielded_csv_wallet::service::Destination::Courier(
+                s.nodes.network.courier.clone().unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -2937,7 +2948,10 @@ async fn an_address_payment_is_kept_at_a_size_independent_of_its_metadata() {
             .await
             .unwrap_err();
         assert!(
-            matches!(other, shielded_csv_wallet::service::Error::IntentConflict { .. }),
+            matches!(
+                other,
+                shielded_csv_wallet::service::Error::IntentConflict { .. }
+            ),
             "{other}"
         );
     }
@@ -3523,8 +3537,10 @@ impl shielded_csv_wallet::storage::Storage for Failing {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         if self.failing.load(Ordering::SeqCst) {
             return Box::pin(async { Err("the wallet's save stopped".into()) });
         }
@@ -3718,8 +3734,10 @@ impl shielded_csv_wallet::storage::Storage for Committing {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         Box::pin(async move {
             if matches!(self.mode.load(Ordering::SeqCst), 7 | 8) {
                 self.inner.save(bytes).await?;
@@ -3731,7 +3749,8 @@ impl shielded_csv_wallet::storage::Storage for Committing {
             if self.mode.load(Ordering::SeqCst) == 4 {
                 std::future::pending::<()>().await;
             }
-            let wallet = shielded_csv_wallet::Wallet::from_keyfile_with_prover(bytes, PROVER).unwrap();
+            let wallet =
+                shielded_csv_wallet::Wallet::from_keyfile_with_prover(bytes, PROVER).unwrap();
             let committing = wallet.interrupted_payment().is_none()
                 && wallet
                     .lightning_payments()
@@ -4137,7 +4156,10 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     // the payment of 1 000.
     let refused = pay(&mut alice, 2_000, Duration::ZERO).await.unwrap_err();
     assert!(
-        matches!(refused, shielded_csv_wallet::service::Error::IntentConflict { .. }),
+        matches!(
+            refused,
+            shielded_csv_wallet::service::Error::IntentConflict { .. }
+        ),
         "{refused}"
     );
     assert_eq!(alice.balance(), Value(48_997));
@@ -4498,8 +4520,10 @@ impl shielded_csv_wallet::storage::Storage for Shared {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         self.0.save(bytes)
     }
     fn describe(&self) -> String {
@@ -5224,8 +5248,10 @@ impl shielded_csv_wallet::storage::Storage for ClockedSave {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> shielded_csv_wallet::transport::BoxFuture<'a, Result<(), shielded_csv_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         Box::pin(async move {
             self.clock
                 .fetch_add(self.advance.swap(0, Ordering::SeqCst), Ordering::SeqCst);
@@ -5778,16 +5804,18 @@ async fn the_cli_funds_an_addresss_quoted_fee_cap_out_of_its_budget() {
     let mut s = setup("cli-address-cap", Policy::default()).await;
     *s.lnd.estimate.lock().unwrap() = Some(3);
     let mut alice = cli_payer(&s).await;
-    let paid = shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
-        .await
-        .unwrap();
+    let paid =
+        shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+            .await
+            .unwrap();
     assert_eq!((paid.amount, paid.fee_cap_sats), (Value(997), 3));
     assert_eq!(alice.balance(), Value(49_000));
 
     *s.lnd.estimate.lock().unwrap() = Some(5);
-    let again = shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
-        .await
-        .unwrap();
+    let again =
+        shielded_csv_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+            .await
+            .unwrap();
     assert_eq!(again.payout, paid.payout);
     assert_eq!(alice.balance(), Value(49_000), "paid once");
 
@@ -5925,9 +5953,10 @@ async fn the_cli_pays_nothing_without_a_fee_quote() {
     let issued = alice.wallet().addresses_issued();
     let pasted = invoice([42; 32], Some(1_000_000), 600);
     for to in ["bob@pay.test", pasted.as_str()] {
-        let refused = shielded_csv_cli::wallet::pay_lightning(&mut alice, to, 1_000, 0, Some("order"))
-            .await
-            .unwrap_err();
+        let refused =
+            shielded_csv_cli::wallet::pay_lightning(&mut alice, to, 1_000, 0, Some("order"))
+                .await
+                .unwrap_err();
         assert!(
             format!("{refused:#}").contains("no routing fee quote"),
             "{refused:#}"
