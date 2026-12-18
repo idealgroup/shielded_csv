@@ -135,6 +135,7 @@ public test credentials.
 | `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
+| `MAINNET_MONITOR_SOURCE_IPS` | The [external monitor](#external-monitoring)'s addresses, the staging host's (space-separated IPv4 or IPv6 addresses or networks, never everyone): the only ones Caddy serves the read-only Bitcoin metrics to |
 | Environment secret `MAINNET_DEPLOY_SSH_KEY` | Dedicated key for the forced command below |
 
 ### Provision the publisher credential on the host
@@ -192,6 +193,12 @@ scsv-deploy ALL=(root) NOPASSWD: /usr/local/sbin/scsv-mainnet-release ""
 
 Check denial of shell, SCP/SFTP, forwarding, arbitrary commands and
 unapproved releases on a disposable host. Keep operator login separate.
+
+The receiver accepts exactly the files it lists, so a release that adds or
+drops a file needs the reviewed receiver from that release installed first,
+the same way. The release that adds the Bitcoin metrics
+(`bitcoin-metrics.py`, `glass-mainnet-metrics.service`) is one: an older
+receiver refuses it before installing anything.
 
 ### Authorize each build once
 

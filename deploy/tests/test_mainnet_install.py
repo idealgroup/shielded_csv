@@ -69,6 +69,13 @@ case ${0##*/} in
     esac ;;
   systemctl)
     echo "$*" >> "$HOST/calls"
+    if [[ $1 == stop ]]; then
+      # systemd refuses to stop a unit it has no file for.
+      for unit in "${@:2}"; do
+        [[ $unit == *.* ]] || unit=$unit.service
+        [[ -e $HOST/etc/systemd/system/$unit ]] || exit 5
+      done
+    fi
     if [[ $1 == start && $2 == glass-mainnet-faucet ]]; then
       # The faucet writes its welcome record at start, and opens the
       # campaign's window, writing its secret and records, at any start
@@ -107,6 +114,7 @@ case ${0##*/} in
       PAYOUTS_CLOSED='{"bridge":"test","gate":{"key":"02"},"opens_at":"2026-12-25T08:00:00Z"}'
     fi
     case ${!#} in
+      http://127.0.0.3:9580/health) echo '{"chain":"main"}' ;;
       http://127.0.0.3:*/health) ;;
       http://127.0.0.3:9561/lightning/status)
         [[ $* == *%{http_code}* ]] || exit 2
@@ -177,7 +185,8 @@ class MainnetInstall(unittest.TestCase):
         for path in (DEPLOY / 'keep-sdk-builds.sh', DEPLOY / 'node_config.py',
                      DEPLOY / 'glasscoins-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
                      DEPLOY / 'mainnet/check-faucet-records.py', DEPLOY / 'mainnet/check-discovery.py',
-                     DEPLOY / 'mainnet/payouts.mjs', *(DEPLOY / 'mainnet').glob('*.service'),
+                     DEPLOY / 'mainnet/payouts.mjs', DEPLOY / 'mainnet/bitcoin-metrics.py',
+                     *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
             shutil.copy(path, self.stage)
         # The validator key check (deploy/check-validator-key.py, tested in
@@ -195,7 +204,7 @@ class MainnetInstall(unittest.TestCase):
                        env=dict(os.environ, MAINNET_WALLET_HOST='wallet.example',
                                 MAINNET_FAUCET_HOST='faucet.example', MAINNET_SCAN_START_HEIGHT='880000',
                                 MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID='github',
-                                MAINNET_X_CLIENT_ID='x'), check=True)
+                                MAINNET_X_CLIENT_ID='x', MAINNET_MONITOR_SOURCE_IPS='192.0.2.7'), check=True)
         (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
@@ -235,7 +244,7 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(self.record.stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.etc / 'node-mainnet.env').stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.host / 'ports').read_text().splitlines(),
-                         '9480 9490 9500 9510 9520 9530 9540 9541 9550 9561'.split())
+                         '9480 9490 9500 9510 9520 9530 9540 9541 9550 9561 9580'.split())
         self.assertFalse(self.permit.exists())
         self.ledger.write_text('running ledger')
         backup = self.node / 'courier/backup'
@@ -250,6 +259,24 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(self.ledger.read_text(), 'running ledger')
         self.assertEqual(backup.read_text(), 'saved')
         self.assertFalse(self.permit.exists())
+
+    def test_upgrade_from_a_release_without_the_metrics(self):
+        self.deploy(first=True)
+        self.ledger.write_text('running ledger')
+        (self.host / 'etc/systemd/system/glass-mainnet-metrics.service').unlink()
+        self.deploy()
+        calls = self.calls.read_text().splitlines()
+        stop = next(c for c in calls if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
+        self.assertNotIn('glass-mainnet-metrics', stop)
+        self.assertIn('enable glasscoins-node-mainnet glass-mainnet-faucet glass-mainnet-app '
+                      'glass-mainnet-payouts glass-mainnet-metrics glass-mainnet-ip-intel.timer', calls)
+        self.assertTrue(any(c.startswith('start glass-mainnet-faucet') and 'glass-mainnet-metrics' in c
+                            for c in calls))
+        # Once installed, an upgrade stops it with the rest.
+        self.deploy()
+        stop = next(c for c in self.calls.read_text().splitlines()
+                    if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
+        self.assertIn('glass-mainnet-metrics', stop)
 
     def test_unexpected_listener_and_mismatched_payout_policy_block_first_start(self):
         self.assertIn('listener', self.deploy(first=True, refuse=True, LISTENER='9550'))

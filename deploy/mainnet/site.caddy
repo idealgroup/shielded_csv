@@ -22,6 +22,22 @@ WALLET_HOST {
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.3:9540
 	}
+	# Read-only Bitcoin metrics (bitcoin-metrics.py) for the external
+	# monitor, served to its addresses only (MAINNET_MONITOR_SOURCE_IPS);
+	# every other request under /monitor/ is not found.
+	handle /monitor/* {
+		@monitor {
+			path /monitor/bitcoin
+			remote_ip MONITOR_SOURCE_IPS
+		}
+		handle @monitor {
+			rewrite * /metrics
+			reverse_proxy 127.0.0.3:9580
+		}
+		handle {
+			respond "Not found" 404
+		}
+	}
 	# New withdrawals discover BOTH services through the policy check.
 	# Existing claims and refunds continue independently of discovery.
 	handle /bridge/status {

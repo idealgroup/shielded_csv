@@ -74,6 +74,9 @@ addr = "127.0.0.3:9480"
 # No pubkey: under validator sequencing the validator is the publisher.
 interval = 5
 data_dir = "/var/lib/glasscoins/node-mainnet/publisher"
+# The DA funding address, written at each start for the Bitcoin metrics
+# (deploy/mainnet/bitcoin-metrics.py) in the unit's runtime directory.
+address_file = "/run/glasscoins-node-mainnet/publisher-address"
 # Fees, in sat/vB. A batch costs about its rate times a quarter of its bytes
 # (it is witness data) plus some 200 vB of commit and reveal: a full
 # 360,000-byte batch is some 90,000 vB, 180,000 sats at the floor and

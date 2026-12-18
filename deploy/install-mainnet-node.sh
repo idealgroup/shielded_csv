@@ -12,6 +12,7 @@ faucet=glass-mainnet-faucet
 app=glass-mainnet-app
 payouts=glass-mainnet-payouts
 timer=glass-mainnet-ip-intel.timer
+metrics=glass-mainnet-metrics
 node_dir=/var/lib/glasscoins/node-mainnet
 faucet_dir=/var/lib/glass-mainnet-faucet
 root=/opt/glass-mainnet
@@ -76,7 +77,7 @@ fi
 
 # A free port is normal. A listener may belong only to the service being
 # replaced. The external bridge and Lightning listeners are never stopped.
-for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9540:$faucet 9541:$faucet 9550:$app 9561:$payouts; do
+for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9540:$faucet 9541:$faucet 9550:$app 9561:$payouts 9580:$metrics; do
   port=${entry%:*}
   listeners=$(ss -Hltnp "sport = :$port")
   [[ -n $listeners ]] || continue
@@ -146,21 +147,26 @@ if [[ $first == true ]]; then
   install -m 600 -o glass-mainnet-node "$release/permit" "$node_dir/first-start"
   sync "$etc/network-mainnet" "$etc" "$node_dir/first-start" "$node_dir"
 else
-  systemctl stop "$timer" glass-mainnet-ip-intel "$app" "$payouts" "$node"
+  # A release before the metrics has no metrics unit to stop, and stopping
+  # an unknown unit fails (and with it this script, the faucet left stopped).
+  running=("$timer" glass-mainnet-ip-intel "$app" "$payouts" "$node")
+  [[ ! -e $units/$metrics.service ]] || running+=("$metrics")
+  systemctl stop "${running[@]}"
 fi
 
 install -m 755 "$release/glass" "$binary.new"
 mv -f "$binary.new" "$binary"
 install -d -m 755 "$lib"
-install -m 644 "$stage/check-publisher-key.py" "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" "$lib/"
+install -m 644 "$stage/check-publisher-key.py" "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" \
+  "$stage/bitcoin-metrics.py" "$lib/"
 install -m 644 "$release/filled.toml" "$etc/$config.new"
 mv -f "$etc/$config.new" "$etc/$config"
 install -m 644 "$stage/"*.service "$stage/$timer" "$units/"
 if [[ -d $root/app ]]; then mv "$root/app" "$release/old-app"; fi
 mv "$release/app" "$root/app"
 systemctl daemon-reload
-systemctl reset-failed "$node" "$faucet" "$app" "$payouts" 2>/dev/null || true
-systemctl enable "$node" "$faucet" "$app" "$payouts" "$timer"
+systemctl reset-failed "$node" "$faucet" "$app" "$payouts" "$metrics" 2>/dev/null || true
+systemctl enable "$node" "$faucet" "$app" "$payouts" "$metrics" "$timer"
 
 http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
 ready() {
@@ -177,6 +183,8 @@ node_ready() {
   for port in 9480 9490 9500 9510 9520 9530; do http "$port/health" > /dev/null || return 1; done
 }
 app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
+# The chain alone: the DA wallet may be slow, or not loaded yet.
+metrics_ready() { http 9580/health | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["chain"] != "main")'; }
 faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
 # Healthy providers advertise the schedule before opening and full terms after.
 payouts_ready() {
@@ -187,8 +195,9 @@ payouts_ready() {
 }
 systemctl start "$node"
 ready "$node" node_ready
-systemctl start "$faucet" "$app" "$timer" "$payouts"
+systemctl start "$faucet" "$app" "$timer" "$payouts" "$metrics"
 ready "$app" app_ready
+ready "$metrics" metrics_ready
 ready "$faucet" faucet_ready
 ready "$payouts" payouts_ready
 # Records the window's opening in the root marker once all three exist.

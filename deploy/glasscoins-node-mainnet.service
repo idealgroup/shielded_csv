@@ -28,6 +28,12 @@ RestartSec=10
 # 77: missing checkpoint without the first-start permit.
 RestartPreventExitStatus=65 66 77 78
 UMask=0077
+# /run/glasscoins-node-mainnet, where the node writes its publisher address
+# ([publisher] address_file) for the Bitcoin metrics to read. Kept across
+# restarts, so the metrics keep the address while the node is down.
+RuntimeDirectory=glasscoins-node-mainnet
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
