@@ -6,6 +6,8 @@
 
 # Deploy secrets and local keyfiles
 node.env
+node-mainnet.env
+node-mainnet.env.sha256
 .env
 *.bin
 !/crates/wallet/tests/fixtures/pending-format35-no-sent.bin

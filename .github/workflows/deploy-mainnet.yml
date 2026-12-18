@@ -22,14 +22,16 @@ concurrency:
   group: deploy-mainnet
   cancel-in-progress: false
 
+env:
+  MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
+  MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
+
 jobs:
-  deploy:
+  build:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, zerosync]
-    environment: bitcoin-mainnet
-    env:
-      MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
-      MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -75,6 +77,51 @@ jobs:
           npm prune --omit=dev
           tar czf "$INPUTS/app.tar.gz" dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
 
+      - name: Package for independent operator review
+        id: package
+        env:
+          FIRST_START: ${{ inputs.first_start }}
+        run: |
+          set -euo pipefail
+          mkdir "$INPUTS/release"
+          cp web/client/network.json "$INPUTS/"
+          cp target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,network-id} \
+            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
+            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py} "$INPUTS/release/"
+          printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START" > "$INPUTS/release/release.id"
+          (cd "$INPUTS/release" && tar -cf ../release.tar -- *)
+          sha256sum "$INPUTS/release.tar"
+          echo "artifact=mainnet-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.INPUTS }}/release.tar
+            ${{ env.INPUTS }}/network.json
+            ${{ env.INPUTS }}/network-id
+
+      - name: Clean build inputs
+        if: always() && env.INPUTS != ''
+        run: rm -rf -- "$INPUTS"
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: bitcoin-mainnet
+    env:
+      FIRST_START: ${{ inputs.first_start }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/mainnet-inputs
       - name: Set up ssh
         env:
           DEPLOY_SSH_KEY: ${{ secrets.MAINNET_DEPLOY_SSH_KEY }}
@@ -84,6 +131,8 @@ jobs:
           set -euo pipefail
           [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && -n "$DEPLOY_SSH_KEY" && -n "$DEPLOY_HOST_KEY" ]] || exit 1
           umask 077
+          INPUTS="$RUNNER_TEMP/mainnet-inputs"
+          echo "INPUTS=$INPUTS" >> "$GITHUB_ENV"
           d="$INPUTS/ssh"
           mkdir "$d"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$d/key"
@@ -91,7 +140,9 @@ jobs:
           cat > "$d/config" <<CFG
           Host deploy
             HostName $DEPLOY_HOST
-            User root
+            User scsv-deploy
+            ClearAllForwardings yes
+            ForwardAgent no
             BatchMode yes
             IdentityFile $d/key
             IdentitiesOnly yes
@@ -100,31 +151,14 @@ jobs:
             StrictHostKeyChecking yes
           CFG
 
-      - name: Stage the release on the mainnet host
-        env:
-          GLASS_DA_SECRET: ${{ secrets.GLASS_MAINNET_DA_SECRET }}
+      - name: Install one approved release and verify the public origins
         run: |
           set -euo pipefail
-          umask 077
-          [[ "$GLASS_DA_SECRET" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
-          printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET" > "$INPUTS/node-mainnet.env"
-          stage=$(ssh -F "$INPUTS/ssh/config" deploy 'mktemp -d /tmp/glass-mainnet.XXXXXXXXXX')
-          [[ "$stage" =~ ^/tmp/glass-mainnet\.[a-zA-Z0-9]{10}$ ]] || exit 1
-          echo "MAINNET_STAGE=$stage" >> "$GITHUB_ENV"
-          scp -F "$INPUTS/ssh/config" target/release/glass "$INPUTS"/{app.tar.gz,glass_coins_mainnet.toml,site.caddy,node-mainnet.env,network-id} \
-            deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,node_config.py,check-validator-key.py} \
-            deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-faucet-records.py,check-discovery.py} "deploy:$stage/"
-
-      - name: Install one release and verify the public origins
-        env:
-          FIRST_START: ${{ inputs.first_start }}
-        run: |
-          set -euo pipefail
-          ssh -F "$INPUTS/ssh/config" deploy "bash '$MAINNET_STAGE/install-mainnet-node.sh' '$MAINNET_STAGE' '$FIRST_START'"
+          ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"
           wallet="https://$MAINNET_WALLET_HOST"
           faucet="https://$MAINNET_FAUCET_HOST"
           check() { curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$1"; }
-          check "$wallet/network.json" | cmp - web/client/network.json
+          check "$wallet/network.json" | cmp - "$INPUTS/network.json"
           for path in publisher vrpc archive validator courier explorer-api; do
             check "$wallet/$path/health" > /dev/null
           done
@@ -148,10 +182,6 @@ jobs:
             (( attempt < 3 )) || exit 1
             sleep 5
           done
-
-      - name: Remove the remote staging directory
-        if: always() && env.MAINNET_STAGE != ''
-        run: ssh -F "$INPUTS/ssh/config" deploy "rm -rf -- '$MAINNET_STAGE'"
 
       - name: Remove the local SSH key and release inputs
         if: always() && env.INPUTS != ''

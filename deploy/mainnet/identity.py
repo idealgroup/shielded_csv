@@ -24,12 +24,12 @@ def check(stage, etc, first):
             or node_config.setting(text, "", "da") != "bitcoin"
             or node_config.setting(text, "", "da_publish") != "witness"
             or node_config.boolean(text, "bridge", "enable") is not False
-            or ("bridge", "payout_secret") in settings
+            or ("", "secret") in settings or ("bridge", "payout_secret") in settings
             or not re.fullmatch("[a-f0-9]{64}", node_config.setting(text, "", "nonce") or "")):
         raise SystemExit("the release is missing the mainnet launch safeguards")
     record = etc / "network-mainnet"
     if first:
-        if any((etc / item).exists() for item in (name, record.name, "node-mainnet.env")):
+        if any((etc / item).exists() for item in (name, record.name)):
             raise SystemExit("first start requires a new mainnet installation")
         return amount
     old = node_config.read_file(etc / name)

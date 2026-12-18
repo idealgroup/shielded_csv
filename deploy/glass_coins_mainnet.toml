@@ -14,8 +14,8 @@
 # The workflow renders this file once (deploy/mainnet/render.py),
 # putting the validator's public service key in place of the
 # L2_VALIDATOR_SERVICE_KEY placeholder and the REQUIRED scan start height in
-# place of 0. The one secret the workflow carries, GLASS_DA_SECRET, is
-# installed in /etc/glasscoins/node-mainnet.env and nowhere else; the
+# place of 0. The operator provisions GLASS_DA_SECRET directly on the host
+# in /etc/glasscoins/node-mainnet.env before deployment. The
 # validator's secret key file is made on the host by `glass node keygen`
 # and never leaves it ([validator] below). Never put a secret in this file,
 # and never use a demo or test key here: the node refuses every public one
