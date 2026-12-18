@@ -30,9 +30,15 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-These match the [CI checks](.github/workflows/ci.yml). A sandbox that prohibits
-loopback can fail integration tests before exercising the code; report that
-restriction and the failing command rather than claiming a pass.
+The [CI checks](.github/workflows/ci.yml) run on separate standard
+GitHub-hosted Ubuntu 24.04 runners. The web job installs Nix for the pinned
+WASM toolchain. GitHub does not charge for standard hosted runners on a
+public repository, and CI has no self-hosted fallback. The check job builds
+with line-table debug info only: with full debug info the linker crashed on
+a hosted runner with a bus error, as it does when the disk fills.
+
+A sandbox that prohibits loopback can fail integration tests before exercising
+the code. Report that restriction and the failing command.
 
 ## Pick checks that exercise the change
 
