@@ -1,0 +1,49 @@
+[Unit]
+Description=Shielded CSV mainnet: read-only Bitcoin metrics for the external monitor
+# Asks this host's bitcoind (deploy/mainnet-bitcoin.conf) over its loopback RPC.
+After=network.target bitcoind.service
+Wants=bitcoind.service
+
+[Service]
+# No account of its own: a fresh user each start, in the bitcoin group only
+# to read bitcoind's RPC cookie, which bitcoind makes readable by its group.
+DynamicUser=yes
+SupplementaryGroups=bitcoin
+ExecStart=/usr/bin/python3 -I /usr/local/lib/glass-mainnet/bitcoin-metrics.py
+Restart=always
+RestartSec=5
+
+# Loopback only, both ways: it listens on 127.0.0.3:9580 for Caddy and asks
+# bitcoind on 127.0.0.1:8332. Caddy forwards /monitor/bitcoin to it from the
+# monitor's address only (site.caddy).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

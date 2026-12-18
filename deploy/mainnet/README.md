@@ -135,6 +135,7 @@ public test credentials.
 | `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
+| `MAINNET_MONITOR_SOURCE_IPS` | The [external monitor](#external-monitoring)'s addresses, the staging host's (space-separated IPv4 or IPv6 addresses or networks, never everyone): the only ones Caddy serves the read-only Bitcoin metrics to |
 | Environment secret `MAINNET_DEPLOY_SSH_KEY` | Dedicated key for the forced command below |
 
 ### Provision the publisher credential on the host
@@ -192,6 +193,12 @@ scsv-deploy ALL=(root) NOPASSWD: /usr/local/sbin/scsv-mainnet-release ""
 
 Check denial of shell, SCP/SFTP, forwarding, arbitrary commands and
 unapproved releases on a disposable host. Keep operator login separate.
+
+The receiver accepts exactly the files it lists, so a release that adds or
+drops a file needs the reviewed receiver from that release installed first,
+the same way. The release that adds the Bitcoin metrics
+(`bitcoin-metrics.py`, `glass-mainnet-metrics.service`) is one: an older
+receiver refuses it before installing anything.
 
 ### Authorize each build once
 
@@ -465,17 +472,34 @@ cannot prove reserves, gate enforcement, signing or settlement.
 ## External monitoring
 
 The [Caddy site](site.caddy) exposes the public health checks and explorer
-API over HTTPS while the node listens on loopback. Once the wallet origin is
-reachable, follow the [monitor installation and alert checks][monitor-guide]
-on the staging host. The monitor is installed separately from the staging
-network. Its commands copy files from `deploy/mainnet-monitor/`, which this
-checkout does not contain, so run them from a checkout of the linked monitor
-revision or any checkout that includes that directory.
+API over HTTPS while the node listens on loopback. bitcoind's RPC stays on
+the loopback too: the external monitor reads Bitcoin through
+`glass-mainnet-metrics.service` ([bitcoin-metrics.py](bitcoin-metrics.py)),
+which asks bitcoind a fixed set of read-only questions with its cookie on
+`127.0.0.3:9580`. Caddy forwards `/monitor/bitcoin` to it from the
+addresses in `MAINNET_MONITOR_SOURCE_IPS` only, answering 404 to every
+other. The deploy checks that its runner gets that 404. See
+[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics). Changes to the monitor
+on `main` deploy its timer to the staging host after the one-time setup in
+the [monitor deployment guide][monitor-guide]. The node release adds
+`publication` to the explorer's `/status`, which enables the validator and
+unconfirmed-block checks.
+
+The metrics count the DA balance at the publisher's address, which the
+node writes at each start to `/run/glasscoins-node-mainnet/publisher-address`
+(`[publisher] address_file`; the address alone, which is public). The node
+unit keeps that runtime directory across restarts, so the address stays
+readable while the node is down. If a start cannot write it, its journal
+says so and the node runs on. The metrics then keep using the address an
+earlier start wrote, which is still the publisher's: the key is pinned.
+The monitor's `balance` check reports the address as missing only when no
+earlier start left one (a reboot clears the directory, for one), until a
+start writes it.
 
 When the monitor is present, the [wallet build tests](../tests/test_mainnet_wallet.py)
 check its example settings against the rendered wallet and Caddy routes.
 
-[monitor-guide]: https://github.com/idealgroup/shielded_csv/blob/5cf28c2843e14d2120d1604bd6eff9c0bb96978e/deploy/mainnet-monitor/README.md
+[monitor-guide]: ../mainnet-monitor/README.md#deploy-on-merge
 
 ## Recovery and verification
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Shielded CSV: check the mainnet node every 5 minutes
+
+[Timer]
+# Soon after boot (or at once when the timer is first started later), then
+# 5 minutes after each run began. Persistent= applies to calendar timers
+# only, and a missed check has nothing to catch up: the next run sees the
+# node as it is.
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

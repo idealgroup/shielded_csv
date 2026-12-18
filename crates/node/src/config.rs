@@ -193,6 +193,11 @@ pub struct PublisherSection {
     /// the ledger can still accept something from: not one whose sigils
     /// have all expired.
     pub fee_bump_blocks: Option<u32>,
+    /// On a Bitcoin DA, a file the node writes its DA funding address to at
+    /// each start (the address and a newline, mode 0644, replaced whole),
+    /// for a local reader such as the mainnet metrics service. The address
+    /// is public; the key is never written. Unset: none is written.
+    pub address_file: Option<PathBuf>,
     /// Directory to persist validator state in.
     pub data_dir: Option<PathBuf>,
 }

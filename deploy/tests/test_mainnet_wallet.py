@@ -29,6 +29,7 @@ ENV = {
     "MAINNET_X_CLIENT_ID": "public-x",
     "MAINNET_SCAN_START_HEIGHT": "880000",
     "MAINNET_VALIDATOR_SERVICE_KEY": "b0" * 49,
+    "MAINNET_MONITOR_SOURCE_IPS": "192.0.2.7 2001:db8::7",
 }
 
 
@@ -110,6 +111,26 @@ class PublicWallet(unittest.TestCase):
         wallet_site = self.site.split(host + " {", 1)[1].split("\n}", 1)[0]
         for key in services:
             self.assertIn(f'handle_path {urlsplit(self.wallet[key]).path}/* {{', wallet_site)
+        self.assertEqual(settings["MONITOR_METRICS_URL"], f"https://{ENV['MAINNET_WALLET_HOST']}"
+                                                          "/monitor/bitcoin")
+
+    def test_bitcoin_metrics_are_served_to_the_monitor_only(self):
+        # From the monitor's addresses only, the rest of /monitor/ not
+        # found, and bitcoind's RPC never proxied.
+        self.build()
+        host = ENV["MAINNET_WALLET_HOST"]
+        wallet_site = self.site.split(host + " {", 1)[1].split("\n}", 1)[0]
+        monitor = wallet_site.split("handle /monitor/* {", 1)[1].split("\n\t}", 1)[0]
+        self.assertIn("path /monitor/bitcoin\n", monitor)
+        self.assertIn("remote_ip 192.0.2.7/32 2001:db8::7/128\n", monitor)
+        self.assertIn("reverse_proxy 127.0.0.3:9580\n", monitor)
+        self.assertIn('respond "Not found" 404', monitor)
+        self.assertNotIn("8332", self.site)
+
+    def test_metrics_sources_are_required_and_never_everyone(self):
+        for sources in ["", "staging.example", "0.0.0.0/0", "192.0.2.7 ::/0", "192.0.2.7/33"]:
+            with self.subTest(sources=sources):
+                self.build(MAINNET_MONITOR_SOURCE_IPS=sources)
 
     def test_one_week_at_staging_rates_with_separate_sign_ins(self):
         self.build()

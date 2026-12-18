@@ -1,0 +1,1371 @@
+"""Run the mainnet monitor against local fakes of the mainnet host's Bitcoin
+metrics, the explorer, the health endpoints, the webhook and Telegram's Bot
+API; nothing leaves this host."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.parse import urlsplit
+
+from deploy_test_support import ROOT
+
+MONITOR = ROOT / 'deploy/mainnet-monitor'
+SCRIPT = MONITOR / 'mainnet-monitor.py'
+UNITS = [MONITOR / 'glass-mainnet-monitor.service', MONITOR / 'glass-mainnet-monitor.timer']
+SECRET = 'hook-s3cr3t-7f2c9a'
+TOKEN = '123456789:tg-s3cr3t_7f2c9a'
+GROUP = '-4012345678'
+# JSON nested deeper than the decoder's recursion limit.
+DEEP = b'[' * 100_000 + b']' * 100_000
+MAX_SATS = 21_000_000 * 100_000_000
+
+
+class Fake:
+    """What the fake services answer; the tests change it between runs."""
+
+    def __init__(self):
+        self.down = set()           # paths and first path parts answering 500
+        # The Bitcoin metrics (/m/bitcoin): what the host's bitcoind reports.
+        self.tip = 100
+        self.headers = None         # the headers it knows; None: the tip
+        self.ibd = False
+        self.tip_age = 60           # seconds since the tip's time
+        self.chain = 'main'
+        self.no_wallet = False      # the DA watch wallet is not loaded
+        self.confirmed, self.pending = 2_000_000, 0
+        self.scanned = 100
+        self.sequencing = 'validator'
+        self.queued = 0
+        self.blocks = []            # (ordinal, state), oldest first
+        self.first = 1              # the first signed ordinal (2 with a genesis deposit)
+        self.truncated = set()      # paths whose answer is cut mid-chunk
+        self.short = set()          # paths whose answer stops short of its length
+        self.drip = set()           # paths answering a byte every 0.1 s
+        self.raw = {}               # '/x/status', '/x/pending' or '/m/bitcoin' -> answer
+        self.blocks_requests = 0    # /x/blocks requests, which the monitor never makes
+        self.hook_status = 200
+        self.hook_hang = None       # an Event: a POST arriving sets hook_reached, then waits on it
+        self.hook_reached = threading.Event()
+        self.posts = []
+        # The Bot API: what each sendMessage took, as (chat_id, text).
+        self.tg_sent = []
+        self.tg_fail_after = None   # take this many sendMessage calls, refuse the rest
+        self.tg_ok = True           # False: answer 200 with ok false
+        self.tg_moved = {}          # chat id -> the supergroup Telegram says it became
+        self.tg_updates = []        # getUpdates's result
+        self.tg_usernames = {}      # getChat: '@name' (lower case) -> chat id
+        self.tg_refusal = None      # (status, description) for every sendMessage
+        self.tg_threads = []        # each sendMessage's message_thread_id (None: General)
+        self.tg_closed = set()      # topics that refuse messages
+        self.tg_close_once = set()  # topics that refuse the next message, then reopen
+        self.tg_drip_refusal = False  # a 401 whose body comes a byte every 0.1 s
+
+    def set_blocks(self, states):
+        """states[i] is ledger block i + first's state."""
+        self.blocks = [(n + self.first, state) for n, state in enumerate(states)]
+
+    def publication(self):
+        """/status's summary of the blocks, as the node computes it."""
+        open_blocks = [(n, state) for n, state in self.blocks if state != 'l1_confirmed']
+        return {'newest': self.blocks[-1][0] if self.blocks else 0,
+                'open': len(open_blocks),
+                'oldest_open': ({'ordinal': open_blocks[0][0], 'state': open_blocks[0][1]}
+                                if open_blocks else None)}
+
+
+def handler(fake):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def answer(self, status, body):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            parts = urlsplit(self.path).path.strip('/').split('/')
+            if self.path in fake.short or parts[0] in fake.short:
+                # Close before the declared length: the reader sees a short body.
+                self.wfile.write(data[:len(data) - 2])
+                self.close_connection = True
+                return
+            self.wfile.write(data)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            path = url.path
+            parts = path.strip('/').split('/')
+            if path in fake.down or parts[0] in fake.down:
+                return self.answer(500, b'down')
+            if path in fake.drip or parts[0] in fake.drip:
+                self.send_response(200)
+                self.send_header('Content-Length', '600')
+                self.end_headers()
+                try:
+                    for _ in range(600):
+                        self.wfile.write(b' ')
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                except OSError:
+                    pass  # the monitor gave up
+                return
+            if path in fake.truncated or parts[0] in fake.truncated:
+                self.send_response(200)
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                self.wfile.write(b'100\r\n{"cut": ')
+                self.close_connection = True
+                return
+            if path == '/landing':
+                return self.answer(200, b'sign in')
+            if parts[0] == 'r1':
+                self.send_response(302)
+                self.send_header('Location', '/landing')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if parts[0] in ('h1', 'h2'):
+                return self.answer(200, b'OK')
+            if path == '/x/blocks':
+                fake.blocks_requests += 1
+            if path in fake.raw:
+                return self.answer(200, fake.raw[path])
+            if path == '/m/bitcoin':
+                balance = ({'da_balance': None, 'da_error': "the DA watch wallet 'glass-coins-watch': "
+                            'listunspent: Requested wallet does not exist or is not loaded'}
+                           if fake.no_wallet else
+                           {'da_balance': {'confirmed': fake.confirmed, 'pending': fake.pending}})
+                return self.answer(200, {
+                    'chain': fake.chain, 'blocks': fake.tip,
+                    'headers': fake.tip if fake.headers is None else fake.headers,
+                    'initial_block_download': fake.ibd,
+                    'tip_time': int(time.time()) - fake.tip_age, **balance})
+            if path == '/x/status':
+                return self.answer(200, {'marker': 'ab', 'scanned_height': fake.scanned,
+                                         'shielded_blocks': len(fake.blocks), 'publisher': True,
+                                         'sequencing': fake.sequencing,
+                                         'publication': fake.publication()})
+            if path == '/x/pending':
+                return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
+                                         'in_flight': None, 'additional_in_flight': [],
+                                         'in_flight_count': 0})
+            self.answer(404, b'not found')
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            if self.path.startswith('/tg/'):
+                if self.path == f'/tg/bot{TOKEN}/getUpdates':
+                    return self.answer(200, {'ok': True, 'result': fake.tg_updates})
+                if self.path == f'/tg/bot{TOKEN}/getChat':
+                    name = str(json.loads(body)['chat_id']).lower()
+                    if name not in fake.tg_usernames:
+                        return self.answer(400, {'ok': False, 'error_code': 400,
+                                                 'description': 'Bad Request: chat not found'})
+                    return self.answer(200, {'ok': True, 'result': {
+                        'id': fake.tg_usernames[name], 'type': 'supergroup'}})
+                if self.path != f'/tg/bot{TOKEN}/sendMessage':
+                    return self.answer(401, {'ok': False, 'error_code': 401,
+                                             'description': 'Unauthorized'})
+                if fake.tg_drip_refusal:
+                    self.send_response(401)
+                    self.send_header('Content-Length', '600')
+                    self.end_headers()
+                    try:
+                        for _ in range(600):
+                            self.wfile.write(b' ')
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                    return
+                if fake.tg_refusal:
+                    status, description = fake.tg_refusal
+                    return self.answer(status, {'ok': False, 'error_code': status,
+                                                'description': description})
+                message = json.loads(body)
+                chat = str(message['chat_id'])
+                if message.get('message_thread_id') in fake.tg_close_once:
+                    fake.tg_close_once.discard(message['message_thread_id'])
+                    return self.answer(400, {'ok': False, 'error_code': 400,
+                                             'description': 'Bad Request: TOPIC_CLOSED'})
+                if message.get('message_thread_id') in fake.tg_closed:
+                    return self.answer(400, {'ok': False, 'error_code': 400,
+                                             'description': 'Bad Request: TOPIC_CLOSED'})
+                if chat in fake.tg_moved:
+                    return self.answer(400, {
+                        'ok': False, 'error_code': 400,
+                        'description': 'Bad Request: group chat was upgraded to a supergroup chat',
+                        'parameters': {'migrate_to_chat_id': fake.tg_moved[chat]}})
+                if fake.tg_fail_after is not None and len(fake.tg_sent) >= fake.tg_fail_after:
+                    return self.answer(429, {'ok': False, 'error_code': 429,
+                                             'description': 'Too Many Requests: retry after 5',
+                                             'parameters': {'retry_after': 5}})
+                if not fake.tg_ok:
+                    return self.answer(200, {'ok': False})
+                fake.tg_sent.append((chat, message['text']))
+                fake.tg_threads.append(message.get('message_thread_id'))
+                return self.answer(200, {'ok': True, 'result': {'message_id': len(fake.tg_sent)}})
+            if self.path == f'/redirect/{SECRET}':
+                self.send_response(302)
+                self.send_header('Location', '/landing')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if self.path == f'/hook/{SECRET}':
+                if fake.hook_hang is not None:
+                    fake.hook_reached.set()
+                    fake.hook_hang.wait(30)
+                    return
+                if fake.hook_status == 200:
+                    fake.posts.append(json.loads(body)['text'])
+                return self.answer(fake.hook_status, b'ok')
+            self.answer(404, b'not found')
+    return Handler
+
+
+def closed_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+class MainnetMonitor(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), handler(self.fake))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name) / 'state'
+        base = f'http://127.0.0.1:{self.server.server_address[1]}'
+        self.base = base
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith('MONITOR_') and key != 'STATE_DIRECTORY'}
+        self.env.update({
+            'MONITOR_NAME': 'test net',
+            'MONITOR_HEALTH_URLS': f'{base}/h1/health {base}/h2/health',
+            'MONITOR_EXPLORER_URL': f'{base}/x',
+            'MONITOR_METRICS_URL': f'{base}/m/bitcoin',
+            'MONITOR_TIMEOUT_SECONDS': '5',
+            'MONITOR_WEBHOOK_URL': f'{base}/hook/{SECRET}',
+            'STATE_DIRECTORY': str(self.state),
+        })
+        self.fake.set_blocks(['l1_confirmed'] * 3)
+        self.results = []
+
+    def run_monitor(self, *args, code=0, **env):
+        result = subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True,
+                                env={**self.env, **env}, timeout=60)
+        self.assertNotIn(SECRET, result.stdout + result.stderr)
+        self.assertNotIn(TOKEN.split(':')[1], result.stdout + result.stderr)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def sent(self, run=None, **env):
+        """Run once and return what this run posted (one text or None)."""
+        before = len(self.fake.posts)
+        self.run_monitor(**env) if run is None else run()
+        posts = self.fake.posts[before:]
+        self.assertLessEqual(len(posts), 1, 'at most one POST a run')
+        return posts[0] if posts else None
+
+    def test_all_healthy_sends_nothing(self):
+        result = self.run_monitor()
+        self.assertEqual(self.fake.posts, [])
+        self.assertNotIn('FAIL', result.stdout)
+        for key in ['endpoint', 'bitcoind', 'balance', 'explorer', 'scan lag', 'sequencing',
+                    'validator', 'unconfirmed']:
+            self.assertIn(f'ok   {key}', result.stdout)
+        self.assertTrue((self.state / 'state.json').exists())
+        self.assertEqual(self.fake.blocks_requests, 0, '/blocks is never read')
+
+    def test_endpoint_down_alerts_once_repeats_then_resolves(self):
+        self.fake.down.add('/h2/health')
+        text = self.sent()
+        self.assertIn(f'[test net] ALERT endpoint {self.base}/h2/health', text)
+        self.assertNotIn('/h1/', text)
+        self.assertIsNone(self.sent(), 'no repeat within MONITOR_REPEAT_SECONDS')
+        self.assertIn('STILL FAILING endpoint', self.sent(MONITOR_REPEAT_SECONDS='0'))
+        self.fake.down.clear()
+        self.assertIn(f'[test net] RESOLVED endpoint {self.base}/h2/health', self.sent())
+        self.assertIsNone(self.sent())
+
+    def test_low_balance_counts_unconfirmed_outputs(self):
+        self.fake.confirmed, self.fake.pending = 400_000, 100_000
+        text = self.sent()
+        self.assertIn('ALERT balance: DA balance 0.00500000 BTC (500000 sats) is below '
+                      '0.01000000 BTC (1000000 sats) (400000 sats confirmed, 100000 sats '
+                      'unconfirmed)', text)
+        self.fake.pending = 600_000
+        self.assertIn('RESOLVED balance', self.sent())
+
+    def test_unreachable_metrics_are_not_a_low_balance(self):
+        self.fake.down.add('m')
+        text = self.sent()
+        self.assertIn(f'ALERT bitcoind: bitcoin metrics {self.base}/m/bitcoin unreachable: HTTP 500',
+                      text)
+        self.assertNotIn('ALERT balance', text)
+        self.assertNotIn('scan lag', text)
+        # The node's own height still ages blocks.
+        self.assertIn('ok   unconfirmed', self.run_monitor('--dry-run').stdout)
+        self.fake.down.clear()
+        self.fake.confirmed = 10
+        text = self.sent()
+        self.assertIn('RESOLVED bitcoind', text)
+        self.assertIn('ALERT balance:', text)
+
+    def test_wallet_not_loaded_fails_the_balance_only(self):
+        self.fake.no_wallet = True
+        text = self.sent()
+        self.assertIn("ALERT balance: bitcoind gives no DA balance: the DA watch wallet "
+                      "'glass-coins-watch'", text)
+        self.assertNotIn('ALERT bitcoind', text)
+        self.assertIn('ok   scan lag', self.run_monitor('--dry-run').stdout)
+        self.fake.no_wallet = False
+        self.assertIn('RESOLVED balance', self.sent())
+
+    def test_bitcoind_behind_or_syncing_or_off_mainnet(self):
+        self.fake.tip_age = 7300
+        self.assertIn('ALERT bitcoind: bitcoind has had no new block for 121 minutes (its tip, '
+                      '100, is older than 7200 s)', self.sent())
+        self.fake.tip_age = 60
+        self.assertIn('RESOLVED bitcoind', self.sent())
+        self.fake.ibd = True
+        self.assertIn('ALERT bitcoind: bitcoind is still in its initial block download',
+                      self.sent())
+        self.fake.ibd = False
+        self.assertIn('RESOLVED bitcoind', self.sent())
+        self.fake.headers = 107
+        self.assertIn('ALERT bitcoind: bitcoind has validated to height 100, 7 blocks behind the '
+                      'headers it knows (more than 6)', self.sent())
+        self.fake.headers = None
+        self.assertIn('RESOLVED bitcoind', self.sent())
+        self.fake.chain = 'test'
+        self.assertIn("ALERT bitcoind: bitcoind reports chain 'test', not 'main'", self.sent())
+
+    def test_another_chain_or_a_sync_judges_neither_balance_nor_scan_lag(self):
+        # Both alerts active on mainnet's readings.
+        self.fake.confirmed = 1
+        self.fake.scanned = 90
+        text = self.sent()
+        self.assertIn('ALERT balance:', text)
+        self.assertIn('ALERT scan lag:', text)
+        # A testnet bitcoind answers well-formed metrics with a large
+        # balance and a tip the node is close to: neither alert clears.
+        self.fake.chain = 'test'
+        self.fake.confirmed = 10 ** 8
+        self.fake.tip = 91  # within the lag of the node's 90
+        text = self.sent()
+        self.assertIn("ALERT bitcoind: bitcoind reports chain 'test', not 'main'", text)
+        self.assertNotIn('RESOLVED', text)
+        # Nor does a mainnet bitcoind that is not current: still in its
+        # initial sync, behind the headers it knows, or without new blocks.
+        self.fake.chain = 'main'
+        for setting, value, normal in [('ibd', True, False), ('headers', 100, None),
+                                       ('tip_age', 7300, 60)]:
+            setattr(self.fake, setting, value)
+            self.assertNotIn('RESOLVED', self.sent() or '', setting)
+            result = self.run_monitor('--dry-run')
+            self.assertIn('skip balance: not judged this run: bitcoind is not current',
+                          result.stdout, setting)
+            setattr(self.fake, setting, normal)
+        # Current, the same readings resolve both.
+        text = self.sent()
+        self.assertIn('RESOLVED balance', text)
+        self.assertIn('RESOLVED scan lag', text)
+
+    def test_metrics_in_the_wrong_shape_fail_bitcoind_only(self):
+        good = {'chain': 'main', 'blocks': 100, 'headers': 100, 'initial_block_download': False,
+                'tip_time': int(time.time()), 'da_balance': {'confirmed': 10, 'pending': 0}}
+        for bad in [[], {'chain': 'main'}, {**good, 'blocks': True}, {**good, 'tip_time': -1},
+                    {**good, 'initial_block_download': 0}, {**good, 'da_balance': None},
+                    {**good, 'da_balance': {'confirmed': -1, 'pending': 0}},
+                    {**good, 'da_balance': {'confirmed': MAX_SATS + 1, 'pending': 0}}]:
+            self.fake.raw['/m/bitcoin'] = bad
+            result = self.run_monitor('--dry-run')
+            self.assertIn(f'FAIL bitcoind: bitcoin metrics {self.base}/m/bitcoin answered in the '
+                          'wrong shape', result.stdout, bad)
+            self.assertNotIn('balance', result.stdout, bad)
+            self.assertNotIn('scan lag', result.stdout, bad)
+
+    def test_deeply_nested_json_is_a_failed_answer(self):
+        # The metrics and the explorer's /status both nest past the
+        # decoder's limit: both fail, and the run still delivers.
+        self.fake.raw['/m/bitcoin'] = DEEP
+        self.fake.raw['/x/status'] = DEEP
+        text = self.sent()
+        self.assertIn('ALERT bitcoind: bitcoin metrics', text)
+        self.assertIn('ALERT explorer: explorer', text)
+        self.assertIn('the answer is not JSON', text)
+
+    def history(self):
+        """The unconfirmed check's [tip height, newest ordinal] entries."""
+        return json.loads((self.state / 'state.json').read_text())['history']
+
+    def at(self, tip):
+        self.fake.tip = self.fake.scanned = tip
+
+    def test_unconfirmed_block_alerts_after_the_bound_in_bitcoin_blocks(self):
+        # Blocks 1-3 landed; block 4 is first seen at tip 103, sequenced.
+        self.assertIsNone(self.sent())
+        self.at(103)
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['sequenced'])
+        self.assertIsNone(self.sent())
+        self.assertEqual(self.history(), [[100, 3], [103, 4]])
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['posted', 'sequenced'])
+        self.at(109)
+        self.assertIsNone(self.sent(), '6 blocks is not more than 6')
+        self.at(110)
+        text = self.sent()
+        self.assertIn('ALERT unconfirmed: ledger block 4 (posted) has not been L1-confirmed for 7 '
+                      'Bitcoin blocks since the monitor first saw it sequenced at height 103 '
+                      '(height 110, more than 6); 2 blocks await L1 confirmation', text)
+        self.assertNotIn('at least', text)
+        # Block 4 lands; block 5, first seen at 109, has waited 1 block.
+        self.fake.set_blocks(['l1_confirmed'] * 4 + ['posted'])
+        self.assertIn('RESOLVED unconfirmed', self.sent())
+        self.fake.set_blocks(['l1_confirmed'] * 5)
+        self.at(120)
+        self.assertIsNone(self.sent())
+        self.assertEqual(self.history(), [[100, 3], [103, 4], [109, 5]],
+                         'the record is kept with nothing open')
+
+    def test_block_reopened_after_confirming_keeps_its_first_sighting(self):
+        self.fake.set_blocks(['l1_confirmed'] * 2)
+        self.assertIsNone(self.sent())
+        self.at(101)
+        self.fake.set_blocks(['l1_confirmed'] * 2 + ['posted'])
+        self.assertIsNone(self.sent())
+        # Block 3 lands at 110, with a new block 4; nothing is open.
+        self.at(110)
+        self.fake.set_blocks(['l1_confirmed'] * 4)
+        self.assertIsNone(self.sent())
+        # A reorg at 111 returns block 3 to posted: it was sequenced by 101.
+        self.at(111)
+        self.fake.set_blocks(['l1_confirmed'] * 2 + ['posted', 'l1_confirmed'])
+        text = self.sent()
+        self.assertIn('ALERT unconfirmed: ledger block 3 (posted) has not been L1-confirmed for 10 '
+                      'Bitcoin blocks since the monitor first saw it sequenced at height 101', text)
+
+    def test_blocks_are_aged_in_the_node_height(self):
+        # bitcoind's tip far ahead of the node's scan, or behind it, changes
+        # no age:
+        # block 4, first seen with the node at 103, is not overdue at once.
+        self.assertIsNone(self.sent())
+        self.at(103)
+        self.fake.tip = 120
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['posted'])
+        self.assertNotIn('unconfirmed', self.sent() or '')
+        self.assertEqual(self.history()[-1], [103, 4])
+        self.fake.scanned, self.fake.tip = 109, 99
+        self.assertNotIn('unconfirmed', self.sent() or '')
+        self.fake.scanned = 110
+        self.assertIn('ALERT unconfirmed: ledger block 4 (posted) has not been L1-confirmed for 7 '
+                      'Bitcoin blocks since the monitor first saw it sequenced at height 103',
+                      self.sent())
+
+    def test_height_regression_does_not_resolve_unconfirmed(self):
+        self.fake.set_blocks(['posted'])
+        self.assertIsNone(self.sent())
+        self.at(107)
+        self.assertIn('ALERT unconfirmed', self.sent())
+        # A reorg takes the node's height back, and it stays back for
+        # several runs: no run of it can resolve the alert, since block 1
+        # would still be overdue at the height the alert was raised at.
+        for height in (106, 106, 105, 106):
+            self.at(height)
+            result = self.run_monitor('--dry-run')
+            self.assertIn(f"skip unconfirmed: not judged this run: the node's height {height} is "
+                          'below the height 107 the check failed at', result.stdout)
+            self.assertIsNone(self.sent(), f'no RESOLVED at {height}')
+        self.at(107)
+        self.assertIsNone(self.sent(), 'no second ALERT')
+        # Fresh evidence resolves it: block 1 lands.
+        self.fake.set_blocks(['l1_confirmed'])
+        self.assertIn('RESOLVED unconfirmed', self.sent())
+
+    def test_failed_pending_still_judges_the_unconfirmed_check(self):
+        self.fake.set_blocks(['posted'])
+        self.assertIsNone(self.sent())
+        self.fake.down.add('/x/pending')
+        self.at(107)
+        runs = []
+        text = self.sent(lambda: runs.append(self.run_monitor()))
+        self.assertIn('ALERT unconfirmed: ledger block 1 (posted)', text)
+        self.assertIn('ALERT explorer', text)
+        self.assertNotRegex(runs[0].stdout, r'(ok  |FAIL|skip) validator')
+
+    def test_block_open_when_the_monitor_starts_is_aged_at_least(self):
+        self.fake.set_blocks(['l1_confirmed'] * 2 + ['posted'])
+        self.assertIsNone(self.sent())
+        self.at(107)
+        text = self.sent()
+        self.assertIn('ALERT unconfirmed: ledger block 3 (posted) has not been L1-confirmed for at '
+                      'least 7 Bitcoin blocks: it was already sequenced at height 100, where the '
+                      "monitor's record of it begins", text)
+
+    def test_newer_confirmation_does_not_hide_an_older_posted_block(self):
+        # Batches land on their own: block 5 lands while block 4 is posted.
+        self.at(103)
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['posted', 'posted'])
+        self.assertIsNone(self.sent())
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['posted', 'l1_confirmed'])
+        self.at(109)
+        self.assertIsNone(self.sent())
+        self.at(111)
+        text = self.sent()
+        self.assertIn('ALERT unconfirmed: ledger block 4 (posted)', text)
+        self.assertIn('1 blocks await L1 confirmation', text)
+
+    def test_block_reopened_by_a_reorg_is_aged_from_its_sequencing(self):
+        self.fake.set_blocks(['l1_confirmed'] * 2)
+        self.assertIsNone(self.sent())
+        self.at(103)
+        self.fake.set_blocks(['l1_confirmed'] * 2 + ['posted'])
+        self.assertIsNone(self.sent())
+        self.assertEqual(self.history(), [[100, 2], [103, 3]])
+        # A reorg at 105 returns block 2's batch to posted: block 2 has been
+        # sequenced since before height 100, not since 105.
+        self.at(105)
+        self.fake.set_blocks(['l1_confirmed', 'posted', 'posted'])
+        self.assertIsNone(self.sent(), 'at least 5 blocks is within the bound')
+        self.at(107)
+        self.assertIn('ALERT unconfirmed: ledger block 2 (posted) has not been L1-confirmed for at '
+                      'least 7 Bitcoin blocks', self.sent())
+
+    def test_ledger_restart_clears_the_record(self):
+        self.fake.set_blocks(['l1_confirmed'] * 9 + ['posted'])
+        self.assertIsNone(self.sent())
+        self.at(107)
+        self.assertIn('ALERT unconfirmed: ledger block 10', self.sent())
+        # A new network: its newest ordinal is below the old one's.
+        self.fake.first = 2
+        self.fake.set_blocks(['posted'])
+        self.at(110)
+        text = self.sent()
+        self.assertIn('RESOLVED unconfirmed', text)
+        self.assertEqual(self.history(), [[110, 2]])
+        self.at(116)
+        self.assertIsNone(self.sent())
+        self.at(117)
+        self.assertIn('ALERT unconfirmed: ledger block 2 (posted) has not been L1-confirmed for at '
+                      'least 7 Bitcoin blocks: it was already sequenced at height 110', self.sent())
+
+    def test_invalid_publication_fails_the_explorer_and_keeps_the_alert(self):
+        self.fake.set_blocks(['posted'])
+        self.assertIsNone(self.sent())
+        self.at(107)
+        self.assertIn('ALERT unconfirmed', self.sent())
+        self.fake.set_blocks(['l1_confirmed'])
+        status = {'scanned_height': 107, 'sequencing': 'validator', 'shielded_blocks': 1}
+        for publication in [None, [], {'newest': 1, 'open': 0},
+                            # With no block listed (below), none is newest.
+                            ({'newest': 1, 'open': 1,
+                              'oldest_open': {'ordinal': 1, 'state': 'posted'}}, 0),
+                            # Contradicts shielded_blocks 1: no block listed.
+                            {'newest': 0, 'open': 0, 'oldest_open': None},
+                            # Contradicts it too: listed blocks from 2 or below.
+                            {'newest': 4, 'open': 0, 'oldest_open': None},
+                            # Listed from 2, so block 1 is no listed block.
+                            {'newest': 2, 'open': 2, 'oldest_open': {'ordinal': 1, 'state': 'posted'}},
+                            {'newest': True, 'open': 0, 'oldest_open': None},
+                            {'newest': 1, 'open': -1, 'oldest_open': None},
+                            {'newest': 1, 'open': 2, 'oldest_open': {'ordinal': 1, 'state': 'posted'}},
+                            {'newest': 3, 'open': 3, 'oldest_open': {'ordinal': 2, 'state': 'posted'}},
+                            {'newest': 1, 'open': 1, 'oldest_open': None},
+                            {'newest': 1, 'open': 0, 'oldest_open': {'ordinal': 1, 'state': 'posted'}},
+                            {'newest': 1, 'open': 1, 'oldest_open': {'ordinal': 0, 'state': 'posted'}},
+                            {'newest': 1, 'open': 1, 'oldest_open': {'ordinal': 2, 'state': 'posted'}},
+                            {'newest': 1, 'open': 1,
+                             'oldest_open': {'ordinal': 1, 'state': 'l1_confirmed'}},
+                            {'newest': 1, 'open': 1, 'oldest_open': {'ordinal': '1', 'state': 'posted'}}]:
+            listed = 1
+            if isinstance(publication, tuple):
+                publication, listed = publication
+            self.fake.raw['/x/status'] = {**status, 'shielded_blocks': listed,
+                                          'publication': publication}
+            runs = []
+            text = self.sent(lambda: runs.append(self.run_monitor()))
+            out = runs[0].stdout
+            self.assertIn(f'FAIL explorer: explorer {self.base}/x answered in an unexpected shape',
+                          out, publication)
+            self.assertIn('skip unconfirmed: not judged this run', out, publication)
+            self.assertNotRegex(text or '', r'RESOLVED (unconfirmed|validator)', publication)
+            self.assertEqual(self.history(), [[100, 1]], publication)
+        del self.fake.raw['/x/status']
+        text = self.sent()
+        self.assertIn('RESOLVED explorer', text)
+        self.assertIn('RESOLVED unconfirmed', text)
+
+    def test_without_metrics_the_node_height_still_ages_blocks(self):
+        self.fake.set_blocks(['posted'])
+        self.assertIsNone(self.sent())
+        self.at(107)
+        self.assertIn('ALERT unconfirmed', self.sent())
+        self.fake.down.add('m')
+        self.fake.set_blocks(['l1_confirmed', 'posted'])
+        result = self.run_monitor()
+        self.assertIn('ok   unconfirmed', result.stdout)
+        self.assertIn('RESOLVED unconfirmed', self.fake.posts[-1])
+        self.assertEqual(self.history(), [[100, 1], [107, 2]], 'block 2 at the node height')
+        # A node that reports no height leaves the check unjudged, even with
+        # bitcoind's tip: no other height ever enters the record.
+        self.fake.down.clear()
+        self.fake.raw['/x/status'] = {'sequencing': 'validator', 'shielded_blocks': 3,
+                                      'publication': {'newest': 3, 'open': 1,
+                                                      'oldest_open': {'ordinal': 2,
+                                                                      'state': 'posted'}}}
+        result = self.run_monitor()
+        self.assertIn('skip unconfirmed: not judged this run: the node reports no scanned height',
+                      result.stdout)
+        self.assertEqual(self.history(), [[100, 1], [107, 2]], 'no entry at the metrics tip')
+
+    def test_history_is_bounded(self):
+        self.run_monitor()
+        state = json.loads((self.state / 'state.json').read_text())
+        # A long record: block n first seen at height n, blocks 1-2500.
+        state['history'] = [[n, n] for n in range(1, 2501)]
+        (self.state / 'state.json').write_text(json.dumps(state))
+        self.fake.set_blocks(['l1_confirmed'] * 2299 + ['posted'] * 202)
+        self.at(2505)
+        result = self.run_monitor()
+        history = self.history()
+        self.assertEqual(len(history), 2000, 'the newest 2000 at most')
+        self.assertEqual(history[0], [502, 502])
+        self.assertEqual(history[-1], [2505, 2501])
+        self.assertIn('FAIL unconfirmed: ledger block 2300 (posted) has not been L1-confirmed for '
+                      '205 Bitcoin blocks since the monitor first saw it sequenced at height 2300',
+                      result.stdout)
+        # Block 300's entry is dropped, so its age is a lower bound.
+        state = json.loads((self.state / 'state.json').read_text())
+        state['history'] = [[n, n] for n in range(1, 2501)]
+        (self.state / 'state.json').write_text(json.dumps(state))
+        self.fake.set_blocks(['l1_confirmed'] * 299 + ['posted'] * 2202)
+        result = self.run_monitor()
+        self.assertEqual(len(self.history()), 2000)
+        self.assertEqual(self.history()[0], [502, 502])
+        self.assertIn('FAIL unconfirmed: ledger block 300 (posted) has not been L1-confirmed for '
+                      'at least 2003 Bitcoin blocks: it was already sequenced at height 502',
+                      result.stdout)
+        # A malformed record is dropped when the state is loaded.
+        state = json.loads((self.state / 'state.json').read_text())
+        state['history'] = [[1, 'x']]
+        (self.state / 'state.json').write_text(json.dumps(state))
+        self.run_monitor()
+        self.assertEqual(self.history(), [[2505, 2501]])
+
+    def test_ledger_listing_from_ordinal_2(self):
+        # With a genesis deposit block 1 is the ledger's own: the first
+        # signed block is 2.
+        self.fake.first = 2
+        self.fake.set_blocks([])
+        self.assertIsNone(self.sent())
+        self.assertEqual(self.history(), [[100, 0]])
+        self.at(101)
+        self.fake.set_blocks(['sequenced'])
+        self.assertIsNone(self.sent())
+        self.at(108)
+        self.assertIn('ALERT unconfirmed: ledger block 2 (sequenced) has not been L1-confirmed for 7 '
+                      'Bitcoin blocks since the monitor first saw it sequenced at height 101',
+                      self.sent())
+
+    def test_malformed_explorer_answers_fail_the_explorer_only(self):
+        self.fake.down.add('/h1/health')
+        self.fake.raw['/x/status'] = ['row']
+        text = self.sent()
+        self.assertIn(f'ALERT endpoint {self.base}/h1/health', text, 'delivery still happens')
+        self.assertIn('ALERT explorer: explorer', text)
+        self.assertIn('answered in an unexpected shape', text)
+        self.fake.raw = {'/x/status': {'scanned_height': True, 'sequencing': 'validator',
+                                       'publication': self.fake.publication()}}
+        result = self.run_monitor('--dry-run')
+        self.assertIn('FAIL scan lag: the node reports no scanned height yet', result.stdout)
+
+    def test_answer_shorter_than_its_length_is_a_failure(self):
+        # The metrics arrive two bytes short: a failure, never a misread.
+        self.fake.short = {'/m/bitcoin', '/h2/health'}
+        result = self.run_monitor('--dry-run')
+        self.assertIn('FAIL bitcoind: bitcoin metrics', result.stdout)
+        self.assertIn('the answer was cut off', result.stdout)
+        self.assertNotIn('balance', result.stdout)
+        self.assertIn(f'ALERT endpoint {self.base}/h2/health', result.stdout)
+        self.assertNotIn(f'endpoint {self.base}/h1/health:', result.stdout)
+
+    def test_validator_stall_is_not_raised_while_idle(self):
+        env = {'MONITOR_STALL_SECONDS': '0'}
+        self.assertIsNone(self.sent(**env))
+        time.sleep(1.1)
+        self.assertIsNone(self.sent(**env), 'nothing queued: an idle validator is not stalled')
+        self.fake.queued = 3
+        self.assertIsNone(self.sent(**env), 'the clock starts when the queue fills')
+        time.sleep(1.1)
+        self.assertIn('ALERT validator: 3 sigils are queued but the newest ledger block is still 3',
+                      self.sent(**env))
+        self.fake.set_blocks(['l1_confirmed'] * 3 + ['sequenced'])
+        self.assertIn('RESOLVED validator', self.sent(**env))
+
+    def test_invalid_pending_answer_keeps_the_validator_alert(self):
+        env = {'MONITOR_STALL_SECONDS': '0'}
+        self.fake.queued = 3
+        self.assertIsNone(self.sent(**env))
+        time.sleep(1.1)
+        self.assertIn('ALERT validator', self.sent(**env))
+        since = json.loads((self.state / 'state.json').read_text())['queued_since']
+        for pending in [{'queued': []}, {'queued_count': None}, {'queued_count': True},
+                        {'queued_count': -1}, {'queued_count': '3'}]:
+            self.fake.raw['/x/pending'] = pending
+            runs = []
+            text = self.sent(lambda: runs.append(self.run_monitor(**env)))
+            self.assertIn(f'FAIL explorer: explorer {self.base}/x answered in an unexpected shape',
+                          runs[0].stdout, pending)
+            self.assertNotRegex(runs[0].stdout, r'(ok  |FAIL|skip) validator', pending)
+            self.assertNotRegex(text or '', r'(ALERT|RESOLVED|STILL FAILING) validator', pending)
+            self.assertIn('ok   unconfirmed', runs[0].stdout, 'the block checks still run')
+            state = json.loads((self.state / 'state.json').read_text())
+            self.assertEqual(state['queued_since'], since, 'the stall clock is kept')
+            self.assertIn('validator', state['checks'])
+        # /status without a sequencing mode does not clear it either.
+        self.fake.raw = {'/x/status': {'scanned_height': 100}}
+        text = self.sent(**env)
+        self.assertIn('RESOLVED explorer', text)
+        self.assertIn('ALERT sequencing', text)
+        self.assertNotRegex(text, r'(ALERT|RESOLVED|STILL FAILING) validator')
+        self.fake.raw = {}
+        text = self.sent(**env)
+        self.assertIn('RESOLVED sequencing', text)
+        self.assertNotRegex(text, r'(ALERT|RESOLVED|STILL FAILING) validator',
+                            'still stalled: no new alert, no recovery')
+
+    def test_scan_lag(self):
+        self.fake.scanned = 94
+        self.assertIsNone(self.sent())
+        self.fake.scanned = 93
+        self.assertIn('ALERT scan lag: the node has scanned to height 93, 7 blocks behind', self.sent())
+        # bitcoind's tip read below the node's scanned height (a block came
+        # between the two answers) says nothing of the lag: the alert stands.
+        self.fake.tip = 92
+        result = self.run_monitor('--dry-run')
+        self.assertIn("skip scan lag: not judged this run: bitcoind's tip 92 is below the node's "
+                      'scanned height 93', result.stdout)
+        self.assertIsNone(self.sent(), 'no RESOLVED')
+        self.fake.tip = 100
+        self.assertIsNone(self.sent(), 'no second ALERT')
+        self.fake.scanned = 94
+        self.assertIn('RESOLVED scan lag', self.sent())
+
+    def test_other_sequencing_is_reported(self):
+        # An L1 node gives no publication summary: the block checks do not
+        # apply.
+        self.fake.sequencing = 'l1'
+        text = self.sent()
+        self.assertIn("ALERT sequencing: the explorer reports sequencing 'l1'", text)
+        self.assertNotIn('explorer:', text)
+        self.assertNotIn('unconfirmed', text)
+
+    def test_long_webhook_outage_keeps_every_alert(self):
+        # h2 fails throughout and h1 flaps, with a reminder due every run: 56
+        # runs queue far more than the outbox holds.
+        self.fake.hook_status = 500
+        self.fake.down.add('/h2/health')
+        for run in range(56):
+            if run % 2:
+                self.fake.down.add('/h1/health')
+            else:
+                self.fake.down.discard('/h1/health')
+            self.run_monitor(code=1, MONITOR_REPEAT_SECONDS='0')
+            outbox = json.loads((self.state / 'state.json').read_text())['outbox']
+            self.assertLessEqual(len(outbox), 50)
+            self.assertLessEqual(sum(m['kind'] == 'STILL FAILING' for m in outbox), 2,
+                                 'one reminder a check')
+        self.fake.hook_status = 200
+        self.fake.down.clear()
+        text = self.sent()
+        self.assertIn(f'ALERT endpoint {self.base}/h2/health', text, 'the first alert survives')
+        self.assertIn(f'RESOLVED endpoint {self.base}/h2/health', text)
+        self.assertLessEqual(text.count(f'STILL FAILING endpoint {self.base}/h2/health'), 1)
+        self.assertLess(text.index(f'ALERT endpoint {self.base}/h2/health'),
+                        text.index(f'RESOLVED endpoint {self.base}/h2/health'))
+        self.assertIn(f'ALERT endpoint {self.base}/h1/health', text, 'newest episodes kept')
+
+    def test_slow_answers_cannot_outlast_the_run(self):
+        # Every source drips a byte every 0.1 s, each byte well within the
+        # socket timeout. Each request is cut at its own 1 s; the checks'
+        # share of the 9 s run (9 - 1 - 5 = 3 s) then runs out, the rest are
+        # not judged, and the state is saved and the alerts sent.
+        self.fake.drip = {'/h1/health', '/h2/health', '/m/bitcoin', '/x/status'}
+        self.fake.down.add('/h1/health')  # down answers before it drips
+        started = time.monotonic()
+        result = self.sent(lambda: self.results.append(self.run_monitor(
+            MONITOR_TIMEOUT_SECONDS='1', MONITOR_RUN_SECONDS='9')))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8, 'the run ends within its budget')
+        out = self.results[-1].stdout
+        self.assertIn(f'FAIL endpoint {self.base}/h2/health: {self.base}/h2/health did not answer '
+                      '2xx within 1 s: no complete answer within 1 s', out)
+        self.assertIn("not judged this run: the run's time budget ran out", out)
+        self.assertIn('skip explorer', out)
+        self.assertIn(f'ALERT endpoint {self.base}/h1/health', result)
+        self.assertIn(f'ALERT endpoint {self.base}/h2/health', result)
+        self.assertNotIn('explorer', result)
+        self.assertTrue((self.state / 'state.json').exists())
+
+    def test_failed_webhook_exits_nonzero_and_retries_next_run(self):
+        self.fake.down.add('/h1/health')
+        self.fake.hook_status = 500
+        result = self.run_monitor(code=1)
+        self.assertIn('not delivered', result.stderr)
+        self.assertIn('HTTP 500', result.stderr)
+        result = self.run_monitor(code=1, MONITOR_WEBHOOK_URL=f'http://127.0.0.1:{closed_port()}/hook/{SECRET}')
+        self.assertIn('could not be reached', result.stderr)
+        self.assertEqual(self.fake.posts, [])
+        self.fake.hook_status = 200
+        text = self.sent()
+        self.assertEqual(text.count('ALERT endpoint'), 1, 'sent once, though first raised two runs ago')
+        self.assertIsNone(self.sent())
+
+    def test_run_stopped_during_the_post_still_delivers_next_run(self):
+        self.fake.down.add('/h1/health')
+        self.fake.hook_hang = threading.Event()
+        self.addCleanup(self.fake.hook_hang.set)
+        process = subprocess.Popen([sys.executable, str(SCRIPT)], env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self.fake.hook_reached.wait(30), 'the run reached the webhook')
+        finally:
+            process.kill()
+            process.wait(30)
+        self.fake.hook_hang.set()
+        self.fake.hook_hang = None
+        # The endpoint recovered meanwhile: the queued ALERT still goes out.
+        self.fake.down.clear()
+        text = self.sent()
+        self.assertIn(f'ALERT endpoint {self.base}/h1/health', text)
+        self.assertIn(f'RESOLVED endpoint {self.base}/h1/health', text)
+        self.assertIsNone(self.sent())
+
+    def test_health_route_redirect_is_a_failure(self):
+        health = f'{self.base}/h1/health {self.base}/r1/health'
+        text = self.sent(MONITOR_HEALTH_URLS=health)
+        self.assertIn(f'ALERT endpoint {self.base}/r1/health', text)
+        self.assertIn('HTTP 302 (redirects are not followed)', text)
+        self.assertNotIn('/h1/', text)
+
+    def test_webhook_redirect_is_not_delivery(self):
+        self.fake.down.add('/h1/health')
+        result = self.run_monitor(code=1, MONITOR_WEBHOOK_URL=f'{self.base}/redirect/{SECRET}')
+        self.assertIn('HTTP 302 (redirects are not followed)', result.stderr)
+        self.assertNotIn('landing', result.stdout + result.stderr)
+        state = json.loads((self.state / 'state.json').read_text())
+        self.assertEqual(len(state['outbox']), 1)
+        self.assertIn('ALERT endpoint', self.sent())
+
+    def test_truncated_answer_fails_one_check_and_the_run_goes_on(self):
+        self.fake.truncated = {'/x/status'}
+        self.fake.down.add('/h1/health')
+        result = self.run_monitor()
+        self.assertIn('FAIL explorer: explorer', result.stdout)
+        self.assertIn('unreachable: IncompleteRead', result.stdout)
+        self.assertIn('ok   bitcoind', result.stdout)
+        self.assertIn('ok   balance', result.stdout)
+        self.assertEqual(len(self.fake.posts), 1)
+        self.assertIn('ALERT endpoint', self.fake.posts[0])
+        self.assertIn('ALERT explorer', self.fake.posts[0])
+
+    def test_dry_run_sends_and_saves_nothing(self):
+        self.fake.down.add('/h1/health')
+        result = self.run_monitor('--dry-run', MONITOR_WEBHOOK_URL='')
+        self.assertIn('would send:', result.stdout)
+        self.assertIn('ALERT endpoint', result.stdout)
+        self.assertEqual(self.fake.posts, [])
+        self.assertFalse(self.state.exists())
+        # A real run afterwards still sees the failure as new.
+        self.assertIn('ALERT endpoint', self.sent())
+        saved = (self.state / 'state.json').read_bytes()
+        self.run_monitor('--dry-run')
+        self.assertEqual((self.state / 'state.json').read_bytes(), saved)
+
+    def test_test_alert_posts_one_message(self):
+        result = self.run_monitor('--test-alert')
+        self.assertIn('delivered', result.stdout)
+        self.assertEqual(len(self.fake.posts), 1)
+        self.assertIn('[test net] test alert', self.fake.posts[0])
+        self.assertFalse(self.state.exists())
+
+    def test_configuration_errors(self):
+        result = self.run_monitor(code=2, MONITOR_WEBHOOK_URL='')
+        self.assertIn('no alert sink', result.stderr)
+        result = self.run_monitor(code=2, MONITOR_STALL_SECONDS='soon')
+        self.assertIn('MONITOR_STALL_SECONDS', result.stderr)
+        result = self.run_monitor(code=2, MONITOR_RUN_SECONDS='10')
+        self.assertIn('MONITOR_RUN_SECONDS must be more than MONITOR_TIMEOUT_SECONDS + 5', result.stderr)
+        # The budget fits inside the unit's TimeoutStartSec, which systemd enforces.
+        unit = (MONITOR / 'glass-mainnet-monitor.service').read_text()
+        self.assertIn('TimeoutStartSec=4min\n', unit)
+        self.run_monitor('--dry-run', MONITOR_RUN_SECONDS='235')
+        result = self.run_monitor(code=2, MONITOR_RUN_SECONDS='236')
+        self.assertIn('MONITOR_RUN_SECONDS must be at most 235', result.stderr)
+        # Every checked URL is one the HTTP client requests.
+        for setting, bad in [('MONITOR_HEALTH_URLS', 'data:text/plain,ok'),
+                             ('MONITOR_HEALTH_URLS', 'https://wallet.example:port/health'),
+                             ('MONITOR_EXPLORER_URL', 'file:///srv/status'),
+                             ('MONITOR_METRICS_URL', 'wallet.example/monitor/bitcoin'),
+                             # A base's appended path would land in its query or fragment.
+                             ('MONITOR_EXPLORER_URL', 'https://wallet.example/explorer-api?key=1'),
+                             ('MONITOR_EXPLORER_URL', 'https://wallet.example/explorer-api#x')]:
+            result = self.run_monitor(code=2, **{setting: bad})
+            self.assertIn(f'{setting}: {bad!r} is not an http or https URL', result.stderr)
+        # A health URL is requested as it is: a query there is the operator's.
+        self.run_monitor('--dry-run', MONITOR_HEALTH_URLS=f'{self.base}/h1/health?full=1')
+        # A malformed URL is refused without being echoed (run_monitor checks
+        # SECRET is absent from the output).
+        for bad in [f'hooks.example/{SECRET}', f'ftp://hooks.example/{SECRET}', f'http:///{SECRET}',
+                    f'http://[{SECRET}/x', f'https://hooks.example:port/{SECRET}',
+                    f'https://hooks.example:99999/{SECRET}']:
+            for args in [(), ('--test-alert',)]:
+                result = self.run_monitor(*args, code=2, MONITOR_WEBHOOK_URL=bad)
+                self.assertIn('MONITOR_WEBHOOK_URL must be an http or https URL', result.stderr)
+        self.assertEqual(self.fake.posts, [])
+
+    # --- Telegram ---------------------------------------------------------
+
+    def telegram(self, **env):
+        return {'MONITOR_WEBHOOK_URL': '', 'MONITOR_TELEGRAM_BOT_TOKEN': TOKEN,
+                'MONITOR_TELEGRAM_CHAT_ID': GROUP, 'MONITOR_TELEGRAM_API': f'{self.base}/tg', **env}
+
+    def test_telegram_gets_the_alerts_in_the_group(self):
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**self.telegram())
+        self.assertEqual(len(self.fake.tg_sent), 1)
+        chat, text = self.fake.tg_sent[0]
+        self.assertEqual(chat, GROUP)
+        self.assertIn(f'[test net] ALERT endpoint {self.base}/h2/health', text)
+        self.assertEqual(self.fake.posts, [], 'no webhook POST')
+        self.fake.down.clear()
+        self.run_monitor(**self.telegram())
+        self.assertIn('RESOLVED endpoint', self.fake.tg_sent[1][1])
+
+    def test_a_long_batch_is_split_to_fit_and_none_is_sent_twice(self):
+        # Long health URLs make each ALERT long; 12 of them pass 4096.
+        path = 'h1/' + 'x' * 400
+        self.fake.down.add('h1')
+        urls = ' '.join(f'{self.base}/{path}/{n}' for n in range(12))
+        self.fake.tg_fail_after = 1
+        result = self.run_monitor(code=1, MONITOR_HEALTH_URLS=urls, **self.telegram())
+        self.assertIn('Too Many Requests', result.stderr)
+        self.assertEqual(len(self.fake.tg_sent), 1)
+        first = self.fake.tg_sent[0][1]
+        self.assertLessEqual(len(first.encode('utf-16-le')) // 2, 4096)
+        self.fake.tg_fail_after = None
+        self.run_monitor(MONITOR_HEALTH_URLS=urls, **self.telegram())
+        texts = [text for _, text in self.fake.tg_sent]
+        self.assertGreater(len(texts), 2)
+        lines = [line for text in texts for line in text.split('\n')]
+        alerts = [line for line in lines if 'ALERT endpoint' in line]
+        self.assertEqual(len(alerts), 12, 'each alert once, none twice')
+        for text in texts:
+            self.assertLessEqual(len(text.encode('utf-16-le')) // 2, 4096)
+        state = json.loads((self.state / 'state.json').read_text())
+        self.assertEqual(state['outbox'], [])
+
+    def test_a_refusal_with_ok_false_is_not_delivery(self):
+        self.fake.down.add('/h2/health')
+        self.fake.tg_ok = False
+        result = self.run_monitor(code=1, **self.telegram())
+        self.assertIn('did not accept', result.stderr)
+        self.fake.tg_ok = True
+        self.run_monitor(**self.telegram())
+        self.assertIn('ALERT endpoint', self.fake.tg_sent[0][1])
+
+    def test_a_group_that_became_a_supergroup_keeps_getting_alerts(self):
+        self.fake.down.add('/h2/health')
+        self.fake.tg_moved = {GROUP: -1009876543210}
+        result = self.run_monitor(**self.telegram())
+        self.assertIn('-1009876543210', result.stderr)
+        self.assertEqual(self.fake.tg_sent[0][0], '-1009876543210')
+        self.fake.down.clear()
+        self.run_monitor(**self.telegram())
+        self.assertEqual([chat for chat, _ in self.fake.tg_sent], ['-1009876543210'] * 2)
+
+    def test_test_alert_reaches_telegram(self):
+        result = self.run_monitor('--test-alert', **self.telegram())
+        self.assertIn('test alert delivered', result.stdout)
+        self.assertIn('test alert', self.fake.tg_sent[0][1])
+        self.assertFalse((self.state / 'state.json').exists())
+        wrong = self.run_monitor('--test-alert', code=1,
+                                 **self.telegram(MONITOR_TELEGRAM_BOT_TOKEN='99:wrong'))
+        self.assertIn('HTTP 401: Unauthorized', wrong.stderr)
+
+    def test_find_telegram_chat_names_the_one_group(self):
+        def update(kind, chat, **extra):
+            return {'update_id': len(self.fake.tg_updates), kind: {'chat': chat, **extra}}
+        group = {'id': -4011, 'type': 'group', 'title': 'alerts'}
+        self.fake.tg_updates = [
+            update('message', {'id': 42, 'type': 'private'}, text='/start'),
+            update('my_chat_member', group, new_chat_member={'status': 'member'}),
+            update('my_chat_member', {'id': -4022, 'type': 'group', 'title': 'old'},
+                   new_chat_member={'status': 'member'}),
+            update('my_chat_member', {'id': -4022, 'type': 'group', 'title': 'old'},
+                   new_chat_member={'status': 'left'}),
+            update('message', group, migrate_to_chat_id=-1004011),
+        ]
+        env = self.telegram(MONITOR_TELEGRAM_CHAT_ID='')
+        found = self.run_monitor('--find-telegram-chat', **env)
+        self.assertEqual(found.stdout.strip(), '-1004011', 'the supergroup the group became')
+        self.fake.tg_updates.append(update('message', {'id': -4033, 'type': 'supergroup',
+                                                       'title': 'other'}, text='hi'))
+        several = self.run_monitor('--find-telegram-chat', code=1, **env)
+        self.assertIn('several groups', several.stderr)
+        self.assertIn('-4033  other', several.stderr)
+        self.fake.tg_updates = []
+        none = self.run_monitor('--find-telegram-chat', code=1, **env)
+        self.assertIn('no group', none.stderr)
+
+    def test_a_refusal_quoting_the_token_never_shows_any_of_it(self):
+        # Cut at 300 characters, the quote would end inside the token.
+        for quote in (TOKEN, TOKEN.split(':')[1]):
+            self.fake.tg_refusal = (400, 'x' * (296 - len(quote) // 2) + quote)
+            result = self.run_monitor('--test-alert', code=1, **self.telegram())
+            self.assertIn('HTTP 400', result.stderr)
+            self.assertNotIn('tg-s3', result.stderr)
+
+    def test_a_slow_refusal_is_read_within_the_request_timeout(self):
+        self.fake.tg_drip_refusal = True
+        start = time.monotonic()
+        result = self.run_monitor('--test-alert', code=1, MONITOR_TIMEOUT_SECONDS='2', **self.telegram())
+        self.assertLess(time.monotonic() - start, 4.5)
+        self.assertIn('HTTP 401', result.stderr)
+
+    def test_find_telegram_chat_refuses_a_full_page_and_counts_leaving_a_supergroup(self):
+        env = self.telegram(MONITOR_TELEGRAM_CHAT_ID='')
+        group = {'id': -4011, 'type': 'group', 'title': 'alerts'}
+        self.fake.tg_updates = [{'update_id': n, 'message': {'chat': group, 'text': '/x'}}
+                                for n in range(100)]
+        full = self.run_monitor('--find-telegram-chat', code=1, **env)
+        self.assertIn('more recent updates than one answer holds', full.stderr)
+        self.assertEqual(full.stdout, '')
+        supergroup = {'id': -1004011, 'type': 'supergroup', 'title': 'alerts'}
+        self.fake.tg_updates = [
+            {'update_id': 1, 'my_chat_member': {'chat': group, 'new_chat_member': {'status': 'member'}}},
+            {'update_id': 2, 'message': {'chat': group, 'migrate_to_chat_id': -1004011}},
+            {'update_id': 3, 'my_chat_member': {'chat': supergroup, 'new_chat_member': {'status': 'left'}}},
+        ]
+        gone = self.run_monitor('--find-telegram-chat', code=1, **env)
+        self.assertIn('no group', gone.stderr)
+
+    def test_a_new_destination_hears_of_every_check_still_failing(self):
+        self.fake.down.add('/h2/health')
+        self.assertIn('ALERT endpoint', self.sent())
+        self.run_monitor(**self.telegram())
+        self.assertEqual(len(self.fake.tg_sent), 1)
+        text = self.fake.tg_sent[0][1]
+        self.assertIn(f'ALERT endpoint {self.base}/h2/health', text)
+        self.assertIn('alerts now come here', text)
+        self.run_monitor(**self.telegram())
+        self.assertEqual(len(self.fake.tg_sent), 1, 'told once, not every run')
+        self.fake.down.clear()
+        self.run_monitor(**self.telegram())
+        self.assertIn('RESOLVED endpoint', self.fake.tg_sent[1][1])
+        self.assertEqual(len(self.fake.posts), 1, 'the old webhook hears nothing more')
+
+    def test_the_handoff_alert_comes_before_a_recovery_or_a_reminder(self):
+        # Recovered on the first run after the switch: ALERT, then RESOLVED.
+        self.fake.down.add('/h2/health')
+        self.assertIn('ALERT endpoint', self.sent())
+        self.fake.down.clear()
+        self.run_monitor(**self.telegram())
+        lines = self.fake.tg_sent[0][1].split('\n')
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('ALERT endpoint', lines[0])
+        self.assertIn('alerts now come here', lines[0])
+        self.assertIn('RESOLVED endpoint', lines[1])
+
+    def test_a_queued_reminder_follows_the_handoff_alert(self):
+        self.fake.down.add('/h2/health')
+        self.assertIn('ALERT endpoint', self.sent(MONITOR_REPEAT_SECONDS='1'))
+        time.sleep(1.2)
+        self.fake.hook_status = 500
+        self.run_monitor(code=1, MONITOR_REPEAT_SECONDS='1')
+        self.run_monitor(MONITOR_REPEAT_SECONDS='1', **self.telegram())
+        lines = self.fake.tg_sent[0][1].split('\n')
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('ALERT endpoint', lines[0])
+        self.assertIn('STILL FAILING endpoint', lines[1])
+
+    def test_find_telegram_chat_reads_a_move_from_either_group(self):
+        group = {'id': -4011, 'type': 'group', 'title': 'alerts'}
+        supergroup = {'id': -1004011, 'type': 'supergroup', 'title': 'alerts'}
+        self.fake.tg_updates = [
+            {'update_id': 1, 'my_chat_member': {'chat': group, 'new_chat_member': {'status': 'member'}}},
+            {'update_id': 2, 'message': {'chat': supergroup, 'migrate_from_chat_id': -4011}},
+        ]
+        found = self.run_monitor('--find-telegram-chat', **self.telegram(MONITOR_TELEGRAM_CHAT_ID=''))
+        self.assertEqual(found.stdout.strip(), '-1004011')
+
+
+    def test_a_queued_recovery_says_its_alert_went_elsewhere(self):
+        # The old destination took the ALERT and refused the RESOLVED.
+        self.fake.down.add('/h2/health')
+        self.assertIn('ALERT endpoint', self.sent())
+        self.fake.down.clear()
+        self.fake.hook_status = 500
+        self.run_monitor(code=1)
+        self.run_monitor(**self.telegram())
+        lines = self.fake.tg_sent[0][1].split('\n')
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('RESOLVED endpoint', lines[0])
+        self.assertIn('first reported before alerts came here', lines[0])
+
+    def test_a_recovery_handed_over_twice_says_so_once(self):
+        self.fake.down.add('/h2/health')
+        self.assertIn('ALERT endpoint', self.sent())
+        self.fake.down.clear()
+        self.fake.hook_status = 500
+        self.run_monitor(code=1)
+        self.fake.tg_ok = False
+        self.run_monitor(code=1, **self.telegram())
+        self.fake.hook_status = 200
+        text = self.sent()
+        self.assertIn('RESOLVED endpoint', text)
+        self.assertEqual(text.count('first reported before alerts came here'), 1, text)
+
+    def test_alerts_go_to_the_topic_and_to_general_while_it_is_closed(self):
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42'))
+        self.assertEqual(self.fake.tg_threads, [42])
+        self.assertIn('ALERT endpoint', self.fake.tg_sent[0][1])
+        self.fake.tg_closed = {42}
+        self.fake.down.clear()
+        result = self.run_monitor(**self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42'))
+        self.assertIn('sending to the General topic', result.stderr)
+        self.assertEqual(self.fake.tg_threads, [42, None])
+        text = self.fake.tg_sent[1][1]
+        self.assertIn('RESOLVED endpoint', text)
+        self.assertIn('alert topic 42 is unavailable: Bad Request: TOPIC_CLOSED', text)
+        # The next send tries the topic again.
+        self.fake.tg_closed = set()
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42'))
+        self.assertEqual(self.fake.tg_threads[-1], 42)
+
+    def test_find_telegram_chat_names_the_topic_of_the_newest_message(self):
+        forum = {'id': -1004498157449, 'type': 'supergroup', 'title': 'team', 'is_forum': True}
+        self.fake.tg_updates = [
+            {'update_id': 1, 'my_chat_member': {'chat': forum, 'new_chat_member': {'status': 'member'}}},
+            {'update_id': 2, 'message': {'chat': forum, 'text': '/start@x_bot',
+                                         'message_thread_id': 7, 'is_topic_message': True}},
+        ]
+        env = self.telegram(MONITOR_TELEGRAM_CHAT_ID='')
+        found = self.run_monitor('--find-telegram-chat', **env)
+        self.assertEqual(found.stdout.strip(), '-1004498157449')
+        self.assertIn('MONITOR_TELEGRAM_TOPIC_ID=7', found.stderr)
+        self.assertIn('MAINNET_MONITOR_TELEGRAM_TOPIC_ID', found.stderr)
+        # A newer message in General: no topic to suggest.
+        self.fake.tg_updates.append({'update_id': 3, 'message': {'chat': forum, 'text': 'hi'}})
+        general = self.run_monitor('--find-telegram-chat', **env)
+        self.assertEqual(general.stdout.strip(), '-1004498157449')
+        self.assertNotIn('TOPIC_ID', general.stderr)
+
+    def test_a_topic_needs_the_bot_and_a_number(self):
+        for env in (self.telegram(MONITOR_TELEGRAM_TOPIC_ID='Monitor'),
+                    self.telegram(MONITOR_TELEGRAM_TOPIC_ID='0'),
+                    {'MONITOR_TELEGRAM_TOPIC_ID': '42'}):
+            result = self.run_monitor('--test-alert', code=2, **env)
+            self.assertIn('is not a topic id', result.stderr)
+
+    def test_the_test_alert_must_reach_the_topic_itself(self):
+        self.fake.tg_closed = {42}
+        result = self.run_monitor('--test-alert', code=1, **self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42'))
+        self.assertIn('test alert not delivered', result.stderr)
+        self.assertIn('TOPIC_CLOSED', result.stderr)
+        self.assertEqual(self.fake.tg_sent, [], 'General is no substitute for a deploy check')
+
+    def test_an_outage_first_reported_in_general_says_so_in_the_topic(self):
+        env = self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42')
+        self.fake.tg_closed = {42}
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**env)
+        self.assertEqual(self.fake.tg_threads, [None])
+        self.assertIn('ALERT endpoint', self.fake.tg_sent[0][1])
+        # The topic reopens; the outage ends.
+        self.fake.tg_closed = set()
+        self.fake.down.clear()
+        self.run_monitor(**env)
+        self.assertEqual(self.fake.tg_threads[-1], 42)
+        self.assertIn('RESOLVED endpoint', self.fake.tg_sent[-1][1])
+        self.assertIn('first reported in General', self.fake.tg_sent[-1][1])
+        # The next outage opens in the topic: no note.
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**env)
+        self.fake.down.clear()
+        self.run_monitor(**env)
+        self.assertEqual(self.fake.tg_threads[-2:], [42, 42])
+        self.assertNotIn('first reported in General', self.fake.tg_sent[-1][1])
+
+    def test_find_telegram_chat_shows_topics_and_honors_the_chosen_group(self):
+        def message(ident, title, thread):
+            return {'chat': {'id': ident, 'type': 'supergroup', 'title': title, 'is_forum': True},
+                    'text': '/start@x_bot', 'message_thread_id': thread, 'is_topic_message': True}
+        self.fake.tg_updates = [{'update_id': 1, 'message': message(-1001, 'team', 2006)},
+                                {'update_id': 2, 'message': message(-1002, 'other', 9)}]
+        several = self.run_monitor('--find-telegram-chat', code=1, **self.telegram(MONITOR_TELEGRAM_CHAT_ID=''))
+        self.assertIn('-1001  team  (newest message in topic 2006)', several.stderr)
+        self.assertIn('-1002  other  (newest message in topic 9)', several.stderr)
+        chosen = self.run_monitor('--find-telegram-chat', **self.telegram(MONITOR_TELEGRAM_CHAT_ID='-1001'))
+        self.assertEqual(chosen.stdout.strip(), '-1001')
+        self.assertIn('MONITOR_TELEGRAM_TOPIC_ID=2006', chosen.stderr)
+
+    def test_a_new_outage_queued_after_one_reported_in_general_has_no_note(self):
+        env = self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42')
+        self.fake.tg_closed = {42}
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**env)
+        self.assertEqual(self.fake.tg_threads, [None])
+        # The topic reopens, but Telegram takes nothing for three runs: the
+        # first outage ends, a second opens and ends.
+        self.fake.tg_closed = set()
+        self.fake.tg_ok = False
+        for down in (False, True, False):
+            if down:
+                self.fake.down.add('/h2/health')
+            else:
+                self.fake.down.clear()
+            self.run_monitor(code=1, **env)
+        self.fake.tg_ok = True
+        self.run_monitor(**env)
+        lines = self.fake.tg_sent[-1][1].split('\n')
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn('RESOLVED endpoint', lines[0])
+        self.assertIn('first reported in General', lines[0])
+        self.assertIn('ALERT endpoint', lines[1])
+        self.assertIn('RESOLVED endpoint', lines[2])
+        self.assertNotIn('first reported in General', lines[2])
+
+    def test_a_recovery_after_an_alert_sent_to_general_this_run_says_so(self):
+        # One long URL: its ALERT and its RESOLVED cannot share a message.
+        url = f'{self.base}/h1/{"x" * 2500}'
+        env = self.telegram(MONITOR_TELEGRAM_TOPIC_ID='42', MONITOR_HEALTH_URLS=url)
+        self.fake.down.add('h1')
+        self.fake.tg_ok = False
+        self.run_monitor(code=1, **env)
+        self.fake.tg_ok = True
+        self.fake.down.clear()
+        self.fake.tg_close_once = {42}
+        self.run_monitor(**env)
+        self.assertEqual(self.fake.tg_threads, [None, 42])
+        self.assertIn('ALERT endpoint', self.fake.tg_sent[0][1])
+        self.assertIn('RESOLVED endpoint', self.fake.tg_sent[1][1])
+        self.assertIn('first reported in General', self.fake.tg_sent[1][1])
+
+    def test_find_telegram_chat_never_stands_in_for_the_chosen_group(self):
+        def message(ident, thread):
+            return {'chat': {'id': ident, 'type': 'supergroup', 'title': 't', 'is_forum': True},
+                    'text': '/start@x_bot', 'message_thread_id': thread, 'is_topic_message': True}
+        self.fake.tg_updates = [{'update_id': 1, 'message': message(-1002, 9)}]
+        absent = self.run_monitor('--find-telegram-chat', code=1, **self.telegram(MONITOR_TELEGRAM_CHAT_ID='-1001'))
+        self.assertIn('nothing from the chosen group -1001', absent.stderr)
+        self.assertEqual(absent.stdout, '')
+        # A full page: the chosen group is there, but its newest topic may not be.
+        self.fake.tg_updates = [{'update_id': n, 'message': message(-1001, 7)} for n in range(100)]
+        full = self.run_monitor('--find-telegram-chat', **self.telegram(MONITOR_TELEGRAM_CHAT_ID='-1001'))
+        self.assertEqual(full.stdout.strip(), '-1001')
+        self.assertIn('no topic can be named', full.stderr)
+        self.assertNotIn('TOPIC_ID=7', full.stderr)
+
+    def test_find_telegram_chat_follows_the_chosen_group_by_old_id_or_username(self):
+        moved = {'update_id': 1, 'message': {
+            'chat': {'id': -1001, 'type': 'supergroup', 'title': 't', 'username': 'Alerts_Group',
+                     'is_forum': True},
+            'migrate_from_chat_id': -42}}
+        start = {'update_id': 2, 'message': {
+            'chat': {'id': -1001, 'type': 'supergroup', 'title': 't', 'is_forum': True},
+            'text': '/start@x_bot', 'message_thread_id': 2006, 'is_topic_message': True}}
+        self.fake.tg_updates = [moved, start]
+        self.fake.tg_usernames = {'@alerts_group': -1001}
+        for chosen in ('-42', '@alerts_group'):
+            result = self.run_monitor('--find-telegram-chat', **self.telegram(MONITOR_TELEGRAM_CHAT_ID=chosen))
+            self.assertEqual(result.stdout.strip(), '-1001', chosen)
+            self.assertIn('MONITOR_TELEGRAM_TOPIC_ID=2006', result.stderr)
+
+    def test_find_telegram_chat_names_no_topic_from_a_full_page(self):
+        def message(n, ident):
+            return {'update_id': n, 'message': {
+                'chat': {'id': ident, 'type': 'supergroup', 'title': 't', 'is_forum': True},
+                'text': 'hi', 'message_thread_id': 7, 'is_topic_message': True}}
+        self.fake.tg_updates = [message(n, -1001 - n % 2) for n in range(100)]
+        result = self.run_monitor('--find-telegram-chat', code=1, **self.telegram(MONITOR_TELEGRAM_CHAT_ID=''))
+        self.assertIn('-1001  t', result.stderr)
+        self.assertIn('-1002  t', result.stderr)
+        self.assertNotIn('topic 7', result.stderr)
+
+    def test_find_telegram_chat_asks_telegram_who_holds_a_username(self):
+        # The updates show the name on the group, but it has since dropped it.
+        self.fake.tg_updates = [{'update_id': 1, 'message': {
+            'chat': {'id': -1001, 'type': 'supergroup', 'title': 't', 'username': 'old_name',
+                     'is_forum': True},
+            'text': '/start@x_bot', 'message_thread_id': 2006, 'is_topic_message': True}}]
+        result = self.run_monitor('--find-telegram-chat', code=1,
+                                  **self.telegram(MONITOR_TELEGRAM_CHAT_ID='@old_name'))
+        self.assertIn('could not find the chosen group @old_name', result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertNotIn('TOPIC_ID', result.stderr)
+
+    def test_telegram_settings_are_checked(self):
+        both = self.run_monitor('--test-alert', code=2, **self.telegram(MONITOR_WEBHOOK_URL=f'{self.base}/hook/{SECRET}'))
+        self.assertIn('not both', both.stderr)
+        no_chat = self.run_monitor(code=2, **self.telegram(MONITOR_TELEGRAM_CHAT_ID=''))
+        self.assertIn('no alert sink', no_chat.stderr)
+        bad = self.run_monitor(code=2, **self.telegram(MONITOR_TELEGRAM_BOT_TOKEN='tg-s3cr3t_7f2c9a\nX=1'))
+        self.assertIn('not a bot token', bad.stderr)
+        self.assertNotIn('tg-s3cr3t', bad.stderr)
+        chat = self.run_monitor(code=2, **self.telegram(MONITOR_TELEGRAM_CHAT_ID='group'))
+        self.assertIn('is not a chat id', chat.stderr)
+
+
+class MainnetMonitorFiles(unittest.TestCase):
+    def test_no_host_url_or_address_is_built_in(self):
+        for path in [SCRIPT, *UNITS]:
+            # Telegram's Bot API is the one fixed service, the same for
+            # every operator.
+            text = path.read_text().replace('"https://api.telegram.org"', '')
+            for word in ['mempool.space', 'blockstream', 'mutinynet', 'shieldedcsv', '2.29.129.43',
+                         '89.167.40.38', '://']:
+                self.assertNotIn(word, text.lower(), f'{path.name} names {word}')
+            self.assertIsNone(re.search(r'\b\d{1,3}(\.\d{1,3}){3}\b', text), path.name)
+            self.assertIsNone(re.search(r'\b(bc1|tb1|bcrt1)[02-9ac-hj-np-z]{6,}', text), path.name)
+
+    def test_unit_runs_keyless_with_both_environment_files(self):
+        service = UNITS[0].read_text()
+        for line in ['Type=oneshot', 'DynamicUser=yes', 'StateDirectory=glass-mainnet-monitor',
+                     'EnvironmentFile=/etc/glass-mainnet-monitor/monitor.env',
+                     'EnvironmentFile=/etc/glass-mainnet-monitor/webhook.env',
+                     'ExecStart=/usr/bin/python3 /opt/glass-mainnet-monitor/mainnet-monitor.py',
+                     'NoNewPrivileges=yes', 'ProtectSystem=strict',
+                     'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX']:
+            self.assertIn(f'\n{line}\n', service)
+        self.assertIn('\nOnUnitActiveSec=5min\n', UNITS[1].read_text())
+
+    def test_example_names_every_setting_but_the_sink(self):
+        # The sink's secrets go in webhook.env; MONITOR_TELEGRAM_API is for tests.
+        sink = {'MONITOR_WEBHOOK_URL', 'MONITOR_TELEGRAM_BOT_TOKEN', 'MONITOR_TELEGRAM_CHAT_ID',
+                'MONITOR_TELEGRAM_TOPIC_ID'}
+        read = set(re.findall(r'"(MONITOR_[A-Z_]+)"', SCRIPT.read_text()))
+        example = (MONITOR / 'monitor.env.example').read_text()
+        listed = set(re.findall(r'(?m)^(MONITOR_[A-Z_]+)=', example))
+        self.assertEqual(read - sink - {'MONITOR_TELEGRAM_API', 'MONITOR_STATE_DIR'}, listed)
+        for setting in sink:
+            self.assertNotIn(f'{setting}=', example)
+
+
+
+if __name__ == '__main__':
+    unittest.main()

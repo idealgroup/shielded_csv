@@ -763,6 +763,7 @@ async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() 
         interval: 1,
         fees: crate::da::fees::FeePolicy::FIXED_MIN_RELAY,
         data_dir: None,
+        address_file: None,
         key: None,
         sequencing: Some((key, Duration::from_millis(1))),
     });
@@ -1027,6 +1028,7 @@ fn startup_over_a_publisher_log_of_another_version_exits_66() {
             interval: 1,
             fees: crate::da::fees::FeePolicy::FIXED_MIN_RELAY,
             data_dir: None,
+            address_file: None,
             key: Some(test_publisher()),
             sequencing: None,
         });

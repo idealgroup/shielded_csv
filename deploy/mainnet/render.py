@@ -1,5 +1,6 @@
 """Build the node, Caddy site and browser settings from one public configuration."""
 from pathlib import Path
+import ipaddress
 import os
 import re
 import subprocess
@@ -20,10 +21,25 @@ def required(name, pattern):
     return value
 
 
+def monitor_sources():
+    """The addresses the external monitor reads the Bitcoin metrics from:
+    MAINNET_MONITOR_SOURCE_IPS, one or more IPv4 or IPv6 addresses or
+    networks, space-separated, none of them everyone."""
+    sources = os.environ.get("MAINNET_MONITOR_SOURCE_IPS", "").split()
+    try:
+        networks = [ipaddress.ip_network(source) for source in sources]
+    except ValueError:
+        networks = []
+    if not networks or any(network.prefixlen == 0 for network in networks):
+        raise SystemExit("invalid or missing MAINNET_MONITOR_SOURCE_IPS")
+    return " ".join(str(network) for network in networks)
+
+
 def render(out, network, build):
     host = required("WALLET_HOST", HOST)
     faucet = required("FAUCET_HOST", HOST)
     validator = required("VALIDATOR_SERVICE_KEY", r"[a-fA-F0-9]{98}").lower()
+    sources = monitor_sources()
     height = required("SCAN_START_HEIGHT", r"[1-9][0-9]{0,9}")
     clients = {name: required(name, r"[A-Za-z0-9._~-]{1,256}") for name in
                ("GITHUB_CLIENT_ID", "X_CLIENT_ID")}
@@ -47,6 +63,7 @@ def render(out, network, build):
     text = re.sub(r'"(GITHUB_CLIENT_ID|X_CLIENT_ID)"', lambda m: '"' + clients[m[1]] + '"', text)
     config.write_text(text, encoding="utf-8")
     site = (DEPLOY / "mainnet/site.caddy").read_text(encoding="utf-8")
+    site = site.replace("MONITOR_SOURCE_IPS", sources)
     (out / "site.caddy").write_text(site.replace("WALLET_HOST", host).replace("FAUCET_HOST", faucet),
                                     encoding="utf-8")
     subprocess.run([sys.executable, DEPLOY / "staging/network-json.py", "--mainnet", host, faucet,

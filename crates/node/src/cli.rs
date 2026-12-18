@@ -234,6 +234,8 @@ struct PublisherSettings {
     /// What its publications pay on a Bitcoin DA.
     fees: crate::da::fees::FeePolicy,
     data_dir: Option<std::path::PathBuf>,
+    /// Where the node writes its DA funding address at each start.
+    address_file: Option<std::path::PathBuf>,
     /// Under L1 sequencing, the identity this publisher signs its DA
     /// bundles and receipts with; `None` under validator sequencing, where
     /// the validator is the publisher.
@@ -1046,6 +1048,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 interval,
                 fees,
                 data_dir: file.publisher.data_dir,
+                address_file: file.publisher.address_file,
                 key: publisher_signer,
                 sequencing: (sequencing == Sequencing::Validator)
                     .then(|| validator_key.clone().map(|key| (key, block_time)))
@@ -3472,6 +3475,40 @@ async fn run_memory(settings: Settings, ledger_start: LedgerStart) -> anyhow::Re
 /// What a mainnet node checks of its bitcoind before it opens its ledger:
 /// that the node follows mainnet. Returns the height below which it has
 /// pruned every block, if it prunes, for [`check_pruned_blocks`].
+/// Write `address` and a newline to `path` whole, mode 0644: to a new file
+/// beside it, then renamed over it. A rename replaces a link at `path`
+/// rather than following it, and fails on a directory there.
+fn write_address_file(path: &std::path::Path, address: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    // Only a file this call created is removed on failure: one already at
+    // the temporary name (create_new refuses it) is not this call's.
+    let mut file = options.open(&temporary)?;
+    let written = (|| {
+        // The mode given at creation is masked by the umask (0077 under the
+        // mainnet unit): set it outright.
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        file.write_all(format!("{address}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 async fn check_mainnet_bitcoind(
     backend: &crate::da::network::BitcoinNetwork,
     settings: &Settings,
@@ -3605,6 +3642,18 @@ async fn run_bitcoin(
                 .map_err(|e| anyhow::anyhow!("watching the publisher address in bitcoind: {e}"))?;
         }
         println!("publisher address: {}", da.address());
+        // For a local monitor; never worth refusing a start over.
+        if let Some(path) = settings
+            .publisher
+            .as_ref()
+            .and_then(|p| p.address_file.as_ref())
+            && let Err(e) = write_address_file(path, &da.address().to_string())
+        {
+            eprintln!(
+                "warning: writing the publisher address to {}: {e}",
+                path.display()
+            );
+        }
     }
 
     let services = build_services(&settings, da, &ledger_start)?;
@@ -3652,6 +3701,59 @@ mod tests {
     use super::*;
     use glass_core::ledger::LedgerRef;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[cfg(unix)]
+    #[test]
+    fn the_address_file_is_written_whole_and_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("glass-address-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("publisher-address");
+        // 0644 whatever the umask: the writer sets the mode outright.
+        write_address_file(&path, "bc1pexample").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc1pexample\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        // Replaced at the next start, a link there replaced rather than
+        // followed, and no temporary file left behind.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "private").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        write_address_file(&path, "bc1pnext").unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "private");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "bc1pnext\n");
+        // A directory there is an error, and it keeps what it holds.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), "kept").unwrap();
+        assert!(write_address_file(&path, "bc1pnext").is_err());
+        assert_eq!(std::fs::read_to_string(path.join("keep")).unwrap(), "kept");
+        std::fs::remove_dir_all(&path).unwrap();
+        // A file already at the temporary name is not this call's: the
+        // write fails and leaves it.
+        let taken = dir.join(format!(".publisher-address.{}.tmp", std::process::id()));
+        std::fs::write(&taken, "another's").unwrap();
+        assert!(write_address_file(&path, "bc1pnext").is_err());
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "another's");
+        std::fs::remove_file(&taken).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_claim_log_of_another_verifier_is_not_a_stale_data_directory() {
@@ -4965,6 +5067,7 @@ payout_secret = "{}"
                 interval: 1,
                 fees: crate::da::fees::FeePolicy::FIXED_MIN_RELAY,
                 data_dir: dir("publisher"),
+                address_file: None,
                 key: Some(test_publisher()),
                 sequencing: None,
             }),

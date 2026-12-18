@@ -23,6 +23,7 @@ FILES = {
     "identity.py", "payouts.mjs", "glass-mainnet-app.service",
     "glass-mainnet-faucet.service", "glass-mainnet-ip-intel.service",
     "glass-mainnet-ip-intel.timer", "glass-mainnet-payouts.service",
+    "bitcoin-metrics.py", "glass-mainnet-metrics.service",
 }
 
 

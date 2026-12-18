@@ -168,6 +168,9 @@ interval = 2
 # this says. Only a bundle the ledger can still accept something from gets a
 # new fee: not one whose sigils have all expired.
 #fee_bump_blocks = 0
+# On a Bitcoin DA, a file the node writes its DA funding address to at each
+# start (mode 0644, replaced whole), for a local monitor. Unset: none.
+#address_file = "/run/glass-node/publisher-address"
 # State directory. Leave unset with da = "memory": the in-memory chain is gone
 # on restart, so a persisted ledger would no longer match it.
 #data_dir = ".data/publisher"

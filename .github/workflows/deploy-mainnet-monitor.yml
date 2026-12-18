@@ -1,0 +1,115 @@
+name: Deploy the mainnet monitor
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/deploy-mainnet-monitor.yml
+      - deploy/mainnet-monitor/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-mainnet-monitor
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, chat-demo]
+    environment: staging
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the monitor on staging
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          # The public mainnet wallet's host, a repository variable the
+          # mainnet deploy uses too: the monitor's URLs are on it.
+          MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
+          # The alerts' Telegram bot (from @BotFather) and, optionally, its
+          # group's id (without one, the installer finds the group) and the
+          # forum topic in it (without one, the General topic).
+          TELEGRAM_BOT_TOKEN: ${{ secrets.MAINNET_MONITOR_TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.MAINNET_MONITOR_TELEGRAM_CHAT_ID }}
+          TELEGRAM_TOPIC_ID: ${{ vars.MAINNET_MONITOR_TELEGRAM_TOPIC_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ && -n "$DEPLOY_HOST_KEY" && -n "$DEPLOY_SSH_KEY" ]] || {
+            echo '::error::The staging Environment needs DEPLOY_HOST, DEPLOY_HOST_KEY and DEPLOY_SSH_KEY.'
+            exit 1
+          }
+          [[ "$MAINNET_WALLET_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || {
+            echo '::error::The repository variable MAINNET_WALLET_HOST must name the public mainnet wallet host.'
+            exit 1
+          }
+          if [[ -n "$TELEGRAM_BOT_TOKEN" && ! "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+            echo '::error::MAINNET_MONITOR_TELEGRAM_BOT_TOKEN is not a bot token as @BotFather gives it.'
+            exit 1
+          fi
+          if [[ -n "$TELEGRAM_CHAT_ID" && ! "$TELEGRAM_CHAT_ID" =~ ^-?[0-9]+$ ]]; then
+            echo '::error::MAINNET_MONITOR_TELEGRAM_CHAT_ID must be a chat id, such as -1001234567890.'
+            exit 1
+          fi
+          if [[ -n "$TELEGRAM_TOPIC_ID" && ! "$TELEGRAM_TOPIC_ID" =~ ^[1-9][0-9]{0,9}$ ]]; then
+            echo '::error::MAINNET_MONITOR_TELEGRAM_TOPIC_ID must be a topic id, a positive number.'
+            exit 1
+          fi
+
+          umask 077
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/deploy-mainnet-monitor.XXXXXXXXXX")
+          staged=
+          cleanup() {
+            if [[ -n "$staged" ]]; then
+              ssh -F "$ssh_dir/config" deploy "rm -rf -- '$staged'" || true
+            fi
+            rm -rf -- "$ssh_dir"
+          }
+          trap cleanup EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_HOST_KEY" > "$ssh_dir/known_hosts"
+          cat > "$ssh_dir/config" <<CFG
+          Host deploy
+            HostName $DEPLOY_HOST
+            User root
+            BatchMode yes
+            ConnectTimeout 15
+            IdentityFile "$ssh_dir/key"
+            IdentitiesOnly yes
+            UserKnownHostsFile "$ssh_dir/known_hosts"
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+          CFG
+
+          package=$(ssh -F "$ssh_dir/config" deploy 'mktemp -d /tmp/glass-mainnet-monitor.XXXXXXXXXX')
+          [[ "$package" =~ ^/tmp/glass-mainnet-monitor\.[A-Za-z0-9]{10}$ ]] || {
+            echo '::error::The staging host returned an invalid package directory.'
+            exit 1
+          }
+          staged=$package
+          scp -F "$ssh_dir/config" deploy/mainnet-monitor/{install.sh,mainnet-monitor.py,glass-mainnet-monitor.service,glass-mainnet-monitor.timer} "deploy:$staged/"
+
+          # The settings: monitor.env from the example, on the wallet host,
+          # and webhook.env (the bot) when the Environment holds its token.
+          # Without the token, the host keeps the webhook.env it has.
+          sed "s/MAINNET_HOST/$MAINNET_WALLET_HOST/g" deploy/mainnet-monitor/monitor.env.example > "$ssh_dir/monitor.env"
+          settings=("$ssh_dir/monitor.env")
+          if [[ -n "$TELEGRAM_BOT_TOKEN" ]]; then
+            printf 'MONITOR_TELEGRAM_BOT_TOKEN=%s\n' "$TELEGRAM_BOT_TOKEN" > "$ssh_dir/webhook.env"
+            if [[ -n "$TELEGRAM_CHAT_ID" ]]; then
+              printf 'MONITOR_TELEGRAM_CHAT_ID=%s\n' "$TELEGRAM_CHAT_ID" >> "$ssh_dir/webhook.env"
+            fi
+            if [[ -n "$TELEGRAM_TOPIC_ID" ]]; then
+              printf 'MONITOR_TELEGRAM_TOPIC_ID=%s\n' "$TELEGRAM_TOPIC_ID" >> "$ssh_dir/webhook.env"
+            fi
+            settings+=("$ssh_dir/webhook.env")
+          fi
+          scp -F "$ssh_dir/config" "${settings[@]}" "deploy:$staged/"
+          ssh -F "$ssh_dir/config" deploy "bash '$staged/install.sh' '$staged'"
