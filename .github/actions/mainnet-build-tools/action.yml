@@ -1,5 +1,5 @@
 name: Install the hosted mainnet build tools
-description: Install the pinned tools for the production build
+description: Install the same pinned tools for the production build and its cold rehearsal
 runs:
   using: composite
   steps:

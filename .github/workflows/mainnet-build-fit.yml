@@ -1,0 +1,78 @@
+# Measure the dispatch's frozen main SHA with synthetic configuration only.
+# All build outputs stay on this runner.
+name: Measure the mainnet build on a standard hosted runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      accelerated_x86:
+        description: Exercise the native PCLMULQDQ and SSE4.1 release profile
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: >-
+      github.event.repository.private == true &&
+      github.repository_id == '1179041667' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      vars.MAINNET_OPERATOR_ID != '' && github.actor_id == vars.MAINNET_OPERATOR_ID
+    concurrency:
+      group: mainnet-build-fit
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MAINNET_WALLET_HOST: wallet.example.invalid
+      MAINNET_FAUCET_HOST: faucet.example.invalid
+      MAINNET_MONITOR_SOURCE_IPS: 192.0.2.7
+      MAINNET_WITHDRAWALS: deferred
+      MAINNET_SCAN_START_HEIGHT: '880000'
+      MAINNET_GITHUB_CLIENT_ID: fixture-github
+      MAINNET_X_CLIENT_ID: fixture-x
+      # Public bytes for the fixture only. No signing key is generated or used.
+      MAINNET_VALIDATOR_SERVICE_KEY: '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30'
+      ACCELERATED_X86: ${{ inputs.accelerated_x86 }}
+      FIRST_START: 'true'
+    steps:
+      - name: Confirm the hosted runner image
+        env:
+          HOST_ENV: ${{ runner.environment }}
+        run: |
+          . /etc/os-release
+          [[ "$HOST_ENV" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 &&
+             "$ID" == ubuntu && "$VERSION_ID" == 24.04 && "$(uname -m)" == x86_64 ]] || exit 1
+          echo "Runner: $RUNNER_ARCH $PRETTY_NAME, image ${ImageVersion:-unknown}, $(nproc) available CPUs"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Start resource measurements
+        id: measure
+        run: python3 deploy/mainnet/measure-build-fit.py start
+      - uses: ./.github/actions/mainnet-build-tools
+      - name: Render the synthetic site and wallet
+        run: |
+          stage=$(mktemp -d "$RUNNER_TEMP/mainnet-fit.XXXXXXXXXX")
+          echo "INPUTS=$stage" >> "$GITHUB_ENV"
+          python3 deploy/mainnet/render.py "$stage" web/client/network.json "${GITHUB_SHA::7}"
+      - name: Build the selected native prover
+        run: bash deploy/mainnet/build-native.sh
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+      - name: Build and verify the web app and SDK
+        working-directory: web
+        run: bash ../deploy/mainnet/build-web.sh
+      - name: Package the synthetic release
+        run: bash deploy/mainnet/package-release.sh
+      - name: Verify the package against the receiver
+        run: |
+          python3 -I deploy/mainnet/check-fit-package.py "$INPUTS" "$GITHUB_SHA"
+      - name: Report build resource measurements
+        if: always() && steps.measure.outcome == 'success'
+        run: python3 deploy/mainnet/measure-build-fit.py report
