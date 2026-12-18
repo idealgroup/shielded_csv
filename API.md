@@ -46,9 +46,19 @@ doubling to an hour. The budgets are per address, so they bound what one
 address can do and not what many can. Not limited: processes on the node's
 host, whether they reach a service on loopback without `X-Forwarded-For`
 (through any local proxy that does not set it, too) or through the public
-proxy from the host's own outbound address exactly (the faucet delivers
-through the courier's public URL; a host behind NAT appears as its NAT's
-address and is limited, the faucet's deliveries with it).
+proxy from the host's own outbound address exactly. A host behind NAT appears as
+its NAT's address and is limited.
+
+On a single host, `[faucet] local_delivery = true` sends sealed payment
+posts directly to the loopback `[courier] addr`. The courier must be
+enabled and its public `url` must exactly match the explicit
+`[faucet] courier`. This avoids competing with public wallets for one caller's
+write and byte budgets when the faucet would reach its own proxy behind
+NAT. Only this host-configured route is direct. The public URL stays in
+each signed payment request. Reads, backups and other callers retain their
+usual routes and budgets. Storage limits, mailbox capacity and delivery
+retry behavior still apply. Leave the setting off (the default) if the
+courier runs elsewhere.
 
 The vRPC's and the archive's inclusion, range and consistency proofs are made
 off the request-serving threads. Range and consistency proofs are made at

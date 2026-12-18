@@ -472,6 +472,9 @@ pub struct FaucetSection {
     /// The courier a claim's payment request must name, where the faucet
     /// delivers; defaults to the wallet's courier.
     pub courier: Option<String>,
+    /// Post faucet payments directly to the co-located [courier] listener.
+    /// Payment requests still have to name its public URL.
+    pub local_delivery: Option<bool>,
     /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
     /// are taken on the `campaign_days` from it. Required with a login
     /// provider, unless `[names]` is enabled, whose sign-ins need none.

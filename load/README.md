@@ -7,13 +7,11 @@ backup uploads and the courier's signed reads). Everything runs against a node o
 network is involved. The services are unaudited demo software, so this tests
 latency, limits and memory, not security.
 
-**Proving is not measured.** The only prover in this repository is the
-stub, the `Mock` `AccountProver` (see "Recursive PCD remains a stub" in
-[status](../docs/status.md)); [MORPS](../docs/morps.md) describes the prover
-that would replace it. No run generates or verifies a real proof, so the
-faucet's welcome and redeem throughput, its CPU and RAM, and any host sizing
-taken from these runs leave proving out. Repeat the runs once a MORPS prover
-is integrated before using their numbers to size a host.
+**Proving depends on the run.** The default remains Mock. For native
+MORPS proofs, generate a public directory with `glass morps keygen` and
+set `LOAD_MORPS_KEYS` to the resulting file. The faucet then proves real
+test payments on the in-memory network. k6's simulated wallets do not
+run browser proving. The older benchmark numbers below used Mock.
 
 ```sh
 nix develop                           # k6 (1.6 to 2.4 work); nix-shell -p jq heaptrack for the extras
@@ -83,9 +81,12 @@ ports never share a node's config, courier files or snapshots.
 `SEQUENCING=validator` runs `load/node-validator.toml` in place of
 `load/node.toml`: validator sequencing as the L2 launch runs it, a ledger
 block every `block_time_ms` (2 s), batches to the memory DA, 1,637-byte
-receipts, under the validator's service key, which its `[validator]` section
-names by a placeholder until one is made with `glass node keygen`, as in
-`load/node.toml`. `PORT_OFFSET` (default 0)
+receipts. For either template, `profile.sh` fills the placeholder with
+a fresh disposable signer generated in each run directory using OpenSSL
+and `glass node keygen`. Allow time for one 65,536-leaf subtree. Keep
+the directory private and never reuse a signer's key or records. When
+running k6 independently pass `-e SEQUENCING=validator` for these receipts.
+The default L1 receipt check still requires 64 bytes. `PORT_OFFSET` (default 0)
 moves every port, Caddy's `18400` too, and the URLs the runners give k6 and
 `flood`, so a run can sit beside a node that holds `18080`-`18130`
 (`PORT_OFFSET=1000`: `19080`-`19130`). On moved ports the default datasets
@@ -341,12 +342,38 @@ the web app (`/`) through Caddy (`deploy/Caddyfile`'s paths and timeouts).
 Seeding and `POST /create` still go direct. On one host every request then
 reaches the node as one address, `127.0.0.1`, and its per-caller limits
 answer most requests `429`. That is what a shared address does, so the run
-measures Caddy's cost for the static app and not capacity. The faucet's
-deliveries through Caddy are limited the same way. On a real host they come
-from its own address, which is exempt. macOS has only `127.0.0.1` on
+measures Caddy's cost for the static app and not capacity. The single-host faucet sends sealed
+payment uploads directly to the local courier by default. Set
+`FAUCET_LOCAL_DELIVERY=false` to measure delivery through the proxy
+instead. macOS has only `127.0.0.1` on
 loopback, so k6's `--local-ips` cannot spread the clients here. A capacity
 run through Caddy needs a second machine, or Linux, where 127/8 is all
 loopback, with many source addresses.
+
+### Checking faucet delivery under shared-address load
+
+Build the release CLI and browser app first. Supply an unused `RUN_DIR`
+per invocation or let the script choose. The reduced fixture counts below
+are for these short scenarios. Each run builds fresh wallet data.
+
+```sh
+mkdir -p target
+target/release/glass morps keygen target/load-morps.bin >/dev/null
+export LOAD_MORPS_KEYS="$PWD/target/load-morps.bin" FAUCET=1 CADDY=1 PROFILER=none
+export LOAD_SIGILS=10000 LOAD_CAS_KEYS=16 LOAD_CAS_STEPS=40 LOAD_FILL_KEYS=4096
+export FAUCET_WELCOMES=700 FAUCET_SIGNINS=90 FAUCET_REDEEMS=8 FAUCET_DRAIN=110
+export NOFILE=65536 FAUCET_NOFILE=65536 WEB_NOFILE=65536
+load/profile.sh faucet -e MODE=steady -e RATE=2 -e DURATION=15 -e REDEEM_RATE=0 -e SIGNIN_EVERY=10
+load/profile.sh faucet -e MODE=steady -e RATE=10 -e DURATION=25 -e REDEEM_RATE=12 -e SIGNIN_EVERY=10
+WEB=1 load/profile.sh spike -e LEVELS=10,25 -e STEP_SECS=12 -e GRACE_SECS=12 -e TABS=900 -e TX_RATE=10 -e WALLET_VUS=120
+```
+
+Compare `delivered` and `faucet courier HTTP 429 responses` independently
+of `backups_rate_limited` and the publisher's `backlogged` count. The
+spike checks every public backup and still fails on throttled uploads.
+For a low-rate control use `LEVELS=1,2`, `TABS=20` and `TX_RATE=1`.
+Keep the shared-address test as a pressure check. Confirm capacity with
+independent client addresses and the intended Linux services before launch.
 
 ### Measured on this M4 Mac
 

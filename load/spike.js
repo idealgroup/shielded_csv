@@ -125,6 +125,7 @@ const proofsDone = new Counter('proofs_delivered');
 const proofsFull = new Counter('proofs_full');
 const skipped = new Counter('backups_skipped');
 const backupsFull = new Counter('backups_full');
+const backupsLimited = new Counter('backups_rate_limited');
 const exhausted = new Counter('data_exhausted');
 // The level's length, recorded for table.sh's rates.
 const stepSecs = new Gauge('step_secs');
@@ -174,6 +175,11 @@ levels.forEach((level, i) => {
   for (const s of services) thresholds[`http_req_duration{level:${level},name:health ${s}}`] = [`p(99)<${CANARY_P99_MS}`];
   for (const r of routes) thresholds[`http_req_duration{level:${level},name:${r}}`] = [`p(95)<${r === 'web wasm' ? P95_WASM_MS : r === 'web create' ? P95_CREATE_MS : P95_MS}`];
   thresholds[`http_req_failed{level:${level}}`] = [`rate<${ERR_RATE}`];
+  // Separate shared-address throttling from service failures. These
+  // counters are diagnostic only. Every existing threshold still applies.
+  for (const route of ['courier POST list', 'courier PUT backup', 'vrpc consistency', 'vrpc range', 'publisher POST /tx']) {
+    thresholds[`http_reqs{level:${level},name:${route},status:429}`] = ['count>=0'];
+  }
   // Correctness, per level: every check passed, no operational /create
   // failure, no new wallet's backup refused full, and no level out of data.
   t('checks', ['rate==1']);
@@ -262,6 +268,7 @@ export function wallet(data) {
     responseCallback: http.expectedStatuses(204, 507),
   });
   if (put.status === 507) backupsFull.add(1);
+  if (put.status === 429) backupsLimited.add(1);
   check(put, { 'backup stored': (r) => r.status === 204 });
 }
 

@@ -163,6 +163,23 @@ impl ReqwestTransport {
         Arc::new(Self::default())
     }
 
+    /// For direct local delivery only. Neither proxy settings nor redirects
+    /// may send a local upload outside the configured listener.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn direct() -> SharedTransport {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .expect("reqwest client builds with valid timeouts");
+        Arc::new(Self {
+            unforwarded: http.clone(),
+            http,
+        })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     async fn complete(
         builder: reqwest::RequestBuilder,
@@ -886,6 +903,21 @@ mod tests {
     }
 
     const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    #[tokio::test]
+    async fn direct_delivery_refuses_redirects() {
+        let (url, seen) = listen(|path| match path {
+            "/moved" => OK.to_owned(),
+            _ => redirect("307 Temporary Redirect", "/moved"),
+        });
+        let response = ReqwestTransport::direct()
+            .post(&url, "application/octet-stream", b"sealed".to_vec(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 307);
+        assert_eq!(seen.recv().unwrap().2, b"sealed");
+        assert!(seen.try_recv().is_err());
+    }
 
     /// For `post_unforwarded`, a 307 or 308 to another origin would resend
     /// the body there: the request fails instead, and the other origin sees

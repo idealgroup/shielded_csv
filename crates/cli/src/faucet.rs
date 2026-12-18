@@ -1069,8 +1069,31 @@ async fn wait_for_delivery(delivery_due: &Notify) {
     }
 }
 
+fn local_delivery(file: &Config) -> anyhow::Result<Option<SocketAddr>> {
+    if !file.faucet.local_delivery.unwrap_or(false) {
+        return Ok(None);
+    }
+    let courier = &file.courier;
+    anyhow::ensure!(
+        courier.enable == Some(true) && courier.url.is_some() && courier.url == file.faucet.courier,
+        "[faucet] local_delivery requires an enabled [courier] with the same explicit public URL"
+    );
+    let addr: SocketAddr = courier
+        .addr
+        .as_deref()
+        .context("[faucet] local_delivery requires [courier] addr")?
+        .parse()
+        .context("parsing [courier] addr for local delivery")?;
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "[faucet] local_delivery requires a loopback courier listener"
+    );
+    Ok(Some(addr))
+}
+
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
+    let local = local_delivery(&file)?;
     let network = args.network.network(&file)?;
     let prover = NetworkProver::new(&network.consensus, file.morps_keys()?.as_deref())?;
     match args.command {
@@ -1112,6 +1135,13 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
         )
         .await?,
     );
+    if let Some(addr) = local {
+        faucet
+            .wallet
+            .lock()
+            .await
+            .set_local_delivery(&faucet.courier, addr)?;
+    }
     if let Some(names) = faucet.names() {
         let names = names.clone();
         tokio::spawn(async move {
@@ -3263,6 +3293,35 @@ mod tests {
     use super::*;
     use glass_core::date::date_of_day as date;
     use glass_wallet::transport::ReqwestTransport;
+
+    #[test]
+    fn local_delivery_requires_matching_public_urls_and_an_enabled_loopback_listener() {
+        let mut file = Config::default();
+        assert_eq!(local_delivery(&file).unwrap(), None);
+        file.faucet.local_delivery = Some(true);
+        assert!(local_delivery(&file).is_err());
+        file.courier.enable = Some(true);
+        file.courier.url = Some("https://wallet.example/courier".into());
+        file.faucet.courier = file.courier.url.clone();
+        for bad in [
+            "0.0.0.0:9510",
+            "192.0.2.1:9510",
+            "localhost:9510",
+            "[::1]:0",
+        ] {
+            file.courier.addr = Some(bad.into());
+            assert!(local_delivery(&file).is_err());
+        }
+        for addr in ["[::1]:9510", "127.0.0.1:9510", "127.0.0.3:9510"] {
+            file.courier.addr = Some(addr.into());
+            assert_eq!(local_delivery(&file).unwrap(), Some(addr.parse().unwrap()));
+        }
+        file.courier.enable = Some(false);
+        assert!(local_delivery(&file).is_err());
+        file.courier.enable = Some(true);
+        file.faucet.courier = Some("https://wallet.example/other".into());
+        assert!(local_delivery(&file).is_err());
+    }
 
     #[test]
     fn only_github_is_asked_for_its_account_picker() {

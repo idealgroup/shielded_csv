@@ -15,7 +15,7 @@
 //! `X-Forwarded-For` (processes on this host reaching a service directly, or
 //! through a local proxy that does not name its client), and requests from
 //! this host's own outbound address, exactly (its own processes reaching a
-//! service through the public proxy, as the faucet does the courier). A host
+//! service through the public proxy). A host
 //! behind NAT reaches the proxy from its NAT's address, which is limited.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -322,6 +322,31 @@ mod tests {
         // An amount above the burst is charged the burst.
         spend(caller(3), (Budget::Listed, None, 10_000)).unwrap();
         assert!(spend(caller(3), (Budget::Listed, None, 1)).is_err());
+    }
+
+    #[test]
+    fn shared_public_writes_stay_limited_independently_of_local_deliveries() {
+        let peer = Some("127.0.0.1:9510".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, 4096.into());
+        let backup = format!("/backup/{}", "cd".repeat(32));
+        let charge = |headers: &HeaderMap| {
+            if let Some(caller) = super::caller(peer, headers) {
+                for cost in costs(&Method::PUT, &backup, headers) {
+                    spend(caller, cost)?;
+                }
+            }
+            Ok::<_, u64>(())
+        };
+        let mut forwarded = headers.clone();
+        forwarded.insert("x-forwarded-for", "203.0.113.87".parse().unwrap());
+        for _ in 0..30 {
+            charge(&forwarded).unwrap();
+        }
+        assert!(charge(&forwarded).is_err());
+        assert_eq!(super::caller(peer, &headers), None);
+        forwarded.insert("x-forwarded-for", "203.0.113.88".parse().unwrap());
+        charge(&forwarded).unwrap();
     }
 
     #[test]
