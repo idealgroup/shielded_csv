@@ -1245,39 +1245,40 @@ function downloadHandoff(file) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
-
-// Share a transfer's sealed handoff as a file, or save it where files cannot be
-// shared. A payment whose courier has the proof shares a ~200 KB placeholder
-// (recursive proofs are stubs). A payment with no courier shares its handoff,
-// fetched ahead with `prepareHandoff`, and counts as delivered once it
-// is shared or saved. The file is made at the tap, from what was prepared,
-// and handed out in the wallet turn that checks it may be, as
-// `handOutRequest` hands out a request: share() is called there before
-// anything else is awaited, which a browser allows while the tap is recent.
+// The first line of the placeholder file earlier builds shared for a payment
+// whose courier carries its proof. Such a file carries no coin; Import a coin
+// proof still recognises one a user saved, and says so.
 const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
 
+// Share a transfer's sealed handoff as a file, or save it where files cannot be
+// shared: the coin proof `prepareHandoff` built ahead from the keyfile, sealed
+// to the payee, the same for every finalised payment whether or not a courier
+// also carries it. The file is made at the tap, from what was prepared, and
+// handed out in the wallet turn that checks it may be, as `handOutRequest`
+// hands out a request: share() is called there before anything else is
+// awaited, which a browser allows while the tap is recent.
+//
 // `view` is the screen's that offers the share; `handoff`, prepared for it
-// (`prepareHandoff`), is shared only for that view and payment. Either file
-// is handed out only while the wallet open is still the one `view` names,
-// checked under its lock before the share or download starts (`bound`):
-// a handoff prepared under a view that matches the screen's still names a
-// wallet another tab may have replaced since. The share is started in that
-// turn and not waited for there; the handoff is marked shared only in the
-// wallet the view names.
-async function shareHandoff(view, id, handoff = null) {
-  if (handoff && (!sameView(handoff.view, view) || handoff.id !== id)) return;
-  const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
-  const content = handoff?.text ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
+// (`prepareHandoff`), is shared only for that view and payment, and nothing
+// is shared without one. The file is handed out only while the wallet open is
+// still the one `view` names, checked under its lock before the share or
+// download starts (`bound`): a handoff prepared under a view that matches the
+// screen's still names a wallet another tab may have replaced since. The
+// share is started in that turn and not waited for there. Only a handoff that
+// is the payment's delivery (`handOver`: the payment has no courier) is
+// marked shared, in the wallet the view names, which counts it as delivered;
+// a courier payment's delivery state is left to its courier.
+async function shareHandoff(view, id, handoff) {
+  if (!handoff || !sameView(handoff.view, view) || handoff.id !== id) return;
   // Named as the wallet file is (`shielded-csv-wallet-<date>.wallet`); Import
   // a coin proof reads any file, whatever its name.
-  const filename = handoff ? `shielded-csv-coin-proof-${new Date().toISOString().slice(0, 10)}.txt` : `shielded-csv-coin-proof-${id}.txt`;
-  const file = new File([content], filename, { type: "text/plain" });
+  const filename = `shielded-csv-coin-proof-${new Date().toISOString().slice(0, 10)}.txt`;
+  const file = new File([handoff.text], filename, { type: "text/plain" });
   // A share that fails falls back to a download, started only once the
   // wallet is checked again under its lock: the share sheet may have been
   // open while another tab replaced the wallet.
   const { handed } = await bound(view, () => ({ handed: handOverHandoff(file, (start) => bound(view, start)) }));
-  if (handoff && (await handed)) await bound(view, (wallet) => wallet.mark_handoff_shared(BigInt(id)));
+  if (handoff.handOver && (await handed)) await bound(view, (wallet) => wallet.mark_handoff_shared(BigInt(id)));
 }
 
 // Whether `file` was handed over: shared, or its download started. Not when
@@ -2468,21 +2469,32 @@ const walletBusy = {
 
 // Prepare a sealed share while the wallet is available, before the gesture,
 // for payment `id` of the wallet `view` names (the history row's), with the
-// view it was prepared under.
-function prepareHandoff(view, id) {
-  return bound(view, async (w) => ({ id, view: viewOf(w), text: await w.prepare_handoff(BigInt(id)) }));
+// view it was prepared under. `handOver`: the file is the payment's delivery
+// (it has no courier), so sharing it marks the payment delivered. The wallet
+// builds the coin proof from its keyfile (`prepare_handoff`, running the
+// network's prover) and seals it to the payee; it refuses a payment not yet
+// finalised, and one whose coin carries a note, which only a courier carries.
+function prepareHandoff(view, id, { handOver = false } = {}) {
+  return bound(view, async (w) => ({ id, view: viewOf(w), handOver, text: await w.prepare_handoff(BigInt(id)) }));
 }
 
 // Receive the coin a payer's sealed handoff carries, into the wallet `view`
-// names, whose settings the file was picked from. A shared placeholder
-// carries none: that coin arrives through the courier.
+// names, whose settings the file was picked from. A placeholder file an
+// earlier build shared carries none (`{ placeholder: true }`): that coin
+// arrives through the courier. A proof of a coin already received is refused
+// by the wallet and changes nothing (`{ alreadyReceived: true }`): the usual
+// case for a courier payment's proof, which the courier delivered first.
 async function importProof(view, file) {
   await ensureReady();
   if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Coin proof file is too large");
   // Keep a leading BOM for the shared wire parser to reject.
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
-  return bound(view, (w) => w.receive(text));
+  return bound(view, (w) => w.receive(text)).catch((e) => {
+    // The wallet's `BalanceError::AlreadyReceived` ("coin already received").
+    if (/coin already received/.test(e?.message ?? "")) return { received: [], alreadyReceived: true };
+    throw e;
+  });
 }
 
 

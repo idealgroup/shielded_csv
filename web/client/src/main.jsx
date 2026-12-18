@@ -1579,34 +1579,51 @@ function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, ke
   );
 }
 
-// One transfer's handoff, among its row's actions: it exists only once the
-// transfer's sigil is on-chain. Until then the action is greyed and a tap or
-// hover says why. A payment with no courier reaches its payee through this
-// action: its sealed handoff is prepared in advance, so the share call starts
-// within the tap.
+// One transfer's handoff, among its row's actions: the payment's coin proof,
+// sealed to its payee, as a file. It exists only once the transfer's sigil is
+// on-chain. Until then the action is greyed and a tap or hover says why. The
+// sealed handoff is prepared in advance (the wallet proves it then), so the
+// share call starts within the tap; while it is being prepared, or if the
+// wallet cannot make one, the action is greyed and says so. A payment with
+// no courier reaches its payee through this action (`handOver`); a courier
+// payment's file is the same proof its courier carries, and sharing it does
+// not change how the payment is delivered.
 // It is the wallet's whose history listed the row (`useWalletView`), and a
 // handoff prepared under another view is not shared.
 function ProofAction({ id, ready, handOver }) {
   const [handoff, setHandoff] = useState(null);
+  const [failed, setFailed] = useState(null);
   const view = useWalletView();
+  // The proof is prepared once per wallet the view names (`sameView`'s
+  // three fields), whatever object carries them: an open row never proves
+  // again because the screen was refreshed.
+  const latest = useRef(view);
+  latest.current = view;
+  const { identity, instance, generation } = view ?? {};
   useEffect(() => {
-    if (!ready || !handOver || !view) return;
+    const at = latest.current;
+    if (!ready || !at) return;
     let active = true;
-    wallet.prepareHandoff(view, id).then((prepared) => {
+    setFailed(null);
+    wallet.prepareHandoff(at, id, { handOver }).then((prepared) => {
       if (active) setHandoff(prepared);
-    }, () => {});
+    }, () => {
+      if (active) setFailed({ id, view: at });
+    });
     return () => { active = false; };
-  }, [ready, handOver, id, view]);
-  const prepared = handOver && handoff?.id === id && sameView(handoff.view, view) ? handoff : null;
-  const shareable = ready && (!handOver || prepared);
-  return shareable ? (
-    <ActivityAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />
-  ) : (
-    <ProofNotReady />
-  );
+  }, [ready, handOver, id, identity, instance, generation]);
+  const prepared = handoff?.id === id && handoff.handOver === handOver && sameView(handoff.view, view) ? handoff : null;
+  if (ready && prepared) {
+    return <ActivityAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />;
+  }
+  if (!ready) return <ProofNotReady />;
+  const unavailable = failed?.id === id && sameView(failed.view, view);
+  return unavailable
+    ? <ProofNotReady name="Proof file unavailable" text={handOver ? "This wallet could not make this payment's proof file." : "This payment's proof reaches the payee through its courier, not as a file."} />
+    : <ProofNotReady name="Preparing proof" text="Preparing this payment's proof file…" />;
 }
 
-function ProofNotReady() {
+function ProofNotReady({ name = "Proof not ready yet", text = "Proof comes once the sigil is on-chain." }) {
   const [open, setOpen] = useState(false);
   const hovered = useRef(false);
   const hover = (over) => (event) => {
@@ -1622,9 +1639,9 @@ function ProofNotReady() {
         onOpenChange={(next) => setOpen(next || hovered.current)}
         side="top"
         className="w-[200px] p-2.5! text-[12px] leading-snug"
-        trigger={<ActivityAction icon={SHARE_ICON} label="Proof" name="Proof not ready yet" />}
+        trigger={<ActivityAction icon={SHARE_ICON} label="Proof" name={name} />}
       >
-        Proof comes once the sigil is on-chain.
+        {text}
       </Popover>
     </span>
   );
@@ -1647,7 +1664,9 @@ function ImportProof() {
     if (!file) return;
     try {
       const result = await wallet.importProof(view, file);
-      show(result.placeholder ? "Placeholder" : result.received.length ? "Imported" : "Nothing new");
+      // A placeholder file from an earlier build holds no coin: its payment
+      // came through the courier.
+      show(result.placeholder ? "Placeholder: no coin" : result.alreadyReceived ? "Already received" : result.received.length ? "Imported" : "Nothing new");
     } catch {
       show("Failed");
     }

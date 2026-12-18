@@ -227,6 +227,8 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, paidIntroduced: book.paidIntroduced, publicationFailure: null }),
     backupError: () => null,
+    // A finalised payment's sealed handoff, prepared for its row's Proof.
+    prepareHandoff: async (id, { handOver = false } = {}) => ({ id, handOver, text: "sealed" }),
     storedMnemonic: async () => "alpha beta gamma",
     backupWords: async () => "alpha beta gamma",
     // How each request of this wallet's own stands, as its history says:
@@ -415,7 +417,11 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     payMany: async (view, intents, options = {}) => bind(() => ({ payMany: (...args) => wallet.payMany(...args) }), "payMany")(view, intents.map(asBefore), { ...options, reviewed: intents }),
   };
   const boundWallet = new Proxy({}, {
-    get: (_, name) => name in paying ? paying[name] : BOUND.has(name) ? bind(() => wallet, name)
+    get: (_, name) => name in paying ? paying[name]
+      // A prepared handoff carries the view it was prepared under, as the
+      // adapter's does.
+      : name === "prepareHandoff" ? async (view, ...args) => ({ ...(await bind(() => wallet, name)(view, ...args)), view })
+      : BOUND.has(name) ? bind(() => wallet, name)
       : name === "contactBook" ? contactBook : name === "withdrawals" ? withdrawals : name === "faucetTokens" ? faucetTokens
       : name === "getHistory" || name === "getBalance" ? listing(() => wallet, name)
       : wallet[name],
@@ -6960,6 +6966,9 @@ test("real App: Home and Activity show inline actions for one transaction at a t
       assert.equal(Boolean(app.button("View activity")), tab === "Home");
       assert.deepEqual(groups(), []);
       await app.expand("SETTLED PAYMENT");
+      // Its proof file is being prepared, then offered: a courier
+      // payment's is its real sealed handoff too.
+      await act(async () => { await tick(); await tick(); });
       assert.deepEqual(actionNames(), [["This payment's sigil in the explorer", "Pay again", "Share handoff"]]);
       const first = groups()[0].closest("li").querySelector("button[aria-expanded]");
       assert.equal(first.getAttribute("aria-expanded"), "true");

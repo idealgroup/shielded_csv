@@ -183,6 +183,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     receive: async (text) => {
       assert.ok(lock.holding, "handoffs are received under the wallet lock");
       receivedHandoffs.push(text);
+      // `receiveError`: the wallet refuses the handoff with this message.
+      if (fixture.receiveError) throw new Error(fixture.receiveError);
       return { received: [] };
     },
     reopen: async () => { if (!values.has(KEYFILE)) throw new Error("no wallet at localStorage[glass_wallet_keyfile]"); return instance(storedOwner()); },
@@ -994,15 +996,25 @@ test("the revision recorded as saved is the one in the exported file", async () 
 });
 
 test("a browser handoff import passes unmodified text to the shared wire parser", async () => {
-  const { adapter, receivedHandoffs } = harness();
+  const { adapter, receivedHandoffs, fixture } = harness();
   await adapter.unlockStored();
   const handoff = `glass-handoff-v1:${"ab".repeat(128)}`;
   const inputs = [handoff, `${handoff}\r\n`, `\ufeff${handoff}`, ` ${handoff}`, `${handoff}\n\n`];
   for (const input of inputs) {
     await adapter.importProof(await viewOf(adapter), new File([input], "any-name.bin"));
   }
-  const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "glass-coin-proof-1.txt");
+  // A placeholder an earlier build shared is recognised, and never parsed.
+  const placeholder = new File(["Shielded CSV coin proof for transfer 1\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n...."], "shielded-csv-coin-proof-1.txt");
   assert.equal((await adapter.importProof(await viewOf(adapter), placeholder)).placeholder, true);
+  // A courier payment's proof file for a coin the courier already brought:
+  // the wallet refuses it, and the import says so rather than failing.
+  fixture.receiveError = "coin already received";
+  const again = await adapter.importProof(await viewOf(adapter), new File([handoff], "again.txt"));
+  assert.deepEqual([again.alreadyReceived, again.received.length], [true, 0]);
+  fixture.receiveError = "handoff is malformed";
+  await assert.rejects(adapter.importProof(await viewOf(adapter), new File([handoff], "bad.txt")), /malformed/);
+  fixture.receiveError = null;
+  inputs.push(handoff, handoff);
   await assert.rejects(adapter.importProof(await viewOf(adapter), new File([new Uint8Array([0xff])], "invalid.txt")), /utf-8/i);
   await assert.rejects(adapter.importProof(await viewOf(adapter), {
     size: HANDOFF_FILE_LIMIT + 1,
@@ -1244,7 +1256,7 @@ test("a prepared handoff is handed out only while the wallet it was prepared in 
   const { adapter, fixture } = app;
   await adapter.unlockStored();
   const view = await viewOf(adapter);
-  const handoff = await adapter.prepareHandoff(view, 3);
+  const handoff = await adapter.prepareHandoff(view, 3, { handOver: true });
   // Another tab restores an older backup of the same words: the screen's
   // view and the handoff's still match each other, and name a wallet no
   // longer open.
@@ -1253,13 +1265,33 @@ test("a prepared handoff is handed out only while the wallet it was prepared in 
   await assert.rejects(adapter.shareHandoff(view, 3, handoff), (e) => e.walletChanged === true);
   assert.deepEqual(shared, [], "the handoff is neither shared nor saved");
   assert.deepEqual(fixture.walletCalls, [], "nor marked shared");
-  await assert.rejects(adapter.shareHandoff(view, 3), (e) => e.walletChanged === true);
-  assert.deepEqual(shared, [], "nor is its placeholder");
-  // Prepared in the wallet open now, it is shared and marked.
+  // Without a prepared handoff nothing is shared: there is no placeholder.
   const now = await viewOf(adapter);
-  await adapter.shareHandoff(now, 3, await adapter.prepareHandoff(now, 3));
+  await adapter.shareHandoff(now, 3);
+  assert.deepEqual(shared, [], "nothing is shared without a prepared handoff");
+  assert.deepEqual(fixture.walletCalls, [], "nor marked shared");
+  // Prepared in the wallet open now, it is shared and marked.
+  await adapter.shareHandoff(now, 3, await adapter.prepareHandoff(now, 3, { handOver: true }));
   assert.deepEqual(shared.map((name) => name.replace(/\d{4}-\d{2}-\d{2}/, "<date>")), ["shielded-csv-coin-proof-<date>.txt"]);
   assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), ["prepare_handoff", "mark_handoff_shared"]);
+});
+
+test("a courier payment's proof file is the wallet's sealed handoff, and sharing it leaves its delivery alone", async () => {
+  const shared = [];
+  const share = async ({ files }) => { shared.push({ name: files[0].name, text: await files[0].text() }); };
+  const app = harness({ sharedDb: new Map(), share });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  fixture.walletCalls.length = 0;
+  const handoff = await adapter.prepareHandoff(view, 3);
+  assert.equal(handoff.handOver, false);
+  await adapter.shareHandoff(view, 3, handoff);
+  assert.deepEqual(shared.map(({ name, text }) => [name.replace(/\d{4}-\d{2}-\d{2}/, "<date>"), text]), [["shielded-csv-coin-proof-<date>.txt", "sealed"]], "the real sealed handoff, not a placeholder");
+  assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), ["prepare_handoff"], "the payment is not marked delivered");
+  // A handoff prepared for another payment is not shared under this one.
+  await adapter.shareHandoff(view, 4, handoff);
+  assert.equal(shared.length, 1);
 });
 
 test("a share the browser refuses is saved instead, and one the user closes is not", async () => {
@@ -1269,7 +1301,7 @@ test("a share the browser refuses is saved instead, and one the user closes is n
     const { adapter, fixture } = app;
     await adapter.unlockStored();
     const view = await viewOf(adapter);
-    const handoff = await adapter.prepareHandoff(view, 3);
+    const handoff = await adapter.prepareHandoff(view, 3, { handOver: true });
     fixture.walletCalls.length = 0;
     await adapter.shareHandoff(view, 3, handoff);
     assert.deepEqual(app.downloads.map((file) => file.replace(/\d{4}-\d{2}-\d{2}/, "<date>")), saved ? ["shielded-csv-coin-proof-<date>.txt"] : [], `${name}: ${saved ? "downloaded" : "nothing saved"}`);
@@ -1284,7 +1316,7 @@ test("a share that fails after another copy of the wallet is put in place saves 
   const { adapter, fixture } = app;
   await adapter.unlockStored();
   const view = await viewOf(adapter);
-  const handoff = await adapter.prepareHandoff(view, 3);
+  const handoff = await adapter.prepareHandoff(view, 3, { handOver: true });
   const sharing = adapter.shareHandoff(view, 3, handoff);
   // The share sheet is open while another tab restores the same words.
   await new Promise((resolve) => setTimeout(resolve, 0));
