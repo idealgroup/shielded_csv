@@ -4376,12 +4376,29 @@ impl<P: AccountProver> Wallet<P> {
     /// Ratchet that recorded the finalisation checked. The prover proves
     /// under its own consensus window `B`.
     pub fn coin_proof(&self, code: &CoinCode) -> Result<SentCoin<P>, WalletError> {
+        self.coin_proof_reusing(code, None)
+    }
+
+    /// A delivery pass may have just prepared another coin of this same
+    /// finalisation. Only reuse a preparation made locally by this wallet.
+    /// The coin and its opening are always rebuilt from the requested index.
+    pub(crate) fn coin_proof_reusing(
+        &self,
+        code: &CoinCode,
+        previous: Option<&Prepared<P>>,
+    ) -> Result<SentCoin<P>, WalletError> {
         let index = self
             .finalised_coin_index(code)
             .ok_or(WalletError::NotFinalised)?;
         let (k, finalisation) = self
             .finalisation_for(index)
             .ok_or(WalletError::NotFinalised)?;
+        if let Some(prepared) = previous
+            && prepared.uniqueness_window == self.uniqueness_window()
+            && prepared.statement == PrepareStatement::Finalised(*finalisation)
+        {
+            return Ok(self.sent_coin(prepared.clone(), index));
+        }
         let witness = PrepareWitness::Finalised {
             finalisation: *finalisation,
             opening: self
@@ -7292,6 +7309,58 @@ mod tests {
         let a = three.send(wallet(2).address(), Value(3)).unwrap();
         let b = four.send(wallet(2).address(), Value(4)).unwrap();
         assert_ne!(a.seed, b.seed);
+    }
+
+    #[test]
+    fn delivery_reuses_only_the_same_finalisation_and_reopens_each_coin() {
+        let mut archive = test_archive();
+        let (mut alice, mut bob, mut carol) = (wallet(1), wallet(2), wallet(3));
+        alice.mint(Value(10)).unwrap();
+        let first = alice.send(bob.address(), Value(2)).unwrap();
+        let second = alice.send(carol.address(), Value(3)).unwrap();
+        let tx = alice.sign().unwrap();
+        land(&mut alice, &mut archive, 0, &tx);
+
+        let one = alice.coin_proof(&CoinCode::new(&first)).unwrap();
+        let code = CoinCode::new(&second);
+        let two = alice
+            .coin_proof_reusing(&code, Some(&one.prepared))
+            .unwrap();
+        assert_eq!(one.prepared, two.prepared);
+        assert_ne!(one.coin, two.coin);
+        assert_ne!(one.opening, two.opening);
+        let mut swapped = two.clone();
+        swapped.opening = one.opening.clone();
+        assert!(swapped.check(&alice.prover).is_err());
+        credit(&mut bob, &archive, &one).unwrap();
+        credit(&mut carol, &archive, &two).unwrap();
+        assert_eq!(bob.balance(), Value(2));
+        assert_eq!(carol.balance(), Value(3));
+
+        // A fresh pass after a restart needs no cached material. A proof
+        // under a different consensus window cannot supply this handoff.
+        let mut alice = Wallet::from_keyfile(&alice.to_keyfile()).unwrap();
+        assert_eq!(alice.coin_proof(&code).unwrap(), two);
+        let mut wrong = one.prepared.clone();
+        wrong.uniqueness_window += 1;
+        assert_eq!(alice.coin_proof_reusing(&code, Some(&wrong)).unwrap(), two);
+
+        let (later, tx) = pay_on(&mut alice, &archive, bob.address(), Value(1));
+        let later = CoinCode::new(&later);
+        assert_eq!(
+            alice.coin_proof_reusing(&later, Some(&one.prepared)),
+            Err(WalletError::NotFinalised)
+        );
+        land(&mut alice, &mut archive, 1, &tx);
+        let another = alice
+            .coin_proof_reusing(&later, Some(&one.prepared))
+            .unwrap();
+        assert_ne!(another.prepared.statement, one.prepared.statement);
+        assert!(another.check(&alice.prover).is_ok());
+        let earlier = alice
+            .coin_proof_reusing(&code, Some(&another.prepared))
+            .unwrap();
+        assert_eq!(earlier, two);
     }
 
     /// The coin proof is the sender's own account validity proof around the

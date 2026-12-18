@@ -715,7 +715,8 @@ pub fn genesis_roots(n: u64) -> Option<StateRoot> {
 /// verifier that refuses Mock's proofs); with `reblind`, every account it
 /// returns is opened by a fresh blind (the given one plus one), as a prover
 /// that rerandomizes its output commitment would; with `refuses_genesis`, it
-/// proves no genesis account but verifies as Mock.
+/// proves no genesis account but verifies as Mock. It counts the prepare
+/// proofs it makes on each thread ([`Shim::prepares`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shim {
     pub mock: crate::relations::Mock,
@@ -724,7 +725,17 @@ pub struct Shim {
     pub refuses_genesis: bool,
 }
 
+thread_local! {
+    static SHIM_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Shim {
+    /// How many prepare proofs a [`Shim`] has made on this thread: a test
+    /// on a single-threaded runtime reads how often a flow proved.
+    pub fn prepares() -> usize {
+        SHIM_PREPARES.with(std::cell::Cell::get)
+    }
+
     /// Mock's behaviour, with every switch off.
     pub fn new(mock: crate::relations::Mock) -> Self {
         Self {
@@ -914,6 +925,7 @@ mod shim {
             witness: &PrepareWitness,
             seed: [u8; 32],
         ) -> Result<Prepared<Self>, RelationError> {
+            super::SHIM_PREPARES.with(|n| n.set(n.get() + 1));
             self.mock
                 .prepare(&to_mock(account), witness, seed)
                 .map(|prepared| prepared_to(&prepared))
