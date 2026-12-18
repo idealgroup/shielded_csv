@@ -173,6 +173,11 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
+  The bridge's acknowledgement and payout keys can come from `GLASS_BRIDGE_SECRET`
+  and `GLASS_BRIDGE_PAYOUT_SECRET`. A funded mainnet bridge runs as a separate,
+  loopback-only [follower](../deploy/mainnet/private-bridge.md) with an explicit
+  `[bridge.provider]` policy. It pins the validator's public service key and uses the
+  same MORPS verifier for claim admission and log replay.
   The bridge pays no Lightning: that is the Lightning payout service's.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
@@ -235,7 +240,7 @@ refuses what would publish nothing or put that bitcoin at risk: `da_publish = "a
 key, the publisher's and the bridge's, including their demo defaults, and a publisher a
 non-signing node pins by `[publisher] pubkey`; the validator's service key has no demo
 default, and a release build reads no test key file),
-`[bridge] payout_secret` (it would pay real bitcoin for unbacked coins), and a
+`[bridge] payout_secret` outside a private payout follower, and a
 `[bitcoind] url` off the loopback interface (JSON-RPC is plain HTTP; reach a remote node
 through an SSH tunnel). At startup it then refuses a `bitcoind` whose
 `getblockchaininfo` names another chain than `main`.

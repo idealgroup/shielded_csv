@@ -13,6 +13,7 @@ pub mod lightning;
 mod limit;
 pub mod lnurl;
 pub mod payout;
+pub mod provider;
 pub mod publications;
 pub mod publisher;
 pub mod rpc;

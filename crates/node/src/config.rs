@@ -274,6 +274,14 @@ pub struct ValidatorSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeSection {
+    /// `[bridge.provider]`: the pinned policy under which this bridge pays
+    /// real bitcoin on mainnet, for a separate payout follower only: its
+    /// network ID, lifetime budget in sats, 08:00 UTC opening, and for a
+    /// rehearsal a fixed recipient script ([`crate::provider::Provider`]).
+    /// Set, the node must be a mainnet follower with this bridge enabled;
+    /// startup refuses it beside any service but a loopback vRPC, or under
+    /// any other bridge or gate policy. Unset on every other bridge.
+    pub provider: Option<crate::provider::Provider>,
     /// Whether the node runs this service.
     pub enable: Option<bool>,
     /// Address the bridge binds its REST API on.
@@ -285,7 +293,8 @@ pub struct BridgeSection {
     /// bridge refuses to start with neither set.
     pub lightning: Option<String>,
     /// The bridge's *signing* key (hex) — what it acknowledges claims with.
-    /// Unset means the fixed demo key.
+    /// Unset reads the environment variable `GLASS_BRIDGE_SECRET`, then
+    /// uses the fixed demo key. The file wins over the environment.
     pub secret: Option<String>,
     /// `D`: the L1 confirmations the DA block carrying a sigil's block needs
     /// before its withdrawals are paid; default 1.
