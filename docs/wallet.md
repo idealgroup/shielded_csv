@@ -5205,6 +5205,9 @@ local prepare proof during a pass, starting from a handoff an earlier pass
 prepared when one is kept. A coin can reuse it only for the identical
 finalisation (pending root and count, publication root and count) and consensus
 window. Each recipient gets its own coin, opening and encrypted message.
+Each payment ID names its position in wallet history. Opening a wallet checks
+that the saved IDs match those positions. Acknowledging an out-of-range ID
+returns a missing-payment error on both native and browser wallets.
 Normal delivery prepares up to 16 transfers under one wallet lock, releases
 the lock for the courier calls, then saves their individual outcomes in one
 wallet revision. A lock covers at most one fresh prepare proof: transfers that
