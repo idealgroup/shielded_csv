@@ -4021,7 +4021,15 @@ enable = true
         // refusal and the fee settings' checks, and stops at the chain
         // question.
         let node = dir.join("node");
+        // The node reads its MORPS key file at start and decodes it only for
+        // the bridge, which the deployed config leaves off.
+        let morps_keys = dir.join("morps-keys.bin");
+        std::fs::write(&morps_keys, b"").unwrap();
         let rendered = include_str!("../../../deploy/glass_coins_mainnet.toml")
+            .replace(
+                "/etc/glasscoins/morps-keys.bin",
+                morps_keys.to_str().unwrap(),
+            )
             .replace(
                 "da = \"bitcoin\"\n",
                 &format!("da = \"bitcoin\"\nsecret = \"{}\"\n", "5a".repeat(32)),
