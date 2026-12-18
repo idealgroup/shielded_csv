@@ -4,9 +4,9 @@ Read for ledger, accumulator, retention, persistence, or proof-serving changes.
 See [HTTP routes](../API.md) and the [protocol specification](spec.md).
 The history accumulator also has a [design paper](history-accumulator.pdf)
 and its [LaTeX source](history-accumulator.tex), which, like the figure
-`spec/ledger.png`, describe the accumulator before consensus version 23: an
-MMR over the block leaves with a sparse Merkle window and binary sigil trees,
-not the 4-ary trees below.
+`spec/ledger.png`, describe an earlier design using an MMR over the block
+leaves, a sparse Merkle window and binary sigil trees. The implementation
+uses the 4-ary trees below.
 
 ## Consensus state (one accumulator, block-structured)
 
@@ -231,13 +231,13 @@ A permit is used once, so a later loss of the ledger is refused instead of
 started over. A permit found beside a checkpointed ledger, left by a crash
 between the checkpoint and its removal, is removed at start-up; one that
 cannot be removed stops the node (status 1), so none stays valid under a
-serving node. The key needs a `data_dir`. Unset, as on development and test
-nodes and on a staging node just after a reset, a directory without a
-checkpoint starts a new ledger as before. Every ordinary staging upgrade
-sets the key and supplies no permit (`deploy/staging/preserve-network.py`),
-so an upgraded staging node is guarded. Under the key, a node whose directory was set aside after a
-status-65 refusal starts with no checkpoint too, so that re-sync needs a
-permit as well.
+serving node. This setting requires a `data_dir`. Without the setting, a
+directory with no checkpoint starts a new ledger. Staging uses that behaviour
+only for an explicit reset. An in-place staging upgrade installs the guard
+with no permit and requires an existing checkpoint
+(`deploy/staging/preserve-network.py`, `deploy/staging/upgrade.sh`). A
+guarded node also needs a permit to re-sync into a fresh directory after
+a status-65 refusal.
 
 A disk-backed ledger keeps the history tree's complete nodes in completion
 order (`history/`), the archival sigil
@@ -265,8 +265,8 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 31; a directory written in an
-earlier format is refused like any other and re-synced, not migrated.
+rewrites the log. This layout is sidecar format 1. An incompatible directory
+requires a re-sync into a fresh directory.
 The saved consensus is checked before opening the backing files, so
 incompatible root encodings are refused independently of the layout version.
 The window itself is not stored: open rebuilds it from the retained blocks.
@@ -600,8 +600,8 @@ that differs from the outstanding one under its nullifier, which can only be
 such a replacement. The queue format is unchanged, and the log's two
 additions, the optional `refused` and `accepted` on `ingested`, are ignored
 by a release that does not know them and absent from older logs, whose
-bundles are judged by the ledger's retained blocks alone. The derived index is
-format 8, which a node rebuilds from the log on startup. A release from
+bundles are judged by the ledger's retained blocks alone. The node can rebuild the
+derived index from the log on startup. A release from
 before replacements reads such a queue differently, however: see the
 downgrade note under
 [sequencer recovery](#sequencer-recovery-indexing-and-service-limits).
@@ -618,12 +618,13 @@ which a different sigil under the key would show a broken receipt.
 
 ### Consensus version
 
-A network's rules are its `Consensus` (`crates/core/src/parameters.rs`):
-`CONSENSUS_VERSION`, which any change to a hash preimage, wire or persistence
-format, ingest rule or relation bumps, together with its `A`, `B` and
-sequencing mode. Two parties agree on which sigils the ledger accepts, and so
-on every root, only if all four match. On chain, networks are kept apart by the DA txid marker
-(`marker`): a node scans only transactions whose txid starts with it. The
+The publication baseline is **consensus version 1**. A network's
+`Consensus` (`crates/core/src/parameters.rs`) includes `CONSENSUS_VERSION`,
+`A`, `B`, sequencing mode and the network nonce. A change to a hash preimage,
+wire or persistence format, ingest rule or relation requires a new version.
+Two parties must agree on all these settings to agree on every ledger root.
+On chain, a node scans only transactions whose txid starts with its DA
+marker (`marker`). The
 configured optional replay origin (`scan_start_height`) is node-only DA
 identity: changing which publications are scanned can change the ledger
 history. Nodes record it with their data directory; wallets rely on their
@@ -862,14 +863,20 @@ It lets one set of fixtures serve ledgers of every window. The node, CLI
 wallet and browser wallet derive their identities from configuration, even
 when the DA marker is empty.
 
-**Compatibility.** The identity changes the genesis leaf, so every ledger
-root, account identity, address, commitment and signed root differs from
-consensus version 13, with the other format changes of version 14. The
-network identity also covers the consensus version, so each later version
-change gives a new genesis leaf and history. Nodes
-require sidecar format 31 and refuse incompatible data directories (exit 65),
-which are then re-synced.
-Wallets write keyfile format 56 and refuse older keyfiles, formats 43 to 55 included, without migration.
+**Compatibility.** Changing the version changes the network identity and
+genesis, even with the same keys, marker and windows. The publication
+baseline starts a fresh history. Its wallet keyfiles and encrypted backups,
+ledger sidecar, publisher index, bridge store and Lightning payout log each
+use format 1. These are independent counters. The publisher log records the
+consensus version.
+
+Use fresh wallets and data directories for the reset. Development builds
+also used some of these numbers, so a matching number alone cannot identify
+compatible data. Settle pending activity on the original network and keep
+its signed state separate. The [demo reset rules](../CONTRIBUTING.md#the-nonce-rule)
+require an unused network identity. The public launch reset runs on main.
+Staging's installed release can continue serving its own network.
+
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -914,56 +921,15 @@ with the configured network first (`Network::check`) and refuse another with
 are not this network's, so it could never spend what such an address
 received.
 
-Version 4 adds the sequencing mode to the consensus wire identity and the
-validator-batch ingest rule, on top of version 3's counted MMR roots. Both
-sequencing modes use that identity. Version 9 restricts deferred replay to the
-configured scan origin; version 10 adds prepared sigils and binds their signed
-anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
-and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
-separate commitment domain for Lightning invoices (both removed in version 22);
-account relations and L1 commitment hashes are unchanged. Version 13 carries each
-validator-sequenced block in a batch as a signed bundle with its root, the
-validator signing the block as a whole. Version 14 gives every hashed byte
-string a tag of its own, binds the sigil count into a block's sigil root, and
-commits the [network identity](#network-identity) in the genesis leaf and in
-the validator's root and block signatures. Version 15 commits each address
-to its own key. Version 16 half-aggregates account
-signatures, per bundle under L1 sequencing and per batch under validator
-sequencing (whose blocks carry only their sigils' anchor groups, the
-validator being their publisher and their only signer), and binds anchors
-and public nonces in inclusion leaves. Version 17 checks the configured
-uniqueness window at every proof verification boundary in both modes.
-Version 18 hashes with SHA3-256 in the MORPS fresh-sponge format under one
-tag, the node merge included; it changes every hash, root and signature.
-Version 19 binds payment requests to the full deployment and requires
-recipient sealing for detached handoffs. Its genesis differs in both
-sequencing modes.
-Version 20 makes an address the account binding `H_bid(identity, blind)`
-alone: a coin pays it and the receive relation takes no key.
-Version 21 removes the finalised index from the account commitment.
-Version 22 removes the Lightning withdrawal opening, its claim encoding and hash
-domain `0x12` (retired, never to be reused): Lightning is paid through the
-Lightning payout service, as an ordinary payment. On-chain withdrawal hashes
-are unchanged.
-Version 23 moves every proven object onto MORPS's layouts: the proven and
-unproven hash families, fixed-depth 4-ary trees (the history, a window of
-depth 15 built in arrival order, the sigil tree), ledgers as `(root, N)` pairs,
-the sigil digest, the account's records and trees, and the account and prepare
-proofs; it changes every hash, root and proof.
-Earlier-version data directories are refused (exit 65) and must be rebuilt;
-wallets and services must run matching versions. Ledger roots bind their
-count, `H_LEDGER(root ‖ N)`; withdrawal hash domains are specified in
-[protocol formats](protocol.md#withdrawals).
-
 The consensus travels with every root a wallet relies on and every status:
 
 - The ledger sidecar records the consensus, marker, network identity and
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `glass node` then exits 65, and a version bump re-syncs every node into a
-  fresh directory (the main demo: a new network, as the version is part of
-  its identity).
+  `glass node` then exits 65. A change of consensus version requires a
+  fresh history under the new network identity. Main and staging require
+  an explicit reset before they will start that network.
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
   root with its ledger's consensus and marker. The two labels are not signed.
   `ValidatorClient::attest` compares the consensus with the wallet's first, so
@@ -1074,8 +1040,7 @@ predecessor requires a rebuild; it cannot authorize scanning below the origin.
 An initialized empty chain resumes at height `0`, so a first publication mined
 during downtime is not skipped by choosing a new tip.
 The configured policy is persisted: changing between unset and an explicit
-origin, including `0`, requires a fresh data directory. Sidecar format 16
-refuses the earlier format-15 encoding that required a numeric origin.
+origin, including `0`, requires a fresh data directory.
 
 Historical scanning follows the current DA chain. It cannot recover blocks
 that existed only on an orphaned branch, or reproduce the original validator
@@ -1353,7 +1318,7 @@ with its index changes, after the audit log has been synced. Normal startup
 seeks to that offset and streams only subsequent complete events, applying
 them in one index transaction. A missing
 derived index is rebuilt by streaming the full event
-log. The derived SQLite cache is format 10. The node itself empties a cache of
+log. The derived SQLite cache uses format 1. The node itself empties a cache of
 any other schema, older or newer, and rebuilds it from the log the same way,
 so an upgrade needs no operator step; there are no migrations between cache
 schemas, and the signed audit log and queue are never changed by this. A file
@@ -1378,7 +1343,7 @@ refuses startup. Keep the audit log, the queue and the DA publication
 records during any reset, with the one exception below.
 
 The log's first line names the consensus version it is written under
-(`{"event":"version","consensus":12}`). The publisher writes it when it
+(`{"event":"version","consensus":1}`). The publisher writes it when it
 first opens its data directory, before it admits anything, so a queue never
 stands beside a log that cannot say which version wrote it. A log
 records one network, and a binary of another consensus version cannot
@@ -1781,12 +1746,14 @@ remain if an earlier carrier settles the bundle after the current generation
 has saved a signed attempt that never relayed. This includes an outstanding
 legacy carrier landing after an undrained upgrade.
 
-The main L1 deploy fails on status 65 or 66 with the data in place, and
-moves the entire node directory aside only when it starts a new network
-(`deploy/install-node.sh`); an explicit staging reset sets the staging
-node's whole state aside, since it starts a new network
-(`deploy/staging/restart-node.sh`). Pending attempts are then absent from
-the active directory, so a resubmission can fund a new anchor.
+On the main L1 demo and staging, status 65 or 66 fails an in-place
+upgrade with the data in place. Only an explicit reset starts a new
+network. Main requires an unused network identity and keeps the courier
+directory while setting aside the previous ledger, publisher and faucet
+data (`deploy/install-node.sh`). Staging draws a fresh marker and sets
+aside the contents of its configured state directories
+(`deploy/staging/restart-node.sh`). The new network has no pending
+publication attempts, so a resubmission can fund a new anchor.
 
 A validator setup requires its pinned signing key before it can admit
 transactions or persist. The publisher audit log includes `carried` events,
@@ -1797,16 +1764,13 @@ log, unposted blocks, and queued submissions.
 A rollback that keeps the signed publisher state works only between
 builds that are otherwise compatible: the same consensus version, and the
 same publisher log apart from `carried`. Across a consensus-version change
-the older binary refuses the log (status 66), and its deploy sets the
-signed state aside. An ordinary staging deploy refuses a build that
-changes the network identity, as a consensus-version change does; only an
-explicit reset (`reset_staging_network`) starts a new network there, and it
-retains none of the old one's signed state. Between compatible
-builds, to roll back a validator node while retaining its signed publisher
-state, pause
-submissions, drain pending publications, and wait until the newest landing
-has six confirmations. Stop the node and back up
-its data directory. Remove only the `carried` lines from `bundles.jsonl` and
+the older binary refuses the newer log. A rollback on main or staging
+must preserve the running network's identity and be able to read its
+state. To roll back a validator node between compatible builds while
+retaining its signed publisher state, pause submissions, drain pending
+publications, and wait until the newest landing has six confirmations.
+Stop the node and back up its data directory. Remove only the `carried`
+lines from `bundles.jsonl` and
 set aside `publisher-index.sqlite`, its WAL and SHM files, and
 `da-publications.json`. The older binary rebuilds the index from the
 retained log. A reorganisation of six blocks or more can still reopen a
@@ -1884,17 +1848,10 @@ block's other sigils are in retained blocks, and does not stop a block
 being complete; past retention it is among the sigils taken together, so a
 copy with such a sigil added is not complete.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. The sidecar uses format 31 and refuses
-checkpoints of any other consensus version. Version 16 introduced compact BIP 458 publication bundles and
-anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
-[Consensus version](#consensus-version)) and added the network identity to
-the sidecar, which is why the sidecar format moved with it. Version 16 also carries each block in a batch as its anchor groups alone,
-with no publisher key or signature: under validator sequencing the
-validator is the publisher, and its signature over the block, now over a
-digest of the groups, is the only one. Version 13 changed the batch format
-to carry each block with its root, under a validator signature over the
-whole block, and publisher logs written before it cannot be replayed. Such a log is recognised by its first line
-before anything is replayed, as above, and the node exits 66. A log of the
+truncates uncheckpointed tails. The sidecar records the network identity and
+consensus. The node refuses incompatible checkpoints (status 65) and
+checks the publisher log's version before replay (status 66 for a version
+mismatch on an otherwise empty ledger, as above). A log of the
 node's own version that still holds a block or batch it cannot read, or a
 block its ledger refuses, stops the node with an error (status 1) rather than
 have signed history skipped, and changes nothing. That log should replay, so
@@ -1915,95 +1872,9 @@ network takes an old root as signed. A receipt names no network, so after
 a rebuild under the same consensus version a receipt of the old network
 still verifies under the key the new one pins.
 It promises nothing there: its sigil is anchored at a root of the old
-network, which the new ledger refuses as stale. A version that changes the
-hash, as version 18 does, changes the digest a receipt signs, and an earlier
-receipt then fails verification outright. The L1-sequenced demo, which
-starts a new network, data directory and all, under the same publisher key
-whenever its identity changes, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
-order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch; format 10 holds bundle ids under consensus version 23's unproven hash, which changed their values. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
-durable replay-chain context and stable publication ordinals to persisted node
-state. Version 9 enforces the explicit scan origin during deferred replay and
-refuses earlier histories, which may already contain pre-origin publications.
-Versions 7 and 8 already identified published prepared-payment and withdrawal
-networks using the earlier replay rule; version 9 does not reuse either identity.
-Nodes and wallets must upgrade together. Hashes, batch/receipt encodings and the
-sidecar layout are unchanged. Incompatible directories require rebuilding;
-retain signed publisher audit logs and pending queues throughout. Their existing
-identity checks refuse incompatible source records without silently migrating
-or discarding them.
-Consensus version 29 states the account relations as the MORPS circuit
-does: an append tree holds up to `4^D` leaves, so a Send may fill the
-pending tree's last position and a Ratchet the finalisations', and
-ReceiveDeposit requires an anchor holding a block; the circuit pins the
-deposit leaf `H_SIGIL(d ‖ 0 ‖ 0)`'s two other slots to zero, as the clear
-relation already did, which changes the MORPS key. Ingest is unchanged. Wallet
-keyfile format 56 holds an account's frontiers as open or full.
-Consensus version 28 makes a published sigil's leaf `H_PUBL`, kind `0x46`,
-over its pair, its publisher and its nullifier's list head after its block.
-Ledger sidecar format 29 holds each sigil record's head in place of its
-nonce, in the sigil log and the retained blocks, format 30 each block's body
-digest in its history opening, and wallet keyfile format 53 the coins of
-failed incoming payments. It also carries a sigil's anchor as its leaf
-count, 8 bytes, in place of its root, and its tag `t` in 16 bytes, the
-first 16 of `H_TAG(d ‖ K)`: the standalone sigil is 152 bytes, an anchor
-group's header 9 and each of its entries 112. Wallet keyfile format 55,
-bridge store version 12 (staging data directory `bridge-v12`), publisher index format 14 and ledger sidecar
-format 31 hold sigils in that form.
-Consensus version 27 signs the validator's roots, blocks and receipts with
-its stateful hash-based service key ([the validator key](#the-validator-key))
-and names its service ID in the identity and the ledger leaves. Ledger
-sidecar format 28 records the 49-byte validator key and the 32-byte
-publisher ID, publisher index format 12 the larger blocks, bridge store
-format 10 (staging data directory `bridge-v10`) a pending coin's receipt by
-mode, and wallet keyfile format 52 a pending sigil's receipt by mode.
-Consensus version 25 names the network's proof system and hashes it into the
-identity. Ledger sidecar format 26 records that consensus, bridge store
-format 8 (staging data directory `bridge-v8`) and wallet keyfile and backup
-format 50 hold proofs that carry their proof system.
-Consensus version 24 keys the window, the sigil log and every lookup by
-nullifier digest, adds the genesis deposit in block 1 and hashes the network
-nonce into the identity. Ledger sidecar
-format 25 holds the digests and the genesis deposit, publisher index format
-11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
-records with an optional publisher, and wallet keyfile and backup format 47
-each received coin's kind.
-Consensus version 23 moves every proven object onto MORPS's layouts, the
-4-ary trees, the account's records and the account and prepare proofs. Wallet
-keyfile and backup format 43 holds the new records, sent coins with their
-fillers and finalisations, ledger sidecar format 24 the window and sigil
-records, and bridge store format 5 (staging data directory `bridge-v5`) the
-new handoffs.
-Consensus version 21 removes the finalised index from the account
-commitment, and wallet keyfile and backup format 35 holds that state.
-Consensus version 20 makes an address the account binding alone, and wallet
-keyfile and backup format 34 holds coins and history that pay it.
-Consensus version 19 binds signed payment requests and detached handoffs to
-the deployment. Wallet keyfile and backup format 33 introduced its network and
-signed requests.
-Consensus version 17 binds the configured uniqueness window in the account,
-prepared-sigil and coin proof statements and passes it through every
-verification call. Wallet keyfile and backup format 31 and bridge store
-format 2 hold the updated account proofs and handoffs.
-Consensus version 16 half-aggregates sigil signatures. Wallet keyfile and
-backup format 29 introduced its compact publication proofs. Format 30 stored
-the complete account proof statement in the wallet record under the same
-consensus version.
-Consensus version 15 committed each address to its own key,
-`H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
-relation that was only hashed; version 20 drops `Q` from the address, which
-then names only the courier mailbox, and wallet keyfile format 34 follows it.
-Wallet keyfile and backup format 24 add the identity of the network the account
-was made on, under version 14's hashes. Format 23 added typed Lightning withdrawal openings and pending payout
-state; format 21 added the withdrawal token an
-unacknowledged claim goes to a gated bridge with; format 20 added withdrawal
-openings and outcomes to
-format 19's prepared handoffs, independent confirmation and delivery tracking,
-plus the link-refresh cursor, retry attempt counts and next eligible lookup
-times introduced in format 14.
-Unlinked transfers retry with exponential backoff, then once every six hours;
-successful links discard their retry records. Retry-only saves preserve local
-progress without making a backup upload due. Formats 19 and earlier are refused
-without migration; the retry metadata itself changes no protocol encoding.
+network, which the new ledger refuses as stale. The same applies to the
+L1 demo if it keeps the publisher key. A change to the receipt signing
+digest itself would also invalidate the signature.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

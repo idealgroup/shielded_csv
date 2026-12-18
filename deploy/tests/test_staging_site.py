@@ -1,6 +1,7 @@
 """The staging deploy's inputs: the network.json it builds and the files it copies."""
 import getpass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -325,15 +326,16 @@ class StagingSite(unittest.TestCase):
         for body in re.findall(r"<<'REMOTE'\n(.*?)\n\s*REMOTE\n", workflow, re.S):
             self.assertNotIn('${{', body)
 
-    def test_the_bridge_uses_a_directory_of_its_current_store_format(self):
-        # The bridge refuses a store of another format even when it holds no
-        # claims, and the restart job rebuilds only the ledger, so a store
-        # format change needs a fresh directory.
+    def test_the_bridge_reads_no_earlier_development_store(self):
+        # bridge-v1 to bridge-v11 on the host hold development stores, and
+        # bridge-v1's format number matches the current one: the bridge
+        # would accept that store as its own.
         config = CONFIG
         bridge = re.search(r'(?ms)^\[bridge\]\n.*?^data_dir = "([^"]+)"', config).group(1)
-        source = (ROOT / 'crates/node/src/bridge.rs').read_text()
-        store_format = re.search(r'const STORE_FORMAT: u32 = (\d+);', source).group(1)
-        self.assertEqual(bridge, f'/var/lib/glass-faucet-test/bridge-v{store_format}')
+        bridge = os.path.normpath(bridge)
+        self.assertTrue(bridge.startswith('/var/lib/glass-faucet-test/'), bridge)
+        earlier = {f'/var/lib/glass-faucet-test/bridge-v{n}' for n in range(1, 12)}
+        self.assertNotIn(bridge, earlier)
 
     def test_units_run_as_the_staging_user_and_read_the_installed_config(self):
         for path in STAGING.glob('*.service'):

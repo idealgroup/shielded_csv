@@ -149,9 +149,11 @@ scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # New withdrawals, Bitcoin and Lightning, are taken from the campaign's first
 # day (00:00 UTC) on, with no closing day.
 opens = "2026-12-07"
-# One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 12 starts in bridge-v12; the
-# stores of formats 1 to 11 stay in bridge-v1 to bridge-v11, untouched.
+# An explicit staging reset sets the bridge's store aside with the rest of
+# the network (deploy/staging/restart-node.sh). The directory name is
+# historical. bridge-v1 to bridge-v11 hold earlier development stores, and
+# bridge-v1's format number matches the current one, so data_dir must never
+# name any of them.
 data_dir = "/var/lib/glass-faucet-test/bridge-v12"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts

@@ -727,8 +727,8 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
     let wallet_dir = dir.join("faucet/wallet");
     let names_dir = wallet_dir.join("names");
     std::fs::create_dir_all(&names_dir).unwrap();
-    // A keyfile of format 1, older than any this version reads.
-    std::fs::write(wallet_dir.join("wallet.bin"), [1u8]).unwrap();
+    // Simulate a format older than the first release.
+    std::fs::write(wallet_dir.join("wallet.bin"), [0u8]).unwrap();
     std::fs::write(names_dir.join("names.json"), b"kept").unwrap();
     let section = FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
@@ -774,7 +774,7 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
         std::fs::read(names_dir.join("names.json")).unwrap(),
         b"kept"
     );
-    assert_eq!(std::fs::read(wallet_dir.join("wallet.bin")).unwrap(), [1u8]);
+    assert_eq!(std::fs::read(wallet_dir.join("wallet.bin")).unwrap(), [0u8]);
     let entries: Vec<_> = std::fs::read_dir(dir.join("faucet"))
         .unwrap()
         .map(|e| e.unwrap().file_name())

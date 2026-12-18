@@ -105,8 +105,8 @@ pub fn address_of_script(script: &[u8], network: L1Network) -> Option<String> {
 }
 
 /// The destination of a withdrawal and the random salt that hides it.
-/// An enum of one variant, so that its bincode encoding (variant index 0)
-/// is the one claims have carried since version 12. **Protocol format.**
+/// The single-variant enum keeps variant index 0 in the bincode encoding
+/// of a claim. **Protocol format.**
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithdrawalOpening {
     Onchain {

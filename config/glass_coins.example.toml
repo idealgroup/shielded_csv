@@ -30,14 +30,11 @@ max_anchor_age = 100
 # validator.
 #sequencing = "validator"
 
-# txid marker prefix (hex); empty disables marker mining. This is the protocol
-# version marker: a breaking DA-format change picks a new prefix, so old and new
-# scanners never see each other's publications. "5c07" = BIP 458 half-aggregated bundle
-# (each anchor written once per group of sigils sharing it); v4 carried an
-# anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
-# bundles were bare sigil lists. A node records it with its ledger and refuses a
-# data directory written under another (exit 65). Wallets scan nothing, but
-# must use the same marker to derive the network identity.
+# The txid marker prefix (hex). An empty prefix disables marker mining.
+# "5c07" identifies BIP 458 half-aggregated bundles. Choose a distinct
+# prefix for an incompatible DA encoding so the scanners see separate
+# publications. A node refuses a directory written under another marker
+# (exit 65). Wallets use the same marker to derive the network identity.
 marker = "5c07"
 
 # The network's nonce (32 bytes of hex), part of its identity: a new chain

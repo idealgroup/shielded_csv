@@ -71,7 +71,7 @@ class DeployAutomation(unittest.TestCase):
         self.main = (ROOT / '.github/workflows/deploy.yml').read_text()
         self.dev = (ROOT / '.github/workflows/deploy-staging.yml').read_text()
 
-    def test_main_runs_only_by_hand_and_calls_dev_only_after_successful_main_deploy(self):
+    def test_main_runs_only_by_hand_and_calls_dev_only_after_a_successful_in_place_deploy(self):
         events = block(self.main, 'on')
         # wallet.shieldedcsv.com serves real users from the mainnet launch,
         # so a merge must never deploy either network.
@@ -89,6 +89,7 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(expression(value(recovery_job, 'if', 4)),
                          "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.recover_faucet")
         self.assertIn(value(dev_job, 'needs', 4), ['deploy', '[deploy]'])
+        self.assertEqual(expression(value(dev_job, 'if', 4)), 'success() && !inputs.reset_network')
         self.assertEqual(value(dev_job, 'uses', 4), './.github/workflows/deploy-staging.yml',
                          'dev-wallet uses the actual staging host')
         self.assertEqual(value(dev_job, 'secrets', 4), 'inherit')

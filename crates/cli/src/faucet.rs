@@ -1351,9 +1351,9 @@ fn data_dir(section: &FaucetSection) -> PathBuf {
 /// the genesis ledger: the network it is made for need not exist yet.
 ///
 /// The address is consensus configuration (`[genesis_deposit] recipient`).
-/// This accepts the current keyfile format only, leaves unreadable
-/// wallets in place and never rewrites an existing keyfile. It takes the
-/// faucet's data-directory lock, so it fails while the faucet runs.
+/// This leaves unreadable wallets in place and never rewrites an existing
+/// keyfile. It takes the faucet's data-directory lock, so it fails while
+/// the faucet runs.
 pub async fn address(
     network: Network,
     prover: NetworkProver,

@@ -19,7 +19,7 @@ marker = "5c07"
 # starts at the Mutinynet tip. A retired identity is refused (a rollback to
 # an older config or binary included), which would give the old network's
 # wallets another ledger.
-nonce = "d58232e78c0c7d6cf9a8aaf097da9c45399219b6e38c7170a9fde2847af02a77"
+nonce = "8697f10efbc255c896c996fbb080d93e066ca2dd75469877a8ca1537953d94ac"
 # A node whose ledger has no checkpoint starts one only if this file holds
 # exactly the nonce above, and otherwise exits 77 without writing anything;
 # once the new ledger's first checkpoint is durable, and before it serves,

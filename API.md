@@ -101,36 +101,11 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 27: origin-bound replay from version 9,
-prepared sigils from version 10, withdrawal commitments, claims and bridge
-acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
-from version 12, validator batches that carry each block as a signed bundle
-from version 13, and from version 14 a tag on every hashed byte string,
-counted sigil roots, and the network identity in the genesis leaf and in the
-validator's root and block signatures. Version 15 commits each address to
-its own key. Version 16 half-aggregates the account
-signatures, per bundle under L1 sequencing and per batch under validator
-sequencing, and binds the anchor and public nonce in each inclusion leaf.
-Version 17 binds the configured uniqueness window in the account,
-prepared-sigil and coin proof statements, and every verifier checks it
-against its own configured window. Version 18 hashes with SHA3-256 in the
-MORPS fresh-sponge format; it changes every hash, root and signature.
-Version 19 binds payment requests and detached handoffs to the deployment.
-Version 20 makes an address the blinded ID alone; its key only names the
-courier mailbox. Version 21 removes the finalised index from the account
-commitment.
-Version 22 removes the Lightning withdrawal opening, its claim encoding and
-hash domain `0x12` (Lightning is paid through the [payout
-service](#lightning-payout-service)); on-chain withdrawal hashes are unchanged.
-Version 23 moves every proven object onto MORPS's layouts: the
-proven and unproven hash families, fixed-depth 4-ary trees (history, window
-of depth 15, sigil tree), ledgers as `(root, N)` pairs, the sigil digest, the
-account's records and trees, and the account and prepare proofs; it changes
-every hash, root, proof and handoff encoding.
-Versions 7 and 8 already identified
-earlier prepared-payment and withdrawal networks and are refused, as is version 6
-replay history that may contain publications before its configured scan origin.
-The sidecar is format 31; older data directories must be re-synced.
+The publication baseline reports `consensus_version` **1**. The version
+contributes to the network identity and genesis. A wallet requires matching
+consensus before publishing, accepting an attested root or using a proof.
+The node requires ledger sidecar format 1 and refuses an incompatible
+directory with exit status 65.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher
@@ -461,13 +436,11 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store is format 10 (the staging deployment keeps it in
-`bridge-v10`), whose claims carry coins of consensus version 27, each with its
-window-bound prepare proof, and on-chain openings only, whose settlement
-of a pending coin keeps the coin it completed, and which logs the resolution of the withdrawal
-window's close and the deadline each claim first admitted after it is judged
-by. A store of another format is refused, even an empty
-one: a new format starts in a fresh data directory. On every open and before
+The bridge store uses format 1. Each claim carries
+a coin with its window-bound prepare proof and an on-chain opening. When a
+pending coin settles, the bridge also keeps the completed coin. It logs when
+the withdrawal window's close was resolved and the deadline for each claim
+first admitted after the close. On every open and before
 paying, the bridge re-decides each stored claim with its prover under its
 consensus window, and for a settled pending coin the completed coin that
 authorised the payout too. A log with any claim its prover does not
@@ -478,12 +451,9 @@ tell apart: the log was written under another verifier (a different proof
 system, encoding or consensus window), or its claim bytes were corrupted under
 this one. Either way a single such record prevents startup, including a claim
 proved under a window other than the ledger's, and no ledger rebuild changes
-that: an operator restores the log or runs the verifier that wrote it. Stores of any other format are refused with the stale-data
-status 65, including format-4 stores (coin proofs under consensus version
-22), format-3 stores (which could hold Lightning claim state), format-1 and
-format-2 stores (even with no claims) and
-logs created before format 1's typed openings; use a fresh data directory
-rather than deleting individual payment records.
+that: an operator restores the log or runs the verifier that wrote it. The node refuses
+a store of another format with status 65, even if empty. Start a new
+network with a fresh data directory and keep the previous store intact.
 
 ### Post gate
 
@@ -560,7 +530,7 @@ would pass over every token tried, and give a withdrawal made with one the
 others too, for good, while the bridge still held them all unspent.
 
 The word was added with no version or format number: the HTTP API has
-none, and neither the bridge's claim log (format 7) nor the wallet's keyfile
+none, and neither the bridge's claim log (format 1) nor the wallet's keyfile
 holds the answer. Across versions:
 
 - An older wallet at a newer bridge takes any `403` for the token's refusal,
@@ -1101,13 +1071,12 @@ network and requires that network on restart before issuing another invoice
 or looking up an in-flight payment. The log's first line names its format,
 the LND node it pays through and the Glass wallet whose coins it records, by
 the wallet's account identity in hex, the one its standing request carries
-(`{"event":"format","version":3,"node":…,"wallet":…}`, a coin's `received`
-record once per coin): a log of another format, node or wallet, one whose
-first line names no wallet (a format-3 log written before the wallet was
-named), or a whole line the service cannot read (the last one too; only a
-last line with no newline is torn and cut off), is refused at startup, before
-the standing request is signed, and neither replayed nor set aside, since it
-records payouts: an operator settles it. The wallet is named because a fresh
+(`{"event":"format","version":1,"node":…,"wallet":…}`). Each coin has a
+single `received` record. Before signing its standing request, the service
+refuses a log of another format, node or wallet, a header missing the wallet,
+or any unreadable complete line. Only a final line without a newline counts
+as torn and is cut off. A refused log records payouts, so the service leaves
+it in place for an operator to settle. The wallet is named because a fresh
 wallet has no checkpoint (below) to hold the log to: opened with another
 wallet, the log's coins, which only its own wallet holds, would read as
 `lost`, any attempt under way would be failed, new payouts taken, and those

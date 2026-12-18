@@ -227,6 +227,17 @@ keep the gap small. It needs the Nix setup above.
    wire or persistence format, ingest rule or relation bumps `CONSENSUS_VERSION`
    in `crates/core/src/parameters.rs`. Keep private discussion out.
 
+Consensus, wallet keyfiles and backups, and the versioned node and service
+stores start at 1 for the public release. Changing the consensus version
+changes the network identity and genesis. Use fresh wallets and data
+directories. Resolve pending work on the original network and keep its
+wallets and signed logs separate.
+
+The preceding development builds used *higher* format numbers. Their
+keyfiles and backups fail decoding before any older-format check can
+offer recovery. There is no migration. Some earlier builds also used 1,
+so matching format numbers alone do not establish compatibility.
+
 ### The nonce rule
 
 A change the main demo's node or faucet cannot resume its data under needs a
@@ -242,10 +253,12 @@ it (the faucet's wallet is a keyfile; one that does, as
 nonce), and any change to `[genesis_deposit]`. None of these is in the
 identity.
 
-A new identity is a new network: wallets of the network before are refused as
-another network's and offered to save themselves or start anew, and their
-coins are gone with its ledger. Dispatch `Deploy` from `main` with
-`reset_network=true` to start a new network. The host only accepts an
+A new identity starts a new network. Coins stay on the previous ledger.
+If the browser can still decode an existing keyfile, it recognises the
+network mismatch and offers to save the file or start anew. An incompatible
+keyfile fails decoding before that check. Dispatching `Deploy` from `main`
+with `reset_network=true` replaces only the Mutinynet demo. Skip that
+dispatch for the public Bitcoin mainnet launch. The demo host only accepts an
 identity it has never run: it keeps the identities of the networks
 before, and refuses one of them, so reverting to an earlier revision does not
 deploy. Under the identity it runs it changes nothing it cannot resume: if
@@ -302,57 +315,49 @@ explicit reset starts a new one ([web app: Deploy](web/README.md#deploy)).
 What a change can still cost a tester is data the new build refuses to
 read. A change must not do that.
 
-**Keyfiles and backups.** `Wallet::from_keyfile` and `Wallet::from_backup`
-(`crates/wallet/src/wallet.rs`) refuse every format but `KEYFILE_FORMAT`.
-After a bump the browser says the wallet was saved by an older version and
-cannot be opened, and the 12 words do not help: they restore through the
-courier backup, which is refused as older too (`WalletError::OlderBackup`).
-So a change to the keyfile or backup format keeps reading every format
-staging has run since its last reset, and upgrades it on open; the wallet
-writes the current format at its next save. The reader goes into the shared
-decoding (`Wallet::decode_keyfile`, and the `Backup` decoding behind
-`Wallet::from_backup` and `Wallet::escrow_account`), not into one service's
-open, since every wallet on staging is a keyfile: the testers' browser
-wallets and their backups, the faucet's and the Lightning payout service's
-wallets, and the names service's escrow accounts. The staging upgrade opens
-the faucet's and the payout service's wallets with the candidate binary
-before installing it (`deploy/staging/upgrade.sh`), so a missing reader
-fails the deploy there; nothing checks the browser wallets. A keyfile the
-new build has saved cannot be read by the build before it, so after such a
-change a rollback does not bring back the wallets opened since: fix
-forward.
+**Keyfiles and backups.** The 12 words restore a wallet only through its
+courier backup. Losing the ability to read both the keyfile and the backup
+therefore loses the wallet. Keep a reader for every format staging has run
+since the last reset. Convert to the current in-memory representation on
+open and write the current format at the next save.
 
-The faucet's format 47 and 48 readers (`Wallet::from_faucet_keyfile`) show
-the pattern. Formats 48 and 49 each added fields to the wallet's contacts.
-Each reader keeps a frozen copy of the old part, `Contacts47` and
-`Contacts48` (`crates/wallet/src/contacts.rs`), with exactly the fields that
-format wrote, in their order, since bincode encodes fields by position. The
-saved structs are generic over that part (`Persisted<P, C>`,
-`SavedAccount<P, C>`), so the rest decodes unchanged, and `From<Contacts47>`
-and `From<Contacts48>` for `Contacts` fill the new fields with empty values.
-The leading format number chooses the decoder. The converted state then
-passes the same `Wallet::build` checks as a current keyfile, so the old file
-is validated, not trusted. Opening writes nothing; the next save writes
-format 49. Its test,
-`format_47_and_48_faucet_keyfiles_retain_the_signed_pending_transaction`,
-opens the keyfiles the format 47 and 48 builds wrote and checks that each
-equals the format 49 fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
-pending transaction, and refuses the file truncated or extended. That
-reader serves the faucet alone; under this rule the same reader goes into
-every open and restore.
+Put migrations in the shared decoders in `crates/wallet/src/wallet.rs`.
+`Wallet::decode_keyfile` handles browser and service keyfiles, including
+the faucet's, the Lightning payout service's and the names service's
+escrow accounts. The `Backup` record is used both by `Wallet::from_backup`
+and by `Wallet::escrow_account` for a pending take-back sweep.
 
-A keyfile or backup format change therefore ships with:
+Before installation, `deploy/staging/upgrade.sh` checks that the candidate
+binary can open the faucet and payout service wallets. It cannot check
+browser wallets. Once a new build saves a changed format, the previous
+binary cannot open it. Fix any problems in a subsequent build so those
+wallets remain usable.
 
-- a reader of the previous format, chained before the readers already
-  there, so a keyfile of any format since the last reset steps forward to
-  the current one;
-- a regression test that opens a keyfile and restores a backup written in
-  the previous format, from fixtures the build before the change wrote
-  (`scripts/regenerate-pending-fixture.py` makes the keyfile fixtures
-  `crates/wallet/tests/fixtures/pending-format<N>-no-sent.bin` this way),
-  never bytes the new code encodes, which would test it against itself. It
-  checks that the identity, balance, history and pending signed state come
-  through and that the next save writes the current format.
+Use the leading format number to choose the decoder. Bincode encodes
+fields by position, so preserve the exact fields and order of the old
+layout for each part that changes. For example, when adding fields to
+`Contacts`, decode its former representation and supply appropriate
+defaults during conversion. Require an exact decode, including rejection
+of truncated files and trailing bytes. Run the converted state through the
+same `Wallet::build` checks as a current file. Opening a keyfile must leave
+the original bytes in place.
+
+For each keyfile or backup format change, include the migration and its
+regression tests in the same PR.
+
+- Chain the reader of the previous format with the existing readers so
+  each supported format can advance to the current one.
+- Open a keyfile and restore a backup from fixtures written by the build
+  before the change. Generating those bytes with the new code would test
+  it against itself. Run `scripts/regenerate-pending-fixture.py` on the
+  previous revision to produce its deterministic public test keyfile,
+  `crates/wallet/tests/fixtures/pending-format<N>-no-sent.bin`. Allowlist
+  each new public fixture by its exact filename in `.gitignore` so real
+  wallet files stay excluded.
+- Check that identity, balance, history and pending signed state survive,
+  and that the next save writes the current format. Compare the pending
+  transaction byte for byte and test rejection of truncated and extended
+  files.
 
 Because the faucet's wallet opens after such a change, the change needs no
 new `nonce` on the main demo ([the nonce rule](#the-nonce-rule)); the other
@@ -366,9 +371,9 @@ sequencing mode, the DA `marker`, the validator key and the `nonce`. The
 staging upgrade refuses a build that changes it. Feedback that needs such a
 change waits, batched with others, until a reset is worth its cost, or gets
 one: a `Deploy staging` dispatch with `reset_staging_network=true`,
-announced to testers beforehand. A reset ends the old network. Testers lose
-their coins on it, their browser wallet (refused as another network's; it
-offers to save itself as a file or start anew), the courier's backups and
+announced to testers beforehand. A reset ends the old network. The browser
+offers to save a readable wallet from that network as a file or start anew.
+Testers lose access to their coins on it, the courier's backups and
 mailboxes, tips to X handles still in escrow, withdrawal claims and
 post-gate tokens, and their faucet enrolment (their accounts may sign in
 again on the new network).

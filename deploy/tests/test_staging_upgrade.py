@@ -308,7 +308,7 @@ esac
 
     def test_main_reset_does_not_authorize_staging_reset(self):
         main = (ROOT / '.github/workflows/deploy.yml').read_text().split('  deploy-dev:\n', 1)[1]
-        self.assertNotIn('reset_network', main)
+        self.assertNotIn('with:', main)
         self.assertNotIn('reset_staging_network', main)
         source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
         self.assertIn('  workflow_call:\n  workflow_dispatch:\n', source)

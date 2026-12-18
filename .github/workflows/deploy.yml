@@ -9,6 +9,7 @@
 # moves fails at ssh (the mainnet host's key is not DEPLOY_HOST_KEY), and
 # the job stops before copying anything to a host that has the mainnet
 # network installed.
+# A dispatch with reset_network=true runs only the main deployment.
 # Build the glass binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
@@ -465,5 +466,6 @@ jobs:
   deploy-dev:
     name: Deploy dev wallet and faucet
     needs: deploy
+    if: success() && !inputs.reset_network
     uses: ./.github/workflows/deploy-staging.yml
     secrets: inherit

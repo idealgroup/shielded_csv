@@ -29,12 +29,12 @@ STAMP = re.compile(r'^(node|faucet)\.bak-[0-9]{8}T[0-9]{6}Z$')
 
 # The identity `glass faucet network` prints for a config's nonce under a
 # binary of consensus `version`: what the stand-in below prints.
-def identity(nonce, version='24'):
+def identity(nonce, version='1'):
     return hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest()
 
 
 # `glass faucet network`: prints the identity of the config's nonce under
-# the consensus version GLASS_VERSION (24 by default), logging nothing.
+# the consensus version GLASS_VERSION (1 by default), logging nothing.
 # `glass faucet address`: prints the keyfile's address, making the keyfile
 # (from NEW_ADDRESS) when there is none. GLASS_ADDRESS=fail refuses, as the
 # command does for a keyfile of an older format or another network, with
@@ -47,7 +47,7 @@ args = sys.argv[1:]
 config = pathlib.Path(args[args.index('--config') + 1]).read_text()
 if args[-1] == 'network':
     nonce = re.search(r'(?m)^nonce = "(.*)"$', config.split('\n[', 1)[0]).group(1)
-    version = os.environ.get('GLASS_VERSION', '24')
+    version = os.environ.get('GLASS_VERSION', '1')
     print(hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest())
     sys.exit(0)
 with open(os.environ['GLASS_LOG'], 'a') as log:
@@ -261,7 +261,7 @@ class MainNode(unittest.TestCase):
     def recipient(self):
         return re.search(r'(?m)^recipient = "(.*)"$', (self.etc / 'glass_coins.toml').read_text()).group(1)
 
-    def record_of(self, nonce, recipient, version='24'):
+    def record_of(self, nonce, recipient, version='1'):
         return f'network={identity(nonce, version)}\nnonce={nonce}\nrecipient={recipient}\namount={AMOUNT}\n'
 
     def permit_syncs(self):
@@ -476,7 +476,7 @@ class MainNode(unittest.TestCase):
                     self.record.write_text(self.record.read_text().replace(f'nonce={NONCE}', f'nonce={OTHER_NONCE}'))
                 before = self.everything()
                 result = self.run_script(nonce=OTHER_NONCE if mode == 'different nonce' else NONCE,
-                                         GLASS_VERSION='25' if mode == 'different version' else '24',
+                                         GLASS_VERSION='2' if mode == 'different version' else '1',
                                          GLASS_REQUIRE_EXISTING_NETWORK='yes' if mode == 'invalid flag' else '1')
                 self.assert_refused_before_anything_changes(result, before, 'GLASS_REQUIRE_EXISTING_NETWORK')
                 if mode in ('different nonce', 'different version'):
@@ -640,14 +640,14 @@ class MainNode(unittest.TestCase):
 
     def test_a_consensus_bump_under_the_same_nonce_starts_a_new_network(self):
         self.started()
-        result = self.run_script(new_address=SECOND, build='2', GLASS_VERSION='25')
+        result = self.run_script(new_address=SECOND, build='2', GLASS_VERSION='2')
         self.assertEqual(result.returncode, 0, result.stderr)
         files = self.files(self.var)
         self.assertEqual(files['node.bak-20261102T000000Z/archive/ledger.bin'], 'this network')
         self.assertEqual(files['faucet.bak-20261102T000000Z/wallet/wallet.bin'], FIRST)
         self.assertEqual(files['faucet/wallet/wallet.bin'], SECOND)
         self.assertEqual(files['node/courier/mailbox'], 'mail')
-        self.assertEqual(self.record.read_text(), self.record_of(NONCE, SECOND, version='25'))
+        self.assertEqual(self.record.read_text(), self.record_of(NONCE, SECOND, version='2'))
         self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.recipient(), SECOND)
         # The permit names the nonce, which the node checks; it is consumed.
