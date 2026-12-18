@@ -9,6 +9,16 @@
 //! record  = leaf_le32 ‖ slot[32] ‖ digest[32]                    // 68 bytes
 //! ```
 //!
+//! ```text
+//! checkpoints = "GLXCKPT1" ‖ service_id[32]                 // 40 bytes
+//! record      = network[32] ‖ n_le64 ‖ root_digest[32]     // 72 bytes
+//! ```
+//!
+//! `roots.checkpoints` ([`FileCheckpoints`]) holds the root duty's
+//! checkpoint for each network, the last record of a network current; a
+//! record is synced before the root it allows is signed, so a torn final
+//! record allowed nothing and is cut on opening.
+//!
 //! Records name consecutive leaves from `start`, each with the slot its
 //! statement fills and the digest signed. A record is written and synced
 //! before its signature is made; the zero digest marks a burnt leaf.
@@ -25,7 +35,8 @@
 //! The key's first opening of stores writes `<key file>.used` beside the key
 //! file ([`key_file_stores`]): from then on a missing store means its
 //! leaves were lost, and the node refuses to start rather than create one
-//! that would sign them again (docs/consensus.md, "The validator key").
+//! that would sign them again (docs/consensus.md, "The validator key"). A
+//! missing checkpoint file is created: it spends no leaf.
 //!
 //! A subtree file holds a bottom subtree's one-time public key hashes, public
 //! values, so it needs no secrecy. It is written whole or not at all (a
@@ -42,7 +53,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use glass_core::hash::Digest;
-use glass_core::validator::{Duties, DutyStores, ValidatorKey};
+use glass_core::parameters::NetworkId;
+use glass_core::validator::{Checkpoint, Checkpoints, Duties, DutyStores, ValidatorKey};
 use glass_core::xmss::{self, LeafStore};
 
 const MAGIC: &[u8; 8] = b"GLXLEAF2";
@@ -52,6 +64,10 @@ const BURNT: Digest = [0; 32];
 const KEY_MAGIC: &[u8; 8] = b"GLXSKEY1";
 const SUBTREE_MAGIC: &[u8; 8] = b"GLXSUBT1";
 const USED_MAGIC: &[u8; 8] = b"GLXUSED1";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"GLXCKPT1";
+const CHECKPOINT_RECORD: usize = 32 + 8 + 32;
+/// The root duty's checkpoints in `[validator] data_dir`.
+const CHECKPOINT_FILE: &str = "roots.checkpoints";
 /// The duties' store files in `[validator] data_dir`: roots, blocks, receipts.
 const LEAF_FILES: [&str; 3] = ["roots.leaves", "blocks.leaves", "receipts.leaves"];
 /// How often [`keep_subtrees`] looks for a subtree the duties will reach.
@@ -71,6 +87,7 @@ pub fn duty_stores(dir: &Path, key: &xmss::PublicKey, duties: &Duties) -> io::Re
         roots: open(roots, &duties.roots)?,
         blocks: open(blocks, &duties.blocks)?,
         receipts: open(receipts, &duties.receipts)?,
+        checkpoints: Box::new(FileCheckpoints::open(&dir.join(CHECKPOINT_FILE), key)?),
     })
 }
 
@@ -361,6 +378,101 @@ impl LeafStore for FileLeafStore {
 
     fn leaf_in(&self, slot: &Digest) -> Option<u32> {
         self.by_slot.get(slot).copied()
+    }
+}
+
+/// [`Checkpoints`] in an append-only file (the module's format), locked
+/// while open. A write that fails part way leaves the file's tail uncertain,
+/// so nothing more is set until it is opened again.
+#[derive(Debug)]
+pub struct FileCheckpoints {
+    file: File,
+    held: HashMap<NetworkId, Checkpoint>,
+    broken: bool,
+}
+
+impl FileCheckpoints {
+    /// Open, or create, `key`'s checkpoints at `path`. Refused when another
+    /// store holds the file or when it is another key's.
+    pub fn open(path: &Path, key: &xmss::PublicKey) -> io::Result<Self> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is held by another signer", path.display()),
+            )
+        })?;
+        let mut header = CHECKPOINT_MAGIC.to_vec();
+        header.extend_from_slice(&key.service_id());
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.len() < header.len() {
+            file.set_len(0)?;
+            file.write_all(&header)?;
+            file.sync_all()?;
+            if let Some(dir) = path.parent() {
+                File::open(dir)?.sync_all()?;
+            }
+            bytes = header.clone();
+        }
+        if bytes[..header.len()] != header[..] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: not this key's checkpoints", path.display()),
+            ));
+        }
+        let (records, torn) = bytes[header.len()..].as_chunks::<CHECKPOINT_RECORD>();
+        let mut held = HashMap::new();
+        for record in records {
+            let (network, rest) = record.split_first_chunk::<32>().expect("a record");
+            let (n, message) = rest.split_first_chunk::<8>().expect("a record");
+            let checkpoint = Checkpoint {
+                n: u64::from_le_bytes(*n),
+                message: message.try_into().expect("32 bytes"),
+            };
+            held.insert(NetworkId(*network), checkpoint);
+        }
+        if !torn.is_empty() {
+            file.set_len((header.len() + records.len() * CHECKPOINT_RECORD) as u64)?;
+            file.sync_all()?;
+        }
+        Ok(Self {
+            file,
+            held,
+            broken: false,
+        })
+    }
+}
+
+impl Checkpoints for FileCheckpoints {
+    fn get(&self, network: &NetworkId) -> Option<Checkpoint> {
+        self.held.get(network).copied()
+    }
+
+    fn set(&mut self, network: &NetworkId, checkpoint: Checkpoint) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "an earlier checkpoint write failed; reopen the store",
+            ));
+        }
+        let mut record = Vec::with_capacity(CHECKPOINT_RECORD);
+        record.extend_from_slice(&network.0);
+        record.extend_from_slice(&checkpoint.n.to_le_bytes());
+        record.extend_from_slice(&checkpoint.message);
+        let written = self
+            .file
+            .write_all(&record)
+            .and_then(|()| self.file.sync_all());
+        if written.is_err() {
+            self.broken = true;
+        }
+        written?;
+        self.held.insert(*network, checkpoint);
+        Ok(())
     }
 }
 

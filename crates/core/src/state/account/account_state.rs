@@ -608,8 +608,8 @@ impl Trees {
         sent_coins: &[Coin],
         finalisations: &[Finalisation],
     ) -> Option<Self> {
-        let pending_capacity = (1 << (2 * PENDING_DEPTH)) - 1;
-        let finalisations_capacity = (1 << (2 * FINALISATIONS_DEPTH)) - 1;
+        let pending_capacity = 1 << (2 * PENDING_DEPTH);
+        let finalisations_capacity = 1 << (2 * FINALISATIONS_DEPTH);
         if received_coins.len() > ReceivedCoins::CAPACITY
             || finalisations.len() > finalisations_capacity
         {

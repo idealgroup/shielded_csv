@@ -338,6 +338,14 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
             "the root is not in this validator's history; it may not have reached it yet",
         )
             .into_response(),
+        Err(RootError::Forked) => {
+            eprintln!(
+                "validator: the ledger is not the history this key has signed; it signs no \
+                 root until the node follows that history again (docs/consensus.md, \
+                 \"The validator key\")"
+            );
+            (StatusCode::CONFLICT, RootError::Forked.to_string()).into_response()
+        }
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
 }

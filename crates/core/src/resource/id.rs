@@ -940,6 +940,7 @@ mod tests {
             tag::BLOCK_MESSAGE,
             tag::MAILBOX_KEY,
             tag::NOTE_BLIND,
+            tag::ACCOUNT_BLIND,
             tag::ESCROW_SECRET,
             tag::NAMES_MESSAGE,
             tag::NAME_KEY,

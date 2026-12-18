@@ -651,13 +651,23 @@ twice, a restart included (a torn record burns its leaf). Each store keys a
 leaf by a slot that holds one message: a root's is its leaf count under the
 network (`H(ROOT_MESSAGE ‖ network ‖ count_le)`), a block's is its ordinal
 under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`), a receipt's
-is its message. So the validator attests one root at each count: a ledger
-rebuilt after a reorganisation deeper than its scan trail parts from the
-history it signed, and its roots past the parting are refused, not signed
-as a second history. The same message at its slot is answered with
-its signature again and takes no leaf; another message at a taken slot is
+is its message. The same message at its slot is answered with its
+signature again and takes no leaf; another message at a taken slot is
 refused (`SignError::Taken`). Running out is `SignError::Exhausted` for that
 duty alone.
+
+**One history a network.** Beside `roots.leaves`, `roots.checkpoints`
+(`GLXCKPT1`) holds the root duty's checkpoint on each network: the leaf
+count and root digest of the latest root it has allowed. A root is attested
+only by a ledger that still has the checkpoint's root at its count, and a
+later root moves the checkpoint, synced before the signature is made
+(`ValidatorKey::attest`). So every root the key signs on a network lies on
+one history. A ledger rebuilt after a reorganisation deeper than its scan
+trail, which parts from that history, gets no signature at any count
+(`RootError::Forked`, HTTP 409, and a line in the node's log) until the
+node follows the signed history again. The file spends no leaf, so a
+missing one is created, which also covers a validator from before it; a
+lost or rolled-back file forgets its networks, as a rolled-back store does.
 
 **Bottom subtrees.** Signing at a leaf needs its bottom subtree's 2^16
 one-time leaves, about a minute to build. The three duties' signers are
@@ -855,7 +865,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 31 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets write keyfile format 55 and refuse older keyfiles, formats 43 to 54 included, without migration.
+Wallets write keyfile format 56 and refuse older keyfiles, formats 43 to 55 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing

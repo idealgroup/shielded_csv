@@ -7890,6 +7890,39 @@ mod tests {
         );
     }
 
+    /// A wallet whose pending tree is full reopens from its keyfile and its
+    /// backup, before the ratchet that finalises the full batch and after
+    /// it, and so does the next Send's state.
+    #[test]
+    fn a_full_pending_tree_reopens_before_and_after_its_ratchet() {
+        fn reopened(w: &Wallet) {
+            let loaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+            assert_eq!(loaded.to_keyfile(), w.to_keyfile());
+            let backup = w.seal_backup(&mut rand::make_rng::<StdRng>());
+            assert_eq!(w.open_backup(&backup).unwrap().sent_coins(), w.sent_coins());
+        }
+
+        let full = 1usize << (2 * glass_core::parameters::PENDING_DEPTH);
+        let mut w = wallet(1);
+        let mut archive = test_archive();
+        w.mint(Value(full as u64 + 1)).unwrap();
+        let to = wallet(2).address();
+        w.send_all(&vec![(to, Value(1)); full]).unwrap();
+        assert_eq!(w.state.record().pending_root().n, full as u64);
+        reopened(&w);
+        assert!(matches!(
+            w.send(to, Value(1)),
+            Err(WalletError::Balance(BalanceError::PendingFull))
+        ));
+
+        let tx = w.sign().unwrap();
+        land(&mut w, &mut archive, 1, &tx);
+        assert_eq!(w.state.finalisations()[0].pending.n, full as u64);
+        reopened(&w);
+        pay_on(&mut w, &archive, to, Value(1));
+        reopened(&w);
+    }
+
     /// A keyfile and a backup keep a Send's fillers as their seeds: the sent
     /// coins read back are the ones written, pending or finalised, and a
     /// standalone payment adds far less than sixteen whole coins.

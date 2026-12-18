@@ -372,7 +372,7 @@ $$
 \end{aligned}
 $$
 
-A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. Every transition that changes the core opens it under a fresh blind, the first 16 bytes of $\mathsf{H}(0x1c\|\mathsf{seed}\|\mathsf{prior}\|\mathsf{content})$, where $\mathsf{prior}$ is the previous blind and $\mathsf{content}$ the new core under the zero blind; Exclude and Disprove keep the blind. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
+A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. Exclude and Disprove keep the blind. Every other transition takes its output blind from the output state's opening in its witness, and the relations place no constraint on it. A wallet opens each new core under a fresh blind, the first 16 bytes of $\mathsf{H}(0x1c\|\mathsf{seed}\|\mathsf{prior}\|\mathsf{content})$, where $\mathsf{prior}$ is the previous blind and $\mathsf{content}$ the new core under the zero blind. That derivation is wallet behaviour, which a verifier cannot see. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
 
 A **finalisation** records the pending tree and its publication ledger in $\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$. Ratchet records it after proving that the sigil is the first entry authenticated by the account’s MAC for that rotation. Ratchet empties the pending tree and advances the current key slot.
 
@@ -477,7 +477,7 @@ signature = leaf_index_le32 ‖ randomizer[21] ‖ chains[20][31] ‖ siblings[3
 
 The 1,637-byte signature orders its chains by digit and its siblings from leaf to root. The profile and signature encoding are pinned by the [leanXMSS primitive verification vectors](spec/leanxmss-primitive-vectors.json). The application digests in this specification use the [unproven protocol hash](#hashes).
 
-The active range consists of whole bottom subtrees of $2^{16}$ leaves. The first quarter is reserved for roots, the second for blocks and the second half for receipts. Each duty durably reserves one leaf before releasing a signature. Receipt slots are keyed by their message digest. Root slots are keyed by $\mathsf{H}(0x2d\|\mathsf{net}\|N_{\mathrm{le64}})$, where $N$ is the root's leaf count in the validator's ledger, so the key attests at most one root at each count and never two histories that part there. Block slots are keyed by $\mathsf{H}(0x13\|\mathsf{net}\|\mathsf{ordinal}_{\mathrm{le64}})$, so a block slot commits to one message at that ordinal on that network. A repeat of the same message at its slot returns the same signature. Each duty refuses another message at a reserved slot and refuses fresh signatures after exhausting its range. [The validator key](consensus.md#the-validator-key) describes signer persistence and operation.
+The active range consists of whole bottom subtrees of $2^{16}$ leaves. The first quarter is reserved for roots, the second for blocks and the second half for receipts. Each duty durably reserves one leaf before releasing a signature. Receipt slots are keyed by their message digest. Root slots are keyed by $\mathsf{H}(0x2d\|\mathsf{net}\|N_{\mathrm{le64}})$, where $N$ is the root's leaf count in the validator's ledger, so the key attests at most one root at each count. Before a root is signed, the validator's ledger must still have the root of its per-network checkpoint, the latest count and root it has allowed, at that count, and a later root moves the checkpoint. Every root the key signs on a network therefore lies on one history. Block slots are keyed by $\mathsf{H}(0x13\|\mathsf{net}\|\mathsf{ordinal}_{\mathrm{le64}})$, so a block slot commits to one message at that ordinal on that network. A repeat of the same message at its slot returns the same signature. Each duty refuses another message at a reserved slot and refuses fresh signatures after exhausting its range. [The validator key](consensus.md#the-validator-key) describes signer persistence and operation.
 
 #### Receipt
 
@@ -840,7 +840,7 @@ Disprove constructs a proposed head or segment. Exclude and Landing authenticate
 1. Check that $\sigma.N$ is a multiple of 16.
 2. For each slot $k=1,\dots,16$ in order, constrain $0\le c_k.\mathsf{value}\le\mathsf{MAX\_MONEY}$, check $\mathsf{balance}\ge c_k.\mathsf{value}$, and set $\mathsf{balance}:=\mathsf{balance}-c_k.\mathsf{value}$.
 3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{seed}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must not exceed $4^{D_P}$.
-4. Set the mode to none and preserve the remaining fields and the blind.
+4. Set the mode to none and preserve the remaining fields. The blind is the output opening's.
 
 An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not check the seeds, which are the sender’s to choose. The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s time is established when it is [checked](#4-coins).
 
@@ -854,7 +854,7 @@ Ratchet outputs an account proof of the complete ratcheted state. Its predecesso
 2. Verify that the input state and blind open the statement’s core and that its current nullifier equals the statement’s $\mathsf{nf}$. The statement’s excluded point, used in step 1, supplies the relevant ledger and list constraints.
 3. Append the finalisation of the input pending tree at $\ell_{\mathsf{pub}}$ and clear the pending tree. Refuse if no finalisation can be appended.
 4. Require $\mathsf{H}_{\mathsf{KEYSLOT}}(\mathsf{nf}'\|C')$ equal to the input next slot. Move the opening into the current slot and set the next slot to the supplied digest.
-5. Set $(q,\alpha,x)=(0^{32},\ell_{\mathsf{pub}},0^{32})$, mode none and ledger state $\ell_{\mathsf{pub}}$. Preserve the ID, balance, received set and blind.
+5. Set $(q,\alpha,x)=(0^{32},\ell_{\mathsf{pub}},0^{32})$, mode none and ledger state $\ell_{\mathsf{pub}}$. Preserve the ID, balance and received set. The blind is the output opening's.
 
 The sigil commits to the input core. Updating the account’s exclusion evidence while its sigil is live leaves the signed core available for Ratchet.
 
@@ -893,7 +893,7 @@ The sigil commits to the input core. Updating the account’s exclusion evidence
    =\sigma.\mathsf{balance}+c.\mathsf{value},
    $$
    without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
-7. Set the mode to none and preserve the remaining fields and the blind.
+7. Set the mode to none and preserve the remaining fields. The blind is the output opening's.
 
 The history check always places the coin’s time in the history of the output account’s ledger state; only when $\ell_c$ extends it does the ledger state change. $\mathsf{anchor}$ carries over: a receive that moves the ledger state past it means the next $\mathsf{Exclude}$ reaches the new ledger state. A withdrawal commitment has no opening as an address, so the opening constraint rejects a withdrawal coin for every account.
 

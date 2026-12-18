@@ -475,7 +475,9 @@ pub struct CountedPath {
 /// The tree of `from` leaves is a prefix of the tree of `to`
 /// (`docs/morps.md` §3): the paths of position `from` in both, which
 /// agree left of the path, and the older of which is empty right of it.
-/// A root has one over itself, of no leaves (`docs/consensus.md`).
+/// `from` is a position, so the newer tree may be full but the older is
+/// not: a root with a free position has one over itself, of no leaves
+/// (`docs/consensus.md`), and a full tree's root has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixProof {
     /// The older tree's count.
@@ -496,7 +498,8 @@ impl PrefixProof {
     /// such pair. The counts are not bound here; [`bound_root`] binds them.
     fn roots<const D: usize>(&self) -> Option<(Digest, Digest)> {
         if self.from > self.to
-            || !in_range::<D>(self.to)
+            || !in_range::<D>(self.from)
+            || !holds::<D>(self.to)
             || self.old.len() != D
             || self.new.len() != D
         {
@@ -576,7 +579,9 @@ impl<const D: usize> Frontier<D> {
 
     /// The frontier once `leaf` is appended; `None` when the tree is full.
     pub fn append(&self, leaf: &Digest) -> Option<Self> {
-        let path = self.path().filter(|path| path.siblings.len() == D)?;
+        let path = self
+            .path()
+            .filter(|path| path.siblings.len() == D && in_range::<D>(path.index))?;
         let n = path.index;
         let mut siblings = path.siblings.clone();
         let mut current = *leaf;
@@ -1305,10 +1310,11 @@ mod tests {
         }
     }
 
-    /// A counted tree may fill its last position, and its leaves open
-    /// there; a prefix proof reaches only a tree with a free position.
+    /// A counted tree may fill its last position: its leaves open there,
+    /// it extends every tree of fewer leaves, and, having no free position,
+    /// it has no proof over itself.
     #[test]
-    fn a_full_counted_tree_opens_but_extends_nothing() {
+    fn a_full_counted_tree_opens_and_extends_its_prefixes() {
         let mut tree = Tree::<1>::default();
         for i in 0..4 {
             tree.append(leaf(i));
@@ -1329,10 +1335,27 @@ mod tests {
             &opening
         ));
 
-        let proof = tree.prefix(3, 4).unwrap();
-        let prior = bound_root(&tree.root_at(3).unwrap(), 3);
+        for from in 0..4 {
+            let proof = tree.prefix(from, 4).unwrap();
+            let prior = bound_root(&tree.root_at(from).unwrap(), from);
+            assert_eq!(
+                CountedTree::<1>::verified_extension(&full, &prior, &proof),
+                Some(4 - from)
+            );
+            let mut moved = proof.clone();
+            moved.next = leaf(9);
+            assert_eq!(
+                CountedTree::<1>::verified_extension(&full, &prior, &moved),
+                None
+            );
+        }
+        assert_eq!(tree.prefix(4, 4), None);
+        let past = PrefixProof {
+            from: 4,
+            ..tree.prefix(3, 4).unwrap()
+        };
         assert_eq!(
-            CountedTree::<1>::verified_extension(&full, &prior, &proof),
+            CountedTree::<1>::verified_extension(&full, &full, &past),
             None
         );
     }
@@ -1378,6 +1401,12 @@ mod tests {
         assert_eq!(full, tree.frontier());
         assert_eq!(full.path(), None);
         assert_eq!(full.append(&leaf(16)), None);
+        // An open frontier whose index is no position takes no append.
+        let past = Frontier::<2>::Open(Path {
+            index: 16,
+            siblings: vec![[ZERO_DIGEST; 3]; 2],
+        });
+        assert_eq!(past.append(&leaf(16)), None);
         tree.truncate_to(9).unwrap();
         assert_eq!(tree.get_root(), tree.frontier().root());
         assert_eq!(tree.frontier().leaf_count(), 9);

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::NetworkId;
 use glass_core::testing::{TEST_SERVICE_LEAVES, validator_key, validator_key_with};
-use glass_core::validator::{Duties, RootError, ValidatorKey};
+use glass_core::validator::{Checkpoint, Checkpoints, Duties, RootError, ValidatorKey};
 use glass_core::xmss::SignError;
 
 use super::*;
@@ -79,6 +79,45 @@ fn a_torn_record_burns_its_leaf() {
         std::fs::metadata(&path).unwrap().len(),
         (HEADER + 4 * RECORD) as u64
     );
+}
+
+/// Checkpoints survive a restart, the last of each network current; a torn
+/// final record is cut, and the file is the key's alone and locked.
+#[test]
+fn checkpoints_survive_a_restart_and_a_torn_record() {
+    let path = scratch("checkpoints").with_file_name(CHECKPOINT_FILE);
+    let key = validator_key(5).service_key();
+    let (a, b) = (NetworkId([1; 32]), NetworkId([2; 32]));
+    let at = |n, byte| Checkpoint {
+        n,
+        message: [byte; 32],
+    };
+    let mut store = FileCheckpoints::open(&path, &key).unwrap();
+    assert_eq!(store.get(&a), None);
+    store.set(&a, at(3, 1)).unwrap();
+    store.set(&b, at(4, 2)).unwrap();
+    store.set(&a, at(9, 3)).unwrap();
+    assert_eq!(
+        FileCheckpoints::open(&path, &key).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(store);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&[2; 40]).unwrap();
+    drop(file);
+    let store = FileCheckpoints::open(&path, &key).unwrap();
+    assert_eq!(
+        (store.get(&a), store.get(&b)),
+        (Some(at(9, 3)), Some(at(4, 2)))
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        (40 + 3 * CHECKPOINT_RECORD) as u64
+    );
+    drop(store);
+    let other = FileCheckpoints::open(&path, &validator_key(6).service_key());
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
 /// A second store over the same file is refused while the first is open,

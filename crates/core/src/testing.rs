@@ -431,6 +431,7 @@ pub fn validator_key(byte: u8) -> ValidatorKey {
             roots: Box::new(MemoryLeafStore::at(duties.roots.start)),
             blocks: Box::new(MemoryLeafStore::at(duties.blocks.start)),
             receipts: Box::new(MemoryLeafStore::at(duties.receipts.start)),
+            checkpoints: Box::<MemoryCheckpoints>::default(),
         },
     )
 }
@@ -450,6 +451,31 @@ pub fn test_service_key(byte: u8) -> crate::xmss::SecretKey {
                 .expect("a range inside the tree")
         })
         .share()
+}
+
+/// [`crate::validator::Checkpoints`] in memory, for tests, never durable.
+/// Clones share their checkpoints, so a test keeps them across a restart.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryCheckpoints(
+    std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<crate::parameters::NetworkId, crate::validator::Checkpoint>,
+        >,
+    >,
+);
+
+impl crate::validator::Checkpoints for MemoryCheckpoints {
+    fn get(&self, network: &crate::parameters::NetworkId) -> Option<crate::validator::Checkpoint> {
+        self.0.lock().unwrap().get(network).copied()
+    }
+    fn set(
+        &mut self,
+        network: &crate::parameters::NetworkId,
+        checkpoint: crate::validator::Checkpoint,
+    ) -> std::io::Result<()> {
+        self.0.lock().unwrap().insert(*network, checkpoint);
+        Ok(())
+    }
 }
 
 /// A [`crate::xmss::LeafStore`] in memory, from its first leaf: for tests,
