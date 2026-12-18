@@ -202,6 +202,19 @@ pub enum Posting<H> {
     Landed { handles: Vec<H>, height: u32 },
 }
 
+/// Where the blocks [`Publisher::sequenced_blocks`] lists stand, from one
+/// read of the index: see [`Publisher::publication_summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    /// The newest ordinal listed, 0 when none is.
+    pub newest: u64,
+    /// How many listed blocks are not [`Posting::Landed`].
+    pub open: u64,
+    /// The lowest-ordinal one of those, and whether it is
+    /// [`Posting::Sequenced`] (else [`Posting::Posted`]).
+    pub oldest_open: Option<(u64, bool)>,
+}
+
 /// A block the validator sequenced, with where its batch stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequencedBlock<H> {
@@ -942,6 +955,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         limit: usize,
     ) -> Vec<SequencedBlock<D::Handle>> {
         self.index.listing(before, limit)
+    }
+
+    /// Where the blocks [`Self::sequenced_blocks`] lists stand, by the same
+    /// rule, in one consistent read: the newest ordinal, how many are not
+    /// landed, and the oldest of those. `None` under L1 sequencing.
+    pub fn publication_summary(&self) -> Option<Summary> {
+        (self.sequencing() == Sequencing::Validator).then(|| self.index.summary())
     }
 
     /// How many blocks [`Self::sequenced_blocks`] lists in all, without
@@ -4095,6 +4115,14 @@ mod tests {
         assert_eq!(publisher.sequencing(), Sequencing::Validator);
         assert_eq!(publisher.sequenced_count(), 0);
         assert!(publisher.sequenced_blocks(None, 10).is_empty());
+        let summary = |newest, open, oldest_open| {
+            Some(Summary {
+                newest,
+                open,
+                oldest_open,
+            })
+        };
+        assert_eq!(publisher.publication_summary(), summary(0, 0, None));
 
         publisher.submit(sigil(1)).unwrap();
         publisher.sequence().unwrap();
@@ -4130,6 +4158,10 @@ mod tests {
             ]
         );
         assert_eq!(states(&publisher, Some(2), 10), vec![(1, posted.clone())]);
+        assert_eq!(
+            publisher.publication_summary(),
+            summary(3, 3, Some((1, false)))
+        );
         assert_eq!(states(&publisher, None, 1), vec![(3, Posting::Sequenced)]);
         assert_eq!(states(&publisher, Some(3), 1), vec![(2, posted.clone())]);
 
@@ -4144,6 +4176,10 @@ mod tests {
             vec![(3, Posting::Sequenced), (2, landed.clone()), (1, landed)]
         );
         assert_eq!(publisher.sequenced_count(), 3);
+        assert_eq!(
+            publisher.publication_summary(),
+            summary(3, 1, Some((3, true)))
+        );
 
         // A reorganisation that drops the DA block posts the batch again:
         // its blocks are posted once more, under the new transaction too.
@@ -4167,6 +4203,11 @@ mod tests {
                 (2, reposted.clone()),
                 (1, reposted)
             ]
+        );
+        assert_eq!(
+            publisher.publication_summary(),
+            summary(3, 3, Some((1, false))),
+            "republished, the batch is open again"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

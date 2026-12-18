@@ -7,10 +7,15 @@
 //!
 //! Routes (JSON):
 //! - `GET /status` — `{ marker, scanned_height, shielded_blocks, publisher,
-//!   sequencing }`: the DA txid marker publications carry, the last DA
-//!   height this node scanned, how many blocks `/blocks` lists in all,
-//!   whether it runs the publisher (and so serves its unconfirmed sigils),
-//!   and the network's sequencing mode (`"l1"` or `"validator"`).
+//!   sequencing, publication }`: the DA txid marker publications carry, the
+//!   last DA height this node scanned, how many blocks `/blocks` lists in
+//!   all, whether it runs the publisher (and so serves its unconfirmed
+//!   sigils), the network's sequencing mode (`"l1"` or `"validator"`), and,
+//!   on the validator's own node (else `null`), where its blocks stand, read
+//!   at once: `{ newest, open, oldest_open }`, the newest ordinal `/blocks`
+//!   lists (0 when none), how many of its blocks are not `"l1_confirmed"`,
+//!   and the lowest-ordinal of those as `{ ordinal, state }`, `state`
+//!   `"sequenced"` or `"posted"` (`null` when none is open).
 //! - `GET /blocks?before={number}&limit={n}` — the blocks, newest first:
 //!   numbered below `before` when given, at most `limit` (default 20, at
 //!   most 100). `[{ number, height, block_hash, root, txs: [{ txid,
@@ -90,7 +95,7 @@ use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart};
 use crate::da::memory::MemoryDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
-use crate::publisher::{Posting, SequencedBlock};
+use crate::publisher::{Posting, SequencedBlock, Summary};
 use crate::rpc::reading;
 use glass_core::claim::sigil::{Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -554,11 +559,14 @@ impl L2Entry {
     }
 }
 
-/// A page of the validator's blocks, newest first, with how many there are.
+/// A page of the validator's blocks, newest first, with how many there are,
+/// and, for a count-only read (`limit` 0, as `/status` makes), where they
+/// all stand, read under the same lock.
 #[derive(Debug, Clone, Default)]
 pub struct L2Listing {
     pub count: u64,
     pub blocks: Vec<L2Entry>,
+    pub publication: Option<Summary>,
 }
 
 /// Where the explorer reads the validator's blocks: those with an ordinal
@@ -581,6 +589,11 @@ where
             let publisher = publisher.lock().await;
             L2Listing {
                 count: publisher.sequenced_count(),
+                // Only `/status` wants the summary; a page or one block's
+                // lookup does not pay for it.
+                publication: (limit == 0)
+                    .then(|| publisher.publication_summary())
+                    .flatten(),
                 blocks: publisher
                     .sequenced_blocks(before, limit)
                     .into_iter()
@@ -651,11 +664,47 @@ struct StatusResponse {
     shielded_blocks: u64,
     publisher: bool,
     sequencing: Sequencing,
+    publication: Option<PublicationView>,
+}
+
+/// `/status`'s `publication`: see the module documentation.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct PublicationView {
+    newest: u64,
+    open: u64,
+    oldest_open: Option<OpenBlock>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct OpenBlock {
+    ordinal: u64,
+    state: L2State,
+}
+
+impl From<Summary> for PublicationView {
+    fn from(summary: Summary) -> Self {
+        Self {
+            newest: summary.newest,
+            open: summary.open,
+            oldest_open: summary.oldest_open.map(|(ordinal, sequenced)| OpenBlock {
+                ordinal,
+                state: if sequenced {
+                    L2State::Sequenced
+                } else {
+                    L2State::Posted
+                },
+            }),
+        }
+    }
 }
 
 async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
-    let (shielded_blocks, sequencing) = match &state.l2 {
-        Some(l2) => (l2(None, 0).await.count, Sequencing::Validator),
+    let (shielded_blocks, sequencing, publication) = match &state.l2 {
+        Some(l2) => {
+            let listing = l2(None, 0).await;
+            let publication = listing.publication.map(PublicationView::from);
+            (listing.count, Sequencing::Validator, publication)
+        }
         None => {
             let (index, sequencing) = (state.index.clone(), state.sequencing);
             let count = reading(move || match sequencing {
@@ -663,7 +712,7 @@ async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
                 _ => index.landed_blocks(),
             })
             .await;
-            (count as u64, sequencing)
+            (count as u64, sequencing, None)
         }
     };
     Json(StatusResponse {
@@ -672,6 +721,7 @@ async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
         shielded_blocks,
         publisher: state.pending.is_some(),
         sequencing,
+        publication,
     })
 }
 
@@ -687,6 +737,11 @@ async fn blocks(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     if let Some(l2) = &state.l2 {
+        if limit == 0 {
+            // An empty page; a count-only read would also compute the
+            // publication summary, which only `/status` wants.
+            return Json(Vec::<L2BlockView>::new()).into_response();
+        }
         let scanned = (state.scanned)().await;
         let listing = l2(q.before.map(|before| before as u64), limit).await;
         let index = state.index.clone();
@@ -1541,6 +1596,98 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["sequencing"], "validator");
         assert_eq!(value["publisher"], false);
+        assert!(value["publication"].is_null(), "no publisher, no summary");
+    }
+
+    /// An empty page of the validator's blocks does not read the publisher:
+    /// only `/status` makes the count-only read that computes the summary.
+    #[tokio::test]
+    async fn empty_validator_page_does_not_read_the_publisher() {
+        let state = ExplorerState {
+            index: PublicationIndex::default(),
+            marker: String::new(),
+            sequencing: Sequencing::Validator,
+            scanned: Arc::new(|| Box::pin(async { Some(10) })),
+            pending: None,
+            bundles: None,
+            l2: Some(Arc::new(|_, _| {
+                Box::pin(async { panic!("an empty page reads no listing") })
+            })),
+        };
+        let query = BlocksQuery {
+            before: None,
+            limit: Some(0),
+        };
+        let response = blocks(State(state), Query(query)).await.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"[]");
+    }
+
+    /// On the validator's node `/status` carries the publication summary
+    /// read with the count.
+    #[tokio::test]
+    async fn validator_status_reports_where_its_blocks_stand() {
+        for (summary, expected) in [
+            (
+                Summary {
+                    newest: 9,
+                    open: 3,
+                    oldest_open: Some((4, false)),
+                },
+                serde_json::json!({
+                    "newest": 9,
+                    "open": 3,
+                    "oldest_open": { "ordinal": 4, "state": "posted" }
+                }),
+            ),
+            (
+                Summary {
+                    newest: 9,
+                    open: 1,
+                    oldest_open: Some((9, true)),
+                },
+                serde_json::json!({
+                    "newest": 9,
+                    "open": 1,
+                    "oldest_open": { "ordinal": 9, "state": "sequenced" }
+                }),
+            ),
+            (
+                Summary {
+                    newest: 0,
+                    open: 0,
+                    oldest_open: None,
+                },
+                serde_json::json!({ "newest": 0, "open": 0, "oldest_open": null }),
+            ),
+        ] {
+            let state = ExplorerState {
+                index: PublicationIndex::default(),
+                marker: String::new(),
+                sequencing: Sequencing::Validator,
+                scanned: Arc::new(|| Box::pin(async { Some(10) })),
+                pending: None,
+                bundles: None,
+                l2: Some(Arc::new(move |_, _| {
+                    Box::pin(async move {
+                        L2Listing {
+                            count: summary.newest,
+                            blocks: Vec::new(),
+                            publication: Some(summary),
+                        }
+                    })
+                })),
+            };
+            let response = status(State(state)).await.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["shielded_blocks"], summary.newest);
+            assert_eq!(value["publication"], expected);
+        }
     }
     #[tokio::test]
     async fn follower_pages_keep_ordinals_after_relanding_and_bound_large_pages() {

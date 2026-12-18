@@ -32,6 +32,19 @@ const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max
 /// tag.
 const INDEX_FORMAT: u32 = 14;
 
+/// The newest ordinal, how many blocks are open, and the oldest open one
+/// with whether it is in no batch yet, in one statement, so one consistent
+/// read. A block is open when it is in no batch (`unposted` finds those, the
+/// newest few), or its batch is not ingested or not on chain
+/// (`watched_active` finds those batches). The listing also counts a batch
+/// with no landing as open; one that is ingested and on chain always has a
+/// landing (a batch is ingested only once a landing of it is recorded, and a
+/// reorganisation that removes its last landing clears `on_chain`), so the
+/// two agree while reading only those indexes, never the settled history.
+/// With a single `MIN`, SQLite takes the bare `sequenced` from the row
+/// holding the minimum.
+const SUMMARY_QUERY: &str = "WITH open(ordinal,sequenced) AS (SELECT ordinal,1 FROM blocks WHERE batch IS NULL UNION ALL SELECT b.ordinal,0 FROM batches p JOIN blocks b ON b.batch=p.bid WHERE p.ingested=0 OR p.on_chain=0) SELECT (SELECT COALESCE(MAX(ordinal),0) FROM blocks),COUNT(*),MIN(ordinal),sequenced FROM open";
+
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
 pub(super) struct Index(Connection, Sequencing, std::cell::Cell<i64>);
@@ -519,6 +532,22 @@ impl Index {
             });
         }
         page
+    }
+    /// Where the blocks [`Self::listing`] lists stand, read at once: the
+    /// newest ordinal (0 when none), how many are not landed, and the oldest
+    /// of those with whether it is in no batch yet.
+    pub fn summary(&self) -> Summary {
+        let (newest, open, oldest, sequenced): (u64, u64, Option<u64>, Option<bool>) = self
+            .0
+            .query_row(SUMMARY_QUERY, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .expect("publisher summary");
+        Summary {
+            newest,
+            open,
+            oldest_open: oldest.map(|ordinal| (ordinal, sequenced == Some(true))),
+        }
     }
     /// The payloads to look for on the DA layer, oldest first: the newest
     /// [`WATCHED_RECENT`] of those not ingested or disconnected,
@@ -1064,6 +1093,127 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The summary from [`Index::listing`] itself, by the same rule.
+    fn summary_from_listing(index: &Index) -> Summary {
+        let rows = index.listing::<String>(None, usize::MAX);
+        let open: Vec<_> = rows
+            .iter()
+            .filter(|row| !matches!(row.posting, Posting::Landed { .. }))
+            .map(|row| (row.block.ordinal, row.posting == Posting::Sequenced))
+            .collect();
+        Summary {
+            newest: rows.first().map_or(0, |row| row.block.ordinal),
+            open: open.len() as u64,
+            oldest_open: open.last().copied(),
+        }
+    }
+
+    /// The summary agrees with the listing whatever each batch went
+    /// through: blocks in no batch, posted, landed, landed out of order
+    /// ahead of an older batch, and landed then dropped by a reorganisation.
+    #[test]
+    fn the_summary_agrees_with_the_listing() {
+        use glass_core::ledger::{Ledger, LedgerConfig, Pruned};
+        use glass_core::parameters::Consensus;
+        use glass_core::testing::{sigil_anchored, test_validator};
+        let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
+            validator: Some(test_validator().service_key()),
+            ..LedgerConfig::new(8)
+        });
+        let mut index = Index::open(None, Sequencing::Validator).unwrap();
+        let check = |index: &Index, expected: Summary| {
+            assert_eq!(index.summary(), expected);
+            assert_eq!(summary_from_listing(index), expected);
+        };
+        check(
+            &index,
+            Summary {
+                newest: 0,
+                open: 0,
+                oldest_open: None,
+            },
+        );
+        let mut blocks = Vec::new();
+        for i in 1..=6 {
+            let block = ledger
+                .sequence_block(&[sigil_anchored(i, ledger.tip())], &test_validator())
+                .unwrap()
+                .expect("a block of one live sigil");
+            let event = Event::<String>::Sequenced {
+                block: hex::encode(block.encode()),
+            };
+            index.apply(event, 0).unwrap();
+            blocks.push(block);
+        }
+        check(
+            &index,
+            Summary {
+                newest: 6,
+                open: 6,
+                oldest_open: Some((1, true)),
+            },
+        );
+        let publish = |index: &mut Index, ordinals: &[usize]| {
+            let held: Vec<_> = ordinals.iter().map(|o| &blocks[o - 1]).collect();
+            let bytes = Batch::encode_blocks(&held, &ledger);
+            let event = Event::<String>::Published {
+                bytes: hex::encode(&bytes),
+            };
+            index.apply(event, 0).unwrap();
+            hex::encode(hash(Untagged, &[&bytes]))
+        };
+        let land = |index: &mut Index, bid: &str, height| {
+            let bid = bid.to_string();
+            let landed = Event::<String>::Landed {
+                bid: bid.clone(),
+                height,
+            };
+            index.apply(landed, 0).unwrap();
+            let ingested = Event::<String>::Ingested {
+                bid,
+                refused: None,
+                accepted: None,
+            };
+            index.apply(ingested, 0).unwrap();
+        };
+        let first = publish(&mut index, &[1, 2]);
+        let reorged = publish(&mut index, &[3]);
+        // Block 4's batch stays posted.
+        publish(&mut index, &[4]);
+        let later = publish(&mut index, &[5]);
+        check(
+            &index,
+            Summary {
+                newest: 6,
+                open: 6,
+                oldest_open: Some((1, false)),
+            },
+        );
+        land(&mut index, &first, 10);
+        land(&mut index, &reorged, 12);
+        // The newer batch lands ahead of the older one.
+        land(&mut index, &later, 11);
+        check(
+            &index,
+            Summary {
+                newest: 6,
+                open: 2,
+                oldest_open: Some((4, false)),
+            },
+        );
+        // A reorganisation drops the landing of block 3's batch only.
+        index.apply::<String>(Event::Reorg { fork: 11 }, 0).unwrap();
+        check(
+            &index,
+            Summary {
+                newest: 6,
+                open: 3,
+                oldest_open: Some((3, false)),
+            },
+        );
+    }
+
     #[test]
     fn production_hot_queries_use_carrier_active_and_landing_indexes() {
         let (dir, string_handle, _) = populated_index("query-plans");
@@ -1121,6 +1271,23 @@ mod tests {
             "{carriers:?}"
         );
         assert!(!carriers.iter().any(|p| p.contains("SCAN")), "{carriers:?}");
+        // The summary reads the open batches and unposted blocks by their
+        // indexes, never the settled history.
+        let summary = plan(&index.0, SUMMARY_QUERY, []);
+        assert!(
+            summary.iter().any(|p| p.contains("watched_active")),
+            "{summary:?}"
+        );
+        assert!(
+            summary.iter().any(|p| p.contains("unposted")),
+            "{summary:?}"
+        );
+        assert!(
+            !summary.iter().any(|p| p.starts_with("SCAN")
+                && p != "SCAN open"
+                && !p.contains("watched_active")),
+            "{summary:?}"
+        );
         let any = plan(&index.0, RECONCILE_ANY_QUERY, []);
         assert!(any.iter().any(|p| p.contains("landed_height")), "{any:?}");
         assert!(any.iter().any(|p| p.contains("carrier_scans")), "{any:?}");
