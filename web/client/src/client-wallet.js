@@ -23,9 +23,10 @@
 // otherwise hold every other tab up.
 //
 // Importing this module starts loading the wasm, so it compiles while the
-// page renders.
+// page renders. The wallet runs in a worker (wallet-proxy.js,
+// docs/wallet-worker.md), so proving does not hold the page up.
 
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { GlassWallet } from "./wallet-proxy.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { startingBalance } from "./demo.js";
 import { isFaucetProvider } from "./faucet-providers.js";
@@ -74,8 +75,12 @@ const metadata = createWalletMetadata({
   // `requestStatus(request)`, how a request of its own stands (null where
   // it cannot be read), so what it writes rests on the wallet as it is then.
   transact: (change, view) => (view ? bound(view, (w) => change({
+    // A request the worker's snapshots do not carry yet reads as null.
     requestStatus: (request) => {
-      try { return w.request_status(request); } catch { return null; }
+      try {
+        const status = w.request_status(request);
+        return typeof status?.then === "function" ? (status.catch(() => {}), null) : status;
+      } catch { return null; }
     },
   })) : serialized(change)),
 });
@@ -252,7 +257,7 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
             giftCode: "GiftDestinationMissing",
           });
         }
-        return sign(w.contact_card(index), w);
+        return sign(await w.contact_card(index), w);
       }
       const held = addresses.has(GlassWallet.parse_request(network, issued).address);
       if (held) return sign(issued, w);
@@ -925,6 +930,9 @@ async function loadMorpsKeys() {
   if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
   const keys = new Uint8Array(await response.arrayBuffer());
   GlassWallet.set_morps_keys(keys);
+  // The page's own module decides the keyfiles it reads (`keyfile_identity`
+  // and the like) with the network's prover, as an opened wallet would.
+  GlassWallet.load_prover(network);
 }
 
 // A browser whose policy refuses to compile the wasm still has
@@ -987,7 +995,7 @@ async function storedMnemonic() {
 // The backup words of the wallet `view` names, which the backup view the
 // hold was made in shows: refused once another is installed.
 function backupWords(view) {
-  return bound(view, (w) => w.mnemonic() || "");
+  return bound(view, async (w) => (await w.mnemonic()) || "");
 }
 
 function load(instance) {
@@ -1989,7 +1997,7 @@ function faucetRequest({ provider = null, reuse = null } = {}) {
         request = await w.new_request(undefined, undefined);
         unsavedClaimRequests.set(pendingKey, request);
       }
-      request = w.with_courier(request, DEFAULT_COURIER ?? undefined);
+      request = await w.with_courier(request, DEFAULT_COURIER ?? undefined);
       if (request !== stored) localStorage.setItem(key, request);
       unsavedClaimRequests.delete(pendingKey);
       return request;
@@ -2110,10 +2118,10 @@ function namesBoundTo(view) {
     batchLimits: call((w) => ({ balance: Number(w.balance()), escrows: w.escrow_capacity() })),
     // The saved list, in the turn of the wallet `view` names; resumable only
     // in the copy of the wallet that saved it (its keyfile instance).
-    loadTipBatch: call((w) => {
+    loadTipBatch: call(async (w) => {
       const saved = readTipBatch(metadata.bind().getItem(TIP_BATCH_KEY));
       const draft = saved?.draft ?? null;
-      const ids = draft ? w.tip_batch_ids(draft.id) : [];
+      const ids = draft ? await w.tip_batch_ids(draft.id) : [];
       return {
         draft, ids,
         resumable: saved?.install === w.instance(),
@@ -2129,23 +2137,27 @@ function namesBoundTo(view) {
     sendTipBatch: (draft) => {
       if (typeof navigator.locks?.request !== "function") throw new Error("Sending tip lists requires a browser with Web Locks support");
       const confirmed = JSON.stringify(draft);
-      return tipMany(view, draft, (w) => {
+      return tipMany(view, draft, async (w) => {
         const saved = readTipBatch(metadata.bind().getItem(TIP_BATCH_KEY));
         if (!saved || JSON.stringify(saved.draft) !== confirmed) throw new Error("This tip list changed. Reopen it to continue.");
         if (saved.install !== w.instance()) throw new Error("This list belongs to a previous wallet installation.");
         // Its handles, and the X accounts a signup list names, go only to
         // the names service the list was made with; a list already paid
         // asks the service nothing more.
-        if ((!NAMES_ORIGIN || saved.names !== NAMES_ORIGIN) && !w.tip_batch_ids(draft.id).length) {
+        if ((!NAMES_ORIGIN || saved.names !== NAMES_ORIGIN) && !(await w.tip_batch_ids(draft.id)).length) {
           throw new Error("This tip list was made with another tip service than this app uses now, so nothing was sent. Clear it and make the list again.");
         }
       });
     },
-    clearTipBatch: call((w, id, paid) => metadata.bind().held((tx) => {
+    // The wallet is read first: a metadata change is synchronous.
+    clearTipBatch: call(async (w, id, paid) => {
+      const made = (await w.tip_batch_ids(id)).length > 0;
+      return metadata.bind().held((tx) => {
       if (readTipBatch(tx.getItem(TIP_BATCH_KEY))?.draft.id !== id) throw new Error("This tip list changed. Reopen it to continue.");
-      if ((w.tip_batch_ids(id).length > 0) !== paid) throw new Error("The wallet already created these tips. Reopen the list to see them.");
+      if (made !== paid) throw new Error("The wallet already created these tips. Reopen the list to see them.");
       tx.removeItem(TIP_BATCH_KEY);
-    })),
+      });
+    }),
     // The escrowed tips, with their escrows' state: `{ tips }`. Every tip's
     // handle is also in its payment's history (`tip`).
     list: call((w) => ({ tips: w.tips() })),
@@ -2312,13 +2324,13 @@ function giftsFunded(view, addresses) {
 // `status` "open", "partly_paid" or "paid" by confirmed payments alone;
 // null for one it cannot read.
 function requestStatus(view, requests) {
-  return bound(view, (w) => Object.fromEntries(requests.map((request) => {
+  return bound(view, async (w) => Object.fromEntries(await Promise.all(requests.map(async (request) => {
     try {
-      return [request, w.request_status(request)];
+      return [request, await w.request_status(request)];
     } catch {
       return [request, null];
     }
-  })));
+  }))));
 }
 
 // Contacts, introductions and the requests sent between this wallet and its
@@ -2356,8 +2368,8 @@ const contactBook = {
   // payment, `attribution` on its Tell switch, and offers Attach only where
   // `attachable` (an accepted contact gets no card, told or not); `view` is
   // the wallet that decided, which the payment is made in.
-  recipient: (view, request) => bound(view, (w) => ({
-    payee: w.payee(request), attribution: w.attribution(request), attachable: w.can_attach_card(request), view: viewOf(w),
+  recipient: (view, request) => bound(view, async (w) => ({
+    payee: await w.payee(request), attribution: await w.attribution(request), attachable: await w.can_attach_card(request), view: viewOf(w),
   })),
   // Whether payments to non-contacts carry a card for the payee to add this wallet from.
   shareCard: (view) => bound(view, (w) => w.share_card()),

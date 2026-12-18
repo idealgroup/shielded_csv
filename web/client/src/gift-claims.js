@@ -213,7 +213,7 @@ export function createGiftClaims({
           if (prepared) {
             try {
               await signSweep(view, issued, prepared.recipient(), async (destination, w) => {
-                await prepared.sign(w.with_courier(destination, defaultCourier));
+                await prepared.sign(await w.with_courier(destination, defaultCourier));
                 issued = destination;
               });
             } finally {

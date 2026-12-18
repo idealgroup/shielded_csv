@@ -153,7 +153,7 @@ export function createWalletDriver({
     try {
       // A spend is urgent: once asked for, it is made in a tab hidden since.
       return await bound(view, async (wallet) => {
-        before?.(wallet);
+        await before?.(wallet);
         outcome = "unknown";
         try {
           const made = await call(wallet);

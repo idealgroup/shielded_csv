@@ -1996,6 +1996,15 @@ impl GlassWallet {
         PROVER.set(None);
     }
 
+    /// Build `network`'s prover now, as opening a wallet does: for an
+    /// instance that opens none but reads keyfiles (`keyfile_identity`,
+    /// `keyfile_owner`, `keyfile_addresses`, `checked_keyfile`), which decide
+    /// a keyfile's proofs with it. An unparseable `network`, or MORPS keys
+    /// the setup refuses, is an error.
+    pub fn load_prover(network: JsValue) -> Result<(), JsValue> {
+        prover(&parse_network(network)?).map(drop)
+    }
+
     /// Keep keyfiles in `storage` instead of the page's `localStorage`, for
     /// a host that has none (Node.js, a worker) or keeps the wallet
     /// elsewhere: an object with the `getItem(key)`, `setItem(key, value)`
