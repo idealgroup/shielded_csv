@@ -16,7 +16,7 @@ use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
 use glass_core::relations::{AccountProver, Mock};
-use glass_core::resource::id::MailboxOpening;
+use glass_core::resource::id::{MailboxId, MailboxOpening};
 use glass_core::resource::value::Value;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_core::wire;
@@ -16610,13 +16610,15 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     let alice = Mutex::new(alice);
     let mut batch = DeliveryBatch::new(paid.ids);
     // Expiry after waiting for the wallet must prevent the HTTP request.
+    // The pass first locks the wallet once to order the batch, then again
+    // to prepare its first transfer: expiry comes during the second.
     let starts = std::sync::atomic::AtomicUsize::new(0);
     let allowed = std::sync::atomic::AtomicBool::new(true);
     let locks = std::sync::atomic::AtomicUsize::new(0);
     assert!(
         WalletService::deliver_shared_observed(
             || {
-                if locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
                     allowed.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
                 alice.lock()
@@ -16653,9 +16655,9 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     );
     assert_eq!(
         acquisitions.load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        3,
         "a prepared transfer carries its courier client: the wallet is needed only \
-         to check its backoff and record the result"
+         to order the batch, check its backoff and record the result"
     );
     assert_eq!(uploads.lock().unwrap().len(), 1);
     assert!(!batch.is_empty());
@@ -16691,6 +16693,583 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     assert_eq!(handoffs[1], handoffs[2]);
     assert_eq!(courier.list(&request.mailbox(), 0).unwrap().len(), 2);
     drop(uploads);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A transfer whose shared delivery failed goes after the others on later
+/// passes, so a pass its caller ends after one upload reaches the transfer
+/// behind it rather than retrying the failed one.
+#[tokio::test]
+async fn shared_delivery_tries_a_failed_transfer_after_the_others() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let observed = posts.clone();
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let observed = observed.clone();
+                    async move {
+                        // The first post to a mailbox, not a batch listing,
+                        // fails; the courier takes every later one.
+                        if req.method() == axum::http::Method::POST
+                            && req.uri().path() != "/list"
+                            && observed.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            return axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(3), None),
+            recipient(&request, Some(4), None),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let low = *paid.ids.iter().min().unwrap();
+    let high = *paid.ids.iter().max().unwrap();
+    assert_ne!(low, high);
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(paid.ids);
+    let status = async |id: u64| {
+        alice
+            .lock()
+            .await
+            .history()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status
+    };
+    // Each pass allows one upload, as a caller's time budget might.
+    let pass = async |batch: &mut DeliveryBatch<_>| {
+        let uploads = AtomicUsize::new(0);
+        WalletService::deliver_shared_observed(
+            || alice.lock(),
+            batch,
+            || uploads.load(Ordering::SeqCst) == 0,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+    };
+    // The first pass goes in history order: the lower ID fails.
+    let failures = pass(&mut batch).await;
+    assert!(matches!(&failures[..], [(id, Error::Courier(_))] if *id == low));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert_eq!(status(low).await, Status::DeliveryFailed);
+    // The next tries the higher ID first, and delivers it.
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    assert_eq!(status(high).await, Status::Delivered);
+    assert_eq!(status(low).await, Status::DeliveryFailed);
+    assert!(!batch.is_empty());
+    // The failed transfer is retried once nothing is ahead of it.
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(status(low).await, Status::Delivered);
+    assert!(batch.is_empty());
+    assert_eq!(courier.list(&request.mailbox(), 0).unwrap().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A courier over `store` that answers the next post to a mailbox (not a
+/// batch listing) with a 503 while `reject` is set, and clears it.
+async fn courier_rejecting_once(
+    store: Arc<CourierStore>,
+    reject: Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    courier_rejecting(store, reject, Default::default()).await
+}
+
+/// As [`courier_rejecting_once`], and also answers every post to a mailbox
+/// in `blocked` with a 503.
+async fn courier_rejecting(
+    store: Arc<CourierStore>,
+    reject: Arc<std::sync::atomic::AtomicBool>,
+    blocked: Arc<std::sync::Mutex<Vec<MailboxId>>>,
+) -> String {
+    glass_node::testing::spawn_courier_with(store, |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let reject = reject.clone();
+                let blocked = blocked.clone();
+                async move {
+                    let path = req.uri().path().trim_start_matches('/').to_owned();
+                    let is_blocked = blocked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|mailbox| hex::encode(mailbox.0) == path);
+                    if req.method() == axum::http::Method::POST
+                        && path != "list"
+                        && (is_blocked || reject.swap(false, std::sync::atomic::Ordering::SeqCst))
+                    {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+    })
+    .await
+}
+
+/// An upload whose acknowledgement could not be saved stays in the batch
+/// ranked as a failure: the next pass a caller ends after one upload goes
+/// to the transfer behind it, not to the same upload again.
+#[tokio::test]
+async fn shared_delivery_tries_another_transfer_after_a_failed_acknowledgement() {
+    use glass_wallet::service::DeliveryBatch;
+    use glass_wallet::storage::StorageError;
+    use glass_wallet::transport::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[derive(Clone)]
+    struct FailNextSave {
+        inner: Arc<MemoryStorage>,
+        fail: Arc<AtomicBool>,
+    }
+    impl Storage for FailNextSave {
+        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+            self.inner.load()
+        }
+        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("controlled delivery save failure").into());
+                }
+                self.inner.save(bytes).await
+            })
+        }
+        fn describe(&self) -> String {
+            "controlled delivery storage".into()
+        }
+    }
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(3), None),
+            recipient(&request, Some(4), None),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let low = *paid.ids.iter().min().unwrap();
+    let high = *paid.ids.iter().max().unwrap();
+    assert_ne!(low, high);
+    let store = FailNextSave {
+        inner: Arc::new(MemoryStorage::new()),
+        fail: Arc::new(AtomicBool::new(false)),
+    };
+    store.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(store.clone()),
+    )
+    .await
+    .unwrap();
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(paid.ids);
+    let status = async |id: u64| {
+        alice
+            .lock()
+            .await
+            .history()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status
+    };
+    // Each pass allows one upload, as a caller's time budget might.
+    let pass = async |batch: &mut DeliveryBatch<_>| {
+        let uploads = AtomicUsize::new(0);
+        WalletService::deliver_shared_observed(
+            || alice.lock(),
+            batch,
+            || uploads.load(Ordering::SeqCst) == 0,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+    };
+    let mailbox = request.mailbox();
+    // The courier takes the lower ID's upload, but its acknowledgement is
+    // not saved.
+    store.fail.store(true, Ordering::SeqCst);
+    let failures = pass(&mut batch).await;
+    assert!(matches!(&failures[..], [(id, Error::Storage(_))] if *id == low));
+    assert_eq!(courier.list(&mailbox, 0).unwrap().len(), 1);
+    assert_ne!(status(low).await, Status::Delivered);
+    // The next pass goes to the higher ID, and delivers it.
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(courier.list(&mailbox, 0).unwrap().len(), 2);
+    assert_eq!(status(high).await, Status::Delivered);
+    assert_ne!(status(low).await, Status::Delivered);
+    // Then the lower ID is uploaded again and its delivery saved.
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(status(low).await, Status::Delivered);
+    assert!(batch.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// New transfers do not starve a failed one. Each pass is a fresh batch of
+/// every undelivered transfer, as the faucet builds, with a new payment
+/// added and one upload allowed: the pass after the failure goes to the new
+/// payment, the one after that to the retry, and later ones to the new
+/// payments again.
+#[tokio::test]
+async fn shared_delivery_retries_a_failed_transfer_between_new_ones() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    nodes.network.courier = Some(courier_rejecting_once(courier.clone(), reject.clone()).await);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut sent = Vec::new();
+    let mut pay = async || {
+        let paid = alice
+            .lock()
+            .await
+            .pay_deferred(vec![recipient(&request, Some(1), None)])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.lock().await.ratchet().await.unwrap();
+        paid.ids[0]
+    };
+    let delivered = async |id: u64| {
+        alice
+            .lock()
+            .await
+            .history()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status
+            == Status::Delivered
+    };
+    let pass = async |ids: Vec<u64>| {
+        let uploads = AtomicUsize::new(0);
+        let mut batch = DeliveryBatch::new(ids);
+        WalletService::deliver_shared_observed(
+            || alice.lock(),
+            &mut batch,
+            || uploads.load(Ordering::SeqCst) == 0,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+    };
+    let failed = pay().await;
+    sent.push(failed);
+    reject.store(true, Ordering::SeqCst);
+    let failures = pass(sent.clone()).await;
+    assert!(matches!(&failures[..], [(id, Error::Courier(_))] if *id == failed));
+    let mut fresh = Vec::new();
+    for _ in 0..4 {
+        let id = pay().await;
+        sent.push(id);
+        fresh.push(id);
+        let mut undelivered = Vec::new();
+        for &id in &sent {
+            if !delivered(id).await {
+                undelivered.push(id);
+            }
+        }
+        assert!(pass(undelivered).await.is_empty());
+    }
+    // Pass 2 went to the first new payment, pass 3 to the retry, and passes
+    // 4 and 5 to the next new payments in turn.
+    assert!(delivered(failed).await);
+    let mut outcome = Vec::new();
+    for &id in &fresh {
+        outcome.push(delivered(id).await);
+    }
+    assert_eq!(outcome, [true, true, true, false]);
+    assert_eq!(courier.list(&request.mailbox(), 0).unwrap().len(), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One pass proves a finalisation once: the second coin of the same sigil
+/// reuses the first's prepare proof. A coin whose predecessor failed to
+/// upload is proved on its own.
+#[tokio::test]
+async fn shared_delivery_proves_each_finalisation_once_per_pass() {
+    use glass_core::testing::Shim;
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    nodes.network.courier = Some(courier_rejecting_once(courier.clone(), reject.clone()).await);
+    let prover = Shim::new(glass_core::relations::Mock {
+        uniqueness_window: nodes.network.consensus.uniqueness_window,
+    });
+    let (mut alice, _) = WalletService::create_with_prover(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        prover,
+    )
+    .await
+    .unwrap();
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut pay_two = async || {
+        let paid = alice
+            .lock()
+            .await
+            .pay_deferred(vec![
+                recipient(&request, Some(3), None),
+                recipient(&request, Some(4), None),
+            ])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.lock().await.ratchet().await.unwrap();
+        paid.ids
+    };
+    // This runtime runs on the test's thread, where the prover counts.
+    let proved = async |ids: Vec<u64>| {
+        let before = Shim::prepares();
+        let mut batch = DeliveryBatch::new(ids);
+        let failures = WalletService::deliver_shared(|| alice.lock(), &mut batch).await;
+        (Shim::prepares() - before, failures)
+    };
+    let (prepares, failures) = proved(pay_two().await).await;
+    assert!(failures.is_empty());
+    assert_eq!(prepares, 1, "two coins of one finalisation share a proof");
+    reject.store(true, Ordering::SeqCst);
+    let (prepares, failures) = proved(pay_two().await).await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        prepares, 2,
+        "a coin after a failed upload has no successful proof to reuse"
+    );
+    assert_eq!(courier.list(&request.mailbox(), 0).unwrap().len(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two batches delivered on one service in turn do not share their retry
+/// turns. A normal queue, rebuilt each round from its undelivered transfers
+/// with a new payment added, and a recovery-like batch whose transfers
+/// always fail, with a new one each round, each get one upload a pass. The
+/// normal queue's failed transfer gives way to a new one once and then
+/// leads, however the recovery batch's passes went.
+#[tokio::test]
+async fn shared_delivery_batches_keep_their_own_retry_turns() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    let blocked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    nodes.network.courier =
+        Some(courier_rejecting(courier.clone(), reject.clone(), blocked.clone()).await);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let (mut carol, _) = nodes.wallet().await;
+    let to_bob = bob.new_request(None, None).await.unwrap();
+    let to_carol = carol.new_request(None, None).await.unwrap();
+    blocked.lock().unwrap().push(to_carol.mailbox());
+    alice.mint(Value(40)).await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut pay = async |to: &PaymentRequest| {
+        let paid = alice
+            .lock()
+            .await
+            .pay_deferred(vec![recipient(to, Some(1), None)])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.lock().await.ratchet().await.unwrap();
+        paid.ids[0]
+    };
+    let delivered = async |id: u64| {
+        alice
+            .lock()
+            .await
+            .history()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status
+            == Status::Delivered
+    };
+    let undelivered = async |ids: &[u64]| {
+        let mut left = Vec::new();
+        for &id in ids {
+            if !delivered(id).await {
+                left.push(id);
+            }
+        }
+        left
+    };
+    // One upload a pass; the number of failures it reported.
+    let pass = async |ids: Vec<u64>| {
+        let uploads = AtomicUsize::new(0);
+        let mut batch = DeliveryBatch::new(ids);
+        let failures = WalletService::deliver_shared_observed(
+            || alice.lock(),
+            &mut batch,
+            || uploads.load(Ordering::SeqCst) == 0,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        failures.len()
+    };
+    // Each batch's first transfer fails alone.
+    let mut recovery = vec![pay(&to_carol).await];
+    assert_eq!(pass(recovery.clone()).await, 1);
+    let failed = pay(&to_bob).await;
+    let mut normal = vec![failed];
+    reject.store(true, Ordering::SeqCst);
+    assert_eq!(pass(normal.clone()).await, 1);
+    let mut fresh = Vec::new();
+    for round in 0..4 {
+        let id = pay(&to_bob).await;
+        normal.push(id);
+        fresh.push(id);
+        assert_eq!(pass(undelivered(&normal).await).await, 0);
+        match round {
+            // The first pass after the failure goes to the new payment...
+            0 => assert!(delivered(fresh[0]).await && !delivered(failed).await),
+            // ...the next to the retry...
+            1 => assert!(delivered(failed).await && !delivered(fresh[1]).await),
+            // ...and later ones to the new payments in turn.
+            _ => assert!(delivered(fresh[round - 1]).await && !delivered(fresh[round]).await),
+        }
+        // The recovery batch attempts, and fails, once a round.
+        recovery.push(pay(&to_carol).await);
+        assert_eq!(pass(recovery.clone()).await, 1);
+    }
+    assert_eq!(courier.list(&to_carol.mailbox(), 0).unwrap().len(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A pass that ends before it uploads anything takes no retry turn: after
+/// a failure, the first uploading pass goes to a new payment and the
+/// second to the retry, however many passes attempted nothing in between.
+#[tokio::test]
+async fn shared_delivery_keeps_the_retry_turn_across_passes_that_upload_nothing() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    nodes.network.courier = Some(courier_rejecting_once(courier.clone(), reject.clone()).await);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut pay = async || {
+        let paid = alice
+            .lock()
+            .await
+            .pay_deferred(vec![recipient(&request, Some(1), None)])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.lock().await.ratchet().await.unwrap();
+        paid.ids[0]
+    };
+    let delivered = async |id: u64| {
+        alice
+            .lock()
+            .await
+            .history()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .status
+            == Status::Delivered
+    };
+    let undelivered = async |ids: &[u64]| {
+        let mut left = Vec::new();
+        for &id in ids {
+            if !delivered(id).await {
+                left.push(id);
+            }
+        }
+        left
+    };
+    // `budget` uploads at most; the uploads made.
+    let pass = async |ids: Vec<u64>, budget: usize| {
+        let uploads = AtomicUsize::new(0);
+        let mut batch = DeliveryBatch::new(ids);
+        WalletService::deliver_shared_observed(
+            || alice.lock(),
+            &mut batch,
+            || uploads.load(Ordering::SeqCst) < budget,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        uploads.load(Ordering::SeqCst)
+    };
+    let failed = pay().await;
+    let mut sent = vec![failed];
+    reject.store(true, Ordering::SeqCst);
+    assert_eq!(pass(sent.clone(), 1).await, 1);
+    assert!(!delivered(failed).await);
+    let mut fresh = Vec::new();
+    for round in 0..3 {
+        let id = pay().await;
+        sent.push(id);
+        fresh.push(id);
+        assert_eq!(pass(undelivered(&sent).await, 1).await, 1);
+        match round {
+            0 => assert!(delivered(fresh[0]).await && !delivered(failed).await),
+            1 => assert!(delivered(failed).await && !delivered(fresh[1]).await),
+            _ => assert!(delivered(fresh[1]).await && !delivered(fresh[2]).await),
+        }
+        // A new payment, and a pass that expires before its first upload.
+        let id = pay().await;
+        sent.push(id);
+        fresh.push(id);
+        assert_eq!(pass(undelivered(&sent).await, 0).await, 0);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

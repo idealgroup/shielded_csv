@@ -5199,10 +5199,28 @@ the transition and emit the event once.
 The set is in memory, so a restart before re-delivery needs another request.
 A dedicated delivery worker wakes immediately for recovery and also retries
 five seconds after the previous pass completes, without catching up missed timer
-ticks. It uses `WalletService::deliver_shared_observed` to prepare each proof under
-the wallet lock,
-releases the lock for the courier call, then briefly reacquires it to persist
-the result. Account settlement and welcome batching run separately, so slow
+ticks. `WalletService::deliver_shared_observed` visits transfers in history
+order, which keeps the payments of one sigil together. A transfer whose attempt
+failed this session (its preparation, upload or acknowledgement save) goes after
+the others, least recently failed first, until its delivery is saved. Once a
+pass has attempted a transfer that had not failed, the failed ones it held are
+owed a turn: the least recently failed due one leads the next pass holding both
+kinds, and that attempt spends the turn of every failed transfer of its pass.
+This state lives on the transfers, in memory only, and changes only when an
+attempt has a result. With one upload per pass, as when a caller's time budget
+ends passes early, attempts on a batch's transfers therefore alternate between
+new and due failed ones: after a transfer fails, the next attempt goes to
+another and the one after that to the least recently failed due one, whatever
+passes that attempt nothing or other batches run in between. After a
+successful upload and durable acknowledgement a pass retains one local prepare
+proof for the rest of that pass, replacing it on the next success. A coin can
+reuse it only for the identical finalisation (pending
+root and count, publication root and count) and consensus window. Each
+recipient still gets its own coin, opening and encrypted message. Retries
+keep their individual prepared payloads. A fresh pass or restart can prove
+again without a persisted cache. Preparation takes the wallet lock, releases
+it for the courier call, then reacquires it to persist the result. Account
+settlement and welcome batching run separately, so slow
 recovery uploads do not hold up claims or new welcomes. A payout not yet
 finalized stays with ordinary delivery; an earlier finalized coin can be delivered
 while a later sigil is pending. The faucet keeps its

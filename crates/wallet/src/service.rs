@@ -1747,6 +1747,14 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// for a full mailbox or a rate limit, which the automatic delivery
     /// passes wait out.
     refused: HashMap<u64, Refusal>,
+    /// Sent payments whose last shared delivery attempt this session failed
+    /// ([`Self::deliver_shared_observed`]): its upload, its preparation or
+    /// the save of its acknowledgement. Each holds what orders later passes
+    /// ([`FailedDelivery`], [`Self::delivery_order`]). Dropped once a
+    /// delivery is saved.
+    delivery_failed: HashMap<u64, FailedDelivery>,
+    /// How many shared delivery attempts have failed this session.
+    delivery_failures: u64,
     /// By courier URL, where its last pull stopped scanning its mailboxes
     /// before the last ([`ListResume`]): the first mailbox left unlisted (a
     /// `429` once this address has listed its budget of mailboxes, say), or
@@ -1765,6 +1773,34 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// a courier refusing every pull does not keep the others from being
     /// pulled.
     pull_all_next: bool,
+}
+
+/// A sent payment whose last shared delivery attempt failed, as the passes
+/// order it ([`WalletService::delivery_order`]).
+#[derive(Debug, Clone, Copy)]
+struct FailedDelivery {
+    /// The number of that failure in the session's count: least recently
+    /// failed first.
+    failure: u64,
+    /// Whether, since it failed, a pass holding it has attempted a transfer
+    /// that had not failed: it has given way once, and is owed the lead of
+    /// the next pass that holds both kinds.
+    yielded: bool,
+}
+
+/// The order of one shared delivery pass ([`WalletService::delivery_order`]).
+struct DeliveryOrder {
+    /// The pass's transfers in order: the lead if there is one, those that
+    /// had not failed, then the other failed ones.
+    ids: Vec<u64>,
+    /// Whether a failed transfer was moved to the front of the pass.
+    lead: bool,
+    /// How many of the pass's transfers had not failed when it was ordered.
+    fresh: usize,
+    /// The pass's transfers that had failed when it was ordered.
+    failed: Vec<u64>,
+    /// Whether an attempt of this pass has already made them owed a lead.
+    given_way: bool,
 }
 
 /// A courier refusing a payment's delivery for a full mailbox or a rate
@@ -2434,6 +2470,8 @@ impl<P: AccountProver> WalletService<P> {
             range_page_tiles: NonZeroU32::new(RANGE_PAGE_TILES).expect("nonzero"),
             submission: Submission::Any,
             refused: HashMap::new(),
+            delivery_failed: HashMap::new(),
+            delivery_failures: 0,
             list_resume: HashMap::new(),
             pull_all_next: false,
         }
@@ -7278,6 +7316,78 @@ impl<P: AccountProver> WalletService<P> {
         self.refused.insert(payment, refusal);
     }
 
+    /// Note that a shared delivery attempt for `payment` failed, so later
+    /// passes try it after the others ([`Self::deliver_shared_observed`]).
+    /// It has not yet given way to a transfer that had not failed.
+    fn record_delivery_failure(&mut self, payment: u64) {
+        self.delivery_failures += 1;
+        let failed = FailedDelivery {
+            failure: self.delivery_failures,
+            yielded: false,
+        };
+        self.delivery_failed.insert(payment, failed);
+    }
+
+    /// Note that a shared delivery pass ordered as `order` attempted the
+    /// transfer at position `at` of it, and the attempt has a result. An
+    /// attempt on a transfer that had not failed makes every failed transfer
+    /// of the pass owed the next lead; an attempt on the pass's lead takes
+    /// that turn, from all of them. An attempt on another failed transfer
+    /// changes nothing. The position tells the three apart, and the lead
+    /// comes first, so only the lead's attempt and the first on a transfer
+    /// that had not failed write anything. Called before the attempt's own
+    /// failure, if any, is recorded, which leaves the attempted transfer not
+    /// owed a lead.
+    fn record_delivery_attempt(&mut self, order: &mut DeliveryOrder, at: usize) {
+        let lead = usize::from(order.lead);
+        let yielded = if at < lead {
+            false
+        } else if at < lead + order.fresh && !order.given_way {
+            order.given_way = true;
+            true
+        } else {
+            return;
+        };
+        for id in &order.failed {
+            if let Some(failed) = self.delivery_failed.get_mut(id) {
+                failed.yielded = yielded;
+            }
+        }
+    }
+
+    /// The order a shared delivery pass visits `ids` in
+    /// ([`Self::deliver_shared_observed`]). Transfers that have not failed
+    /// this session go in ID order, which keeps the payments of one sigil
+    /// together; those that failed go after them, least recently failed
+    /// first. If the pass holds both kinds, the least recently failed
+    /// transfer that is due ([`Self::delivery_due`]) and has given way once
+    /// ([`FailedDelivery::yielded`]) leads instead. Reads only: the state
+    /// changes when an attempt has a result
+    /// ([`Self::record_delivery_attempt`]).
+    fn delivery_order(&self, ids: Vec<u64>) -> DeliveryOrder {
+        let (mut fresh, mut failed): (Vec<_>, Vec<_>) = ids
+            .into_iter()
+            .partition(|id| !self.delivery_failed.contains_key(id));
+        fresh.sort_unstable();
+        failed.sort_unstable_by_key(|id| self.delivery_failed[id].failure);
+        let owed = failed
+            .iter()
+            .position(|id| self.delivery_failed[id].yielded && self.delivery_due(*id))
+            .filter(|_| !fresh.is_empty());
+        let mut ids = Vec::with_capacity(fresh.len() + failed.len());
+        let lead = owed.map(|at| failed[at]);
+        ids.extend(lead);
+        ids.extend(&fresh);
+        ids.extend(failed.iter().filter(|&&id| Some(id) != lead));
+        DeliveryOrder {
+            ids,
+            lead: lead.is_some(),
+            fresh: fresh.len(),
+            failed,
+            given_way: false,
+        }
+    }
+
     /// Whether sent payment `payment`'s courier last refused its delivery
     /// this session because the recipient's mailbox was full (or rate
     /// limited this wallet after saying so). The payment stays
@@ -7355,11 +7465,21 @@ impl<P: AccountProver> WalletService<P> {
     /// Prepare an existing transfer's proof without network I/O. A caller
     /// may release its wallet lock while uploading this immutable proof.
     pub fn delivery_proof(&self, payment: u64) -> Result<SentCoin<P>, Error> {
+        self.delivery_proof_reusing(payment, None)
+    }
+
+    fn delivery_proof_reusing(
+        &self,
+        payment: u64,
+        previous: Option<&Prepared<P>>,
+    ) -> Result<SentCoin<P>, Error> {
         let transfer = self
             .transfer(payment)
             .filter(|t| t.direction == Direction::Sent)
             .ok_or(Error::NoSuchPayment(payment))?;
-        Ok(self.wallet.coin_proof(&transfer.coin_code())?)
+        Ok(self
+            .wallet
+            .coin_proof_reusing(&transfer.coin_code(), previous)?)
     }
 
     /// Persist the result of uploading a prepared proof. Transfer IDs are
@@ -7379,6 +7499,9 @@ impl<P: AccountProver> WalletService<P> {
             || (transfer.status == Status::Delivered
                 && transfer.confirmation != crate::Confirmation::Confirmed)
         {
+            if delivered {
+                self.delivery_failed.remove(&payment);
+            }
             return Ok(());
         }
         let marked = if delivered {
@@ -7396,6 +7519,9 @@ impl<P: AccountProver> WalletService<P> {
         self.wallet.restore_delivery(&transfer);
         self.save_snapshot(&snapshot).await?;
         if delivered {
+            // Only now is the delivery durable: until then a failed save
+            // leaves it ranked as a failure for the next pass.
+            self.delivery_failed.remove(&payment);
             self.wallet.mark_delivered(payment);
         } else {
             self.wallet.mark_delivery_failed(payment);
@@ -7445,6 +7571,18 @@ impl<P: AccountProver> WalletService<P> {
     /// for a full mailbox or a rate limit is skipped until its delivery is
     /// due again ([`Self::delivery_due`]): neither uploaded nor reported, it
     /// stays in the batch for a later pass.
+    ///
+    /// A pass visits the transfers that have not failed this session in
+    /// history order, then those whose last attempt failed, least recently
+    /// failed first, except that a failed transfer that has given way once
+    /// to one that had not failed leads, if due ([`Self::delivery_order`]).
+    /// The state lives on the transfers and changes only when an attempt
+    /// has a result. So with one upload per pass, attempts on a batch's
+    /// transfers alternate between those that had not failed and its due
+    /// failed ones, least recently failed first: after a transfer fails,
+    /// the next attempt goes to another and the one after that to the
+    /// least recently failed due one. Passes that attempt nothing, and
+    /// other batches delivered in between, do not change this.
     pub async fn deliver_shared_observed<L, F, G, C, U>(
         lock: L,
         batch: &mut DeliveryBatch<P>,
@@ -7459,13 +7597,34 @@ impl<P: AccountProver> WalletService<P> {
         U: FnMut(),
     {
         let mut failures = Vec::new();
+        // History IDs put payments from one sigil together, so transfers
+        // that have not failed go in ID order. Those that failed this session
+        // go after them, but one owed a turn leads ([`Self::delivery_order`]):
+        // when the caller's budget ends a pass early, a transfer that keeps
+        // failing neither holds up the others nor is starved by new ones.
+        // Each attempt's result updates that state
+        // ([`Self::record_delivery_attempt`]). Keep only the last successful
+        // local preparation for this pass. The wallet checks the full
+        // finalisation before reuse, regardless of ordering.
         let ids: Vec<_> = batch.pending.keys().copied().collect();
-        for id in ids {
+        let mut order = if ids.len() > 1 {
+            lock().await.delivery_order(ids)
+        } else {
+            DeliveryOrder {
+                fresh: ids.len(),
+                ids,
+                lead: false,
+                failed: Vec::new(),
+                given_way: false,
+            }
+        };
+        let mut previous = None;
+        for (at, id) in std::mem::take(&mut order.ids).into_iter().enumerate() {
             if !may_upload() {
                 break;
             }
             if batch.pending[&id].is_none() {
-                let wallet = lock().await;
+                let mut wallet = lock().await;
                 if !wallet.delivery_due(id) {
                     continue;
                 }
@@ -7489,7 +7648,7 @@ impl<P: AccountProver> WalletService<P> {
                         .and_then(|t| wallet.wallet.note(&t.coin))
                         .map(<[u8]>::to_vec);
                     Ok::<_, Error>(PreparedDelivery {
-                        proof: wallet.delivery_proof(id)?,
+                        proof: wallet.delivery_proof_reusing(id, previous.as_ref())?,
                         client: wallet.delivery_client(&courier)?,
                         sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
                         card,
@@ -7502,6 +7661,8 @@ impl<P: AccountProver> WalletService<P> {
                         batch.pending.insert(id, Some(prepared));
                     }
                     Err(e) => {
+                        wallet.record_delivery_attempt(&mut order, at);
+                        wallet.record_delivery_failure(id);
                         failures.push((id, e));
                         continue;
                     }
@@ -7529,16 +7690,27 @@ impl<P: AccountProver> WalletService<P> {
                 .await;
             let recorded = {
                 let mut wallet = lock().await;
+                wallet.record_delivery_attempt(&mut order, at);
                 if let Err(e) = &result {
                     wallet.record_refusal(id, e);
                 }
-                wallet.record_delivery(id, result.is_ok()).await
+                let recorded = wallet.record_delivery(id, result.is_ok()).await;
+                // An upload whose acknowledgement was not saved stays in the
+                // batch, and is ranked like a failed upload.
+                if result.is_err() || recorded.is_err() {
+                    wallet.record_delivery_failure(id);
+                }
+                recorded
             };
             match (result, recorded) {
                 (_, Err(e)) => failures.push((id, e)),
                 (Err(e), _) => failures.push((id, e.into())),
                 (Ok(_), Ok(())) => {
-                    batch.pending.remove(&id);
+                    // Move the proof out only after the result is durable.
+                    // Failed uploads keep their own immutable retry payload.
+                    if let Some(Some(sent)) = batch.pending.remove(&id) {
+                        previous = Some(sent.proof.prepared);
+                    }
                 }
             }
         }
