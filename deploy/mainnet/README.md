@@ -479,17 +479,27 @@ which asks bitcoind a fixed set of read-only questions with its cookie on
 `127.0.0.3:9580`. Caddy forwards `/monitor/bitcoin` to it from the
 addresses in `MAINNET_MONITOR_SOURCE_IPS` only, answering 404 to every
 other. The deploy checks that its runner gets that 404. See
-[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics).
-Once the wallet origin is
-reachable, follow the [monitor installation and alert checks][monitor-guide]
-on the staging host. The monitor is installed separately from the staging
-network, from `deploy/mainnet-monitor/` in this checkout. It needs a node whose
-explorer `/status` carries `publication`; the guide shows how to check.
+[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics). Changes to the monitor
+on `main` deploy its timer to the staging host after the one-time setup in
+the [monitor deployment guide][monitor-guide]. The node release adds
+`publication` to the explorer's `/status`, which enables the validator and
+unconfirmed-block checks.
+
+The metrics count the DA balance at the publisher's address, which the
+node writes at each start to `/run/glasscoins-node-mainnet/publisher-address`
+(`[publisher] address_file`; the address alone, which is public). The node
+unit keeps that runtime directory across restarts, so the address stays
+readable while the node is down. If a start cannot write it, its journal
+says so and the node runs on. The metrics then keep using the address an
+earlier start wrote, which is still the publisher's: the key is pinned.
+The monitor's `balance` check reports the address as missing only when no
+earlier start left one (a reboot clears the directory, for one), until a
+start writes it.
 
 When the monitor is present, the [wallet build tests](../tests/test_mainnet_wallet.py)
 check its example settings against the rendered wallet and Caddy routes.
 
-[monitor-guide]: ../mainnet-monitor/README.md#public-wallet-routes
+[monitor-guide]: ../mainnet-monitor/README.md#deploy-on-merge
 
 ## Recovery and verification
 

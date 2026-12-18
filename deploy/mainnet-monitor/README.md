@@ -119,23 +119,22 @@ reaches the mainnet host over IPv6, list its IPv6 address too.
 
 ## Public wallet routes
 
-Replace `MAINNET_HOST` in the example with the mainnet wallet hostname
-(`MAINNET_WALLET_HOST`), without a scheme or path. Use the wallet's public
+The deploy puts the mainnet wallet's host (the repository variable
+`MAINNET_WALLET_HOST`) in place of `MAINNET_HOST` in the example. The
+example uses the wallet's public
 `explorer_api` URL (`https://<wallet>/explorer-api`) for `MONITOR_EXPLORER_URL`.
 The monitor appends `/status` and `/pending` to that base.
 `MONITOR_METRICS_URL` is `https://<wallet>/monitor/bitcoin`, which answers
 only the staging host.
 
-Run the checks from the staging host once the public routes are available.
-Installing the monitor leaves the staging network and its release unchanged.
-
 The `validator` and `unconfirmed` checks need a node whose `/status` carries
-`publication` (added with this monitor). An older node answers the health
-routes and `/pending` normally but has no `publication`: `explorer` then fails
-on every run and the two checks are never judged. The `bitcoind`, `balance`
-and `scan lag` checks need a mainnet release that serves the Bitcoin
-metrics. Before enabling the timer, check both from the staging host, with
-your wallet host for `MAINNET_HOST`:
+`publication` (added with this monitor). The monitor timer can run before that
+node release. An older node reports an `explorer` failure due to the missing
+summary, and those two checks stay unjudged. The health checks and the
+`bitcoind`, `balance` and `scan lag` checks run from their own sources; the
+last three need a mainnet release that serves the Bitcoin metrics. Verify
+both from the staging host after the mainnet release, using your wallet host
+for `MAINNET_HOST`.
 
 ```sh
 curl -fsS https://MAINNET_HOST/explorer-api/status | python3 -c \
@@ -143,33 +142,123 @@ curl -fsS https://MAINNET_HOST/explorer-api/status | python3 -c \
 curl -fsS https://MAINNET_HOST/monitor/bitcoin
 ```
 
-The first prints `{'newest': …, 'open': …, 'oldest_open': …}`. A `KeyError` or an
-`AssertionError` means the node predates the summary: upgrade it first. The
-second prints the metrics document; a 404 means the mainnet release predates
-them, or this host's address is not in `MAINNET_MONITOR_SOURCE_IPS`.
+The first prints `{'newest': …, 'open': …, 'oldest_open': …}`: a `KeyError`
+means the node predates the summary, and a null summary can also occur on a
+follower. The second prints the metrics document: a 404 means the mainnet
+release predates them, or this host's address is not in
+`MAINNET_MONITOR_SOURCE_IPS`.
 
-## Install
+## Deploy on merge
 
-On the staging host, from a checkout of this repository:
+Changes to this directory or the [monitor workflow](../../.github/workflows/deploy-mainnet-monitor.yml)
+deploy the monitor to the staging host on push to `main`. The job uses the
+existing `staging` Environment and its pinned SSH settings. It installs the
+Python script and the monitor service and timer, then enables and starts the
+timer. Wallet and node releases have their own workflows. Dispatch **Deploy
+the mainnet monitor** on `main` to retry a deployment.
 
-```sh
-sudo install -d -m 0755 /opt/glass-mainnet-monitor
-sudo install -m 0644 deploy/mainnet-monitor/mainnet-monitor.py /opt/glass-mainnet-monitor/
-sudo install -d -m 0700 /etc/glass-mainnet-monitor
-sudo install -m 0600 deploy/mainnet-monitor/monitor.env.example /etc/glass-mainnet-monitor/monitor.env
-sudoedit /etc/glass-mainnet-monitor/monitor.env      # put in MAINNET_HOST
-sudo install -m 0600 /dev/null /etc/glass-mainnet-monitor/webhook.env
-sudoedit /etc/glass-mainnet-monitor/webhook.env      # one line: MONITOR_WEBHOOK_URL=https://...
-sudo install -m 0644 deploy/mainnet-monitor/glass-mainnet-monitor.service \
-  deploy/mainnet-monitor/glass-mainnet-monitor.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now glass-mainnet-monitor.timer
-```
+Each deploy writes `/etc/glass-mainnet-monitor/monitor.env` from
+[`monitor.env.example`](monitor.env.example) on the wallet's host: change a
+threshold there, in a pull request, not on the host. `/usr/bin/python3` on
+staging must be Python 3.10 or later.
 
-`webhook.env` is never in the repository: it holds only the line
-`MONITOR_WEBHOOK_URL=<the incoming webhook's URL>`, which is a bearer secret.
+### Alerts in a Telegram group
+
+1. In Telegram, ask [@BotFather](https://t.me/BotFather) for a new bot
+   (`/newbot`) and copy the token it gives.
+2. Add the bot to the group the alerts should go to.
+3. In the repository's settings, under Environments, `staging`, add the
+   secret `MAINNET_MONITOR_TELEGRAM_BOT_TOKEN` with the token.
+4. Within a day of step 2, merge a change to this directory, or dispatch
+   **Deploy the mainnet monitor** on `main`.
+
+For a topic of a forum supergroup other than General: send
+`/start@<the bot's username>` in that topic and run
+`mainnet-monitor.py --find-telegram-chat` with the token in
+`MONITOR_TELEGRAM_BOT_TOKEN`; besides the group's id it names the topic of
+the newest message it saw (with `MONITOR_TELEGRAM_CHAT_ID` set, it looks at
+that group alone, found by its id, an id it had before becoming a
+supergroup, or its `@username` (whose current holder it asks Telegram), and fails if the updates do not show it;
+with the bot in several groups and none chosen, it lists each group's). It
+names a topic only when it has every recent update: with more than a page
+of them, take the id from the topic's link (`t.me/c/<group>/<topic>`). Set the `staging` variable
+`MAINNET_MONITOR_TELEGRAM_TOPIC_ID` to it.
+
+The deploy then finds the group in the bot's recent updates (Telegram keeps
+them for 24 hours; reading them changes nothing), sends a test message
+there, and installs only once the message is through. Later deploys keep
+the group, and send a test message only when the alert settings change, as
+when the token is replaced. To name the group yourself, as for a bot added
+over a day ago, one in several groups, or one with more than 100 recent
+updates (Telegram answers one page of them, the oldest first, so a newer
+group could be missing: the deploy then refuses to guess), set the
+`staging` variable
+`MAINNET_MONITOR_TELEGRAM_CHAT_ID` to its id (a group's is negative); the
+deploy's error lists the groups it saw. With privacy mode on (the default),
+a bot in a group sees only commands, so to make the group show up again,
+send `/start@<the bot's username>` there.
+
+### Alerts to a webhook
+
+Without the token in the Environment, the deploy keeps the host's own
+`webhook.env`, which must exist: a root-owned file with mode 0600 holding
+the line `MONITOR_WEBHOOK_URL=<the incoming webhook's URL>`, a bearer secret.
 Editing it with `sudoedit` keeps the URL out of the shell history and the
 process list.
+
+```sh
+sudo install -d -m 0700 /etc/glass-mainnet-monitor
+sudo test -e /etc/glass-mainnet-monitor/webhook.env || \
+  sudo install -m 0600 /dev/null /etc/glass-mainnet-monitor/webhook.env
+sudoedit /etc/glass-mainnet-monitor/webhook.env
+```
+
+### What a deploy checks and changes
+
+Deploy checks the settings it is about to install, and any it keeps from
+the host (which must be root-owned, mode 0400 or 0600), before replacing
+anything. Every file it replaces must be a regular file or absent: a link
+or a pipe there stops the deploy before it reads or changes anything.
+Each check's settings must be present: `MONITOR_HEALTH_URLS` (the endpoint
+checks) and `MONITOR_METRICS_URL` (the `bitcoind`, `balance` and `scan lag`
+checks). To run without one, name it in `MONITOR_OPTIONAL_CHECKS` in
+the example (`endpoints`, `metrics`), so a missing line cannot turn a
+check off unnoticed. Every health, explorer and metrics URL must be http or
+https with a host and a numeric port, the explorer's with no query or
+fragment, and the run's budget must fit the unit's timeout: the check
+refuses any value the running service could not use.
+
+A release is the script, both units, the settings the deploy sends, and
+whether the timer is enabled and running. Deploy records the previous release whole (a copy of each
+installed file and the timer's two states) before it changes anything,
+stops the timer while it swaps the files (a timer that will not stop, or a
+deploy cancelled while stopping it, ends the deploy before any file changes
+and starts the timer again), and, when the alert settings change, stops a
+run still going too, so it cannot deliver to the old destination what the
+new one should hear (its unsent messages stay queued for the next run, as
+each send is saved for first), and once the timer is enabled and
+active again the release is in place. If any step fails, or deploy is
+interrupted (a signal), it puts the previous release back whole: its files,
+and the timer enabled or disabled and running or stopped as it was. The
+timer comes back only once every file is back and systemd has reloaded
+them; if any of that fails, the files may be a mix of two releases, so the
+timer is left stopped and disabled. Nor does the restore replace any file
+under a timer it cannot stop, unless systemd does not know the timer at all
+(a first install that failed before loading it). Deploy deletes its copies of the
+previous files only once the new release or the restored one is in place; a
+restore that fails keeps them and prints where they are. One deploy runs at
+a time: each holds a lock (`/run/lock/glass-mainnet-monitor-install.lock`)
+from its first look at the host to its activation or rollback, and another
+waits up to 5 minutes for it, then gives up without changing anything.
+Deploy keeps the saved state, and `webhook.env` when it sends none. When the
+timer first starts, it can immediately run the checks and deliver ordinary
+alerts.
+
+`webhook.env` is never in the repository. It holds the sink's secrets: the
+bot's token and its group's id, which the deploy writes, or the webhook's
+URL, written by hand. The token and the URL are bearer secrets: the monitor
+never prints them, and the deploy passes the token in a file, never on a
+command line.
 
 A run's output is in `journalctl -u glass-mainnet-monitor`: one line per
 check, `ok` or `FAIL`, then what was sent.
