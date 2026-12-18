@@ -4,7 +4,7 @@ use super::*;
 /// The account identity of the wallet the logs here are of.
 const WALLET: Digest = [7; 32];
 
-/// Mainnet is refused until launch; the test chains are taken.
+/// A network name alone must never authorize the funded service.
 #[test]
 fn mainnet_payouts_are_refused() {
     let section = |network: &str| LightningSection {
@@ -517,4 +517,160 @@ fn the_standing_request_is_checked_against_the_wallet_that_takes_its_coins() {
         .signed_noted_request(Chain::Local, 0, None, None, None)
         .unwrap();
     assert_eq!(check(&wallet, &own), Ok(()));
+}
+
+#[test]
+fn lifetime_budget_reserves_fees_and_survives_day_changes_and_replay() {
+    let dir = std::env::temp_dir().join(format!("scsv-ln-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(LOG_FILE);
+    let open = || {
+        Book::open(
+            Some(&path),
+            Chain::Local,
+            NetworkId::unbound(),
+            None,
+            "node",
+            &WALLET,
+        )
+        .unwrap()
+    };
+    let mut book = open();
+    for (id, at) in [(1, 86399), (2, 86400), (3, 86401)] {
+        book.record(Entry::Received {
+            fee_cap_sats: 10,
+            coin: hex::encode([id; 32]),
+            at,
+            amount: 110,
+            network: LightningNetwork::Bitcoin,
+            withdrawal: Some(hex::encode([id; 32])),
+            destination: None,
+            refund: None,
+            returned: (id == 3).then(|| "outside budget".into()),
+        })
+        .unwrap();
+    }
+    assert_eq!(book.reserved(), 220);
+    drop(book);
+    assert_eq!(open().reserved(), 220);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_only_allows_the_approved_invoice() {
+    let provider = glass_node::provider::Provider {
+        network_id: "ab".repeat(32),
+        budget_sats: 110,
+        opens_at: "2026-12-17T08:00:00Z".into(),
+        rehearsal_target: Some("42".repeat(32)),
+    };
+    let invoice = |hash: &str| Destination::Invoice {
+        invoice: String::new(),
+        payment_hash: hash.repeat(32),
+        expires_at: 100,
+    };
+    assert!(provider_destination(&provider, Some(&invoice("42"))));
+    assert!(!provider_destination(&provider, Some(&invoice("41"))));
+    assert!(!provider_destination(
+        &provider,
+        Some(&Destination::Address {
+            address: "test@example.com".into(),
+            metadata_hash: "42".repeat(32)
+        })
+    ));
+    assert!(!provider_destination(&provider, None));
+}
+
+fn provider_startup_config(dir: &Path, rehearsal: bool) -> Config {
+    use glass_node::{config::LndSection, provider::Provider};
+
+    let origin = if rehearsal {
+        "https://rehearsal.example"
+    } else {
+        "https://wallet.shieldedcsv.com"
+    };
+    let mut file = Config {
+        da: Some("bitcoin".into()),
+        sequencing: Some("validator".into()),
+        lightning: LightningSection {
+            provider: Some(Provider {
+                network_id: String::new(),
+                budget_sats: 110,
+                opens_at: "2026-12-25T08:00:00Z".into(),
+                rehearsal_target: rehearsal.then(|| "42".repeat(32)),
+            }),
+            addr: Some("127.0.0.1:9575".into()),
+            data_dir: Some(dir.join("payouts")),
+            network: Some("bitcoin".into()),
+            lnd: LndSection {
+                endpoint: Some("https://127.0.0.1:8080".into()),
+                // Missing credentials make an accidental call to LND fail locally.
+                macaroon_file: Some(dir.join("unused.macaroon")),
+                tls_cert: Some(dir.join("unused.pem")),
+                ..LndSection::default()
+            },
+            ..LightningSection::default()
+        },
+        ..Config::default()
+    };
+    let mut validator = [0x74; glass_core::xmss::PUBLIC_KEY_LEN];
+    *validator.last_mut().unwrap() = 0x75;
+    file.validator.service_key = Some(hex::encode(validator));
+    file.wallet.courier = Some(format!("{origin}/courier"));
+    file.wallet.withdraw = Some(format!("{origin}/bridge"));
+    file.wallet.archive = Some(format!("{origin}/archive"));
+    file.bridge.opens = Some("2026-12-25".into());
+    file.bridge.closes = rehearsal.then(|| "2026-12-25".into());
+    file
+}
+
+async fn refused_before_lnd(file: &mut Config, expected: &str) {
+    let network = NetworkArgs::default().network(file).unwrap();
+    file.lightning.provider.as_mut().unwrap().network_id = network.id().to_string();
+    let error = Payouts::open(network, file)
+        .await
+        .err()
+        .expect("funded provider accepted an invalid proof configuration");
+    let error = format!("{error:#}");
+    assert!(error.contains(expected), "{error}");
+    assert!(!error.contains("connecting the Lightning payout service"));
+    assert!(!file.lightning.data_dir.as_ref().unwrap().exists());
+}
+
+#[tokio::test]
+async fn funded_providers_require_morps_before_lnd_or_storage() {
+    let dir =
+        std::env::temp_dir().join(format!("glass-lightning-prover-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let invalid_keys = dir.join("invalid-keys.bin");
+    std::fs::write(&invalid_keys, b"invalid key directory").unwrap();
+
+    for rehearsal in [false, true] {
+        let mut file = provider_startup_config(&dir, rehearsal);
+        refused_before_lnd(&mut file, "require MORPS").await;
+        // The file path alone must never authorize a Mock-backed provider.
+        file.morps_keys = Some(invalid_keys.clone());
+        refused_before_lnd(&mut file, "require MORPS").await;
+    }
+
+    let mut file = provider_startup_config(&dir, false);
+    file.morps_key = Some("invalid".into());
+    let error = NetworkArgs::default().network(&file).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("morps_key must be 32 bytes of hex")
+    );
+    file.morps_key = Some("ab".repeat(32));
+    refused_before_lnd(&mut file, "needs its key directory").await;
+    file.morps_keys = Some(dir.join("missing-keys.bin"));
+    refused_before_lnd(&mut file, "reading the MORPS keys").await;
+    file.morps_keys = Some(invalid_keys);
+    let consensus = NetworkArgs::default().network(&file).unwrap().consensus;
+    let decode_error = NetworkProver::new(&consensus, Some(b"invalid key directory"))
+        .unwrap_err()
+        .to_string();
+    refused_before_lnd(&mut file, &decode_error).await;
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

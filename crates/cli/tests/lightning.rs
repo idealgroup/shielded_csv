@@ -22,9 +22,11 @@ use tokio::sync::Mutex;
 use glass_cli::lightning::{
     AddressTerms, Addresses, Destination, LOG_FILE, Payments, Payouts, Policy,
 };
+use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::withdrawal::L1Network;
 use glass_core::hash::Digest;
+use glass_core::ledger::{Ledger, LedgerConfig, LedgerRef, share};
 use glass_core::lightning::{lnurl_metadata_hash, parse_lightning_invoice};
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
 use glass_core::relations::Mock;
@@ -67,26 +69,50 @@ struct Nodes {
 
 impl Nodes {
     async fn spawn(dir: &std::path::Path) -> Self {
+        Self::spawn_with(dir, Consensus::new(MAX_ANCHOR_AGE, WINDOW), None).await
+    }
+
+    async fn spawn_with(
+        dir: &std::path::Path,
+        consensus: Consensus,
+        genesis_deposit: Option<GenesisDeposit>,
+    ) -> Self {
         let da = MemoryDa::default();
         let validator = glass_core::testing::validator_key(5);
-        let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-            uniqueness_window: WINDOW,
-            max_anchor_age: MAX_ANCHOR_AGE,
-            retention: 2 * WINDOW,
-        })));
+        let vrpc_config = VrpcConfig {
+            uniqueness_window: consensus.uniqueness_window,
+            max_anchor_age: consensus.max_anchor_age,
+            retention: 2 * consensus.uniqueness_window,
+        };
+        let ledger_config = |config: LedgerConfig| LedgerConfig {
+            consensus,
+            genesis_deposit,
+            scan_start_height: genesis_deposit.map(|_| 0).or(config.scan_start_height),
+            ..config
+        };
+        let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
+            vrpc_config,
+            share(Ledger::new(ledger_config(FullVrpc::ledger_config(
+                vrpc_config,
+            )))),
+        )));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
         let pinned = validator.service_key();
         let validator_url = spawn_router(validator_server::router(validator, ledger)).await;
         let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
-        let publisher = Arc::new(Mutex::new(Publisher::new(
+        let publisher_config = PublisherConfig {
+            max_bundle_size: 4,
+            max_queue: 10_000,
+            uniqueness_window: consensus.uniqueness_window,
+            max_anchor_age: consensus.max_anchor_age,
+        };
+        let publisher = Arc::new(Mutex::new(Publisher::with_ledger(
             da.clone(),
-            PublisherConfig {
-                max_bundle_size: 4,
-                max_queue: 10_000,
-                uniqueness_window: WINDOW,
-                max_anchor_age: MAX_ANCHOR_AGE,
-            },
+            publisher_config,
             publisher_key.clone(),
+            share(Ledger::new(ledger_config(
+                Publisher::<MemoryDa>::validator_config(publisher_config),
+            ))),
         )));
         let courier =
             Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
@@ -107,7 +133,7 @@ impl Nodes {
             validator: Some(pinned),
             publisher_key: Some(publisher_key.public().0),
             validator_url: Some(validator_url),
-            consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
+            consensus,
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
@@ -4685,6 +4711,259 @@ fn log_lines(data_dir: &std::path::Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// A real MORPS payment is pending until it lands, then the payout wallet
+/// credits it and reopens its balance and log with a freshly loaded prover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "generates the real MORPS directory and proves a payment"]
+async fn lightning_credits_a_landed_morps_payment() {
+    use glass_core::claim::coin::Received;
+    use glass_core::parameters::{NetworkId, ProofSystem};
+    use glass_morps::network::Kind;
+    use glass_wallet::{Wallet, storage::Storage};
+
+    let dir = std::env::temp_dir().join(format!(
+        "glass-lightning-morps-credit-{}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let (keys, key) = glass_morps::keygen().unwrap();
+    let consensus =
+        Consensus::new(MAX_ANCHOR_AGE, WINDOW).with_proof_system(ProofSystem::Morps(key));
+    let load_prover = || NetworkProver::new(&consensus, Some(&keys)).unwrap();
+    let prover = load_prover();
+    let alice = Wallet::generate_at_with_prover(
+        &mut rand::make_rng(),
+        LedgerRef::genesis(),
+        prover.clone(),
+    )
+    .unwrap()
+    .on_network(NetworkId::unbound());
+    let deposit = GenesisDeposit {
+        recipient: alice.address(),
+        amount: Value(1_000),
+    };
+    let storage = MemoryStorage::new();
+    storage.save(&alice.to_keyfile()).await.unwrap();
+
+    let mut nodes = Nodes::spawn_with(&dir, consensus, Some(deposit)).await;
+    nodes.da.mine(Vec::new());
+    nodes.flush_and_scan().await;
+    let network = nodes.network.clone();
+    let mut alice = WalletService::open_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        prover.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        alice.receive_genesis_deposit(&deposit).await.unwrap(),
+        deposit.amount
+    );
+
+    let wallet_dir = dir.join("provider");
+    let lnd = Arc::new(Lnd {
+        node: "morps-credit-test".into(),
+        ..Lnd::default()
+    });
+    let pay = Arc::new(Pay {
+        lnd: lnd.clone(),
+        issued: Default::default(),
+        down: Default::default(),
+        repeat: Default::default(),
+        metadata: StdMutex::new(METADATA.into()),
+        clock: Arc::new(AtomicU64::new(START)),
+        age: Default::default(),
+    });
+    let open = |prover| {
+        Payouts::open_in(
+            network.clone(),
+            prover,
+            &wallet_dir,
+            lnd.clone(),
+            pay.clone(),
+            Policy::default(),
+        )
+    };
+    let payouts = open(prover.clone()).await.unwrap().with_clock(|| START);
+    let read_wallet = |prover| {
+        let keyfile = std::fs::read(wallet_dir.join("wallet/wallet.bin")).unwrap();
+        Wallet::from_keyfile_with_prover(&keyfile, prover).unwrap()
+    };
+    let id = withdraw(&payouts, &mut alice, "bob@pay.test", 100).await;
+    payouts.receive().await;
+    assert_eq!(payouts.payout(&id).unwrap().state, "sending");
+    let pending = read_wallet(prover.clone());
+    assert_eq!(pending.balance(), Value(0));
+    assert_eq!(pending.incoming().len(), 1);
+
+    nodes.flush_and_scan().await;
+    payouts.receive().await;
+    drop(payouts);
+    let reopened = open(load_prover()).await.unwrap().with_clock(|| START);
+    let credited = read_wallet(prover);
+    assert_eq!(credited.balance(), Value(100));
+    assert!(credited.incoming().is_empty());
+    assert!(
+        matches!(credited.received_coins(), [Received::Sent(coin)] if coin.amount == Value(100))
+    );
+    assert!(matches!(
+        credited.account().proof.relation(),
+        Kind::Morps(_)
+    ));
+    assert_eq!(reopened.payout(&id).unwrap().state, "sending");
+    assert_eq!(lnd.sends.load(Ordering::SeqCst), 0);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The Lightning service reopens the same persisted native proof and payout
+/// log with a freshly loaded prover, and refuses a current-format Mock proof.
+#[tokio::test]
+#[ignore = "generates the real MORPS key directory and a genesis proof"]
+async fn lightning_reopens_a_morps_wallet() {
+    use std::fs;
+
+    use glass_core::parameters::{ProofSystem, Sequencing};
+    use glass_morps::network::Kind;
+    use glass_wallet::{Wallet, WalletError, service::Error};
+
+    let (keys, key) = glass_morps::keygen().unwrap();
+    let courier = "https://payouts.example/courier";
+    let mut validator = [0x74; glass_core::xmss::PUBLIC_KEY_LEN];
+    *validator.last_mut().unwrap() = 0x75;
+    let network = Network {
+        publisher: "https://payouts.example/publisher".into(),
+        vrpc: None,
+        archive: None,
+        courier: Some(courier.into()),
+        backup: None,
+        chain: Chain::Main,
+        validator: Some(glass_core::xmss::PublicKey::from_bytes(&validator).unwrap()),
+        publisher_key: None,
+        validator_url: None,
+        consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW)
+            .with_sequencing(Sequencing::Validator)
+            .with_proof_system(ProofSystem::Morps(key)),
+        marker: String::new(),
+        unbound_for_testing: false,
+        explorer: None,
+        withdraw: None,
+        names: None,
+    };
+    let dir = std::env::temp_dir().join(format!("glass-lightning-morps-{}", rand::random::<u64>()));
+    let lnd = Arc::new(Lnd {
+        node: "morps-test-node".into(),
+        network: Some(L1Network::Bitcoin),
+        ..Lnd::default()
+    });
+    let pay = Arc::new(Pay {
+        lnd: lnd.clone(),
+        issued: Default::default(),
+        down: Default::default(),
+        repeat: Default::default(),
+        metadata: StdMutex::new(METADATA.into()),
+        clock: Arc::new(AtomicU64::new(START)),
+        age: Default::default(),
+    });
+    let mut other_family = key;
+    other_family[0] ^= 1;
+    let wrong_consensus = network
+        .consensus
+        .with_proof_system(ProofSystem::Morps(other_family));
+    let error = NetworkProver::new(&wrong_consensus, Some(&keys)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the key directory is not the network's")
+    );
+
+    let new_prover = || NetworkProver::new(&network.consensus, Some(&keys)).unwrap();
+    let open = |prover| {
+        Payouts::open_in(
+            network.clone(),
+            prover,
+            &dir,
+            lnd.clone(),
+            pay.clone(),
+            Policy::default(),
+        )
+    };
+    let request = |payouts: &Payouts| {
+        network
+            .parse_lightning_request(&payouts.status().request, courier)
+            .unwrap()
+    };
+
+    // A prior untagged LND payment advances the normal reconciliation cursor.
+    lnd.payments
+        .lock()
+        .unwrap()
+        .push(([7; 32], String::new(), Vec::new()));
+    let first = open(new_prover()).await.unwrap();
+    first.reconcile().await;
+    let standing = request(&first);
+    drop(first);
+    let keyfile = dir.join("wallet/wallet.bin");
+    let saved = fs::read(&keyfile).unwrap();
+    let log = log_lines(&dir);
+    assert_eq!(
+        log.len(),
+        2,
+        "expected both the header and reconciliation cursor"
+    );
+
+    let prover = new_prover();
+    let reopened = open(prover.clone()).await.unwrap();
+    let renewed = request(&reopened);
+    assert_eq!(renewed.identity, standing.identity);
+    assert_eq!(renewed.mailbox(), standing.mailbox());
+    drop(reopened);
+    assert_eq!(log_lines(&dir), log);
+    assert!(
+        fs::read(&keyfile).unwrap() == saved,
+        "keyfile changed on reopen"
+    );
+    let wallet = Wallet::from_keyfile_with_prover(&saved, prover.clone()).unwrap();
+    assert_eq!(standing.identity, Some(wallet.identity()));
+    assert!(matches!(wallet.account().proof.relation(), Kind::Morps(_)));
+
+    // An otherwise readable keyfile for the same network and identity
+    // still cannot resume a Lightning wallet with a Mock proof.
+    let wrong = Wallet::from_mnemonic_with_prover(
+        &mut rand::make_rng(),
+        &wallet.mnemonic().unwrap(),
+        network.genesis(),
+        PROVER,
+    )
+    .unwrap()
+    .on_network(network.id())
+    .to_keyfile();
+    fs::write(&keyfile, &wrong).unwrap();
+    let refusal = open(prover.clone())
+        .await
+        .err()
+        .expect("Mock proof was accepted");
+    assert!(matches!(
+        refusal.downcast_ref::<Error>(),
+        Some(Error::Wallet(WalletError::BadKeyfile))
+    ));
+    assert!(
+        fs::read(&keyfile).unwrap() == wrong,
+        "failed reopen replaced the wallet"
+    );
+    let older = glass_core::wire::encode(&0u32);
+    fs::write(&keyfile, &older).unwrap();
+    let refusal = open(prover).await.err().expect("older wallet was replaced");
+    assert!(refusal.to_string().contains("stop and reconcile"));
+    assert!(fs::read(&keyfile).unwrap() == older, "older wallet changed");
+    assert_eq!(log_lines(&dir), log);
+    assert_eq!(lnd.sends.load(Ordering::SeqCst), 0);
+    assert!(!dir.join("lightning.set-aside").exists());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A service wallet saved by an older version is set aside with its payout

@@ -252,7 +252,8 @@ target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network >
 
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
-paying BTC. The bundled `glass lightning` refuses mainnet too. The
+paying BTC. The [private Lightning service](private-lightning.md) requires a
+separate provider policy and a wallet running MORPS. The
 [private bridge](private-bridge.md) is a separate follower. A funded follower,
 including a rehearsal, requires the actual MORPS backend to match the
 network's family key and uniqueness window. The same verifier checks incoming
