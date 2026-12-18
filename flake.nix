@@ -32,7 +32,7 @@
             inherit nodejs;
           };
         in
-        {
+        rec {
           default = pkgs.mkShell {
             packages = [
               rust
@@ -64,6 +64,22 @@
             # Tells scripts/build-wasm.sh the toolchain is already here.
             SHIELDED_CSV_WASM_ENV = "1";
           };
+          # The default shell plus what scripts/record-demo.sh needs
+          # (`nix develop .#record`), kept apart because vhs brings a
+          # browser: vhs films scripts/demo.sh, which lays its panes out in
+          # tmux; ffmpeg and gifsicle trim and squeeze the capture into
+          # docs/demo.gif. vhs types into the first `bash` on PATH and waits
+          # for its prompt, which the stdenv's bash, built without readline,
+          # prints garbled.
+          record = default.overrideAttrs (old: {
+            nativeBuildInputs = old.nativeBuildInputs ++ [
+              pkgs.bashInteractive
+              pkgs.vhs
+              pkgs.ffmpeg
+              pkgs.tmux
+              pkgs.gifsicle
+            ];
+          });
         });
     };
 }
