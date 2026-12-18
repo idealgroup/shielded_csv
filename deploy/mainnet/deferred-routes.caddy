@@ -1,0 +1,13 @@
+# Remain closed even while the status service restarts or an activation
+# fails before Caddy switches. A non-2xx bridge status is inconclusive.
+handle /bridge/status {
+	header Content-Type application/json
+	header Cache-Control no-store
+	header Access-Control-Allow-Origin *
+	respond `{"withdrawals":"deferred"}` 200
+}
+@deferred path /bridge /bridge/* /lightning /lightning/*
+handle @deferred {
+	header Cache-Control no-store
+	respond 503
+}

@@ -130,7 +130,8 @@ class MainnetDeploy(unittest.TestCase):
             self.assertNotIn(forbidden, source)
         self.assertIn('User scsv-deploy', deploy)
         self.assertEqual([line.strip() for line in deploy.splitlines() if line.strip().startswith('ssh ')],
-                         ['ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"'])
+                         ['ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"'
+                          ' | tee "$INPUTS/install.out"'])
         self.assertIn('check-publisher-key.py', build)
         self.assertIn('check-validator-key.py', source)
         install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
@@ -147,6 +148,34 @@ class MainnetDeploy(unittest.TestCase):
         self.assertRegex(unit, r'(?m)^ExecStartPre=\+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/'
                                r'check-validator-key\.py /etc/glasscoins/glass_coins_mainnet\.toml '
                                r'glass-mainnet-node ')
+
+    def test_public_payout_check_follows_the_installed_release(self):
+        deploy = WORKFLOW.read_text().split('\n  deploy:\n')[1]
+        step = deploy.split('Install one approved release', 1)[1]
+        # The mode comes from the approved archive, read before installing.
+        mode = ("withdrawals=$(tar -xOf \"$INPUTS/release.tar\" site.caddy"
+                " | sed -n '1s/^# withdrawals=//p')")
+        self.assertIn(mode, step)
+        self.assertLess(step.index(mode), step.index('ssh '))
+        self.assertIn('[[ $withdrawals == providers || $withdrawals == deferred ]] || exit 1', step)
+        # The receiver reports the installer result. Without one, as from an
+        # older receiver, the job fails. Only a routine upgrade is lenient.
+        parse = "result=$(sed -n 's/^install=//p' \"$INPUTS/install.out\")"
+        self.assertIn(parse, step)
+        self.assertLess(step.index('| tee "$INPUTS/install.out"'), step.index(parse))
+        self.assertIn('[[ $result == first || $result == activation || $result == routine ]] || exit 1\n', step)
+        self.assertIn('[[ $result == first && $FIRST_START == true || $result != first && $FIRST_START == false ]]'
+                      ' || exit 1\n', step)
+        self.assertIn('strict=true\n          if [[ $result == routine ]]; then strict=false; fi\n', step)
+        self.assertNotIn('strict=$FIRST_START', step)
+        self.assertNotIn('Payout providers activated.', step)
+        self.assertIn('MAINNET_WITHDRAWALS="$withdrawals" python3 -I deploy/mainnet/check-discovery.py '
+                      '"$bridge" "$code" "$strict" ', step)
+        self.assertNotIn('"$FIRST_START" "$(date', step)
+        install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
+        receiver = (ROOT / 'deploy/mainnet/receive-release.py').read_text()
+        self.assertIn('printf \'%s\\n\' "$result" > "$stage/install-result"', install)
+        self.assertIn('print(f"install={result}")', receiver)
 
     def test_rendering_refuses_a_missing_height(self):
         for height in ['', 'tip', '-1']:

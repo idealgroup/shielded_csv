@@ -9,7 +9,7 @@ import node_config
 CAMPAIGN = ("campaign_start", "campaign_start_hour_utc", "campaign_days", "campaign_repeat")
 
 
-def check(stage, etc, first):
+def check(stage, etc, first, strict):
     name = "glass_coins_mainnet.toml"
     text = node_config.read_file(stage / name)
     settings = node_config.read(text)
@@ -38,6 +38,10 @@ def check(stage, etc, first):
     if (not installed_amount or not re.fullmatch("[a-f0-9]{64}", recipient)
             or record.read_text().splitlines() != [network, str(installed_amount), recipient]):
         raise SystemExit("the installed network or genesis deposit does not match the record")
+    # A later provider launch joins a running network. The network ID alone
+    # cannot prove that its follower starts with the original allocation.
+    if (strict or "genesis_recipient" in policy) and policy.get("genesis_recipient") != recipient:
+        raise SystemExit("the payout policy must pin the installed genesis recipient")
     # The network ID alone does not commit to scan origin, allocation, paths,
     # or public URLs. No redeploy may change them, even with the same binary.
     # Nor the faucet's campaign schedule: the faucet keys its token secret and
@@ -62,4 +66,4 @@ def check(stage, etc, first):
 
 
 if __name__ == "__main__":
-    print(check(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "true"))
+    print(check(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "true", sys.argv[4] == "true"))

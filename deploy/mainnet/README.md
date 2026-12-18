@@ -2,8 +2,9 @@
 
 The [mainnet workflow](../../.github/workflows/deploy-mainnet.yml) installs
 one validator network, its wallet and SDK, courier and encrypted backups,
-faucet with GitHub and X sign-in, X names and tips, and a read-only check
-of two independent payout services. The DA node publishes witness batches
+faucet with GitHub and X sign-in, X names and tips, and withdrawal discovery.
+Discovery can stay closed until two independent payout services are ready.
+The DA node publishes witness batches
 through Bitcoin Core. This template pins MORPS recursive proofs.
 **Demo issuance has no
 BTC backing. This software is unaudited and for test funds only.** A network
@@ -30,7 +31,9 @@ issuance. Operators must accept and bound that risk independently.
    files. **Skip both `Deploy/reset_network` and `Deploy
    staging/reset_staging_network`.** Neither starts the Bitcoin network. No
    push runs the mainnet job.
-3. Prepare the host, its validator key and both payout services below.
+3. Prepare the host, its validator key and the [payout policy](#payout-services).
+   To start without providers, select [deferred withdrawals](#deferred-withdrawals)
+   for both first start and cutover. Otherwise prepare both services.
    Verify the public values from the exact release offline. Separately
    approve the runner, launch, operator budgets and funding. Lower both names' DNS TTL a day ahead.
 4. After launch approval, dispatch **Deploy the Bitcoin mainnet network**
@@ -46,7 +49,9 @@ issuance. Operators must accept and bound that risk independently.
    expire some visitors still reach the Mutinynet wallet; the new host's
    first requests wait for certificates. Then dispatch again with
    `first_start=false` (routine upgrades always do): its public checks must
-   pass. Before Dec 25 at 08:00 UTC, confirm the log reports both
+   pass. For a deferred launch, confirm the log reports withdrawals
+   deliberately deferred. For a provider launch before Dec 25 at
+   08:00 UTC, confirm the log reports both
    providers ready and withdrawals scheduled. A provider outage during
    a routine upgrade produces a warning and needs investigation. Once
    the window opens, verify both withdrawal routes. No job resets data.
@@ -132,6 +137,7 @@ public test credentials.
 | --- | --- |
 | `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
 | `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
+| Repository variable `MAINNET_WITHDRAWALS` | `providers` (default) or `deferred`. The reviewed release and host policy must agree. The public check reads the mode from the approved archive. |
 | `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
@@ -235,7 +241,10 @@ start or `false` for a redeploy, and the lowercase tar SHA-256, separated
 by spaces. Approve the matching environment job. SSH accepts only `install`
 with this archive on stdin. The receiver checks the digest before parsing,
 then the exact file set and identity, and consumes the authorization before
-running the installer. Remove unused approvals if a run is cancelled or
+running the installer. On success it prints `install=first`,
+`install=activation` or `install=routine`, the result the installer wrote
+to the private stage; the job fails without one and checks the public
+origins strictly unless the install was routine. Remove unused approvals if a run is cancelled or
 rejected. Inspect `/var/log/scsv-mainnet-install.log` privately on failure.
 Every retry needs review and a new authorization. Never repeat first
 start if the ledger has already been created.
@@ -262,8 +271,8 @@ Install these host-only files there before the first dispatch.
 - Optional `app-mainnet.env` (root, 0600) holds dedicated [reporting
   credentials](../../web/README.md#report-an-issue). Without these, reports
   are off. The captcha and its IP list timer are independent.
-- `payouts-mainnet.json` (root, 0644) holds public pins and limits only.
-  Establish them independently with each operator as described below.
+- `payouts-mainnet.json` (root, 0644) holds public pins and either a
+  deferral or provider limits. Verify the pins independently as described below.
   No payout key, LND credential or OAuth secret belongs in Git or this file.
 - The validator's key file `/var/lib/glasscoins/mainnet-validator-key/validator.key`
   (`glass-mainnet-node`, 0600, in a directory of its own that the node may
@@ -366,7 +375,7 @@ public file from the app archive at `/etc/glasscoins/morps-keys.bin`.
 Update the root-owned release receiver to accept `morps-release.py` before
 dispatch. The wallet, SDK, faucet, bridge follower and Lightning wallet
 must all use the pinned family. Check both providers with real proofs and
-verify rejection of malformed proofs before approving launch. Changing the
+verify rejection of malformed proofs before approving payouts. Changing the
 family changes the network ID. An installed directory mismatch stops a
 deploy and requires investigation.
 
@@ -375,15 +384,79 @@ deploy and requires investigation.
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
 paying BTC. The bundled `glass lightning` refuses mainnet too. **This
-release includes no mainnet payout signer.** Operators must independently
-supply both compatible services, including their own dedicated funds,
-persistent state and recovery. A staging binary or recording bridge cannot
-satisfy the checks. Without both, deployment stops before ledger creation.
+release includes no mainnet payout signer.** The default `providers` mode
+requires both services before ledger creation. A staging binary or recording
+bridge cannot satisfy the checks. A failed provider check never selects
+deferred mode automatically.
+
+### Deferred withdrawals
+
+1. Set the repository variable `MAINNET_WITHDRAWALS=deferred` before building
+   and keep it through cutover. Pin the independently verified release network
+   in `/etc/glasscoins/payouts-mainnet.json` with exactly these two fields.
+
+   ```json
+   {"network_id":"<native network ID>","withdrawals":"deferred"}
+   ```
+
+2. Verify the reviewed archive's `site.caddy` begins with
+   `# withdrawals=deferred`. The wallet keeps its original `/bridge` URL.
+   Caddy returns uncached HTTP 200 with `{"withdrawals":"deferred"}` for
+   `/bridge/status` and 503 for all other bridge and Lightning routes.
+   There are no public provider proxies, even during a service restart.
+   Check both statuses after cutover. The clock alone cannot enable payouts.
+3. Keep the original scan range available in Core for the future follower.
+   Retain the installed network record, faucet wallet, ledger, courier,
+   campaign and names state, and validator key and leaf stores in place.
+   Verify the release can reopen a launch wallet and restore its encrypted
+   backup. Keep the wallet and faucet origins, network identity, MORPS family,
+   validator, keyfile and backup formats fixed.
+4. Before activation, reconcile the follower against the original ledger
+   from the pinned scan height. Verify the recorded genesis amount and
+   recipient. Rehearse both providers and recovery in isolation. Review
+   combined host capacity and obtain distinct funding and activation approvals.
+   Use the full policy below **plus** `genesis_recipient` from the third line
+   of `/etc/glasscoins/network-mainnet`. Never prepare another faucet wallet.
+5. Build with `MAINNET_WITHDRAWALS=providers` and `first_start=false`.
+   Review the new archive, then install the matching host policy and authorize
+   the upgrade. Activation checks both providers before stopping services.
+   The [receiver](#restrict-the-release-account) reports the install as an
+   activation, and the job's public check is then as strict as a first
+   start's. The job fails without that report: install the reviewed receiver
+   from this release before any dispatch of it. The original network resumes
+   without a new permit. Verify discovery on
+   both sides of the time gate with a simulated clock and recheck an existing
+   browser wallet. The earliest opening remains Dec 25 at 08:00 UTC.
+   Activation after that instant can open payouts immediately.
+
+Keep the installed app's `withdrawals` file with its release. The status
+service checks it against the host policy on every start. The installer
+writes root record `/etc/glasscoins/payouts-mainnet-mode` at first start
+and after each Caddy reload, and reads the installed mode from its first
+line. Until it says `providers`, a provider release is checked as an
+activation, and a deferred release may repair a failed activation while the
+installed site is still deferred. A completed activation adds its release
+commit as a second line, so re-dispatching that release, for example after
+its public check failed, repeats the strict checks; any other provider
+release is routine and drops the line. The installer replaces the site
+whole and syncs it before reloading Caddy. A deferred release needs the
+installed site to be absent or to begin `# withdrawals=deferred`. Any other
+site may have exposed provider routes: inspect it before any deferred
+release. A site from a release before the mode line, without
+the record, counts as activated if it proxies both providers; the installer
+records that before replacing it. After
+activation, pause new payouts at the providers while retaining claim and
+refund routes. The installer refuses to switch back to deferred mode.
+
+### Provider checks
+
+Operators must independently supply both compatible services, including
+dedicated funds, persistent state and recovery.
 
 Expose only the following private HTTP listeners on the launch host, via
 authenticated private forwarding if operators run elsewhere. Each must
 support `GET /health` returning `200 OK` with body `OK` and `GET /status`
-before launch, including before the withdrawal window. Provision the
+before activation, including before the withdrawal window. Provision the
 standing request offline against the agreed network. Health before opening
 means ready for the agreed schedule. Providers must enforce dates, limits,
 independent admission and available funds themselves, including when a
@@ -423,15 +496,15 @@ caller bypasses the wallet or reuses a previous status.
 
 Both providers must report `opens = "2026-12-25"` for date-based clients
 and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
-Set the same values in `/etc/glasscoins/payouts-mainnet.json`. First start
+Set the same values in `/etc/glasscoins/payouts-mainnet.json`. Activation
 rejects missing or mismatched times. Verify that each provider independently
 rejects new withdrawals before that instant, including direct requests.
 Before opening, healthy providers give a public bridge response with
 only `bridge`, `gate` and `opens_at`, and Lightning returns HTTP 503.
 This allows claim recovery while withholding new withdrawal terms.
 Only a healthy pair advertises the scheduled opening. If either provider
-fails its checks, the schedule disappears and first-start readiness fails.
-Test both sides of the boundary with a simulated clock before launch.
+fails its checks, the schedule disappears and activation fails.
+Test both sides of the boundary with a simulated clock before activation.
 
 Use the following shape for the host policy. Replace every placeholder,
 including the two positive integer **total** budgets in sats. Do not infer
@@ -459,8 +532,8 @@ when funds run low.
 
 The zero placeholders are refused. IDs and key pins are lowercase hex.
 The [status service](payouts.mjs) checks the installed SDK, both providers
-and their reported policies before first start and on each discovery.
-First start requires both providers. A routine upgrade checks the SDK and
+and their reported policies before activation and on each discovery.
+Activation requires both providers. A routine upgrade checks the SDK and
 policy, and proceeds while a provider is down or paused: discovery then
 answers Lightning with 503 and the bridge with `{}`, or with only its key
 and post gate while those still match the pins, so a spent coin can
@@ -509,7 +582,7 @@ under `/var/lib/glass-mainnet-faucet`. Keep the wallet, ledger, queues,
 backups, and each names registry's `names.json`, `used.bin` and `escrow/`
 together. Retain the installed configuration, node credentials and root
 record `/etc/glasscoins/network-mainnet` of the network ID, genesis amount
-and faucet address. The validator's key file, its used marker and its
+and faucet address, and `/etc/glasscoins/payouts-mainnet-mode`. The validator's key file, its used marker and its
 leaf stores stay on this host as they are: a lost leaf store cannot be restored from a backup,
 since an older one would sign its used leaves again; lost, this network's
 validator signs no more. Block 1 binds that address to its issuance. Keep the
@@ -549,5 +622,6 @@ Test the release locally with `python3 -m unittest discover -s deploy/tests`,
 `scripts/build-wasm.sh web/client/pkg` and
 `node --test deploy/mainnet/payouts.test.mjs`. After separately authorized
 deployment, verify both public origins, the names login return, a fresh
-wallet, welcome, backup and restore, gate, confirmation and payout/refund
-reconciliation with the operators. Live spending needs separate approval.
+wallet, welcome, backup and restore, confirmation and expected discovery
+mode. Verify the gate and payout/refund reconciliation with the operators
+when activating providers. Live spending needs separate approval.

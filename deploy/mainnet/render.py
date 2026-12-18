@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from textwrap import indent
 
 DEPLOY = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(DEPLOY))
@@ -38,6 +39,9 @@ def monitor_sources():
 def render(out, network, build):
     host = required("WALLET_HOST", HOST)
     faucet = required("FAUCET_HOST", HOST)
+    withdrawals = os.environ.get("MAINNET_WITHDRAWALS", "providers")
+    if withdrawals not in ("providers", "deferred"):
+        raise SystemExit("invalid MAINNET_WITHDRAWALS")
     validator = required("VALIDATOR_SERVICE_KEY", r"[a-fA-F0-9]{98}").lower()
     sources = monitor_sources()
     height = required("SCAN_START_HEIGHT", r"[1-9][0-9]{0,9}")
@@ -64,6 +68,11 @@ def render(out, network, build):
     config.write_text(text, encoding="utf-8")
     site = (DEPLOY / "mainnet/site.caddy").read_text(encoding="utf-8")
     site = site.replace("MONITOR_SOURCE_IPS", sources)
+    # Bind the choice to the approved archive while keeping the very same
+    # wallet, SDK, discovery endpoints and network in either release.
+    snippet = "deferred-routes.caddy" if withdrawals == "deferred" else "payout-routes.caddy"
+    routes = (DEPLOY / "mainnet" / snippet).read_text(encoding="utf-8")
+    site = f"# withdrawals={withdrawals}\n" + site.replace("\tPAYOUT_ROUTES\n", indent(routes, "\t"))
     (out / "site.caddy").write_text(site.replace("WALLET_HOST", host).replace("FAUCET_HOST", faucet),
                                     encoding="utf-8")
     subprocess.run([sys.executable, DEPLOY / "staging/network-json.py", "--mainnet", host, faucet,

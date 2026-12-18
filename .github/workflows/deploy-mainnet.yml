@@ -29,6 +29,7 @@ concurrency:
 env:
   MAINNET_WALLET_HOST: ${{ vars.MAINNET_WALLET_HOST }}
   MAINNET_FAUCET_HOST: ${{ vars.MAINNET_FAUCET_HOST }}
+  MAINNET_WITHDRAWALS: ${{ vars.MAINNET_WITHDRAWALS || 'providers' }}
 
 jobs:
   build:
@@ -181,7 +182,19 @@ jobs:
       - name: Install one approved release and verify the public origins
         run: |
           set -euo pipefail
-          ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar"
+          # The public check follows the approved artifact, not a variable
+          # that may have changed while the job waited for approval.
+          withdrawals=$(tar -xOf "$INPUTS/release.tar" site.caddy | sed -n '1s/^# withdrawals=//p')
+          [[ $withdrawals == providers || $withdrawals == deferred ]] || exit 1
+          ssh -T -F "$INPUTS/ssh/config" deploy install < "$INPUTS/release.tar" | tee "$INPUTS/install.out"
+          # The receiver reports the installer result. A missing or unknown
+          # result, as from an older receiver, fails the job. Only a routine
+          # upgrade may pass while a provider is down.
+          result=$(sed -n 's/^install=//p' "$INPUTS/install.out")
+          [[ $result == first || $result == activation || $result == routine ]] || exit 1
+          [[ $result == first && $FIRST_START == true || $result != first && $FIRST_START == false ]] || exit 1
+          strict=true
+          if [[ $result == routine ]]; then strict=false; fi
           wallet="https://$MAINNET_WALLET_HOST"
           faucet="https://$MAINNET_FAUCET_HOST"
           check() { curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 "$1"; }
@@ -204,7 +217,7 @@ jobs:
             local bridge code
             bridge=$(check "$wallet/bridge/status") || return 1
             code=$(curl --silent --show-error --retry 3 --max-time 15 -o /dev/null -w '%{http_code}' "$wallet/lightning/status") || return 1
-            python3 -I deploy/mainnet/check-discovery.py "$bridge" "$code" "$FIRST_START" "$(date -u +%FT%T+00:00)" "$wallet/lightning"
+            MAINNET_WITHDRAWALS="$withdrawals" python3 -I deploy/mainnet/check-discovery.py "$bridge" "$code" "$strict" "$(date -u +%FT%T+00:00)" "$wallet/lightning"
           }
           # Probes that straddle the withdrawal opening describe different
           # sides of it, so refetch both together before failing.

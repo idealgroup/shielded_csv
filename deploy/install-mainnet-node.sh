@@ -45,7 +45,77 @@ for provider in GITHUB X; do
   grep -Eq "^GLASS_FAUCET_${provider}_SECRET=.+" "$etc/faucet-mainnet.env" || fail "Missing faucet OAuth credential."
 done
 [[ -x /usr/bin/node && -s "$etc/payouts-mainnet.json" ]] || fail "Missing Node.js or the operator payout policy."
-deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first")
+# The reviewed site fixes the mode. A change to the host policy alone
+# cannot activate providers on restart or remove existing recovery routes.
+withdrawals=$(sed -n '1s/^# withdrawals=//p' "$stage/site.caddy")
+case "$withdrawals" in
+  deferred)
+    grep -q '@deferred path' "$stage/site.caddy" || fail "Missing deferred payout block."
+    if grep -Eq ':(9560|9561|9575)' "$stage/site.caddy"; then fail "Deferred site exposes a payout service."; fi ;;
+  providers)
+    for port in 9560 9575; do
+      grep -qF "reverse_proxy 127.0.0.3:$port" "$stage/site.caddy" || fail "Missing payout route."
+    done ;;
+  *) fail "Unknown payout mode." ;;
+esac
+# The root record holds the mode of the last site Caddy loaded. The app's
+# own file runs ahead of it when an activation stops before cutover, so
+# activation stays strict, and a deferred repair allowed, until it is written.
+# A completed activation adds its release's commit as a second line: a retry
+# of that release, whose public check may have failed, stays strict.
+mode_record=$etc/payouts-mainnet-mode
+strict=$first
+legacy=false
+commit=
+if [[ $first == false && $withdrawals == providers ]]; then
+  commit=$(sed -n '1s/^\([0-9a-f]\{40\}\) .*$/\1/p' "$stage/release.id" 2>/dev/null) || commit=
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Missing the release commit."
+fi
+if [[ $first == false ]]; then
+  activated_by=
+  if [[ -f $mode_record ]]; then
+    record=$(cat "$mode_record") || fail "Restore the installed payout mode record."
+    previous=${record%%$'\n'*}
+    if [[ $record == *$'\n'* ]]; then
+      activated_by=${record#*$'\n'}
+      [[ $previous == providers && $activated_by =~ ^[0-9a-f]{40}$ ]] || fail "Unknown installed payout mode."
+    fi
+  elif [[ -f $site && $(sed -n 1p "$site") != '# withdrawals='* ]] &&
+       grep -qF 'reverse_proxy 127.0.0.3:9560' "$site" && grep -qF 'reverse_proxy 127.0.0.3:9575' "$site"; then
+    # Installers before the record served providers only.
+    previous=providers
+    legacy=true
+  else
+    fail "Restore the installed payout mode record."
+  fi
+  case "$previous:$withdrawals" in
+    deferred:providers) strict=true ;;
+    providers:deferred) fail "Cannot remove payout recovery routes after activation." ;;
+    providers:providers) if [[ $activated_by == "$commit" ]]; then strict=true; fi ;;
+    deferred:deferred) ;;
+    *) fail "Unknown installed payout mode." ;;
+  esac
+  # A reload may have exposed provider routes before the record was written.
+  # Only a site that is absent, as after a first start that stopped before
+  # cutover, or still marked deferred shows that it did not.
+  if [[ $withdrawals == deferred && ( -e $site || -L $site ) ]] &&
+     ! { [[ -f $site && ! -L $site ]] && [[ $(sed -n 1p "$site") == '# withdrawals=deferred' ]]; }; then
+    fail "The installed site may have exposed payout routes. Inspect Caddy and the providers before any deferred release."
+  fi
+fi
+write_record() {
+  printf '%s\n' "$@" > "$mode_record.new"
+  mv -f "$mode_record.new" "$mode_record"
+  sync "$mode_record" "$etc"
+}
+record_mode() {
+  if [[ $first == false && $strict == true ]]; then
+    write_record "$withdrawals" "$commit"
+  else
+    write_record "$withdrawals"
+  fi
+}
+deposit=$(python3 "$stage/identity.py" "$stage" "$etc" "$first" "$strict")
 # The validator's key file and leaf stores, made on this host by `glass node
 # keygen` and never by a deploy, are in place for the staged config's
 # service key, and outside what the installer replaces. The node's unit
@@ -55,7 +125,7 @@ python3 -I "$stage/morps-release.py" install "$stage/glass" "$stage/$config" "$s
 network=$(cat "$stage/network-id")
 [[ $("$stage/glass" faucet --config "$stage/$config" network) == "$network" ]] || fail "Release identity mismatch."
 if [[ $first == true ]]; then
-  for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$binary" "$units/$node.service"; do
+  for path in "$node_dir" "$faucet_dir" "$root/app" "$site" "$mode_record" "$binary" "$units/$node.service"; do
     [[ ! -e $path && ! -L $path ]] || fail "A mainnet installation already exists. No first-start permit issued."
   done
 else
@@ -96,6 +166,7 @@ trap 'rm -rf -- "$release"' EXIT
 install -d -m 755 "$release/app"
 tar xzf "$stage/app.tar.gz" --no-same-owner -C "$release/app"
 install -m 644 "$stage/payouts.mjs" "$release/app/payouts.mjs"
+printf '%s\n' "$withdrawals" > "$release/app/withdrawals"
 sdk_list=$etc/sdk-mainnet-builds
 sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
 sh "$stage/keep-sdk-builds.sh" save "$root/app" "$release/kept" "$sdk_list"
@@ -104,11 +175,11 @@ install -m 755 "$stage/glass" "$release/glass"
 install -m 644 "$stage/$config" "$release/$config"
 chmod 755 "$release"
 caddy validate --adapter caddyfile --config "$stage/site.caddy"
-# Exercise the same policy and signed request checks as discovery before
-# the one-use permit is issued. Providers must be provisioned independently.
+# The first provider activation is as strict as a provider-backed launch.
+# Only the ledger's first start may issue a permit.
 # A routine upgrade proceeds while a provider is down or paused: discovery
 # then closes new withdrawals and keeps claim recovery where it can.
-if [[ $first == true ]]; then mode=first; else mode=upgrade; fi
+if [[ $strict == true ]]; then mode=first; else mode=upgrade; fi
 (cd "$release/app" && runuser -u glass-mainnet-status -- /usr/bin/node ./payouts.mjs --check "$mode")
 
 if [[ $first == true ]]; then
@@ -142,6 +213,8 @@ if [[ $first == true ]]; then
   # A first-start failure after this point requires operator inspection. No
   # retry can manufacture a second permit or replace this wallet.
   install -m 600 "$release/record" "$etc/network-mainnet"
+  # Nothing is public yet. A retry of this ledger keeps its launch mode.
+  record_mode
   sed -n 's/^nonce = "\([0-9a-f]*\)"$/\1/p' "$release/$config" > "$release/permit"
   [[ $(wc -c < "$release/permit") -eq 65 ]] || fail "Invalid first-start permit."
   install -m 600 -o glass-mainnet-node "$release/permit" "$node_dir/first-start"
@@ -191,7 +264,7 @@ payouts_ready() {
   local bridge code
   bridge=$(http 9561/bridge/status) || return 1
   code=$(curl --noproxy '*' -sS --max-time 6 -o /dev/null -w '%{http_code}' "http://127.0.0.3:9561/lightning/status") || return 1
-  python3 -I "$stage/check-discovery.py" "$bridge" "$code" "$first" "$(date -u +%FT%T+00:00)"
+  MAINNET_WITHDRAWALS="$withdrawals" python3 -I "$stage/check-discovery.py" "$bridge" "$code" "$strict" "$(date -u +%FT%T+00:00)"
 }
 systemctl start "$node"
 ready "$node" node_ready
@@ -206,15 +279,34 @@ check_records "$lib"
 # Keep an existing site if validation or reload fails. The directory is
 # imported by the dedicated host's Caddyfile.
 if [[ -e $site ]]; then cp -p "$site" "$release/previous.caddy"; fi
-install -m 644 "$stage/site.caddy" "$site"
+# The legacy site is the only evidence of its mode: record it first.
+if [[ $legacy == true ]]; then write_record providers; fi
+# Replace the site whole: a partial file would hide its mode line. The
+# import matches *.caddy only, so Caddy never reads the .new file.
+replace_site() {
+  cp -p "$1" "$site.new"
+  sync "$site.new"
+  mv -f "$site.new" "$site"
+  sync "${site%/*}"
+}
+install -m 644 "$stage/site.caddy" "$release/site.caddy"
+# Caddy may load the site before the record is written. A durable provider
+# site keeps a retry strict and refuses a deferred release after power loss.
+replace_site "$release/site.caddy"
 if ! caddy validate --config /etc/caddy/Caddyfile || ! systemctl reload caddy; then
   if [[ -f $release/previous.caddy ]]; then
-    cp -p "$release/previous.caddy" "$site"
+    replace_site "$release/previous.caddy"
   else
     rm -f "$site"
+    sync "${site%/*}"
   fi
   systemctl reload caddy || true
   fail "Caddy refused the mainnet site."
 fi
+record_mode
+if [[ $first == false && $strict == true ]]; then echo "Payout providers activated."; fi
 sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
+# The receiver reports this result, which sets the strictness of the public check.
+if [[ $first == true ]]; then result=first; elif [[ $strict == true ]]; then result=activation; else result=routine; fi
+printf '%s\n' "$result" > "$stage/install-result"
 echo "Public services checked. Confirm the current publisher address in the node journal on the host."
