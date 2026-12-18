@@ -651,6 +651,24 @@ its signature again and takes no leaf; another message at a taken slot is
 refused (`SignError::Taken`). Running out is `SignError::Exhausted` for that
 duty alone.
 
+**One history a network.** Under validator sequencing the key signs roots
+of one history on each network. A ledger applies only blocks the pinned
+validator signed, the block store signs at most one block an ordinal, and
+each block's signature covers the root it reaches (**Block signature**,
+below). So every root the validator's ledger has had, and every root `GET
+/root` signs from it, lies on the one chain of blocks the key signed. A
+reorganisation, or a re-sync into a fresh data directory, can leave that
+ledger behind the chain, never on another one: a different block at a
+signed ordinal is `SignError::Taken`. This holds only while the key's
+stores are intact and the key runs on one host (the block store check,
+below, says what it does not catch). Under L1 sequencing nothing guards
+this. The validator signs roots of a ledger built from the DA chain, and a
+root's slot is its own message. After a reorganisation deeper than the
+scan trail, the node exits and a re-sync can rebuild a different history
+([DA reorganisations](#da-reorganisations-the-ledger-never-rolls-back)).
+The key then signs that history's roots too, which may differ from roots
+it signed at the same counts.
+
 **Bottom subtrees.** Signing at a leaf needs its bottom subtree's 2^16
 one-time leaves, about a minute to build. The three duties' signers are
 handles on one key and share its subtrees (`ServiceSecretKey::share`): a
