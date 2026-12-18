@@ -6,6 +6,7 @@
 // keep them for good; every text and wasm file also gets .br and .gz siblings
 // for the server to send instead.
 import * as esbuild from "esbuild";
+import { prepareMorpsKeys } from "./build-morps.mjs";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -181,23 +182,9 @@ for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
 
-// A network whose proofs are MORPS's (network.json names its `morps_key`)
-// serves its key directory at /morps-keys.bin (docs/morps.md, The prover).
-// MORPS's keygen draws nothing, so the file is built here rather than kept in
-// the repository: client/morps-keys.bin is reused while its family key is
-// the network's, written by `glass morps keygen` otherwise, and the build
-// stops on a key that is not the network's.
 const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
 if (morpsKey) {
-  const keys = "client/morps-keys.bin";
-  const glass = (...args) =>
-    execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "glass-cli", "--bin", "glass", "--", "morps", ...args],
-      { cwd: "..", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
-  const held = fs.existsSync(keys) ? glass("key", path.join("web", keys)) : null;
-  const built = held === morpsKey ? held : glass("keygen", path.join("web", keys));
-  if (built !== morpsKey) {
-    throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
-  }
+  const keys = prepareMorpsKeys(morpsKey);
   fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
   fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
 }
