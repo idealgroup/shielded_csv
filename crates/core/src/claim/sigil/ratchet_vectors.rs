@@ -231,7 +231,7 @@ fn vectors() -> Json {
     let not_next = RelationError::Violated(
         "landing's list head is not the sigil's segment over the excluded head",
     );
-    assert_eq!(next(&first.statement, &landing, B), Err(not_next.clone()));
+    assert_eq!(next(&first.statement, &landing, B), Err(not_next));
 
     let mut step = Disproof {
         k,
