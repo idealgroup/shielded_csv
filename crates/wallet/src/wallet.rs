@@ -4410,13 +4410,7 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Ok(self.sent_coin(prepared.clone(), index));
         }
-        let witness = PrepareWitness::Finalised {
-            finalisation: *finalisation,
-            opening: self
-                .state
-                .finalisation_opening(k as u64)
-                .expect("a finalisation the account holds"),
-        };
+        let witness = self.finalisation_witness(k, *finalisation);
         let prepared = self
             .prover
             .prepare(&self.account(), &witness, prover_seed())
@@ -4455,6 +4449,82 @@ impl<P: AccountProver> Wallet<P> {
     fn proves_finalisation(&self, prepared: &Prepared<P>, finalisation: &Finalisation) -> bool {
         prepared.uniqueness_window == self.uniqueness_window()
             && prepared.statement == PrepareStatement::Finalised(*finalisation)
+    }
+
+    /// Capture the witness and coin openings for one confirmed finalisation.
+    /// The worker owns only what this proof needs and cannot mutate or sign for
+    /// the wallet. Reject mixed finalisations before returning a proof job.
+    /// The finalisation is found once, from the first coin, searching the
+    /// latest first, where a freshly ratcheted batch is; the other coins are
+    /// looked up in that finalisation's own coins only.
+    pub(crate) fn finalised_batch_job(
+        &self,
+        codes: &[CoinCode],
+    ) -> Result<impl FnOnce() -> Result<Vec<SentCoin<P>>, WalletError> + use<P>, WalletError> {
+        let first = codes.first().ok_or(WalletError::NotFinalised)?;
+        let sent = self.state.sent_coins();
+        let mut end = self.state.finalised_sent().len();
+        let mut batch = None;
+        for (k, finalisation) in self.state.finalisations().iter().enumerate().rev() {
+            let start = end - finalisation.pending.n as usize;
+            if sent[start..end]
+                .iter()
+                .any(|coin| coin.seed == first.identifier)
+            {
+                batch = Some((k, *finalisation, start..end));
+                break;
+            }
+            end = start;
+        }
+        let (k, finalisation, range) = batch.ok_or(WalletError::NotFinalised)?;
+        // Each seed at its first position in the batch.
+        let mut positions = BTreeMap::new();
+        for index in range.rev() {
+            positions.insert(sent[index].seed, index as u64);
+        }
+        let indices = codes
+            .iter()
+            .map(|code| positions.get(&code.identifier).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or(WalletError::NotFinalised)?;
+        // The batch's tree is built once for all its coins.
+        let coins: Vec<_> = indices
+            .iter()
+            .zip(self.state.sent_openings(&indices))
+            .map(|(&index, opening)| {
+                (
+                    self.state.sent_coins()[index as usize],
+                    opening.expect("a sent coin"),
+                )
+            })
+            .collect();
+        let witness = self.finalisation_witness(k, finalisation);
+        let account = self.account();
+        let prover = self.prover.clone();
+        Ok(move || {
+            let prepared = prover
+                .prepare(&account, &witness, prover_seed())
+                .map_err(WalletError::Relation)?;
+            Ok(coins
+                .into_iter()
+                .map(|(coin, opening)| SentCoin {
+                    prepared: prepared.clone(),
+                    coin,
+                    opening,
+                    landing: None,
+                })
+                .collect())
+        })
+    }
+
+    fn finalisation_witness(&self, index: usize, finalisation: Finalisation) -> PrepareWitness {
+        PrepareWitness::Finalised {
+            finalisation,
+            opening: self
+                .state
+                .finalisation_opening(index as u64)
+                .expect("a finalisation the account holds"),
+        }
     }
 
     /// The sent coin at `index` as this account recorded it — not as a code

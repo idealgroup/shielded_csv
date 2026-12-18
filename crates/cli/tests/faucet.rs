@@ -2974,6 +2974,564 @@ async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
+/// With local delivery on, a claim that ratchets on the last payout
+/// itself starts delivering that payout's proof: its payee is credited with
+/// no settlement or retry pass run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claims_ratchet_starts_delivering_the_landed_payout() {
+    let dir =
+        std::env::temp_dir().join(format!("glass-faucet-claim-ratchet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let (faucet, _, browser, _) = serving(&nodes.network, &dir, &provider, deposit).await;
+    let courier = nodes.network.courier.as_deref().unwrap();
+    let addr = courier
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    faucet.enable_local_delivery(addr).await.unwrap();
+
+    let mut alice = wallet(&nodes.network).await;
+    let to = request(&mut alice).await;
+    assert_eq!(
+        browser.join(&alice, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let token = browser.token(&alice, FIRST).await;
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    nodes.flush_and_scan().await;
+    // Bob's claim ratchets on Alice's payout, which has landed.
+    let mut bob = wallet(&nodes.network).await;
+    let to = request(&mut bob).await;
+    assert_eq!(
+        browser.join(&bob, 2).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let token = browser.token(&bob, FIRST).await;
+    assert_eq!(
+        browser.redeem(&token, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while alice
+        .receive(Origin::Courier)
+        .await
+        .unwrap()
+        .received
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the claim's ratchet delivers the landed payout"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(alice.balance(), Value(AMOUNT));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A ratchet worker's group is released to the ordinary retry pass once it
+/// is recorded: with seventeen payouts, the first upload refused and the
+/// seventeenth stalled, a full pass meanwhile delivers the refused payout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_group_returns_its_failed_payouts_to_the_retry_pass() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    const PAYOUTS: usize = 17;
+    let dir =
+        std::env::temp_dir().join(format!("glass-faucet-group-release-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), PAYOUTS as u64 * WELCOME).await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (p, s, r) = (posts.clone(), started.clone(), release.clone());
+    let courier = glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (p, s, r) = (p.clone(), s.clone(), r.clone());
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    if posted_proof(&bytes).is_some() {
+                        match p.fetch_add(1, Ordering::SeqCst) {
+                            0 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            n if n == PAYOUTS - 1 => {
+                                s.notify_one();
+                                r.notified().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    next.run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    ))
+                    .await
+                }
+            },
+        ))
+    })
+    .await;
+    nodes.network.courier = Some(courier.clone());
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
+            .await
+            .unwrap(),
+    );
+    let addr = courier
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    faucet.enable_local_delivery(addr).await.unwrap();
+    let mut recipients = Vec::new();
+    for _ in 0..PAYOUTS {
+        let mut recipient = wallet(&nodes.network).await;
+        faucet
+            .queue_welcome(&request(&mut recipient).await)
+            .unwrap();
+        recipients.push(recipient);
+    }
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    // The ratchet starts the worker, which owns every payout meanwhile.
+    faucet.settle().await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), started.notified())
+        .await
+        .expect("the worker reaches the last upload");
+    // The first group is recorded and the last upload stalls: a full pass
+    // retries the refused payout.
+    faucet.settle().await;
+    let mut received = 0;
+    for recipient in &mut recipients {
+        received += recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len();
+    }
+    assert_eq!(received, PAYOUTS - 1, "only the stalled upload is pending");
+    release.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while received < PAYOUTS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stalled upload completes"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for recipient in &mut recipients {
+            received += recipient
+                .receive(Origin::Courier)
+                .await
+                .unwrap()
+                .received
+                .len();
+        }
+    }
+    assert_eq!(received, PAYOUTS);
+    assert_eq!(posts.load(Ordering::SeqCst), PAYOUTS + 1);
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// How many coins each of `payees` takes from its courier now.
+async fn received(payees: &mut [WalletService<NetworkProver>]) -> Vec<usize> {
+    let mut counts = Vec::with_capacity(payees.len());
+    for payee in payees {
+        counts.push(payee.receive(Origin::Courier).await.unwrap().received.len());
+    }
+    counts
+}
+
+/// The statuses of the payouts the faucet in `dir` has saved, oldest
+/// first: public transfer metadata only, never the keyfile itself.
+fn payout_statuses(dir: &std::path::Path) -> Vec<glass_wallet::Status> {
+    let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
+    let payer = glass_wallet::Wallet::from_keyfile_with_prover(&saved, PROVER).unwrap();
+    payer
+        .history()
+        .iter()
+        .filter(|t| t.direction == glass_wallet::Direction::Sent)
+        .map(|t| t.status)
+        .collect()
+}
+
+/// The mailbox address of a request.
+fn address_of(request: &str, network: &Network) -> [u8; 32] {
+    glass_wallet::request::PaymentRequest::parse(request, network.chain, network.id())
+        .unwrap()
+        .opening
+        .address()
+        .0
+}
+
+/// The mailbox address a courier post is for, if it is a coin proof to a
+/// mailbox `request` issued.
+fn posted_to(body: &[u8]) -> Option<[u8; 32]> {
+    posted_proof(body)?;
+    let opening = glass_core::resource::id::MailboxOpening::from_bytes(body.first_chunk::<64>()?);
+    Some(opening.ok()?.address().0)
+}
+
+/// Without local delivery no ratchet starts a worker: confirmed claim
+/// payouts wait for the ordinary retry pass ([`Faucet::settle`]), and one
+/// pass delivers them all, a group for each sigil. A payout the courier
+/// refuses is left `DeliveryFailed` while the others are delivered, and the
+/// next pass delivers it. A `503` sets no backoff (only a full mailbox or a
+/// rate limit does, 15 s on the faucet's system clock, which a test cannot
+/// set), so the next pass may retry at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claims_wait_for_the_retry_pass_which_delivers_a_refused_payout_next_time() {
+    use glass_wallet::Status::{Delivered, DeliveryFailed};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("glass-faucet-retry-pass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 3 * AMOUNT).await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let p = posts.clone();
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let p = p.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        // The first coin proof posted is refused.
+                        if posted_proof(&bytes).is_some() && p.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let (faucet, _, browser, _) = serving(&nodes.network, &dir, &provider, deposit).await;
+    let mut payees = Vec::new();
+    for user in 1..=3 {
+        let mut payee = wallet(&nodes.network).await;
+        let to = request(&mut payee).await;
+        assert_eq!(browser.claim(&payee, &to, user).await, "paid");
+        // Each payout lands before the next claim ratchets on it.
+        nodes.flush_and_scan().await;
+        payees.push(payee);
+    }
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        0,
+        "no ratchet starts a worker"
+    );
+    assert_eq!(received(&mut payees).await, [0, 0, 0]);
+
+    faucet.settle().await;
+    // The pass goes in history order: the first claim's payout is refused.
+    assert_eq!(received(&mut payees).await, [0, 1, 1]);
+    assert_eq!(
+        payout_statuses(&dir),
+        [DeliveryFailed, Delivered, Delivered]
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 3);
+
+    faucet.settle().await;
+    assert_eq!(received(&mut payees).await, [1, 0, 0]);
+    for payee in &payees {
+        assert_eq!(payee.balance(), Value(AMOUNT));
+    }
+    assert_eq!(payout_statuses(&dir), [Delivered; 3]);
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        4,
+        "only the refused payout again"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A normal pass told to yield to recovery after its group's first upload
+/// keeps the group's other handoffs, prepared and never uploaded, and the
+/// next pass posts them: each payout is posted once. Whether that pass
+/// proved again is not visible here (the faucet's Mock prover counts
+/// nothing); `a_kept_delivery_batch_posts_prepared_handoffs_without_proving_again`
+/// in the wallet service's tests counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_yields_leaves_its_prepared_handoffs_to_the_next() {
+    yielded_handoffs(false).await;
+}
+
+/// The handoffs a yielding pass kept are only in memory: a faucet opened
+/// again on the same data directory proves those payouts afresh and
+/// delivers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payouts_whose_kept_handoffs_a_restart_lost_are_delivered() {
+    yielded_handoffs(true).await;
+}
+
+async fn yielded_handoffs(restart: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+    let dir = std::env::temp_dir().join(format!(
+        "glass-faucet-kept-{restart}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 4 * WELCOME).await;
+    let posted = Arc::new(StdMutex::new(Vec::new()));
+    let hold = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (o, h, s, r) = (
+        posted.clone(),
+        hold.clone(),
+        started.clone(),
+        release.clone(),
+    );
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (o, h, s, r) = (o.clone(), h.clone(), s.clone(), r.clone());
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        if let Some(address) = posted_to(&bytes) {
+                            o.lock().unwrap().push(address);
+                            if h.swap(false, Ordering::SeqCst) {
+                                s.notify_one();
+                                r.notified().await;
+                            }
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let network = nodes.network.clone();
+    let open = || Faucet::open(network.clone(), PROVER, &section, Some(deposit));
+    let mut faucet = Arc::new(open().await.unwrap());
+    // A welcome delivered: asked for again, it is recovery work.
+    let mut first = wallet(&nodes.network).await;
+    let first_to = request(&mut first).await;
+    faucet.queue_welcome(&first_to).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(received(std::slice::from_mut(&mut first)).await, [1]);
+    // Three welcomes on one sigil: one group, under one proof.
+    let mut payees = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..3 {
+        let mut payee = wallet(&nodes.network).await;
+        let to = request(&mut payee).await;
+        faucet.queue_welcome(&to).unwrap();
+        addresses.push(address_of(&to, &nodes.network));
+        payees.push(payee);
+    }
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+
+    hold.store(true, Ordering::SeqCst);
+    let pass = tokio::spawn({
+        let faucet = faucet.clone();
+        async move { faucet.settle().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started.notified())
+        .await
+        .expect("the pass uploads its group's first handoff");
+    // Recovery is asked for, and the upload is held past the pass's turn
+    // (five seconds from before its first upload, on a monotonic clock):
+    // the pass ends after that upload, posting no more of its group.
+    faucet.queue_welcome(&first_to).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    release.notify_one();
+    pass.await.unwrap();
+    assert_eq!(
+        received(&mut payees).await.iter().sum::<usize>(),
+        1,
+        "the pass yields after its first upload"
+    );
+    assert_eq!(posted.lock().unwrap().len(), 2);
+
+    if restart {
+        drop(faucet);
+        faucet = Arc::new(open().await.unwrap());
+    }
+    faucet.settle().await;
+    assert_eq!(received(&mut payees).await.iter().sum::<usize>(), 2);
+    for payee in &payees {
+        assert_eq!(payee.balance(), Value(WELCOME));
+    }
+    // The uploaded handoff is not posted again; the two kept are posted.
+    let posted = posted.lock().unwrap().clone();
+    for address in &addresses {
+        assert_eq!(posted.iter().filter(|a| *a == address).count(), 1);
+    }
+    // Recovery replays the first welcome (before a restart, which forgets
+    // the request) and credits it no second time.
+    let first_address = address_of(&first_to, &nodes.network);
+    let replays = posted.iter().filter(|a| **a == first_address).count();
+    assert_eq!(replays, if restart { 1 } else { 2 });
+    assert_eq!(received(std::slice::from_mut(&mut first)).await, [0]);
+    assert_eq!(first.balance(), Value(WELCOME));
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The background loop settles with [`Faucet::settle`]'s first step, whose
+/// ratchet, with local delivery on, hands a landed sigil's payouts to the
+/// worker: the settlement returns while the worker's first upload is held,
+/// its retry pass posts none of those payouts meanwhile, and once released
+/// the worker delivers and records them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settling_with_local_delivery_leaves_landed_payouts_to_the_worker() {
+    use glass_wallet::Status::Delivered;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    let dir =
+        std::env::temp_dir().join(format!("glass-faucet-settle-worker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 2 * WELCOME).await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (stored, mut stores) = tokio::sync::mpsc::unbounded_channel();
+    let (p, s, r) = (posts.clone(), started.clone(), release.clone());
+    let courier = glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (p, s, r, stored) = (p.clone(), s.clone(), r.clone(), stored.clone());
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    let proof = posted_proof(&bytes).is_some();
+                    if proof && p.fetch_add(1, Ordering::SeqCst) == 0 {
+                        s.notify_one();
+                        r.notified().await;
+                    }
+                    let response = next
+                        .run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await;
+                    if proof {
+                        let _ = stored.send(());
+                    }
+                    response
+                }
+            },
+        ))
+    })
+    .await;
+    nodes.network.courier = Some(courier.clone());
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), PROVER, &section, Some(deposit))
+            .await
+            .unwrap(),
+    );
+    let addr = courier
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    faucet.enable_local_delivery(addr).await.unwrap();
+    let mut payees = Vec::new();
+    for _ in 0..2 {
+        let mut payee = wallet(&nodes.network).await;
+        faucet.queue_welcome(&request(&mut payee).await).unwrap();
+        payees.push(payee);
+    }
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), faucet.settle())
+        .await
+        .expect("the settlement does not wait on the worker's uploads");
+    tokio::time::timeout(std::time::Duration::from_secs(30), started.notified())
+        .await
+        .expect("the worker posts the landed payouts");
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "the retry pass skips the payouts the worker holds"
+    );
+    assert_eq!(received(&mut payees).await, [0, 0]);
+    release.notify_one();
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(30), stores.recv())
+            .await
+            .expect("the worker posts the second payout")
+            .unwrap();
+    }
+    assert_eq!(received(&mut payees).await, [1, 1]);
+    // The worker holds the faucet until it has recorded its group.
+    let finished = async {
+        while Arc::strong_count(&faucet) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), finished)
+        .await
+        .expect("the worker exits");
+    assert_eq!(payout_statuses(&dir), [Delivered; 2]);
+    faucet.settle().await;
+    assert_eq!(posts.load(Ordering::SeqCst), 2, "nothing is posted again");
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
 /// The faucet's own request takes coins sent back: its loop pulls them from
 /// its courier and they count towards what it can pay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -185,6 +185,13 @@ impl Nodes {
     }
 
     async fn courier_url(&self) -> (String, Arc<CourierStore>, std::path::PathBuf) {
+        self.courier_url_with_limits(CourierLimits::default()).await
+    }
+
+    async fn courier_url_with_limits(
+        &self,
+        limits: CourierLimits,
+    ) -> (String, Arc<CourierStore>, std::path::PathBuf) {
         // One directory per call: tests in this file run in parallel.
         static COURIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -193,7 +200,7 @@ impl Nodes {
             COURIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let store = Arc::new(CourierStore::open(dir.clone(), limits).unwrap());
         let url = glass_node::testing::spawn_courier(store.clone()).await;
         (url, store, dir)
     }
@@ -17275,6 +17282,522 @@ async fn shared_delivery_keeps_the_retry_turn_across_passes_that_upload_nothing(
         fresh.push(id);
         assert_eq!(pass(undelivered(&sent).await, 0).await, 0);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A job captured at ratchet can prove and deliver after the wallet advances.
+/// The wallet owns the acknowledgement and a retry covers only the refusal.
+#[tokio::test]
+async fn confirmed_job_binds_the_wallet_finalisation_and_recipient() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let first = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&first, Some(2), None),
+            recipient(&full, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    assert!(alice.confirmed_delivery_job(&ids).is_err());
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let prove = alice
+        .confirmed_delivery_job(&[ids[0], ids[0], ids[1]])
+        .unwrap();
+    let later = alice
+        .pay_deferred(vec![
+            recipient(&first, Some(1), None),
+            recipient(&first, Some(1), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    // Coins of two finalisations are refused, whichever comes first.
+    assert!(alice.confirmed_delivery_job(&[ids[0], later[0]]).is_err());
+    assert!(alice.confirmed_delivery_job(&[later[0], ids[0]]).is_err());
+
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+    let mut outcomes = job.post_next().await.expect("one group");
+    assert!(job.post_next().await.is_none());
+    let failed: Vec<_> = outcomes.failures().collect();
+    assert!(matches!(&failed[..], [(id, e)] if *id == ids[1] && e.is_mailbox_full()));
+    assert!(matches!(
+        bob.record_courier_outcomes(&mut outcomes).await,
+        Err(Error::ForeignDelivery)
+    ));
+    alice.record_courier_outcomes(&mut outcomes).await.unwrap();
+    assert!(alice.history()[ids[0] as usize].proof_delivered);
+    assert!(!alice.history()[ids[1] as usize].proof_delivered);
+    assert!(alice.mailbox_full(ids[1]));
+    assert!(!alice.history()[later[0] as usize].proof_delivered);
+    assert_eq!(courier.list(&first.mailbox(), unix_now()).unwrap().len(), 1);
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(2));
+
+    // A job over the coins of the latest finalisation, an earlier one present.
+    let prove = alice.confirmed_delivery_job(&later).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+    let mut outcomes = job.post_next().await.expect("one group");
+    assert_eq!(outcomes.failures().count(), 0);
+    alice.record_courier_outcomes(&mut outcomes).await.unwrap();
+    assert!(
+        later
+            .iter()
+            .all(|&id| alice.history()[id as usize].proof_delivered)
+    );
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(4));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A cancelled `post_next` loses nothing: the job keeps the outcome of the
+/// post that completed and the handoff whose post was cut short, and the
+/// next call posts that handoff again and returns the whole group.
+#[tokio::test]
+async fn a_cancelled_confirmed_group_resumes_with_its_completed_posts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let stall = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let (gate, count, signal) = (stall.clone(), seen.clone(), arrived.clone());
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(courier.clone(), move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (gate, count, signal) = (gate.clone(), count.clone(), signal.clone());
+                    async move {
+                        // Every mailbox post after the first signals its
+                        // arrival and waits while `stall` is set.
+                        if req.method() == axum::http::Method::POST
+                            && req.uri().path() != "/list"
+                            && count.fetch_add(1, Ordering::SeqCst) > 0
+                        {
+                            signal.notify_one();
+                            while gate.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(2), None),
+            recipient(&request, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let prove = alice.confirmed_delivery_job(&ids).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+
+    // The courier takes the first post and stalls the second: cancelled
+    // once the second arrives.
+    tokio::select! {
+        _ = job.post_next() => panic!("the second post completed while stalled"),
+        _ = arrived.notified() => {}
+    }
+    assert_eq!(
+        courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+        1
+    );
+
+    stall.store(false, Ordering::SeqCst);
+    let mut outcomes = job.post_next().await.expect("the cancelled group");
+    assert_eq!(outcomes.ids().collect::<Vec<_>>(), ids);
+    assert_eq!(outcomes.failures().count(), 0);
+    assert!(job.post_next().await.is_none());
+    assert!(
+        alice
+            .record_courier_outcomes(&mut outcomes)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ids.iter()
+            .all(|&id| alice.history()[id as usize].proof_delivered)
+    );
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(5));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A post resumed after a cancelled one sends the envelope the courier
+/// already took, which it stores once: with two payments to a mailbox with
+/// two free slots, the courier stores the first but the caller is cancelled
+/// before the reply, and on resume both still fit.
+#[tokio::test]
+async fn a_resumed_confirmed_post_resends_the_same_envelope() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let stall = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let stored = Arc::new(tokio::sync::Notify::new());
+    let (gate, count, signal) = (stall.clone(), seen.clone(), stored.clone());
+    nodes.network.courier = Some(
+        glass_node::testing::spawn_courier_with(courier.clone(), move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (gate, count, signal) = (gate.clone(), count.clone(), signal.clone());
+                    async move {
+                        // The first mailbox post is stored, then its reply
+                        // waits while `stall` is set.
+                        let first = req.method() == axum::http::Method::POST
+                            && req.uri().path() != "/list"
+                            && count.fetch_add(1, Ordering::SeqCst) == 0;
+                        let response = next.run(req).await;
+                        if first {
+                            signal.notify_one();
+                            while gate.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                        response
+                    }
+                },
+            ))
+        })
+        .await,
+    );
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(2), None),
+            recipient(&request, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let cap = CourierLimits::default().mailbox_cap;
+    let filler: Vec<_> = (0..cap - 2)
+        .map(|n| {
+            courier
+                .post(&request.mailbox(), &[n as u8; 32], unix_now())
+                .unwrap()
+                .id
+        })
+        .collect();
+    let prove = alice.confirmed_delivery_job(&ids).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+
+    // The courier stores the first post; the caller is cancelled before
+    // its reply.
+    tokio::select! {
+        _ = job.post_next() => panic!("the first reply arrived while stalled"),
+        _ = stored.notified() => {}
+    }
+    assert_eq!(
+        courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+        cap - 1
+    );
+
+    let mut outcomes = job.post_next().await.expect("the cancelled group");
+    stall.store(false, Ordering::SeqCst);
+    assert_eq!(outcomes.ids().collect::<Vec<_>>(), ids);
+    assert_eq!(outcomes.failures().count(), 0);
+    assert!(job.post_next().await.is_none());
+    assert_eq!(
+        courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+        cap
+    );
+    assert!(
+        alice
+            .record_courier_outcomes(&mut outcomes)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ids.iter()
+            .all(|&id| alice.history()[id as usize].proof_delivered)
+    );
+    for id in &filler {
+        courier.delete(&request.mailbox(), id, unix_now()).unwrap();
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(5));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A confirmed job posts a group of 16 at a time, and each group's
+/// acknowledgements are saved, in one revision, before the next is posted:
+/// a stall in a later group holds back none of an earlier one's.
+#[tokio::test]
+async fn confirmed_job_saves_each_group_before_posting_the_next() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let ids = alice
+        .pay_deferred(
+            (0..17)
+                .map(|_| recipient(&request, Some(1), None))
+                .collect(),
+        )
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let prove = alice.confirmed_delivery_job(&ids).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+    let revision = alice.wallet().revision();
+    let posted = || courier.list(&request.mailbox(), unix_now()).unwrap().len();
+    let delivered = |alice: &WalletService<_>| {
+        ids.iter()
+            .filter(|&&id| alice.history()[id as usize].proof_delivered)
+            .count()
+    };
+
+    let mut first = job.post_next().await.expect("a first group");
+    assert_eq!(first.failures().count(), 0);
+    assert_eq!(posted(), 16);
+    assert!(
+        alice
+            .record_courier_outcomes(&mut first)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Saved before the last payment is posted.
+    assert_eq!(alice.wallet().revision(), revision + 1);
+    assert_eq!(delivered(&alice), 16);
+    assert!(!alice.history()[ids[16] as usize].proof_delivered);
+    assert_eq!(posted(), 16);
+
+    let mut second = job.post_next().await.expect("a second group");
+    assert_eq!(posted(), 17);
+    assert!(
+        alice
+            .record_courier_outcomes(&mut second)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(alice.wallet().revision(), revision + 2);
+    assert_eq!(delivered(&alice), 17);
+    assert!(job.post_next().await.is_none());
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        17
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A worker's upload the courier did not take is ranked as a failed
+/// delivery, as an ordinary pass ranks its own: the next ordinary pass that
+/// allows one upload gives it to a payment never attempted.
+#[tokio::test]
+async fn a_failed_confirmed_upload_goes_after_an_untouched_payment() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    nodes.network.courier = Some(courier_rejecting_once(courier.clone(), reject.clone()).await);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![
+            recipient(&request, Some(3), None),
+            recipient(&request, Some(4), None),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let low = *paid.ids.iter().min().unwrap();
+    let high = *paid.ids.iter().max().unwrap();
+    assert_ne!(low, high);
+
+    // The worker posts the lower ID alone, and the courier answers 503: not
+    // a refusal that backs off, so the payment stays due.
+    let prove = alice.confirmed_delivery_job(&[low]).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+    reject.store(true, Ordering::SeqCst);
+    let mut outcomes = job.post_next().await.unwrap();
+    assert!(matches!(&outcomes.failures().collect::<Vec<_>>()[..], [(id, _)] if *id == low));
+    assert!(
+        alice
+            .record_courier_outcomes(&mut outcomes)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(alice.delivery_due(low));
+    assert_eq!(alice.history()[low as usize].status, Status::DeliveryFailed);
+
+    // An ordinary pass over both, allowed one upload, takes the other.
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new([low, high]);
+    let uploads = AtomicUsize::new(0);
+    let failures = WalletService::deliver_shared_observed(
+        || alice.lock(),
+        &mut batch,
+        || uploads.load(Ordering::SeqCst) == 0,
+        || {
+            uploads.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert!(failures.is_empty());
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[high as usize].proof_delivered);
+        assert!(!wallet.history()[low as usize].proof_delivered);
+    }
+    assert_eq!(courier.list(&request.mailbox(), 0).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Recording a confirmed group again after its save failed applies the
+/// courier's refusal once: the refused payment is due again at the deadline
+/// its one refusal set, not one doubled by the retry.
+#[tokio::test]
+async fn recording_confirmed_outcomes_again_keeps_the_refusal_deadline() {
+    use glass_wallet::storage::StorageError;
+    use glass_wallet::transport::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    #[derive(Clone)]
+    struct FailNextSave {
+        inner: Arc<MemoryStorage>,
+        fail: Arc<AtomicBool>,
+    }
+    impl Storage for FailNextSave {
+        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+            self.inner.load()
+        }
+        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("controlled delivery save failure").into());
+                }
+                self.inner.save(bytes).await
+            })
+        }
+        fn describe(&self) -> String {
+            "controlled delivery storage".into()
+        }
+    }
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let open = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let ids = alice
+        .pay_deferred(vec![
+            recipient(&open, Some(2), None),
+            recipient(&full, Some(3), None),
+        ])
+        .await
+        .unwrap()
+        .ids;
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let store = FailNextSave {
+        inner: Arc::new(MemoryStorage::new()),
+        fail: Arc::new(AtomicBool::new(false)),
+    };
+    store.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(store.clone()),
+    )
+    .await
+    .unwrap();
+    // A fixed base: only the test's own offset moves the wallet clock.
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    let base = 1_000;
+    alice.set_clock(Box::new(move || base + clock.load(Ordering::SeqCst)));
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let prove = alice.confirmed_delivery_job(&ids).unwrap();
+    let mut job = tokio::task::spawn_blocking(prove).await.unwrap().unwrap();
+    let mut outcomes = job.post_next().await.unwrap();
+    assert!(
+        matches!(&outcomes.failures().collect::<Vec<_>>()[..], [(id, e)] if *id == ids[1] && e.is_mailbox_full())
+    );
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        alice.record_courier_outcomes(&mut outcomes).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(!alice.history()[ids[0] as usize].proof_delivered);
+    // The same outcomes, recorded again once the save succeeds.
+    assert!(
+        alice
+            .record_courier_outcomes(&mut outcomes)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(alice.history()[ids[0] as usize].proof_delivered);
+    assert!(!alice.history()[ids[1] as usize].proof_delivered);
+    // One refusal backs off fifteen seconds; two would back off thirty.
+    ahead.store(14, Ordering::SeqCst);
+    assert!(!alice.delivery_due(ids[1]));
+    ahead.store(15, Ordering::SeqCst);
+    assert!(alice.delivery_due(ids[1]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

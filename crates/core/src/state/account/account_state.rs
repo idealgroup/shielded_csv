@@ -765,6 +765,40 @@ impl AccountState {
         self.trees().pending.get_inclusion_proof(&index)
     }
 
+    /// The openings of sent coins `indices`, in order, each the one
+    /// [`Self::sent_opening`] gives, but rebuilding each finalised batch's
+    /// tree at most once however many of its coins are asked for.
+    pub fn sent_openings(&self, indices: &[u64]) -> Vec<Option<PendingOpening>> {
+        // Each finalised batch with the index of its first sent coin.
+        let mut batches = Vec::with_capacity(self.finalisations.len());
+        let mut finalised = 0;
+        for (_, batch) in self.finalised_batches() {
+            batches.push((finalised, batch));
+            finalised += batch.len() as u64;
+        }
+        let mut built: Vec<Option<PendingCoins>> = vec![None; batches.len()];
+        let mut trees = None;
+        indices
+            .iter()
+            .map(|&index| {
+                if index < finalised {
+                    // The last batch starting at or before `index`: the
+                    // one holding it, since an empty batch holds nothing.
+                    let k = batches.partition_point(|&(start, _)| start <= index) - 1;
+                    let (start, batch) = batches[k];
+                    built[k]
+                        .get_or_insert_with(|| pending_tree(batch))
+                        .get_inclusion_proof(&(index - start))
+                } else {
+                    trees
+                        .get_or_insert_with(|| self.trees())
+                        .pending
+                        .get_inclusion_proof(&(index - finalised))
+                }
+            })
+            .collect()
+    }
+
     /// The opening of finalisation `index` in the finalisations tree — the
     /// witness a prepare proof of an old batch takes. `None` past them.
     pub fn finalisation_opening(&self, index: u64) -> Option<FinalisationOpening> {
@@ -1154,6 +1188,46 @@ mod tests {
         assert_eq!(undone, ratcheted);
         undone.undo(sent.record().clone());
         assert_eq!(undone, sent);
+    }
+
+    /// Openings asked for together, across finalised batches, an empty one
+    /// among them, and the pending tree, in any order and with repeats, are
+    /// each the one asked for alone.
+    #[test]
+    fn sent_openings_match_each_sent_opening_across_batches() {
+        let mut s =
+            AccountState::new(state(), Vec::new(), Vec::new(), Vec::new()).expect("no coins");
+        s.mint(Value(100)).unwrap();
+        for (round, sends) in [2, 0, 1, 3].into_iter().enumerate() {
+            for i in 0..sends {
+                s.send(&[to(2 + i, 1)]).unwrap();
+            }
+            let round = round as u64;
+            s.disprove([10 + round as u8; 32], [20; 32], Mode::Own);
+            s.ratchet(([30; 32], [40; 32]), [50; 32], ledger(round + 1))
+                .unwrap();
+        }
+        s.send(&[to(9, 1)]).unwrap();
+        s.send(&[to(9, 2)]).unwrap();
+        let sent = s.sent_coins().len() as u64;
+        assert_eq!(sent, 8 * SEND_SLOTS as u64);
+        assert_eq!(s.finalisations().len(), 4);
+        let slots = SEND_SLOTS as u64;
+        let mut indices: Vec<u64> = (0..sent).rev().collect();
+        indices.extend([
+            0,
+            2 * slots,
+            3 * slots - 1,
+            6 * slots,
+            sent - 1,
+            sent,
+            sent + 5,
+        ]);
+        let expected: Vec<_> = indices.iter().map(|&i| s.sent_opening(i)).collect();
+        assert_eq!(s.sent_openings(&indices), expected);
+        assert!(expected[..sent as usize].iter().all(Option::is_some));
+        assert_eq!(expected[expected.len() - 2..], [None, None]);
+        assert!(s.sent_openings(&[]).is_empty());
     }
 
     /// A receive inserts the coin's ID by its absence proof and moves the
