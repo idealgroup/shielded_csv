@@ -27,7 +27,7 @@ def build(app, age, seed=None, glue=None, wasm=None):
     name = pair_name(glue, wasm)
     directory = app / 'dist/sdk' / name
     directory.mkdir(parents=True)
-    for file, content in [('glass_wallet.js', glue), ('glass_wallet_bg.wasm', wasm)]:
+    for file, content in [('shielded_csv_wallet.js', glue), ('shielded_csv_wallet_bg.wasm', wasm)]:
         (directory / file).write_bytes(content)
         (directory / f'{file}.gz').write_bytes(gzip.compress(content))
         (directory / f'{file}.br').write_bytes(b'brotli of ' + content)
@@ -53,7 +53,7 @@ def manifest(app, name):
     """The release's manifest, naming build `name` as web/build.mjs does."""
     (app / 'dist/sdk').mkdir(parents=True, exist_ok=True)
     (app / 'dist/sdk/manifest.json').write_text(json.dumps(
-        {'glue': f'{name}/glass_wallet.js', 'wasm': f'{name}/glass_wallet_bg.wasm', 'network': {}},
+        {'glue': f'{name}/shielded_csv_wallet.js', 'wasm': f'{name}/shielded_csv_wallet_bg.wasm', 'network': {}},
         separators=(',', ':')))
 
 
@@ -93,14 +93,14 @@ class KeepSdkBuilds(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             app, kept, listed, (a, b), c = self.deploy(Path(temporary), [2, 1], 0)
             self.assertEqual(builds(app), sorted([a, b, c]))
-            self.assertEqual((app / f'dist/sdk/{a}/glass_wallet.js').read_text(), 'glue of build 2')
+            self.assertEqual((app / f'dist/sdk/{a}/shielded_csv_wallet.js').read_text(), 'glue of build 2')
             self.assertIn(c, (app / 'dist/sdk/manifest.json').read_text())
             self.assertFalse(kept.exists())
             self.assertEqual(entries(listed), [a, b, c])
             # The .gz copies are made again from the files checked; no .br.
             self.assertEqual(sorted(p.name for p in (app / f'dist/sdk/{a}').iterdir()), [
-                'glass_wallet.js', 'glass_wallet.js.gz', 'glass_wallet_bg.wasm', 'glass_wallet_bg.wasm.gz'])
-            for file in ['glass_wallet.js', 'glass_wallet_bg.wasm']:
+                'shielded_csv_wallet.js', 'shielded_csv_wallet.js.gz', 'shielded_csv_wallet_bg.wasm', 'shielded_csv_wallet_bg.wasm.gz'])
+            for file in ['shielded_csv_wallet.js', 'shielded_csv_wallet_bg.wasm']:
                 path = app / f'dist/sdk/{a}/{file}'
                 self.assertEqual(gzip.decompress(path.with_name(f'{file}.gz').read_bytes()), path.read_bytes())
 
@@ -137,8 +137,8 @@ class KeepSdkBuilds(unittest.TestCase):
             listed.write_text(f'{name}\n')
             run('save', app, kept, listed)
             # A deploy that swaps directories falls back on the old app whole.
-            self.assertEqual((app / f'dist/sdk/{name}/glass_wallet.js').read_text(), 'glue of build 1')
-            self.assertTrue((app / f'dist/sdk/{name}/glass_wallet.js.br').exists())
+            self.assertEqual((app / f'dist/sdk/{name}/shielded_csv_wallet.js').read_text(), 'glue of build 1')
+            self.assertTrue((app / f'dist/sdk/{name}/shielded_csv_wallet.js.br').exists())
 
     def test_what_is_not_a_build_is_left_behind(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -160,14 +160,14 @@ class KeepSdkBuilds(unittest.TestCase):
             def change(app, names):
                 glue, wasm, missing, short, _ = names
                 sdk = app / 'dist/sdk'
-                (sdk / glue / 'glass_wallet.js').write_text('changed glue')
-                (sdk / wasm / 'glass_wallet_bg.wasm').write_bytes(b'changed wasm')
+                (sdk / glue / 'shielded_csv_wallet.js').write_text('changed glue')
+                (sdk / wasm / 'shielded_csv_wallet_bg.wasm').write_bytes(b'changed wasm')
                 # A build without its wasm, and one whose name is not a hash.
-                (sdk / missing / 'glass_wallet_bg.wasm').unlink()
-                (sdk / short / 'glass_wallet.js').rename(sdk / short / 'kept.js')
+                (sdk / missing / 'shielded_csv_wallet_bg.wasm').unlink()
+                (sdk / short / 'shielded_csv_wallet.js').rename(sdk / short / 'kept.js')
                 (sdk / 'abcd').mkdir()
-                (sdk / short / 'kept.js').rename(sdk / 'abcd/glass_wallet.js')
-                (sdk / short / 'glass_wallet_bg.wasm').rename(sdk / 'abcd/glass_wallet_bg.wasm')
+                (sdk / short / 'kept.js').rename(sdk / 'abcd/shielded_csv_wallet.js')
+                (sdk / short / 'shielded_csv_wallet_bg.wasm').rename(sdk / 'abcd/shielded_csv_wallet_bg.wasm')
 
             app, kept, _, (_, _, _, _, good), new = self.deploy(
                 Path(temporary), [5, 4, 3, 2, 1], 0, change, lambda names: names + ['abcd'])
@@ -189,14 +189,14 @@ class KeepSdkBuilds(unittest.TestCase):
                 (sdk / linked / 'sub').mkdir()
                 (sdk / linked / 'sub/inner').write_text('inner')
                 # The pair's own files as links, even to their own content.
-                (base / 'glue').write_bytes((sdk / swapped / 'glass_wallet.js').read_bytes())
-                (sdk / swapped / 'glass_wallet.js').unlink()
-                (sdk / swapped / 'glass_wallet.js').symlink_to(base / 'glue')
+                (base / 'glue').write_bytes((sdk / swapped / 'shielded_csv_wallet.js').read_bytes())
+                (sdk / swapped / 'shielded_csv_wallet.js').unlink()
+                (sdk / swapped / 'shielded_csv_wallet.js').symlink_to(base / 'glue')
 
             app, kept, _, (linked, swapped), new = self.deploy(base, [2, 1], 0, change)
             self.assertEqual(builds(app), sorted([linked, new]))
             self.assertEqual(sorted(p.name for p in (app / f'dist/sdk/{linked}').iterdir()), [
-                'glass_wallet.js', 'glass_wallet.js.gz', 'glass_wallet_bg.wasm', 'glass_wallet_bg.wasm.gz'])
+                'shielded_csv_wallet.js', 'shielded_csv_wallet.js.gz', 'shielded_csv_wallet_bg.wasm', 'shielded_csv_wallet_bg.wasm.gz'])
             self.assertFalse(any(p.is_symlink() for p in (app / 'dist/sdk').rglob('*')))
 
     def test_bytes_moved_between_the_files_are_not_the_build(self):
@@ -204,10 +204,10 @@ class KeepSdkBuilds(unittest.TestCase):
             def change(app, names):
                 # The same bytes end to end, split at another place.
                 directory = app / 'dist/sdk' / names[0]
-                glue = (directory / 'glass_wallet.js').read_bytes()
-                wasm = (directory / 'glass_wallet_bg.wasm').read_bytes()
-                (directory / 'glass_wallet.js').write_bytes(glue + wasm[:3])
-                (directory / 'glass_wallet_bg.wasm').write_bytes(wasm[3:])
+                glue = (directory / 'shielded_csv_wallet.js').read_bytes()
+                wasm = (directory / 'shielded_csv_wallet_bg.wasm').read_bytes()
+                (directory / 'shielded_csv_wallet.js').write_bytes(glue + wasm[:3])
+                (directory / 'shielded_csv_wallet_bg.wasm').write_bytes(wasm[3:])
 
             app, kept, _, _, new = self.deploy(Path(temporary), [1], 0, change)
             self.assertEqual(builds(app), [new])
@@ -216,16 +216,16 @@ class KeepSdkBuilds(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             def change(app, names):
                 directory = app / 'dist/sdk' / names[0]
-                (directory / 'glass_wallet.js.gz').write_bytes(gzip.compress(b'other glue'))
+                (directory / 'shielded_csv_wallet.js.gz').write_bytes(gzip.compress(b'other glue'))
                 # The right bytes, then a trailer that does not check out.
-                good = gzip.compress((directory / 'glass_wallet_bg.wasm').read_bytes())
-                (directory / 'glass_wallet_bg.wasm.gz').write_bytes(good[:-8] + bytes(8))
+                good = gzip.compress((directory / 'shielded_csv_wallet_bg.wasm').read_bytes())
+                (directory / 'shielded_csv_wallet_bg.wasm.gz').write_bytes(good[:-8] + bytes(8))
 
             app, kept, _, (name,), _ = self.deploy(Path(temporary), [1], 0, change)
             directory = app / f'dist/sdk/{name}'
             self.assertEqual(sorted(p.name for p in directory.iterdir()), [
-                'glass_wallet.js', 'glass_wallet.js.gz', 'glass_wallet_bg.wasm', 'glass_wallet_bg.wasm.gz'])
-            for file in ['glass_wallet.js', 'glass_wallet_bg.wasm']:
+                'shielded_csv_wallet.js', 'shielded_csv_wallet.js.gz', 'shielded_csv_wallet_bg.wasm', 'shielded_csv_wallet_bg.wasm.gz'])
+            for file in ['shielded_csv_wallet.js', 'shielded_csv_wallet_bg.wasm']:
                 subprocess.run(['gzip', '-t', str(directory / f'{file}.gz')], check=True)
                 self.assertEqual(gzip.decompress((directory / f'{file}.gz').read_bytes()),
                                  (directory / file).read_bytes())
@@ -317,7 +317,7 @@ class KeepSdkBuilds(unittest.TestCase):
             base = Path(temporary)
             source = base / 'source'
             (source / 'dist/sdk').mkdir(parents=True)
-            (source / 'dist/sdk/manifest.json').write_text('{"glue":"../x/glass_wallet.js"}')
+            (source / 'dist/sdk/manifest.json').write_text('{"glue":"../x/shielded_csv_wallet.js"}')
             with self.assertRaises(subprocess.CalledProcessError):
                 run('release', release(base, source))
             with self.assertRaises(subprocess.CalledProcessError):

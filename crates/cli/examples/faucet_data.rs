@@ -3,7 +3,7 @@
 //! unblinds under the day keys a running faucet publishes.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example faucet_data -- --config node.toml --faucet http://127.0.0.1:18140 <out-dir>
+//! cargo run --release -p shielded-csv-cli --example faucet_data -- --config node.toml --faucet http://127.0.0.1:18140 <out-dir>
 //! ```
 //!
 //! Run it once the faucet is up (`load/profile.sh` does with `FAUCET=1`):
@@ -34,14 +34,14 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use glass_cli::wallet::NetworkArgs;
-use glass_node::config::Config;
-use glass_wallet::Wallet;
-use glass_wallet::faucet_tokens::{self, DayKey};
-use glass_wallet::request::PaymentRequest;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use reqwest::header;
+use shielded_csv_cli::wallet::NetworkArgs;
+use shielded_csv_node::config::Config;
+use shielded_csv_wallet::Wallet;
+use shielded_csv_wallet::faucet_tokens::{self, DayKey};
+use shielded_csv_wallet::request::PaymentRequest;
 
 /// The login the tokens are asked for: the mock provider stands in for it.
 const SLOT: &str = "github";

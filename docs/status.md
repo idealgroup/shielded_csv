@@ -91,17 +91,18 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   withdrawal from before the coin is made. Later acknowledgements are checked
   against the kept key, but the first answer is trusted to the address's
   transport ([wallet](wallet.md#withdrawals)).
-- Lightning is paid through the Lightning payout service (`glass lightning`), not the bridge:
-  a wallet pays the service's standing request as an ordinary Glass payment,
-  with the payout's instructions as the coin's note, and the
-  service pays a BOLT11 invoice or a Lightning address from its own LND node
-  once it holds the coin preconfirmed, or returns the coin to the wallet's
-  refund request. The service's operator is trusted with the coins in between;
-  the wallet calls a payment paid only when the preimage the service reports
-  hashes to the invoice's payment hash. It needs a separately funded Lightning
-  node and outbound channel liquidity, and carries the same unbacked demo
-  issuance and stub-proof limitations. See [wallet](wallet.md#lightning-payments)
-  and [API](../API.md#lightning-payout-service).
+- Lightning is paid through the Lightning payout service
+  (`shielded_csv lightning`), not the bridge: a wallet pays the service's
+  standing request as an ordinary Shielded CSV payment, with the payout's
+  instructions as the coin's note, and the service pays a BOLT11 invoice or a
+  Lightning address from its own LND node once it holds the coin preconfirmed,
+  or returns the coin to the wallet's refund request. The service's operator is
+  trusted with the coins in between; the wallet calls a payment paid only when
+  the preimage the service reports hashes to the invoice's payment hash. It
+  needs a separately funded Lightning node and outbound channel liquidity, and
+  carries the same unbacked demo issuance and stub-proof limitations. See
+  [wallet](wallet.md#lightning-payments) and
+  [API](../API.md#lightning-payout-service).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles (under validator sequencing, only blocks the
   pinned validator signed, the validator being the publisher). The Bitcoin
@@ -236,7 +237,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
     links them once the batch has landed and the node indexed it; a wallet
     that never updates again keeps them unlinked;
   - the only shipped config using the mode is the staging site's,
-    [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml),
+    [`deploy/staging/shielded_csv.toml`](../deploy/staging/shielded_csv.toml),
     on a network of its own (its own marker and keys) on another host than
     the L1-sequenced demo.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
@@ -282,7 +283,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Two handles of one wallet still correlate by timing and network.** They share no key, but one browser signs in, registers, tops up and lists both on one timer from one address, and their bundles name the same courier when it is the wallet's own ([several handles](wallet.md#names-and-tips)).
 - **A wallet whose backup is too large never acknowledges its tip payouts.** A wallet with a backup courier tells the names service a payout is credited, which drops the payout and its claim's hint, only once a backup holding the credit is uploaded. A backup the courier refuses as too large (`Error::BackupTooLarge`) never holds it, so the service is never told: the payout stays listed with its hint, and a restore from the words (from the last backup the courier took) collects it again. The courier's limit is a constant (1 MiB, `MAX_BACKUP_BYTES`) and the history in a backup is never pruned, so such a backup does not fit again unless the courier's limit is raised; until then every payout the wallet collects stays at the service for good: its record, its escrow account's keyfile (which the service's poll reopens every 15 s) and its hint, listed to the wallet's key on every listing. Each counts against `max_escrows` (10,000 by default, every handle together), not against `max_escrows_per_handle` (which counts only tips not claimed yet), and no bound counts per key. The wallet's user sees nothing beyond the too-large backup itself ("Not backed up", the CLI's warning, and the CLI's note that the service was not told): its payouts are credited, and the web app keeps listing and collecting that handle every 20 s, uploading nothing again until the wallet changes. Enough such payouts fill `max_escrows`, after which the service refuses every new escrow for every handle (`429 full`; their senders keep those tips and take them back at expiry) until its operator raises the bound. A take-back or expiry refund of such a wallet's own tip is submitted from the keyfile alone, as any payment of it is: the refund is in no backup, and the keyfile is its only record. A wallet with no backup courier tells the service once the keyfile is saved.
 - **An account linked after the backup is not recovered until its handle is named.** A restored wallet recovers the prior payments of every X account its backup records, whoever holds the handle now; an account it linked after that backup was saved is found only from a handle entered at the restore that still names it, or once it is linked again. Which handles the wallet linked is browser metadata a restore elsewhere does not bring: they are linked again only from a handle entered at the restore or a new sign-in.
-- **What reaches a names service configured since is only what the wallet would tell it anyway.** Whatever a wallet keeps to send the names service later is bound to the origin of the service it was made for, and sent to no other: an escrow's spending key and coin proof (`Escrow::names`), a top-up's pending batch of signed bundles (`PendingUpload::names`), a browser's X sign-in code and a saved tip list. A faucet's opt-in code is offered only when the faucet that issued it (as its return labels it) is the names service configured. Everything else a wallet uses with the names service it uses with whichever is configured now, as a fresh wallet would: a sender's kept bundles for handles it tipped are checked by asking the new service who the handle names (`/key`, the handle only), so it learns which handles this wallet tips; a linked handle's entry (`glass_x_handle`, `glass_x_owed`) goes on signing top-ups, listings and claims there under the account's name key, which shows the new service the wallet's link to the account and hands it fresh bundles (addresses no other service was given); profile lookups and a restore's typed handles name handles to it. Signed calls name the network and are useless on another, but a service of the same network takes them. Nothing of this is a secret, and the newly configured service is the deployment's own; a wallet that should not show it these keeps the earlier names URL.
+- **What reaches a names service configured since is only what the wallet would tell it anyway.** Whatever a wallet keeps to send the names service later is bound to the origin of the service it was made for, and sent to no other: an escrow's spending key and coin proof (`Escrow::names`), a top-up's pending batch of signed bundles (`PendingUpload::names`), a browser's X sign-in code and a saved tip list. A faucet's opt-in code is offered only when the faucet that issued it (as its return labels it) is the names service configured. Everything else a wallet uses with the names service it uses with whichever is configured now, as a fresh wallet would: a sender's kept bundles for handles it tipped are checked by asking the new service who the handle names (`/key`, the handle only), so it learns which handles this wallet tips; a linked handle's entry (`shielded_csv_x_handle`, `shielded_csv_x_owed`) goes on signing top-ups, listings and claims there under the account's name key, which shows the new service the wallet's link to the account and hands it fresh bundles (addresses no other service was given); profile lookups and a restore's typed handles name handles to it. Signed calls name the network and are useless on another, but a service of the same network takes them. Nothing of this is a secret, and the newly configured service is the deployment's own; a wallet that should not show it these keeps the earlier names URL.
 - The other limits of uploads, hints, restores and recovery are listed in [wallet.md](wallet.md#names-and-tips) ("What this does not cover").
 
 ## Deliberate differences and unresolved work

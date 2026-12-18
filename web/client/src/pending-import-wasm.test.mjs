@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { makeView } from "./wallet-view.js";
@@ -60,45 +60,45 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
   };
   const wallets = [];
   try {
-    await init({module_or_path:await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url))});
+    await init({module_or_path:await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url))});
     const bytes = await fs.readFile(new URL(fixture.keyfile, fixtures));
     // A keyfile of another network is refused before anything is stored.
-    assert.throws(() => GlassWallet.import_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    assert.throws(() => ShieldedCsvWallet.import_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
     assert.equal(saved.size, 0);
     // A restore is checked and staged without storing: the same refusals,
     // the keyfile entry's text handed back, and storage untouched.
-    assert.throws(() => GlassWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
-    const staged = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false);
+    assert.throws(() => ShieldedCsvWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    const staged = ShieldedCsvWallet.checked_keyfile(network, new Uint8Array(bytes), false);
     // The same wallet, re-encoded as a new copy of it (a fresh instance).
     const file = Buffer.from(bytes).toString("hex");
     assert.notEqual(staged, file);
-    assert.equal(GlassWallet.keyfile_identity(staged), GlassWallet.keyfile_identity(file));
+    assert.equal(ShieldedCsvWallet.keyfile_identity(staged), ShieldedCsvWallet.keyfile_identity(file));
     assert.equal(saved.size, 0);
-    GlassWallet.import_keyfile(network, new Uint8Array(bytes), false);
+    ShieldedCsvWallet.import_keyfile(network, new Uint8Array(bytes), false);
     const stored = [...saved.values()][0];
-    assert.equal(GlassWallet.keyfile_identity(stored), GlassWallet.keyfile_identity(file));
+    assert.equal(ShieldedCsvWallet.keyfile_identity(stored), ShieldedCsvWallet.keyfile_identity(file));
     // Over a wallet stored here it is refused, as the import is.
-    assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /holds a wallet already/);
+    assert.throws(() => ShieldedCsvWallet.checked_keyfile(network, new Uint8Array(bytes), false), /holds a wallet already/);
     // Asked to replace it, a copy again: every import is a new one.
-    const again = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), true);
+    const again = ShieldedCsvWallet.checked_keyfile(network, new Uint8Array(bytes), true);
     assert.notEqual(again, staged);
-    assert.equal(GlassWallet.keyfile_identity(again), GlassWallet.keyfile_identity(file));
+    assert.equal(ShieldedCsvWallet.keyfile_identity(again), ShieldedCsvWallet.keyfile_identity(file));
     // A stored entry that cannot be read is not taken for none: the read's
     // failure is the answer, and the wallet stored is not replaced.
     const read = storage.getItem;
     storage.getItem = () => { throw new Error("localStorage read failed"); };
     try {
-      assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
-      assert.throws(() => GlassWallet.import_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+      assert.throws(() => ShieldedCsvWallet.checked_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
+      assert.throws(() => ShieldedCsvWallet.import_keyfile(network, new Uint8Array(bytes), false), /localStorage read failed/);
     } finally {
       storage.getItem = read;
     }
     assert.equal([...saved.values()][0], stored);
     // One that reads and is not a keyfile may go.
-    saved.set("glass_wallet_keyfile", "not a keyfile");
-    assert.equal(GlassWallet.keyfile_identity(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false)), GlassWallet.keyfile_identity(file));
-    saved.set("glass_wallet_keyfile", staged);
-    const imported = await GlassWallet.open(network);
+    saved.set("shielded_csv_wallet_keyfile", "not a keyfile");
+    assert.equal(ShieldedCsvWallet.keyfile_identity(ShieldedCsvWallet.checked_keyfile(network, new Uint8Array(bytes), false)), ShieldedCsvWallet.keyfile_identity(file));
+    saved.set("shielded_csv_wallet_keyfile", staged);
+    const imported = await ShieldedCsvWallet.open(network);
     wallets.push(imported);
     assert.equal(imported.ratchet_pending(), true);
     assert.deepEqual(imported.history(), []);
@@ -119,7 +119,7 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     assert.match(failure, /automatic publication retries are paused/);
     assert.equal(imported.pending_nullifier(), pending);
 
-    const reopened = await GlassWallet.open(network);
+    const reopened = await ShieldedCsvWallet.open(network);
     wallets.push(reopened);
     const next = browser(reopened);
     await next.cycle();

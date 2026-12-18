@@ -1,4 +1,4 @@
-// Faucet: what the web app asks of `glass faucet`, against a real one
+// Faucet: what the web app asks of `shielded_csv faucet`, against a real one
 // beside the node (load/profile.sh with FAUCET=1). An iteration is a new
 // wallet: GET /status on its mount, then its welcome, which the app's server
 // forwards to the faucet's welcome listener (POST /welcome with a request of
@@ -146,7 +146,7 @@ function signIn(i, today) {
     tags: { name: 'login' },
     responseCallback: http.expectedStatuses(303),
   });
-  const cookie = (start.cookies.glass_faucet_state || [])[0];
+  const cookie = (start.cookies.shielded_csv_faucet_state || [])[0];
   if (!check(start, { 'login redirects to the provider': (r) => r.status === 303 && cookie })) return;
   const authorize = http.get(`${start.headers.Location}&user=${FIRST_USER + i}`, {
     redirects: 0,
@@ -155,7 +155,7 @@ function signIn(i, today) {
   });
   if (!check(authorize, { 'provider signs in': (r) => r.status === 302 })) return;
   const back = http.get(authorize.headers.Location, {
-    cookies: { glass_faucet_state: { value: cookie.value, replace: true } },
+    cookies: { shielded_csv_faucet_state: { value: cookie.value, replace: true } },
     redirects: 0,
     tags: { name: 'callback' },
     responseCallback: http.expectedStatuses(303),

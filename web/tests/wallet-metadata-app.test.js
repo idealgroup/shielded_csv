@@ -119,11 +119,11 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   let xContactWritesBlocked = false;
   const storage = {
     getItem(key) {
-      if (readsBlocked || (cardReadsBlocked && key.includes("glass_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
+      if (readsBlocked || (cardReadsBlocked && key.includes("shielded_csv_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
       return stored.get(key) ?? null;
     },
     setItem(key, value) {
-      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (owedWritesBlocked && key.includes("glass_x_owed")) || (restoreWritesBlocked && key.includes("glass_x_restore")) || (xContactWritesBlocked && key.includes("glass_x_contacts"))) {
+      if ((registryWritesBlocked && key.startsWith("shielded_csv_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("shielded_csv_queued")) || (owedWritesBlocked && key.includes("shielded_csv_x_owed")) || (restoreWritesBlocked && key.includes("shielded_csv_x_restore")) || (xContactWritesBlocked && key.includes("shielded_csv_x_contacts"))) {
         throw new DOMException("Storage write blocked", "QuotaExceededError");
       }
       stored.set(key, value);
@@ -135,7 +135,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   seed({ stored, metadata: seeder, session: tabSession });
   // Fixtures may contain an unrelated saved namespace; seeding its payload
   // does not declare that it was this browser's last active wallet.
-  for (const key of stored.keys()) if (key.startsWith("glass_wallet_metadata:v1:registry:")) stored.delete(key);
+  for (const key of stored.keys()) if (key.startsWith("shielded_csv_wallet_metadata:v1:registry:")) stored.delete(key);
   if (initiallyActive) metadata.activate(initiallyActive);
   let finishOpen;
   const opening = new Promise(resolve => { finishOpen = resolve; });
@@ -895,19 +895,19 @@ test("real App: identity activation hydrates its stored requests and selected QR
   const selected = request("selected", "NEW WALLET REQUEST");
   const app = await harness({ seed({ metadata }) {
     metadata.activate("new-wallet");
-    metadata.setItem("glass_requests", JSON.stringify([selected]));
-    metadata.setItem("glass_shown_request", JSON.stringify(selected.request));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([selected]));
+    metadata.setItem("shielded_csv_shown_request", JSON.stringify(selected.request));
   } });
   try {
     assert.doesNotMatch(app.host.textContent, /NEW WALLET REQUEST/);
     await app.activate("new-wallet");
     assert.match(app.host.textContent, /NEW WALLET REQUEST/);
-    assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+    assert.equal(app.metadata.getItem("shielded_csv_shown_request"), '"selected"');
     await app.click("Request");
     assert.match(app.card().getAttribute("aria-label"), /any amount/);
     await app.click("Activity"); await app.expand("NEW WALLET REQUEST"); await app.click("Show this request");
     assert.match(app.card().getAttribute("aria-label"), /₿ 7, NEW WALLET REQUEST/);
-    assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+    assert.equal(app.metadata.getItem("shielded_csv_shown_request"), '"selected"');
   } finally { await app.close(); }
 });
 
@@ -920,14 +920,14 @@ test("real App: Request opened again starts blank, on the any-amount request it 
     await app.click("Add amount"); await app.amountKey("5"); await app.click("Done");
     await app.click("Choose a contact to ask"); await app.click("Alice");
     assert.match(app.card().getAttribute("aria-label"), /₿ 5, from Alice$/);
-    const made = JSON.parse(app.metadata.getItem("glass_requests")).length;
+    const made = JSON.parse(app.metadata.getItem("shielded_csv_requests")).length;
     for (const leave of [() => app.click("Close Request"), () => app.click("Activity")]) {
       await leave();
       await app.click("Request");
       assert.equal(app.host.querySelector('output[aria-label="Amount"]').textContent, "any amount", "the amount starts blank");
       assert.equal(app.host.querySelector('output[aria-label="From"]').textContent, "anyone", "and the contact");
       assert.match(app.card().getAttribute("aria-label"), /^Requested amount, any amount$/);
-      assert.equal(JSON.parse(app.metadata.getItem("glass_requests")).length, made, "no request is made for opening it");
+      assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_requests")).length, made, "no request is made for opening it");
     }
   } finally { await app.close(); }
 });
@@ -1060,8 +1060,8 @@ test("real App: a saved request picked to show waits on the wallet that saved it
   const selected = request("selected", "SAVED BY WALLET A");
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([selected]));
-    metadata.setItem("glass_shown_request", JSON.stringify(selected.request));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([selected]));
+    metadata.setItem("shielded_csv_shown_request", JSON.stringify(selected.request));
   } });
   const offered = async () => {
     if (app.button("Copy link").disabled) return null;
@@ -1310,8 +1310,8 @@ test("real App: a saved request on show is taken off once the stored keyfile doe
   const selected = request("selected", "SAVED BY WALLET A");
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([selected]));
-    metadata.setItem("glass_shown_request", JSON.stringify(selected.request));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([selected]));
+    metadata.setItem("shielded_csv_shown_request", JSON.stringify(selected.request));
   } });
   const offered = async () => { await app.click("Copy link"); return app.copied.at(-1); };
   try {
@@ -1376,10 +1376,10 @@ for (const blockedReads of [false, true]) {
     const old = request("old-owned-request", "OLD WALLET REQUEST", 9);
     const app = await harness({ initiallyActive: "old-wallet", blockRemovals: true, seed({ stored, metadata }) {
       metadata.activate("old-wallet");
-      metadata.setItem("glass_requests", JSON.stringify([old]));
-      metadata.setItem("glass_payees", JSON.stringify({ request: "old-card" }));
-      stored.set("glass_requests", JSON.stringify([request("legacy-old-request", "LEGACY OLD REQUEST")]));
-      stored.set("glass_payees", JSON.stringify({ request: "legacy-old-card" }));
+      metadata.setItem("shielded_csv_requests", JSON.stringify([old]));
+      metadata.setItem("shielded_csv_payees", JSON.stringify({ request: "old-card" }));
+      stored.set("shielded_csv_requests", JSON.stringify([request("legacy-old-request", "LEGACY OLD REQUEST")]));
+      stored.set("shielded_csv_payees", JSON.stringify({ request: "legacy-old-card" }));
     } });
     let cleanupCalls = 0;
     const cleanupMetadata = app.wallet.cleanupMetadata;
@@ -1396,22 +1396,22 @@ for (const blockedReads of [false, true]) {
       app.recover();
       await app.emit(); // The next SDK call retries activation under its lock.
       assert.match(app.host.textContent, /Could not clear previous wallet data/);
-      assert.equal(app.metadata.getItem("glass_payees"), null);
+      assert.equal(app.metadata.getItem("shielded_csv_payees"), null);
       await app.click("Request");
       await app.click("Add amount"); await app.amountKey("5");
       await app.click("Done");
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_requests")).map(row => row.request), ["request-new-wallet-1"]);
-      app.metadata.setItem("glass_payees", JSON.stringify({ request: "new-card" }));
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_requests")).map(row => row.request), ["request-new-wallet-1"]);
+      app.metadata.setItem("shielded_csv_payees", JSON.stringify({ request: "new-card" }));
       await app.click("Activity");
       assert.doesNotMatch(app.host.textContent, /OLD WALLET REQUEST|LEGACY OLD REQUEST/);
       const beforeRetry = cleanupCalls;
       await app.click("Retry clearing");
       assert.equal(cleanupCalls, beforeRetry + 1, "cleanup retries must reenter the SDK's wallet lock");
       assert.doesNotMatch(app.host.textContent, /Could not clear previous wallet data/);
-      assert.equal(app.stored.has("glass_requests"), false);
-      assert.equal(app.stored.has("glass_payees"), false);
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_requests")).map(row => row.request), ["request-new-wallet-1"]);
-      assert.equal(JSON.parse(app.metadata.getItem("glass_payees")).request, "new-card");
+      assert.equal(app.stored.has("shielded_csv_requests"), false);
+      assert.equal(app.stored.has("shielded_csv_payees"), false);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_requests")).map(row => row.request), ["request-new-wallet-1"]);
+      assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees")).request, "new-card");
     } finally { await app.close(); }
   });
 }
@@ -1443,8 +1443,8 @@ test("real App: a delayed Show QR cannot recreate a namespace retired by another
     other.activate("wallet-a"); other.activate("wallet-b");
     assert.deepEqual(other.cleanup().failures, []);
     const current = request("current-b-request", "CURRENT WALLET B");
-    other.setItem("glass_requests", JSON.stringify([current]));
-    other.setItem("glass_payees", JSON.stringify({ request: "current-b-card" }));
+    other.setItem("shielded_csv_requests", JSON.stringify([current]));
+    other.setItem("shielded_csv_payees", JSON.stringify({ request: "current-b-card" }));
     // These delayed storage events see the completed cleanup, including the
     // removal of the old retirement note in the earlier implementation.
     await app.settle(() => {
@@ -1452,13 +1452,13 @@ test("real App: a delayed Show QR cannot recreate a namespace retired by another
     });
     await app.settle(() => resumeParse());
     assert.equal(app.issued(), 1);
-    assert.ok(![...app.stored.keys()].some(key => key.includes(',"wallet-a","glass_requests"')),
+    assert.ok(![...app.stored.keys()].some(key => key.includes(',"wallet-a","shielded_csv_requests"')),
       "a completed old callback must not recreate the deleted namespace");
     // No later SDK refresh is available to clean up after this stale tab.
     await app.close(); closed = true;
     assert.deepEqual(other.cleanup().failures, []);
-    assert.deepEqual(JSON.parse(other.getItem("glass_requests")), [current]);
-    assert.equal(JSON.parse(other.getItem("glass_payees")).request, "current-b-card");
+    assert.deepEqual(JSON.parse(other.getItem("shielded_csv_requests")), [current]);
+    assert.equal(JSON.parse(other.getItem("shielded_csv_payees")).request, "current-b-card");
   } finally { resumeParse?.(); if (!closed) await app.close(); }
 });
 
@@ -1482,7 +1482,7 @@ test("real App: a delayed old-wallet send failure cannot queue data in the repla
     await app.settle(() => rejectPay(paymentFailure("not in the ledger yet")));
     assert.doesNotMatch(app.host.textContent, /Last payment still landing|Sending .*failed/);
     assert.equal(app.button("Queue"), undefined);
-    assert.equal(app.metadata.getItem("glass_queued"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_queued"), null);
   } finally { rejectPay?.(paymentFailure("test finished")); await app.close(); }
 });
 
@@ -1499,7 +1499,7 @@ test("real App: a failed metadata activation offers Retry loading, which restore
     });
     const app = await harness({ initiallyActive: failure === "activation" ? "wallet-b" : "wallet-a",
       blockRegistryWrites: failure === "activation", transact: driver.serialized, seed({ metadata }) {
-      metadata.activate("wallet-b"); metadata.setItem("glass_requests", JSON.stringify([saved]));
+      metadata.activate("wallet-b"); metadata.setItem("shielded_csv_requests", JSON.stringify([saved]));
     } });
     manager = app.metadata;
     try {
@@ -1521,7 +1521,7 @@ test("real App: a failed metadata activation offers Retry loading, which restore
       assert.notEqual(app.metadata.generation, null);
       assert.doesNotMatch(app.host.textContent, /Wallet data not loaded/);
       assert.match(app.host.textContent, /SAVED OUTGOING B REQUEST/);
-      assert.equal(app.metadata.getItem("glass_requests"), JSON.stringify([saved]));
+      assert.equal(app.metadata.getItem("shielded_csv_requests"), JSON.stringify([saved]));
       if (app.button("Retry clearing")) await app.click("Retry clearing");
       await app.emit();
       assert.doesNotMatch(app.host.textContent, /Could not clear|Could not save|Wallet data not loaded/);
@@ -1633,8 +1633,8 @@ const POST_LINK = "https://x.com/someone/status/123";
 const POST_STEP = /Withdrawals open with one public post/;
 const LEAVING = /You’re leaving the private pool/;
 // The withdrawal a wallet left at the post step: one record per wallet,
-// `glass_withdrawal_draft:["<owner>"]`.
-const DRAFT_KEY = (owner = "wallet-a") => `glass_withdrawal_draft:${JSON.stringify([owner])}`;
+// `shielded_csv_withdrawal_draft:["<owner>"]`.
+const DRAFT_KEY = (owner = "wallet-a") => `shielded_csv_withdrawal_draft:${JSON.stringify([owner])}`;
 const draftOf = (app, owner = "wallet-a") => (app.stored.has(DRAFT_KEY(owner)) ? JSON.parse(app.stored.get(DRAFT_KEY(owner))) : null);
 const draftEntry = (draft, { owner = "wallet-a", at = Date.now() } = {}) => [DRAFT_KEY(owner), JSON.stringify({ ...draft, owner, at })];
 const gatedHarness = (options = {}) => harness({ initiallyActive: "wallet-a", ...options });
@@ -1891,7 +1891,7 @@ test("real App: a withdrawal whose draft storage would not keep goes out as any 
   const made = gatedRail(app);
   const set = app.stored.set.bind(app.stored);
   app.stored.set = (key, value) => {
-    if (key.startsWith("glass_withdrawal_draft")) throw new DOMException("Storage write blocked", "QuotaExceededError");
+    if (key.startsWith("shielded_csv_withdrawal_draft")) throw new DOMException("Storage write blocked", "QuotaExceededError");
     return set(key, value);
   };
   try {
@@ -2221,7 +2221,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     refresh: async () => [], list: async () => ({ tips: [] }),
   };
   const app = await harness({ initiallyActive: "wallet-a", names });
-  // The wallet's history, as GlassWallet.history gives it: a tip to @dave's
+  // The wallet's history, as ShieldedCsvWallet.history gives it: a tip to @dave's
   // old wallet, paid before @dave linked another.
   app.wallet.getHistory = async () => activityHistory({ history: [{
     id: 0, direction: "sent", amount: 5, counterparty: "a".repeat(64), coin: "c".repeat(64), nullifier: null,
@@ -2299,7 +2299,7 @@ test("real App: with no X handle linked, Contacts, Received's X tips and a tip s
     await app.click("Close Claim tips");
     await app.click("Dismiss");
     assert.doesNotMatch(app.host.textContent, prompt);
-    assert.equal(app.stored.get("glass_tip_link_prompt_dismissed"), "true", "kept in this browser");
+    assert.equal(app.stored.get("shielded_csv_tip_link_prompt_dismissed"), "true", "kept in this browser");
   } finally { await app.close(); }
   // Dismissed, it is not offered again.
   const again = await harness({ initiallyActive: "wallet-a", names, stored: app.stored });
@@ -2454,21 +2454,21 @@ test("real App: a tip list sent offers Save @handle to contacts under each of it
     assert.doesNotMatch(app.host.textContent, /to contacts/, "every handle on it is saved: nothing offered");
     await sendList(["alice", "bob", "robin_linus"]);
     await app.click("Activity"); await app.emit();
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "nothing saved without the tap");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined, "nothing saved without the tap");
     assert.match(tipSaveRow(app, "alice")?.textContent ?? "", /Tip to @alice/, "alice's line is under her tip's row");
     assert.match(tipSaveRow(app, "bob")?.textContent ?? "", /Tip to @bob/, "and bob's under his");
     assert.equal(tipSaveLine(app, "robin_linus"), null, "a saved handle is not offered");
     assert.equal(app.button("Save to contacts"), undefined, "Activity has no line saving them all");
     await app.click("Save @alice to contacts");
     await act(async () => { await tick(); await tick(); });
-    const book = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")));
+    const book = JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")));
     assert.deepEqual(book.contacts.at(-1), { handle: "alice" }, "that handle alone is saved");
     assert.equal(book.list, null, "the list's offer is not answered while bob is offered");
     assert.equal(tipSaveLine(app, "alice"), null, "gone once saved");
     assert.ok(tipSaveLine(app, "bob"), "bob is still offered");
     await app.click("Save @bob to contacts");
     await act(async () => { await tick(); await tick(); });
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }]);
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }]);
     assert.doesNotMatch(app.host.textContent, /to contacts/, "every one saved: nothing offered");
     // The × dismisses the outcome's offer, every handle of it.
     await sendList(["carol", "erin"]);
@@ -2478,7 +2478,7 @@ test("real App: a tip list sent offers Save @handle to contacts under each of it
     await act(async () => { await tick(); await tick(); });
     assert.equal(tipSaveLine(app, "carol"), null);
     assert.equal(tipSaveLine(app, "erin"), null, "the × dismisses both");
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }], "nothing saved");
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }], "nothing saved");
   } finally { await app.close(); }
 });
 
@@ -2511,7 +2511,7 @@ test("real App: a tip list reopened on tips the wallet created offers Link your 
 });
 
 // A paid tip list's offer to save its handles, once dismissed, is kept
-// with the list's id (`glass_x_contacts`, its `list`): the list reopened does not
+// with the list's id (`shielded_csv_x_contacts`, its `list`): the list reopened does not
 // offer it again (web/README.md, Saved X contacts).
 test("real App: a paid tip list reopened does not offer Save to contacts dismissed before", async () => {
   const saved = { id: "f".repeat(32), recipients: [{ handle: "alice", route: "escrow", address: null, name: "", amount: 2 }] };
@@ -2522,7 +2522,7 @@ test("real App: a paid tip list reopened does not offer Save to contacts dismiss
   };
   const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_tip_batch", JSON.stringify({ draft: saved, install: null }));
+    metadata.setItem("shielded_csv_x_tip_batch", JSON.stringify({ draft: saved, install: null }));
   } });
   try {
     await app.activate("wallet-a"); await app.emit();
@@ -2532,7 +2532,7 @@ test("real App: a paid tip list reopened does not offer Save to contacts dismiss
     await app.click("Dismiss save to contacts");
     await act(async () => { await tick(); await tick(); });
     assert.equal(app.button("Save @alice to contacts"), undefined);
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))), {
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))), {
       contacts: [{ handle: "therealyingtong" }, { handle: "robin_linus" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], removed: [], list: saved.id,
     }, "the answer is kept with the list, and nothing saved: the starters");
     await app.click("Close Tip a list on X");
@@ -2559,7 +2559,7 @@ test("real App: a tip list paid from Send whose draft stays keeps a dismissed Sa
     loadTipBatch: async () => ({ draft: saved, ids: sent ? ["payment-1", "payment-2"] : [], delivery: sent ? ["alice", "bob"].map((handle) => ({ escrow: { status: "waiting", handle } })) : [] }),
     saveTipBatch: async (draft) => {
       saved = draft;
-      app.stored.set(metadataKey("wallet-a", "glass_x_tip_batch"), JSON.stringify({ draft, install: null }));
+      app.stored.set(metadataKey("wallet-a", "shielded_csv_x_tip_batch"), JSON.stringify({ draft, install: null }));
     },
     clearTipBatch: async () => { throw new Error("clear failed"); },
     sendTipBatch: async (draft) => { sent = true; for (const r of draft.recipients) tipRecord(tipped, r.handle); },
@@ -2587,7 +2587,7 @@ test("real App: a tip list paid from Send whose draft stays keeps a dismissed Sa
     await app.click("Activity"); await app.emit();
     await app.click(tipSaveLine(app, "bob").querySelector('button[aria-label="Dismiss save to contacts"]'));
     await act(async () => { await tick(); await tick(); });
-    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).list, saved.id, "the answer is kept with the list's id");
+    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).list, saved.id, "the answer is kept with the list's id");
     await app.click("Send");
     await app.click("Send to multiple recipients");
     await app.click("Open tip list");
@@ -2609,7 +2609,7 @@ test("real App: two Save @handle to contacts made at once answer the tip list's 
     loadTipBatch: async () => ({ draft: saved, ids: [], delivery: [] }),
     saveTipBatch: async (draft) => {
       saved = draft;
-      app.stored.set(metadataKey("wallet-a", "glass_x_tip_batch"), JSON.stringify({ draft, install: null }));
+      app.stored.set(metadataKey("wallet-a", "shielded_csv_x_tip_batch"), JSON.stringify({ draft, install: null }));
     },
     clearTipBatch: async () => { throw new Error("clear failed"); },
     sendTipBatch: async (draft) => { for (const r of draft.recipients) tipRecord(tipped, r.handle); },
@@ -2641,7 +2641,7 @@ test("real App: two Save @handle to contacts made at once answer the tip list's 
     // Both tapped in one render: each sees the other's handle unsaved.
     await act(async () => { alice.click(); bob.click(); await tick(); });
     await act(async () => { await tick(); await tick(); });
-    const book = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")));
+    const book = JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")));
     assert.deepEqual(book.contacts.slice(-2).map((c) => c.handle).sort(), ["alice", "bob"], "both saved");
     assert.equal(book.list, saved.id, "the list's offer is answered");
     assert.doesNotMatch(app.host.textContent, /to contacts/, "nothing offered");
@@ -2664,8 +2664,8 @@ test("real App: answering an older tip list's Save to contacts keeps the saved l
     };
     const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
       metadata.activate("wallet-a");
-      metadata.setItem("glass_x_tip_batch", JSON.stringify({ draft: newer, install: null }));
-      metadata.setItem("glass_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }], removed: [], list: newer.id }));
+      metadata.setItem("shielded_csv_x_tip_batch", JSON.stringify({ draft: newer, install: null }));
+      metadata.setItem("shielded_csv_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }], removed: [], list: newer.id }));
     } });
     try {
       await app.activate("wallet-a"); await app.emit();
@@ -2675,7 +2675,7 @@ test("real App: answering an older tip list's Save to contacts keeps the saved l
       await app.click(answer);
       await act(async () => { await tick(); await tick(); });
       assert.equal(app.button("Save @alice to contacts"), undefined, `${answer}: the offer is answered here`);
-      assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))), {
+      assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))), {
         contacts, removed: [], list: newer.id,
       }, `${answer}: the saved list's answer is kept`);
     } finally { await app.close(); }
@@ -2704,11 +2704,11 @@ test("real App: a failed save to contacts shows its error by the action in the t
     assert.ok(alert, "the error is shown where the action was");
     assert.match(alert.textContent, /Storage write blocked/, "with its reason");
     assert.ok(app.button("Retry"), "and a way to retry");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined);
     app.recover();
     await app.click("Retry");
     await act(async () => { await tick(); await tick(); });
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "alice" });
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.at(-1), { handle: "alice" });
     assert.equal(app.button("Retry"), undefined, "gone once saved");
     assert.doesNotMatch(app.host.textContent, /to contacts/);
   } finally { await app.close(); }
@@ -2987,11 +2987,11 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     assert.equal(app.host.querySelector('input[aria-label="X handle"]').value, "Erin_X");
     await app.click("4");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")), undefined, "reviewing a tip does not save a profile");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_profiles")), undefined, "reviewing a tip does not save a profile");
     await app.click("Slide to fund tip");
     await app.finishSendTransition();
     await act(async () => { await tick(); await tick(); });
-    const kept = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")));
+    const kept = JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_profiles")));
     assert.deepEqual(Object.keys(kept), ["erin_x"]);
     assert.equal(kept.erin_x.name, "Erin");
     assert.equal(kept.erin_x.picture, true);
@@ -3007,8 +3007,8 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
 
     // Another wallet keeps no profile of this one's.
     await app.activate("wallet-b");
-    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_profiles")), undefined);
-    assert.equal(app.metadata.getItem("glass_x_profiles"), null);
+    assert.equal(app.stored.get(metadataKey("wallet-b", "shielded_csv_x_profiles")), undefined);
+    assert.equal(app.metadata.getItem("shielded_csv_x_profiles"), null);
   } finally { await app.close(); }
 });
 
@@ -3038,7 +3038,7 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
     await act(async () => { await tick(); await tick(); });
     if (app.pendingSendTransitions()) await app.finishSendTransition();
     await act(async () => { await tick(); await tick(); });
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")), undefined, "no payment, no profile kept");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_profiles")), undefined, "no payment, no profile kept");
   } finally { await app.close(); }
 });
 
@@ -3071,7 +3071,7 @@ test("real App: Show QR waits for the active wallet's view before saving", async
     assert.ok(app.card(), "the QR stays open while the wallet view loads");
     assert.equal(app.button("Copy link").disabled, true);
     await app.settle(finishHistory);
-    const rows = JSON.parse(app.metadata.getItem("glass_requests"));
+    const rows = JSON.parse(app.metadata.getItem("shielded_csv_requests"));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].amount, 9);
     assert.equal(rows[0].memo, "");
@@ -3108,7 +3108,7 @@ test("real App: a failed Queue read keeps its retry and saves the draft once sto
     // it again, as every turn activates the metadata.
     app.metadata.activate("wallet-a");
     await app.settle(() => { queueRetry.click(); queueRetry.click(); });
-    const queued = JSON.parse(app.metadata.getItem("glass_queued"));
+    const queued = JSON.parse(app.metadata.getItem("shielded_csv_queued"));
     assert.equal(queued.length, 1);
     assert.equal(queued[0].address, "payee");
     assert.equal(queued[0].amount, 5);
@@ -3137,7 +3137,7 @@ test("real App: a queued payment left on Send again is not kept, and its row pay
   const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([payment]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([payment]));
   } });
   let paid = 0;
   app.wallet.pay = async () => { paid++; };
@@ -3152,7 +3152,7 @@ test("real App: a queued payment left on Send again is not kept, and its row pay
     await app.click("Slide to send"); await app.click("Activity");
     assert.equal(paid, 1);
     assert.equal(Boolean(app.button("Queued payment")), false, "the paid draft's original queue item must not remain sendable");
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")), []);
   } finally { await app.close(); }
 });
 
@@ -3160,7 +3160,7 @@ test("real App: Retry and a queued row's Send again keep the disclosure choices"
   const queued = { id: "q-card", address: "payee", amount: 5, attach: true, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([queued]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([queued]));
   } });
   app.book.contacts = [alice];
   const paid = [];
@@ -3242,7 +3242,7 @@ test("real App: replacing a queued payee in Send preserves the original queue it
   const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([payment]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([payment]));
   } });
   const paid = [];
   app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
@@ -3253,7 +3253,7 @@ test("real App: replacing a queued payee in Send preserves the original queue it
     await app.payTo("other-payee"); await app.amountKey("3");
     await app.click("Slide to send"); await app.click("Activity");
     assert.deepEqual(paid, [{ to: "other-payee", amount: 3 }]);
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment]);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")), [payment]);
     assert.ok(app.button("Queued payment"), "paying the replacement must not complete the original queued intent");
   } finally { await app.close(); }
 });
@@ -3275,7 +3275,7 @@ for (const batch of [false, true]) {
       if (batch) { await app.amountFor(0, "2"); await app.amountFor(1, "3"); } else await app.amountKey("2");
       await app.click(batch ? "Slide to send 2 payments" : "Slide to send");
       await app.click("Activity"); await app.click("Queue");
-      const saved = JSON.parse(app.metadata.getItem("glass_queued"));
+      const saved = JSON.parse(app.metadata.getItem("shielded_csv_queued"));
       assert.equal(saved.length, batch ? 2 : 1);
       await app.click("Send");
       assert.equal(Boolean(app.listed("alice…alice")), false,
@@ -3286,7 +3286,7 @@ for (const batch of [false, true]) {
         await app.click("Activity"); await app.click("Queued payment"); await app.click("Send again");
         await app.click("Slide to send");
       }
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [], "sending each queued intent retires it");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")), [], "sending each queued intent retires it");
       assert.deepEqual(paid.sort((a, b) => a.to.localeCompare(b.to)), batch ? [{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }] : [{ to: "alice", amount: 2 }]);
     } finally { await app.close(); }
   });
@@ -3302,7 +3302,7 @@ test("real App: Queue takes a refused payment's switches from the same draft ent
     assert.ok(app.button("Slide to send"), "the refusal arrived while the pad was open");
     await app.amountKey("3"); await app.click("Attach my contact card");
     await app.click("Activity"); await app.click("Queue");
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ amount, attach }) => ({ amount, attach })), [{ amount: 23, attach: true }],
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")).map(({ amount, attach }) => ({ amount, attach })), [{ amount: 23, attach: true }],
       "the Attach turned on with the new amount is queued with it");
   } finally { await app.close(); }
 });
@@ -3317,7 +3317,7 @@ test("real App: Queue takes a refused payment at the amount its draft was change
     assert.ok(app.button("Slide to send"), "the refusal arrived while the pad was open");
     await app.amountKey("3");
     await app.click("Activity"); await app.click("Queue");
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 23 }],
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 23 }],
       "the queued row carries the amount last chosen for this intent");
     await app.click("Send");
     assert.equal(Boolean(app.listed("alice…alice")), false,
@@ -3337,7 +3337,7 @@ test("real App: a refusal for the last payment still landing offers Queue it on 
     assert.ok(app.button("Queue it"), "the pad offers the queue where the refusal is");
     await app.click("Queue it");
     assert.equal(Boolean(app.button("Slide to send")), false, "queueing finishes Send");
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
     assert.equal(app.button("Queue"), undefined, "the banner's Queue is spent with it");
     await app.click("Send");
     assert.equal(Boolean(app.listed("alice…alice")), false, "the queued payment does not stay in the draft");
@@ -3379,7 +3379,7 @@ for (const replacement of [{ address: "carol", amount: 3 }, { address: "alice", 
         await app.payTo(replacement.address); await app.amountKey(String(replacement.amount)); await app.click("Activity");
         if (delayedSave) { app.recover(); await app.click("Retry saving"); }
         else await app.click("Queue");
-        assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }],
+        assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }],
           "the queue takes the refused intent's own terms, never a newer payment's, even one with identical terms");
       } finally { await app.close(); }
     });
@@ -3409,7 +3409,7 @@ test("real App: retrying a failed queue save cannot revive its optimistic queued
     const retries = [...app.host.querySelectorAll("button")].filter(button => button.textContent === "Retry saving");
     assert.ok(retries.length);
     for (const retry of retries) await app.click(retry);
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), [],
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued") ?? "[]"), [],
       "a delayed queued-add retry must not recreate an optimistic queue item that was already paid");
     assert.equal(Boolean(app.button("Queued payment")), false);
   } finally { await app.close(); }
@@ -3422,15 +3422,15 @@ for (const saved of ["{", "{}"]) {
     try {
       await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.amountKey("2");
       await app.click("Slide to send"); await app.click("Activity");
-      app.metadata.setItem("glass_queued", saved);
+      app.metadata.setItem("shielded_csv_queued", saved);
       await app.click("Queue");
       assert.match(app.host.textContent, /Could not read queued payments/);
       assert.ok(app.button("Retry queueing"));
       await app.click("Send");
       assert.ok(app.button("Onboard someone new"), "Send opens afresh; the banner keeps the payment");
-      await app.click("Activity"); app.metadata.setItem("glass_queued", "[]");
+      await app.click("Activity"); app.metadata.setItem("shielded_csv_queued", "[]");
       await app.click("Retry queueing");
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
     } finally { await app.close(); }
   });
 }
@@ -3448,7 +3448,7 @@ for (const batch of [false, true]) {
       if (batch) await app.amountFor(1, ""); else await app.amountKey("Delete");
       await app.click("Activity"); await app.click("Queue");
       assert.match(app.host.textContent, /Choose an amount before queueing/);
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), [], "Queue neither revives the previous positive amount nor partially queues valid peers");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued") ?? "[]"), [], "Queue neither revives the previous positive amount nor partially queues valid peers");
       await app.click("Review payments");
       assert.ok(app.listed("alice…alice"));
       if (batch) assert.ok(app.listed("bob…bob"));
@@ -3464,7 +3464,7 @@ for (const lostReply of [false, true]) {
     const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
     const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
       metadata.activate("wallet-a");
-      metadata.setItem("glass_queued", JSON.stringify([payment]));
+      metadata.setItem("shielded_csv_queued", JSON.stringify([payment]));
     } });
     let paid = 0;
     let savedRemovals = 0;
@@ -3474,7 +3474,7 @@ for (const lostReply of [false, true]) {
       app.blockQueueWrites();
       if (lostReply) throw paymentFailure("Publisher reply was lost", "made");
     };
-    const queueKey = [...app.stored.keys()].find(key => key.includes('"glass_queued"'));
+    const queueKey = [...app.stored.keys()].find(key => key.includes('"shielded_csv_queued"'));
     const set = app.stored.set.bind(app.stored);
     app.stored.set = (key, value) => {
       if (key === queueKey && value === "[]") savedRemovals++;
@@ -3492,13 +3492,13 @@ for (const lostReply of [false, true]) {
       await app.click("Activity");
       assert.match(app.host.textContent, /Could not save wallet data/);
       assert.equal(app.button("Queued payment"), undefined, "a completed queue item cannot be paid again");
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment], "the failure leaves durable cleanup pending");
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")), [payment], "the failure leaves durable cleanup pending");
       await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key: queueKey })));
       assert.equal(app.button("Queued payment"), undefined, "rehydrating the stale saved list must not restore its Send action");
       app.recover();
       const retry = app.button("Retry saving");
       await app.settle(() => { retry.click(); retry.click(); });
-      assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+      assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued")), []);
       assert.equal(savedRemovals, 1, "repeated cleanup retries persist the removal once");
       assert.equal(paid, 1, "cleanup retries must never create another payment");
       assert.doesNotMatch(app.host.textContent, /Could not save wallet data/);
@@ -3529,7 +3529,7 @@ test("real App: a payment refused over an interrupted one made nothing and is no
 test("real App: a request of this wallet's own shows how the wallet says it stands, lower too after an older backup is restored", async () => {
   const { paid: _paid, ...asked } = { ...request("asked-request", "LUNCH", 7), address: "asked-request" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
-    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+    metadata.activate("wallet-a"); metadata.setItem("shielded_csv_requests", JSON.stringify([asked]));
   } });
   let status = { received: 5, payments: [{ id: 1, amount: 5 }], pending: 0, status: "partly_paid" };
   app.wallet.requestStatusOf = (r) => (r === asked.request ? status : { received: 0, payments: [], pending: 0, status: "open" });
@@ -3547,7 +3547,7 @@ test("real App: a request of this wallet's own shows how the wallet says it stan
     status = { received: 7, payments: [{ id: 1, amount: 7 }], pending: 0, status: "paid" };
     await app.emit();
     assert.match(app.host.textContent, /Request paid/);
-    assert.equal(JSON.parse(app.metadata.getItem("glass_requests"))[0].paid, undefined, "the browser keeps no sum of its own");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_requests"))[0].paid, undefined, "the browser keeps no sum of its own");
   } finally { await app.close(); }
 });
 
@@ -3557,7 +3557,7 @@ test("real App: a request of this wallet's own shows how the wallet says it stan
 test("real App: a retired request shows in Activity once it is answered", async () => {
   const { paid: _paid, ...asked } = { ...request("retired-request", "SCANNED", 7), address: "retired-request", retired: true };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
-    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+    metadata.activate("wallet-a"); metadata.setItem("shielded_csv_requests", JSON.stringify([asked]));
   } });
   let status = { received: 0, payments: [], pending: 0, status: "open" };
   app.wallet.requestStatusOf = (r) => (r === asked.request ? status : { received: 0, payments: [], pending: 0, status: "open" });
@@ -3571,7 +3571,7 @@ test("real App: a retired request shows in Activity once it is answered", async 
     status = { received: 5, payments: [{ id: 1, amount: 5 }], pending: 0, status: "partly_paid" };
     await app.emit();
     assert.match(app.host.textContent, /₿ 5 paid/);
-    assert.equal(JSON.parse(app.metadata.getItem("glass_requests"))[0].retired, true, "the mark is kept");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_requests"))[0].retired, true, "the mark is kept");
   } finally { await app.close(); }
 });
 
@@ -3609,10 +3609,10 @@ test("real App faucet: cached Activity cannot settle recovery until the reopened
   const gate = new Promise(resolve => { release = resolve; });
   const app = await harness({ faucet: {}, transact: serialized, seed({ stored, metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([{ faucet: true, provider: null, request: address, address,
+    metadata.setItem("shielded_csv_requests", JSON.stringify([{ faucet: true, provider: null, request: address, address,
       attempt: "restored-recovery", state: "recovering", recovery: true, payment_coins: [coin], before: [],
       created: "2026-01-02T00:00:00.000Z" }]));
-    stored.set("glass_app_cache", JSON.stringify({ balance: 5, transfers: [payment] }));
+    stored.set("shielded_csv_app_cache", JSON.stringify({ balance: 5, transfers: [payment] }));
   } });
   const originalBalance = app.wallet.getBalance;
   // The shared wallet queue can delay the first authoritative snapshot while
@@ -3624,7 +3624,7 @@ test("real App faucet: cached Activity cannot settle recovery until the reopened
     await act(async () => { release(); await tick(); await tick(); await tick(); });
     assert.equal(app.faucetState().ask?.attempt, "restored-recovery", "the older keyfile has no credited proof");
     assert.equal(app.faucetState().welcomed, null);
-    assert.equal(app.metadata.getItem("glass_faucet_welcome"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_faucet_welcome"), null);
 
     sdkTransfers = [payment];
     await app.emit({ type: "transfer_claimed" });
@@ -3645,7 +3645,7 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
     assert.equal(app.metadata.identity, null);
     assert.deepEqual(app.faucetSubmissions, []);
     await app.activate("new-wallet");
-    const rows = JSON.parse(app.metadata.getItem("glass_requests"));
+    const rows = JSON.parse(app.metadata.getItem("shielded_csv_requests"));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].faucet, true);
     assert.equal(rows[0].state, "queued");
@@ -3680,7 +3680,7 @@ test("real App faucet: Send lists no Faucet, and the faucet's own request entere
     assert.equal(app.button("Pay Faucet"), undefined, "the faucet is not listed among the contacts");
     await app.payTo("faucet-pays");
     assert.ok(app.button("Slide to send"), "the pad opens for the faucet's request");
-    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))["mailbox:mailbox-of-faucet-pays"], "faucet");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees"))["mailbox:mailbox-of-faucet-pays"], "faucet");
   } finally { await app.close(); }
 });
 
@@ -3690,7 +3690,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     state: "queued", attempt: "before-faucet-restart", before: [], created: new Date().toISOString() };
   const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([original]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([original]));
   } });
   try {
     await app.activate("wallet-a");
@@ -3706,7 +3706,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
     await act(async () => { await app.faucetPage().onAsk(); await tick(); });
     assert.deepEqual(app.faucetSubmissions, [original.request]);
-    const rows = JSON.parse(app.metadata.getItem("glass_requests"));
+    const rows = JSON.parse(app.metadata.getItem("shielded_csv_requests"));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].request, original.request);
     assert.equal(rows[0].state, "queued");
@@ -3722,7 +3722,7 @@ test("real App faucet: Retry says nothing when the faucet tab did not open", asy
     state: "queued", attempt: "before-faucet-restart", before: [], created: new Date().toISOString() };
   const app = await harness({ faucet: { blocked: true, submit: async () => "new" }, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([original]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([original]));
   } });
   try {
     await app.activate("wallet-a");
@@ -3738,7 +3738,7 @@ test("real App faucet: a queued sign-in opens the separate faucet page for a lat
     state: "queued", attempt: "earlier-claim", before: [] };
   const app = await harness({ faucet: {}, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([original]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([original]));
   } });
   try {
     await app.activate("wallet-a");
@@ -3751,7 +3751,7 @@ test("real App faucet: a queued sign-in opens the separate faucet page for a lat
     assert.equal(app.faucetPages.length, 1);
     assert.ok(app.button("Retry"), "opening Faucet leaves the wallet on Activity");
     assert.deepEqual(app.faucetSubmissions, [], "a claim still requires choosing its sign-in provider");
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_requests")), [original]);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_requests")), [original]);
   } finally { await app.close(); }
 });
 
@@ -3769,7 +3769,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const claim = app.faucetState().ask;
     assert.notEqual(claim.address, welcome.address, "the sign-in cannot reuse a welcome address with a payout still in flight");
     assert.equal(app.faucetState().address, welcome.address, "the contact book and welcome provenance keep the canonical address");
-    assert.equal(JSON.parse(app.metadata.getItem("glass_requests")).length, 2);
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_requests")).length, 2);
     // The sign-in carries the wallet's token requests, never the receiver.
     const login = new URL(app.faucetNavigations[0], "https://wallet.test");
     assert.equal(login.searchParams.get("request"), null);
@@ -3787,7 +3787,7 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     assert.equal(app.faucetState().ask.attempt, claim.attempt, "the delayed welcome leaves the newer sign-in ask alone");
     assert.equal(app.faucetState().ask.state, "failed");
     assert.ok(app.faucetState().welcomed, "the actual welcome records provenance for its canonical address");
-    const labels = JSON.parse(app.metadata.getItem("glass_payees"));
+    const labels = JSON.parse(app.metadata.getItem("shielded_csv_payees"));
     assert.equal(labels[welcome.address], "faucet");
     assert.equal(labels[claim.address], "faucet", "the separate claim address retains its Activity label");
     await app.click("Send");
@@ -3809,11 +3809,11 @@ test("real App faucet: a successful retry restores the address, contact label an
   try {
     await app.activate("wallet-b");
     assert.equal(app.faucetState().address, null);
-    assert.equal(JSON.parse(app.metadata.getItem("glass_payees") ?? "{}")[address], undefined);
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees") ?? "{}")[address], undefined);
     failed = false;
     await act(async () => { await app.faucetState().onAsk(); await tick(); });
     assert.equal(app.faucetState().address, address, "the explicit retry heals the active address without reload");
-    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))[address], "faucet");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees"))[address], "faucet");
     assert.equal(app.faucetState().ask.state, "queued");
     app.wallet.getHistory = async () => ({
       transfers: [{ id: "incoming-welcome", coin: "ab".repeat(32), direction: "INCOMING", counterparty: address,
@@ -3823,7 +3823,7 @@ test("real App faucet: a successful retry restores the address, contact label an
     await app.emit();
     assert.equal(app.faucetState().ask, null);
     assert.ok(app.faucetState().welcomed, "Request can now use the saved welcome to offer recovery");
-    assert.equal(JSON.parse(app.metadata.getItem("glass_faucet_welcome")).address, address);
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_faucet_welcome")).address, address);
   } finally { await app.close(); }
 });
 
@@ -3838,7 +3838,7 @@ test("real App faucet: the faucet page's own claim reads as from Faucet", async 
     await app.click("Get coins");
     let destination;
     await act(async () => { destination = await app.faucetPage().onDestination("direct"); await tick(); });
-    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))[destination], "faucet");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees"))[destination], "faucet");
     app.wallet.getHistory = async () => ({
       transfers: [{ id: "claim", coin: "cd".repeat(32), direction: "INCOMING", counterparty: destination,
         status: "PRECONFIRMED", amount: 800, created: "2026-11-15T00:00:00.000Z" }],
@@ -3876,10 +3876,10 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
       await cancel();
     }
     assert.equal(new Set(app.faucetRequests.filter(value => value.startsWith("claim-"))).size, 2);
-    const rows = JSON.parse(app.metadata.getItem("glass_requests"));
+    const rows = JSON.parse(app.metadata.getItem("shielded_csv_requests"));
     assert.equal(rows.length, 3, "retries replace their logical claim while preserving the other provider and welcome");
     assert.equal(rows.find(row => row.attempt === welcome.attempt).state, "queued");
-    assert.deepEqual(Object.keys(JSON.parse(app.metadata.getItem("glass_payees"))).sort(), [welcome.address, github.address, x.address].sort(),
+    assert.deepEqual(Object.keys(JSON.parse(app.metadata.getItem("shielded_csv_payees"))).sort(), [welcome.address, github.address, x.address].sort(),
       "cancelled attempts cannot accumulate Faucet labels");
 
     app.wallet.getHistory = async () => ({ transfers: [{
@@ -3887,23 +3887,23 @@ test("real App faucet: cancelled retries reuse one unfinished receiver per provi
       status: "COMPLETED", amount: 100, created: "2026-11-15T00:00:00.000Z",
     }], requested: [], contacts: [], introductions: [], publicationFailure: null });
     await app.emit({ type: "transfer_claimed" }, 0);
-    assert.equal(JSON.parse(app.metadata.getItem("glass_requests")).some(row => row.address === github.address), false);
-    assert.ok(JSON.parse(app.metadata.getItem("glass_payees"))[github.address],
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_requests")).some(row => row.address === github.address), false);
+    assert.ok(JSON.parse(app.metadata.getItem("shielded_csv_payees"))[github.address],
       "settling before Activity refreshes must not discard the incoming payment's Faucet label");
     await app.emit();
     assert.equal(app.faucetState().welcomed, null, "a successful claim still cannot settle the separate welcome");
     await ask("github");
     assert.notEqual(app.faucetState().ask.address, github.address, "a paid receiver is retired before a new logical claim");
     const nextClaim = app.faucetState().ask;
-    assert.ok(JSON.parse(app.metadata.getItem("glass_payees"))[github.address], "the visible paid claim keeps its label");
+    assert.ok(JSON.parse(app.metadata.getItem("shielded_csv_payees"))[github.address], "the visible paid claim keeps its label");
     const paidHistory = await app.wallet.getHistory();
     app.wallet.getHistory = async limit => ({ ...paidHistory, transfers: limit === 20 ? [] : paidHistory.transfers });
     await app.emit();
-    const labels = JSON.parse(app.metadata.getItem("glass_payees"));
+    const labels = JSON.parse(app.metadata.getItem("shielded_csv_payees"));
     for (const address of [github.address, welcome.address, x.address, nextClaim.address]) assert.equal(labels[address], "faucet", "a paid claim keeps its label after it leaves Activity");
     await app.activate("wallet-b");
     await app.emit();
-    assert.deepEqual(Object.keys(JSON.parse(app.metadata.getItem("glass_payees"))), ["faucet-wallet-b"],
+    assert.deepEqual(Object.keys(JSON.parse(app.metadata.getItem("shielded_csv_payees"))), ["faucet-wallet-b"],
       "a replacement wallet has labels of its own");
   } finally { await app.close(); }
 });
@@ -3915,7 +3915,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
     attempt: "legacy-shared-claim", before: [] };
   const app = await harness({ faucet: { inspect: value => { inspected.push(value); return [coin]; } }, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([legacy]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([legacy]));
   } });
   try {
     await app.activate("wallet-a");
@@ -3933,7 +3933,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
     assert.equal(app.faucetState().ask.attempt, legacy.attempt);
     assert.equal(app.faucetState().ask.state, "failed", "the exact welcome cannot be assigned to the legacy claim");
     assert.ok(app.faucetState().welcomed);
-    assert.equal(JSON.parse(app.metadata.getItem("glass_faucet_welcome")).address, canonical);
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_faucet_welcome")).address, canonical);
     assert.equal([...app.host.querySelectorAll("li")].filter(row => row.textContent.includes("Asked Faucet")).length, 1,
       "settling one of two same-request legacy asks leaves exactly the surviving Activity row");
     await app.emit();
@@ -4033,7 +4033,7 @@ test("real App: a wallet's saved X contacts start as the four starters, in Conta
       assert.equal(button.textContent, `@${handles[index]}`, "the handle alone: no profile known, no line under it");
       assert.equal(button.firstElementChild, button.querySelector(".wallet-x-recipient-mark"), "the X mark leads the row");
     }
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "the starters are listed, nothing saved");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined, "the starters are listed, nothing saved");
     assert.deepEqual(calls, [], "displaying starter handles does not resolve them");
     await app.click("@liameagen");
     const actions = app.host.querySelector('[role="group"][aria-label="Contact actions"]');
@@ -4080,10 +4080,10 @@ test("real App: a saved X contact is removed on a second tap, from Contacts and 
     await app.click("Remove @robin_linus");
     assert.ok(app.button("Remove @robin_linus?"), "the first tap asks again");
     assert.ok(xRows().includes("@robin_linus"), "and removes nothing");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined);
     await app.click("Remove @robin_linus?");
     await act(async () => { await tick(); await tick(); });
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts, [{ handle: "therealyingtong" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], "saved in the wallet's metadata, cases kept");
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts, [{ handle: "therealyingtong" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], "saved in the wallet's metadata, cases kept");
     assert.deepEqual(xRows(), ["@therealyingtong", "@liameagen", "@lucidLuckyLee"]);
     await app.click("Send");
     assert.equal(app.button("Tip @robin_linus on X"), undefined, "gone from Send to");
@@ -4095,7 +4095,7 @@ test("real App: a saved X contact is removed on a second tap, from Contacts and 
     await app.activate("wallet-b");
     await app.click("Contacts");
     assert.deepEqual(xRows(), ["@therealyingtong", "@robin_linus", "@liameagen", "@lucidLuckyLee"]);
-    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_contacts")), undefined);
+    assert.equal(app.stored.get(metadataKey("wallet-b", "shielded_csv_x_contacts")), undefined);
   } finally { await app.close(); }
 });
 
@@ -4112,10 +4112,10 @@ test("real App: a removed X contact the wallet tipped stays out of both Send lis
   };
   const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }, { handle: "liameagen" }], removed: [], list: null }));
-    metadata.setItem("glass_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
+    metadata.setItem("shielded_csv_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }, { handle: "liameagen" }], removed: [], list: null }));
+    metadata.setItem("shielded_csv_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
   } });
-  const marks = () => { const { removed, list } = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))); return { removed, list }; };
+  const marks = () => { const { removed, list } = JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))); return { removed, list }; };
   try {
     await app.activate("wallet-a");
     await app.click("Send");
@@ -4156,8 +4156,8 @@ test("real App: a saved X contact whose removal cannot be written stays saved an
   const kept = JSON.stringify({ contacts: [{ handle: "dave" }, { handle: "liameagen" }], removed: [], list: null });
   const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_contacts", kept);
-    metadata.setItem("glass_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
+    metadata.setItem("shielded_csv_x_contacts", kept);
+    metadata.setItem("shielded_csv_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
   } });
   try {
     await app.activate("wallet-a");
@@ -4168,7 +4168,7 @@ test("real App: a saved X contact whose removal cannot be written stays saved an
     await app.click("Remove @dave?");
     await act(async () => { await tick(); await tick(); });
     assert.match(app.host.textContent, /Storage write blocked/, "the failure is reported");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), kept, "neither the list nor its removals changed");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), kept, "neither the list nor its removals changed");
     assert.ok(app.button("@dave"), "still listed");
     app.recover();
     await app.click("Send");
@@ -4222,7 +4222,7 @@ test("real App: Add contact saves an X handle, refuses a missing or saved one, a
     const erin = xRows().find((b) => b.getAttribute("aria-label") === "@Erin_X");
     assert.ok(erin, "listed");
     assert.match(erin.textContent, /Erin Example/, "with its display name");
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "Erin_X", name: "Erin Example" });
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.at(-1), { handle: "Erin_X", name: "Erin Example" });
     // A tip link, whose profile cannot be read: added without a name.
     await addContactByPaste(app);
     await app.fill("Their contact card", "https://wallet.test/#tip=@Dana"); await settle();
@@ -4237,7 +4237,7 @@ test("real App: Add contact saves an X handle, refuses a missing or saved one, a
     await app.fill("Name", "Bob");
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
-    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.length, 6, "a card saves no handle");
+    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.length, 6, "a card saves no handle");
   } finally { await app.close(); }
 });
 
@@ -4284,7 +4284,7 @@ test("real App: a tip to a handle not saved offers Save @handle to contacts unde
     assert.match(tipSaveRow(app, "dave")?.textContent ?? "", /Tip to @dave/, "offered under the tip's row");
     assert.ok(!tipSaveRow(app, "dave").querySelector('[aria-expanded="true"]'), "with the row closed");
     assert.ok([...app.host.querySelectorAll("button")].filter((b) => b.textContent === "Save @dave to contacts").every((b) => b.closest("li")), "and nowhere else");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "nothing saved without the tap");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined, "nothing saved without the tap");
     await app.activate("wallet-b"); await app.emit();
     await app.click("Activity");
     assert.equal(app.button("Save @dave to contacts"), undefined, "another wallet is not offered it");
@@ -4297,13 +4297,13 @@ test("real App: a tip to a handle not saved offers Save @handle to contacts unde
     await act(async () => { await tick(); await tick(); });
     const alert = tipSaveLine(app, "dave")?.querySelector('[role="alert"]');
     assert.match(alert?.textContent ?? "", /Could not save @dave to contacts\. .*Storage write blocked/, "a failed save says why under the row");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    assert.equal(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts")), undefined);
     app.recover();
     await app.click([...tipSaveLine(app, "dave").querySelectorAll("button")].find((b) => b.textContent === "Retry"));
     await act(async () => { await tick(); await tick(); });
     assert.equal(app.button("Save @dave to contacts"), undefined, "gone once saved");
-    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "dave" });
-    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_contacts")), undefined);
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "shielded_csv_x_contacts"))).contacts.at(-1), { handle: "dave" });
+    assert.equal(app.stored.get(metadataKey("wallet-b", "shielded_csv_x_contacts")), undefined);
     await app.click("Contacts");
     assert.ok(app.button("@dave"), "listed in Contacts");
     // Removed again, the tip that offered it offers it no more.
@@ -4386,7 +4386,7 @@ test("real App: a contact card's link opens Add contact as a step the browser's 
     await app.activate("wallet-a");
     await app.travel();
     assert.equal(form()?.value, "tscsv1bobscard");
-    assert.equal(window.history.state?.glassScreen?.depth, 2, "the Contacts tab is a step in the history, and Add contact one more");
+    assert.equal(window.history.state?.shieldedCsvScreen?.depth, 2, "the Contacts tab is a step in the history, and Add contact one more");
     assert.equal(window.location.href, "https://wallet.test/", "at the address the page shows");
     await app.browserBack();
     assert.equal(form(), null, "back closes Add contact, as its × does");
@@ -4398,10 +4398,10 @@ test("real App: a contact card's link opens Add contact as a step the browser's 
     // The frame's × takes its step off the history too.
     await app.click("Add contact");
     await app.travel();
-    assert.equal(window.history.state?.glassScreen?.depth, 2);
+    assert.equal(window.history.state?.shieldedCsvScreen?.depth, 2);
     await app.click("Close contact details");
     await app.travel();
-    assert.equal(window.history.state?.glassScreen?.depth, 1, "back on the Contacts tab's entry");
+    assert.equal(window.history.state?.shieldedCsvScreen?.depth, 1, "back on the Contacts tab's entry");
     assert.equal(form(), null);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
@@ -5038,7 +5038,7 @@ test("real App: with contact cards not accepted, a received payment that carries
     await app.click("Accept contact cards with payments");
     await app.click("Activity");
     await app.settle(() => {});
-    assert.equal(app.metadata.getItem("glass_accept_cards"), "false", "kept with this wallet's metadata");
+    assert.equal(app.metadata.getItem("shielded_csv_accept_cards"), "false", "kept with this wallet's metadata");
     assert.match(app.host.textContent, /Received/);
     assert.equal(app.host.querySelector("button[aria-expanded]"), null, "the card is not surfaced: the row has nothing to open");
     assert.equal(app.button("Add as contact"), undefined);
@@ -6041,14 +6041,14 @@ test("real App: a request alice declined stays in history, greyed, with nothing 
     assert.equal(app.expandable("Alice deleted your request"), false, "an ended request offers no Remove from history, and so nothing to open");
     assert.equal(app.tappable("Alice deleted your request"), false);
     assert.equal(app.button("Remove from history"), undefined);
-    assert.equal(app.metadata.getItem("glass_hidden_requests"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_hidden_requests"), null);
   } finally { await app.close(); }
 });
 
 test("real App: a hidden-row marker hides one request two contacts sent per contact, and its payment names neither", async () => {
   // A marker the app data carries (a received request's `id`): Alice's row only.
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
-    metadata.activate("wallet-a"); metadata.setItem("glass_hidden_requests", JSON.stringify(["shared-hash-1"]));
+    metadata.activate("wallet-a"); metadata.setItem("shielded_csv_hidden_requests", JSON.stringify(["shared-hash-1"]));
   } });
   const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
   app.book.contacts = [alice, carol];
@@ -6118,7 +6118,7 @@ test("real App: a payment of a request names the contact the wallet recorded it 
       await app.click("Activity");
       await app.expand(title);
       assert.equal(app.button("Pay again"), undefined, title);
-      assert.equal(app.metadata.getItem("glass_payees"), null, "this browser keeps no contact for a mailbox");
+      assert.equal(app.metadata.getItem("shielded_csv_payees"), null, "this browser keeps no contact for a mailbox");
     } finally { await app.close(); }
   }
 });
@@ -6255,7 +6255,7 @@ async function filterHarness() {
   const givenGifts = [{ id: "gift-1", secret, address: `addr-${secret}`, amount: 5, created: "2026-11-10T00:00:00.000Z" }];
   const app = await harness({ initiallyActive: "wallet-a", givenGifts, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_requests", JSON.stringify([request("own-ask", "OWN PAYMENT LINK")]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([request("own-ask", "OWN PAYMENT LINK")]));
   } });
   const transfers = [
     { id: "1", coin: "in", direction: "INCOMING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "INCOMING PAYMENT", created: "2026-11-20T00:00:00.000Z" },
@@ -6514,7 +6514,7 @@ test("real App: a told payment reads Received from its payer, under Contacts and
 test("real App: a paid request of this wallet's own reads Request paid by its told payer", async () => {
   const { paid: _paid, ...asked } = { ...request("asked-request", "LUNCH", 7), address: "asked-request" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
-    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+    metadata.activate("wallet-a"); metadata.setItem("shielded_csv_requests", JSON.stringify([asked]));
   } });
   app.book.contacts = [alice];
   app.wallet.requestStatusOf = (r) => (r === asked.request ? { received: 7, payments: [{ id: 1, amount: 7 }], pending: 0, status: "paid" } : { received: 0, payments: [], pending: 0, status: "open" });
@@ -6785,7 +6785,7 @@ test("real App: Pending lists what waits on you, then on others, and Activity's 
   const payment = { id: "q-one", address: "payee-address", amount: 5, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([payment]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([payment]));
   } });
   app.book.contacts = [alice]; app.book.requested = [fromAlice];
   app.book.sent = [{ contact: 1, contact_name: "Alice", ...sentToAlice, address: "sent-to-alice", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
@@ -7029,7 +7029,7 @@ test("real App: a contact id an earlier version remembered at a mailbox names no
   const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-settled-forwarded": 2 }));
+    metadata.setItem("shielded_csv_payees", JSON.stringify({ "mailbox:mailbox-of-settled-forwarded": 2 }));
   } });
   app.book.contacts = [alice, carol];
   let again, shown;
@@ -7056,7 +7056,7 @@ test("real App: a name another tab gives a mailbox survives a refresh where the 
   // An earlier version remembered Carol at the mailbox.
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": 2 }));
+    metadata.setItem("shielded_csv_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": 2 }));
   } });
   app.book.contacts = [alice, carol];
   let stored, shown;
@@ -7070,12 +7070,12 @@ test("real App: a name another tab gives a mailbox survives a refresh where the 
       removeItem: key => app.stored.delete(key),
     } });
     other.activate("wallet-a");
-    other.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": "name:Shop" }));
+    other.setItem("shielded_csv_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": "name:Shop" }));
     app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], sentRequests: [], receivedRequests: [record(1, "Alice"), record(2, "Carol")], contacts: app.book.contacts, introductions: [], publicationFailure: null });
     await app.emit();
-    const key = [...app.stored.keys()].find(key => key.includes('"glass_payees"'));
+    const key = [...app.stored.keys()].find(key => key.includes('"shielded_csv_payees"'));
     await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key })));
-    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+    stored = JSON.parse(app.metadata.getItem("shielded_csv_payees") ?? "{}");
     await app.click("Activity");
     shown = app.host.textContent;
   } finally { await app.close(); }
@@ -7089,7 +7089,7 @@ test("real App: switching wallets leaves the next wallet's payees as they are", 
   const kept = { "mailbox:mailbox-of-forwarded": 2, "mailbox:mailbox-of-labelled": "name:Shop" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-b");
-    metadata.setItem("glass_payees", JSON.stringify(kept));
+    metadata.setItem("shielded_csv_payees", JSON.stringify(kept));
   } });
   app.book.contacts = [alice, carol];
   // Wallet A's records at a mailbox are contested; wallet B's book has not
@@ -7100,7 +7100,7 @@ test("real App: switching wallets leaves the next wallet's payees as they are", 
     await app.activate("wallet-a");
     app.book.received = [];
     await app.activate("wallet-b");
-    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+    stored = JSON.parse(app.metadata.getItem("shielded_csv_payees") ?? "{}");
   } finally { await app.close(); }
   assert.deepEqual(stored, kept);
 });
@@ -7190,9 +7190,9 @@ test("real App: a contact's request naming an address this wallet gave another c
 test("real App: what older builds kept for contacts is never read or shown", async () => {
   const app = await harness({ initiallyActive: "wallet-a", seed({ stored, metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_payees", "{}");
-    stored.set("glass_contacts", JSON.stringify({ old: { name: "Old Friend", request: "old-card" } }));
-    stored.set("glass_contact_card", JSON.stringify({ request: "old-card", name: "Old me" }));
+    metadata.setItem("shielded_csv_payees", "{}");
+    stored.set("shielded_csv_contacts", JSON.stringify({ old: { name: "Old Friend", request: "old-card" } }));
+    stored.set("shielded_csv_contact_card", JSON.stringify({ request: "old-card", name: "Old me" }));
   } });
   try {
     await contactsMode(app);
@@ -7200,8 +7200,8 @@ test("real App: what older builds kept for contacts is never read or shown", asy
     assert.match(app.host.textContent, /No contacts yet/);
     await app.activate("wallet-a");
     await act(async () => { await app.wallet.cleanupMetadata(); await tick(); });
-    assert.equal(app.stored.has("glass_contacts"), false, "the old contact book is dropped");
-    assert.equal(app.stored.has("glass_contact_card"), false);
+    assert.equal(app.stored.has("shielded_csv_contacts"), false, "the old contact book is dropped");
+    assert.equal(app.stored.has("shielded_csv_contact_card"), false);
   } finally { await app.close(); }
 });
 
@@ -7284,10 +7284,10 @@ test("real App: a stored wallet still marked unused shows the login, and Create 
 test("real App: the gift landing over a wallet still marked unused outlives a reload", async () => {
   const SECRET = "0123456789abcdef0123456789abcdef";
   // The link was read and taken out of the address bar; this tab kept its secret.
-  const app = await harness({ unusedStored: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET) });
+  const app = await harness({ unusedStored: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("shielded_csv_gift_landing", SECRET) });
   try {
     assert.match(app.host.textContent, /You've been sent a gift/, "the landing shows, not the login");
-    assert.equal(app.session.getItem("glass_gift_landing"), SECRET, "and keeps the secret for the next reload");
+    assert.equal(app.session.getItem("shielded_csv_gift_landing"), SECRET, "and keeps the secret for the next reload");
   } finally { await app.close(); }
 });
 
@@ -7316,7 +7316,7 @@ test("real App: a wallet whose mark stands but whose copy cannot be written show
 
 test("real App: a gift link opened where the login shows in place is claimed once Create opens the wallet", async () => {
   const SECRET = "0123456789abcdef0123456789abcdef";
-  const app = await harness({ markStands: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET), unlockStored: () => assert.fail("the unused wallet is not unlocked") });
+  const app = await harness({ markStands: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("shielded_csv_gift_landing", SECRET), unlockStored: () => assert.fail("the unused wallet is not unlocked") });
   try {
     await app.settle(() => {});
     assert.ok(app.button("Create new wallet"), "the login shows in place");
@@ -7401,7 +7401,7 @@ test("real App: a refused payment's Queue is retired once another copy of the wa
     assert.equal(Boolean(app.button("Queue")), false, "the banner is retired with the copy it was raised for");
     // A Queue pressed in between, as from a stale handler, writes nothing.
     await app.settle(() => queue.click());
-    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), []);
+    assert.deepEqual(JSON.parse(app.metadata.getItem("shielded_csv_queued") ?? "[]"), []);
   } finally { await app.close(); }
 });
 
@@ -7501,7 +7501,7 @@ test("real App: a queued payment reviewed in a copy of the wallet since replaced
   const payment = { id: "q-one", address: "payee", amount: 5, reviewed, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([payment]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([payment]));
   } });
   const paid = [];
   app.wallet.pay = async (to, amount, options = {}) => { paid.push(options.reviewed); };
@@ -7542,7 +7542,7 @@ test("real App: a payment refused over an interrupted one closes Send, so it can
 test("real App: a request the wallet cannot say the state of reads Status unavailable, never Open", async () => {
   const { paid: _paid, ...asked } = { ...request("asked-request", "LUNCH", 7), address: "asked-request" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
-    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+    metadata.activate("wallet-a"); metadata.setItem("shielded_csv_requests", JSON.stringify([asked]));
   } });
   let status = { received: 7, payments: [{ id: 1, amount: 7 }], pending: 0, status: "paid" };
   app.wallet.requestStatusOf = (r) => (r === asked.request ? status : { received: 0, payments: [], pending: 0, status: "open" });
@@ -7821,7 +7821,7 @@ test("real App: a gift claimed into this wallet reads Gift claimed", async () =>
   try {
     await app.activate("wallet-a");
     await app.settle(() => {});
-    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))[`coin:${coin}`], "gift");
+    assert.equal(JSON.parse(app.metadata.getItem("shielded_csv_payees"))[`coin:${coin}`], "gift");
     app.wallet.getHistory = async () => ({
       transfers: [{ id: "swept", coin, direction: "INCOMING", counterparty: "gift-destination", status: "COMPLETED", amount: 21, created: "2026-11-15T00:00:00.000Z" },
         { id: "other", coin: "01".repeat(32), direction: "INCOMING", counterparty: "elsewhere", status: "COMPLETED", amount: 3, created: "2026-11-14T00:00:00.000Z" }],
@@ -8295,8 +8295,8 @@ test("real App: no Activity row offers Remove, and a row left with nothing to do
   const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
   const app = await harness({ initiallyActive: "wallet-a", givenGifts, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_queued", JSON.stringify([queued]));
-    metadata.setItem("glass_requests", JSON.stringify([own, ask]));
+    metadata.setItem("shielded_csv_queued", JSON.stringify([queued]));
+    metadata.setItem("shielded_csv_requests", JSON.stringify([own, ask]));
   } });
   app.book.contacts = [alice];
   app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "938c3cb5353d1ddb71a5061edd4df790a5f6b554652cb47689c2bfeb7bd46fe2", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "declined", changed_at: 1_800_000_100 }];
@@ -8357,21 +8357,21 @@ test("real App: a payout still arriving is collected after the handle moves to a
   let later = 0;
   const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   // A sync an hour on: past the tips' and the top-up's intervals.
   const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
   try {
     await app.activate("wallet-a"); await app.emit();
     assert.deepEqual(calls, [["collect", "max"], ["topUp", "max"]]);
-    assert.equal(app.metadata.getItem("glass_x_handle"), "[]", "linked no more");
-    assert.equal(app.metadata.getItem("glass_x_owed"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), "[]", "linked no more");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), entries("max"));
     await sync();
     assert.deepEqual(calls.at(-1), ["collect", "max"], "collected on though no longer linked");
     // Credited and acknowledged: the service owes this wallet nothing there.
     owed = false;
     await sync();
-    assert.equal(app.metadata.getItem("glass_x_owed"), "[]");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), "[]");
     const before = calls.length;
     await sync();
     assert.equal(calls.length, before, "nothing is asked for a handle owed nothing");
@@ -8409,7 +8409,7 @@ function restoringNames(calls, { reachable = () => true, bound = () => true, owe
     },
   };
 }
-const RESTORE_KEY = "glass_x_restore";
+const RESTORE_KEY = "shielded_csv_x_restore";
 const seedAsked = (...owners) => ({ stored }) => {
   for (const owner of owners) stored.set(metadataKey(owner, RESTORE_KEY), restoreSaved(restoreAsked(`install-${owner}`)));
 };
@@ -8527,7 +8527,7 @@ test("real App: a handle entered after a restore recovers until it succeeds, acr
     assert.deepEqual(calls[0], ["ownAccount", "max"], "the handle's account is asked of the service first");
     await syncing(app, clock)();
     assert.equal(recovers(calls), 2, "asked again after a failure");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null, "nothing linked yet");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null, "nothing linked yet");
     await app.close();
     reloaded = await harness({ initiallyActive: "wallet-a", names: names(), stored: app.stored });
     await reloaded.activate("wallet-a"); await reloaded.emit();
@@ -8540,7 +8540,7 @@ test("real App: a handle entered after a restore recovers until it succeeds, acr
     await reloaded.activate("wallet-a"); await reloaded.emit();
     assert.deepEqual(calls.slice(0, 3), [["ownAccount", "max"], ["recover", "1"], ["collectOwed", "1"]]);
     assert.equal(reloaded.metadata.getItem(RESTORE_KEY), null, "done");
-    assert.equal(reloaded.metadata.getItem("glass_x_handle"), entries("max"), "linked: the key holds it");
+    assert.equal(reloaded.metadata.getItem("shielded_csv_x_handle"), entries("max"), "linked: the key holds it");
     assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "max"), "collected for");
     assert.ok(calls.some(([call, handle]) => call === "topUp" && handle === "max"), "and topped up");
     await reloaded.click("Contacts");
@@ -8564,7 +8564,7 @@ test("real App: a handle entered that no key of this wallet's holds is not linke
     await app.emit();
     assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["ownAccount", "maxx"]], "no key of this wallet's to recover with");
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "not asked again");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null, "no link");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null, "no link");
     assert.equal(calls.some(([call]) => call === "topUp"), false);
     assert.match(app.host.textContent, /@maxx is not linked to this wallet\. Sign in with X to link it\./);
     assert.ok(app.button("Link X handle"));
@@ -8585,7 +8585,7 @@ test("real App: several handles typed after a restore are linked where this wall
     await app.emit();
     assert.deepEqual(calls.filter(([call]) => call === "recover"), [["recover", "1"], ["recover", "3"]], "each account of this wallet's recovered by its own key");
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max", "bob"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max", "bob"));
     assert.match(app.host.textContent, /@eve is not linked to this wallet\. Sign in with X to link it\./);
     assert.doesNotMatch(app.host.textContent, /@max is not linked|@bob is not linked/);
   } finally { await app.close(); }
@@ -8621,8 +8621,8 @@ test("real App: a restore collects what the key is owed under any handle", async
     await app.click("Find my tips");
     await app.emit();
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
-    assert.equal(app.metadata.getItem("glass_x_owed"), JSON.stringify([{ handle: "oldname", id: "1" }, { handle: "untold", id: "1" }]), "the handles of payouts not settled are collected on, under the account");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), JSON.stringify([{ handle: "oldname", id: "1" }, { handle: "untold", id: "1" }]), "the handles of payouts not settled are collected on, under the account");
     assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "oldname"));
   } finally { await app.close(); }
 });
@@ -8661,7 +8661,7 @@ test("real App: a restore recovers the accounts its keyfile saved though no type
     await app.emit();
     assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["ownAccount", "max"], ["recover", "7"], ["collectOwed", "7"]], "the saved account recovered by its key");
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null, "nothing linked on the saved account alone");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null, "nothing linked on the saved account alone");
     assert.match(app.host.textContent, /@max is not linked to this wallet\. Sign in with X to link it\./);
   } finally { await app.close(); }
 });
@@ -8679,7 +8679,7 @@ test("real App: I didn't link one still recovers the accounts the keyfile saved,
     await syncing(app, clock)();
     assert.deepEqual(calls.filter(([call]) => ["ownAccount", "recover", "collectOwed"].includes(call)), [["recover", "7"], ["collectOwed", "7"], ["recover", "8"], ["collectOwed", "8"]]);
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null);
   } finally { await app.close(); }
 });
 
@@ -8809,7 +8809,7 @@ test("real App: an earlier restore's saved answer does nothing once the wallet i
     await syncing(app, clock)(); await syncing(app, clock)();
     assert.equal(askedAboutHandle(app), false, "no question stands here");
     assert.deepEqual(calls.filter(([call, handle]) => ["recover", "collectOwed", "ownAccount"].includes(call) || handle === "old"), [], "nothing recovered for the earlier handle");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null);
   } finally { await app.close(); }
 });
 
@@ -8827,11 +8827,11 @@ test("real App: a recovery answering after another link keeps that link", async 
     await app.fill("X handles", "max");
     await app.click("Find my tips");
     await app.settle(() => {
-      app.stored.set(metadataKey(app.metadata.identity, "glass_x_handle"), entries("newer"));
+      app.stored.set(metadataKey(app.metadata.identity, "shielded_csv_x_handle"), entries("newer"));
       release();
     });
     await app.emit();
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("newer", "max"), "the newer link stays, the typed one linked beside it");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("newer", "max"), "the newer link stays, the typed one linked beside it");
     assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
   } finally { await app.close(); }
 });
@@ -8859,7 +8859,7 @@ test("real App: an answer for one wallet is not applied to another installed mea
     await app.emit();
     assert.equal(savedState(app.stored.get(metadataKey("wallet-b", RESTORE_KEY))), "ask", "wallet B's question is its own");
     assert.ok(askedAboutHandle(app), "and is asked");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null);
     assert.equal(recovers(calls), 0, "nothing is recovered for either wallet");
   } finally { await app.close(); }
 });
@@ -8883,21 +8883,21 @@ test("real App: a handle that moves stays linked until it is saved as owed", asy
   let later = 0;
   const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
   try {
     app.blockOwedWrites();
     await app.activate("wallet-a"); await app.emit();
     assert.deepEqual(calls, [["collect", "max"], ["topUp", "max"]]);
-    assert.equal(app.metadata.getItem("glass_x_owed"), null, "the owed list could not be saved");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"), "so the link is kept");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), null, "the owed list could not be saved");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"), "so the link is kept");
     // The next sync collects on the handle still linked, and saves the
     // unlink once its top-up is refused again, now that it can.
     app.recover();
     await sync();
-    assert.equal(app.metadata.getItem("glass_x_owed"), entries("max"));
-    assert.equal(app.metadata.getItem("glass_x_handle"), "[]");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), "[]");
     assert.deepEqual(calls.slice(2), [["collect", "max"], ["topUp", "max"]], "collected on while still linked");
     await sync();
     assert.deepEqual(calls.slice(4), [["collect", "max"]], "and as owed, with no more top-ups");
@@ -8918,7 +8918,7 @@ async function signedInAs(handle, { id = ACCOUNT[handle] ?? "1", names, seed = (
   window.history.replaceState(null, "", `/#names=signed_in&code=AbCdEfGh12345&handle=${handle}&id=${id}${service ? `&service=${encodeURIComponent(service)}` : ""}`);
   return harness({ initiallyActive: "wallet-a", names, clock, stored, blockRegistryWrites, faucet, seed(context) {
     context.metadata.activate("wallet-a");
-    context.session.setItem("glass_names_sign_in", JSON.stringify(mark && { names: NAMES_ORIGIN, ...mark }));
+    context.session.setItem("shielded_csv_names_sign_in", JSON.stringify(mark && { names: NAMES_ORIGIN, ...mark }));
     seed(context);
   } });
 }
@@ -9090,8 +9090,8 @@ test("real App: a payout collected under an owed handle is labelled with that ha
   };
   const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
-    metadata.setItem("glass_x_owed", entries("olddave"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_owed", entries("olddave"));
   } });
   app.wallet.getHistory = async () => ({ transfers: [receivedRow("d".repeat(64), 1, { account: "6", claimed: true })], requested: [], contacts: [], introductions: [], publicationFailure: null });
   try {
@@ -9111,7 +9111,7 @@ test("real App: received tips are labelled after a reload, a direct one unclaime
   const names = { refresh: async () => [], list: async () => ({ tips: [] }), status: async () => ({ max_bundles: 4 }), collect: async () => [], topUp: async () => {}, waitingTips: async () => [], claimTips: async () => ({ attempts: [], payouts: [] }) };
   const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   app.wallet.getHistory = async () => ({ transfers: [receivedRow("d".repeat(64), 2, { account: "1", claimed: false }), receivedRow("e".repeat(64), 1, { account: "99", claimed: true })], requested: [], contacts: [], introductions: [], publicationFailure: null });
   try {
@@ -9130,7 +9130,7 @@ test("real App: received tips are labelled after a reload, a direct one unclaime
 test("real App: Received with nothing received and a handle linked offers no Link your X account", async () => {
   const app = await harness({ initiallyActive: "wallet-a", names: heldTipNames([]), seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   const transfers = [{ id: "1", coin: "out", direction: "OUTGOING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "OUTGOING PAYMENT", created: "2026-11-20T00:00:00.000Z" }];
   app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
@@ -9152,7 +9152,7 @@ test("real App: Contacts lists each linked handle and offers another until the c
   for (const [count, offered] of [[2, true], [5, false]]) {
     const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
       metadata.activate("wallet-a");
-      metadata.setItem("glass_x_handle", entries(...five.slice(0, count)));
+      metadata.setItem("shielded_csv_x_handle", entries(...five.slice(0, count)));
     } });
     try {
       await app.activate("wallet-a"); await app.emit();
@@ -9222,7 +9222,7 @@ test("real App: no faucet prompt without a faucet, a campaign or its status, aft
     const names = heldTipNames(calls);
     if (fail) names.register = async () => { calls.push(["register"]); throw Object.assign(new Error("down"), { namesCode: "server" }); };
     const app = await signedInAs("max", { names, faucet: hasFaucet ? campaignFaucet(null) : null, seed({ stored }) {
-      if (enrolled) stored.set("glass_faucet_tokens", JSON.stringify({ owner: "wallet", issuer: CAMPAIGN.issuer, held: { x: { campaign: CAMPAIGN.campaign.start, key: "k0", tokens: [] } } }));
+      if (enrolled) stored.set("shielded_csv_faucet_tokens", JSON.stringify({ owner: "wallet", issuer: CAMPAIGN.issuer, held: { x: { campaign: CAMPAIGN.campaign.start, key: "k0", tokens: [] } } }));
     } });
     try {
       await app.activate("wallet-a"); await app.emit();
@@ -9240,7 +9240,7 @@ test("real App: a linked handle's check from Contacts does not offer the faucet"
   const calls = [];
   const app = await harness({ initiallyActive: "wallet-a", names: heldTipNames(calls), faucet: campaignFaucet(null), seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   try {
     await app.activate("wallet-a"); await app.emit();
@@ -9330,7 +9330,7 @@ test("real App: the sync's claims of a failing tip are bounded", async () => {
     let later = 0;
     const app = await harness({ initiallyActive: "wallet-a", names, clock: () => Date.now() + later, seed({ metadata }) {
       metadata.activate("wallet-a");
-      metadata.setItem("glass_x_handle", entries("max"));
+      metadata.setItem("shielded_csv_x_handle", entries("max"));
     } });
     try {
       names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
@@ -9549,7 +9549,7 @@ test("real App: a handle linked in place of another is saved, with the other owe
   const calls = [];
   let later = 0;
   const app = await signedInAs("max", { names: claimingNames(calls), clock: () => Date.now() + later, seed({ metadata }) {
-    metadata.setItem("glass_x_handle", entries("old"));
+    metadata.setItem("shielded_csv_x_handle", entries("old"));
   } });
   const sync = async () => { later += 60 * 60 * 1000; await app.emit(); };
   try {
@@ -9557,7 +9557,7 @@ test("real App: a handle linked in place of another is saved, with the other owe
     await app.activate("wallet-a"); await app.emit();
     assert.ok(calls.some(c => c[0] === "register"), "registered");
     assert.ok(!calls.some(c => c[0] === "claimTips"), "nothing claimed while the link cannot be saved");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("old"), "unchanged while the owed list cannot be saved");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("old"), "unchanged while the owed list cannot be saved");
     const before = calls.length;
     await sync();
     const collects = handles => calls.filter(c => c[0] === "collect").map(c => c[1]).slice(-handles);
@@ -9569,15 +9569,15 @@ test("real App: a handle linked in place of another is saved, with the other owe
     await app.emit();
     assert.equal(calls.filter(c => c[0] === "register").length, 1, "the retry does not register again");
     assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed once saved");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
-    assert.equal(app.metadata.getItem("glass_x_owed"), entries("old"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), entries("old"));
     await sync();
     assert.deepEqual(collects(2), ["max", "old"]);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
 // Where wallet `owner`'s metadata `key` is kept in the harness's storage.
-const metadataKey = (owner, key) => "glass_wallet_metadata:v1:" + JSON.stringify([["app-test"], owner, key]);
+const metadataKey = (owner, key) => "shielded_csv_wallet_metadata:v1:" + JSON.stringify([["app-test"], owner, key]);
 
 // A claim is made only once its handle is saved with the wallet, linked or
 // owed: a claim made while the handle lived only in this tab's memory would
@@ -9589,15 +9589,15 @@ test("real App: a handle is saved before its claim, so a reload still collects w
   const calls = [];
   const names = claimingNames(calls);
   const saved = (handle) => {
-    const link = JSON.parse(stored.get(metadataKey("wallet-a", "glass_x_handle")) ?? "null");
-    const owed = JSON.parse(stored.get(metadataKey("wallet-a", "glass_x_owed")) ?? "[]");
+    const link = JSON.parse(stored.get(metadataKey("wallet-a", "shielded_csv_x_handle")) ?? "null");
+    const owed = JSON.parse(stored.get(metadataKey("wallet-a", "shielded_csv_x_owed")) ?? "[]");
     return link === handle || owed.includes(handle);
   };
   const claimedUnsaved = [];
   const claimTips = names.claimTips;
   names.claimTips = async (handle) => { if (!saved(handle)) claimedUnsaved.push(handle); return claimTips(handle); };
   const first = await signedInAs("max", { names, stored, seed({ metadata }) {
-    metadata.setItem("glass_x_handle", entries("old"));
+    metadata.setItem("shielded_csv_x_handle", entries("old"));
   } });
   try {
     first.blockOwedWrites();
@@ -9625,7 +9625,7 @@ test("real App: a handle is saved before its claim, so a reload still collects w
 // and its bundles go on being topped up.
 test("real App: an unlink that could not be saved never reaches the next wallet", async () => {
   const stored = new Map();
-  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bob"));
+  stored.set(metadataKey("wallet-b", "shielded_csv_x_handle"), entries("bob"));
   const calls = [];
   const names = {
     refresh: async () => [], list: async () => ({ tips: [] }),
@@ -9640,19 +9640,19 @@ test("real App: an unlink that could not be saved never reaches the next wallet"
   let later = 0;
   const app = await harness({ initiallyActive: "wallet-a", names, stored, clock: () => Date.now() + later, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_handle", entries("max"));
+    metadata.setItem("shielded_csv_x_handle", entries("max"));
   } });
   try {
     app.blockOwedWrites();
     await app.activate("wallet-a"); await app.emit();
     assert.deepEqual(calls.at(-1), ["topUp", "max"]);
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"), "the unlink could not be saved");
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"), "the unlink could not be saved");
     app.recover();
     await app.activate("wallet-b");
     later += 60 * 60 * 1000; await app.emit();
     later += 60 * 60 * 1000; await app.emit();
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("bob"), "wallet B's link is its own");
-    assert.equal(app.metadata.getItem("glass_x_owed"), null);
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("bob"), "wallet B's link is its own");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), null);
     assert.deepEqual(calls.filter(c => c[0] === "topUp").at(-1), ["topUp", "bob"], "and its bundles are topped up");
   } finally { await app.close(); }
 });
@@ -9667,7 +9667,7 @@ test("real App: settling an owed handle keeps one another tab saved meanwhile", 
   const transact = async (apply) => {
     if (otherTab) {
       otherTab = false;
-      const key = metadataKey("wallet-a", "glass_x_owed");
+      const key = metadataKey("wallet-a", "shielded_csv_x_owed");
       stored.set(key, JSON.stringify([...JSON.parse(stored.get(key) ?? "[]"), { handle: "new", id: ACCOUNT.new }]));
     }
     return apply();
@@ -9688,12 +9688,12 @@ test("real App: settling an owed handle keeps one another tab saved meanwhile", 
   let later = 0;
   const app = await harness({ initiallyActive: "wallet-a", names, stored, transact, clock: () => Date.now() + later, seed({ metadata }) {
     metadata.activate("wallet-a");
-    metadata.setItem("glass_x_owed", entries("old"));
+    metadata.setItem("shielded_csv_x_owed", entries("old"));
   } });
   try {
     await app.activate("wallet-a"); await app.emit();
     assert.deepEqual(calls, [["collect", "old"]]);
-    assert.equal(app.metadata.getItem("glass_x_owed"), entries("new"), "only @old is settled");
+    assert.equal(app.metadata.getItem("shielded_csv_x_owed"), entries("new"), "only @old is settled");
     later += 60 * 60 * 1000; await app.emit();
     assert.deepEqual(calls.at(-1), ["collect", "new"], "@new is collected on");
   } finally { await app.close(); }
@@ -9706,10 +9706,10 @@ test("real App: settling an owed handle keeps one another tab saved meanwhile", 
 // closes it, and B's handles stay.
 test("real App: a claim's Retry from wallet A is dismissed by a switch and never saves @max in wallet B", async () => {
   const stored = new Map();
-  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bea"));
+  stored.set(metadataKey("wallet-b", "shielded_csv_x_handle"), entries("bea"));
   const calls = [];
   const app = await signedInAs("max", { names: claimingNames(calls), stored, seed({ metadata }) {
-    metadata.setItem("glass_x_handle", entries("old"));
+    metadata.setItem("shielded_csv_x_handle", entries("old"));
   } });
   try {
     app.blockOwedWrites();
@@ -9721,8 +9721,8 @@ test("real App: a claim's Retry from wallet A is dismissed by a switch and never
     assert.ok(!app.button("Retry"), "the switch closed wallet A's claim");
     assert.doesNotMatch(app.host.textContent, /@max/);
     await app.emit();
-    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_handle")), entries("bea"), "wallet B's link is its own");
-    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_owed")), undefined, "and @bea is not moved to owed");
+    assert.equal(stored.get(metadataKey("wallet-b", "shielded_csv_x_handle")), entries("bea"), "wallet B's link is its own");
+    assert.equal(stored.get(metadataKey("wallet-b", "shielded_csv_x_owed")), undefined, "and @bea is not moved to owed");
     assert.deepEqual(calls.filter(c => c[1] === "max" || c[0] === "register"), [["register"]], "nothing more is asked for @max");
 assert.deepEqual(calls.filter(c => c[0] === "topUp").at(-1), ["topUp", "bea"], "@bea's bundles are still topped up");
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
@@ -9733,7 +9733,7 @@ assert.deepEqual(calls.filter(c => c[0] === "topUp").at(-1), ["topUp", "bea"], "
 // in wallet B, and B is shown nothing of it, least of all a storage error.
 test("real App: a claim running when the wallet switches makes no further call and shows nothing on the new wallet", async () => {
   const stored = new Map();
-  stored.set(metadataKey("wallet-b", "glass_x_handle"), entries("bea"));
+  stored.set(metadataKey("wallet-b", "shielded_csv_x_handle"), entries("bea"));
   const calls = [];
   const names = claimingNames(calls);
   let registered;
@@ -9747,8 +9747,8 @@ test("real App: a claim running when the wallet switches makes no further call a
     await app.settle(() => registered());
     await app.emit();
     assert.doesNotMatch(app.host.textContent, /@max|could not save|storage/i, "wallet B is shown nothing of A's claim");
-    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_handle")), entries("bea"));
-    assert.equal(stored.get(metadataKey("wallet-b", "glass_x_owed")), undefined);
+    assert.equal(stored.get(metadataKey("wallet-b", "shielded_csv_x_handle")), entries("bea"));
+    assert.equal(stored.get(metadataKey("wallet-b", "shielded_csv_x_owed")), undefined);
     assert.deepEqual(calls.filter(c => c[1] === "max"), [], "nothing is topped up, listed or claimed for @max");
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
@@ -9769,20 +9769,20 @@ test("real App: a sign-in from elsewhere asks before linking, with what the tip 
     await app.click("Link to this wallet");
     await app.emit();
     assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
 test("real App: a sign-in from elsewhere for a linked account, or past the cap, links nothing", async () => {
   for (const [linked, handle, words] of [[["max"], "max", /Tips to @max already arrive in this wallet\. Nothing was changed\./], [["max", "bob", "bea", "newer", "new"], "maxx", /already receives tips for 5 X handles, the most it can\. Nothing was linked\./]]) {
     const calls = [];
-    const app = await signedInAs(handle, { names: claimingNames(calls), mark: null, seed({ metadata }) { metadata.setItem("glass_x_handle", entries(...linked)); } });
+    const app = await signedInAs(handle, { names: claimingNames(calls), mark: null, seed({ metadata }) { metadata.setItem("shielded_csv_x_handle", entries(...linked)); } });
     try {
       await app.activate("wallet-a"); await app.emit();
       assert.match(app.host.textContent, words);
       assert.ok(!app.button("Link to this wallet"), "not asked");
       assert.deepEqual(calls.filter(c => c[0] === "register"), []);
-      assert.equal(app.metadata.getItem("glass_x_handle"), entries(...linked));
+      assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries(...linked));
     } finally { await app.close(); window.history.replaceState(null, "", "/"); }
   }
 });
@@ -9804,7 +9804,7 @@ test("real App: a sign-in from elsewhere for an account bound to another wallet 
     await app.click("Link it here");
     await app.emit();
     assert.deepEqual(calls.filter(c => c[0] === "register"), [["register", "1", false], ["register", "1", true]], "the account's id each time");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
@@ -9822,14 +9822,14 @@ for (const [label, mark] of [
     window.history.replaceState(null, "", "/#names=signed_in&code=AbCdEfGh12345&handle=max&id=1");
     const app = await harness({ initiallyActive: "wallet-a", names: claimingNames(calls), seed(context) {
       context.metadata.activate("wallet-a");
-      context.session.setItem("glass_names_sign_in", JSON.stringify(mark));
+      context.session.setItem("shielded_csv_names_sign_in", JSON.stringify(mark));
     } });
     try {
       await app.activate("wallet-a"); await app.emit();
       assert.deepEqual(calls.filter(c => c[0] === "register" || c[1] === "max"), [], "nothing registered or claimed");
       assert.match(app.host.textContent, /started from another wallet, so nothing was linked/);
       assert.ok(app.button("Try again"), "the claim offers a sign-in for this wallet");
-      assert.equal(app.metadata.getItem("glass_x_handle"), null);
+      assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null);
     } finally { await app.close(); window.history.replaceState(null, "", "/"); }
   });
 }
@@ -9858,7 +9858,7 @@ for (const [label, options, says] of [
       assert.ok(!app.button("Link to this wallet"), "not offered");
       assert.match(app.host.textContent, says);
       assert.ok(app.button("Try again"), "the claim offers a sign-in at this service");
-      assert.equal(app.metadata.getItem("glass_x_handle"), null);
+      assert.equal(app.metadata.getItem("shielded_csv_x_handle"), null);
     } finally { await app.close(); window.history.replaceState(null, "", "/"); }
   });
 }
@@ -9884,7 +9884,7 @@ test("real App: a claim's Retry saves the handle and claims once storage recover
     await app.emit();
     assert.equal(calls.filter(c => c[0] === "register").length, 1, "the retry does not register again");
     assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed once saved");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
@@ -9893,7 +9893,7 @@ test("real App: a claim's Retry saves the handle and claims once storage recover
 test("real App: a claim's Retry is dismissed by a switch away and back while the registry cannot be saved", async () => {
   const calls = [];
   const app = await signedInAs("max", { names: claimingNames(calls), seed({ metadata }) {
-    metadata.setItem("glass_x_handle", entries("old"));
+    metadata.setItem("shielded_csv_x_handle", entries("old"));
   } });
   try {
     app.blockOwedWrites();
@@ -9919,7 +9919,7 @@ test("real App: an X sign-in begun while the registry could not be saved is link
     await app.activate("wallet-a"); await app.emit();
     assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
     assert.ok(calls.some(c => c[0] === "claimTips" && c[1] === "max"), "claimed");
-    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+    assert.equal(app.metadata.getItem("shielded_csv_x_handle"), entries("max"));
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 

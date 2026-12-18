@@ -1,7 +1,7 @@
-// The browser wallet over the Glass Coins wasm package (client/pkg, built
-// from the glass-wallet-wasm crate). The surface
+// The browser wallet over the Shielded CSV wasm package (client/pkg, built
+// from the shielded-csv-wallet-wasm crate). The surface
 // is the one the app already speaks — a Lightning-shaped API — mapped onto
-// Glass Coins:
+// Shielded CSV:
 //
 // - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
 //   fresh address, naming this wallet's courier from network.json (which
@@ -25,8 +25,8 @@
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
 
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
-import wasmUrl from "../pkg/glass_wallet_bg.wasm";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
+import wasmUrl from "../pkg/shielded_csv_wallet_bg.wasm";
 import { startingBalance } from "./demo.js";
 import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
@@ -83,13 +83,13 @@ const metadata = createWalletMetadata({
 // the user set, or none (`null`), when payers hand proofs over by file.
 // Kept as `{ courier }`; every courier set is kept too, since a payment to
 // a request issued earlier is delivered to the courier that request named.
-const COURIER_KEY = "glass_courier";
-const COURIERS_KEY = "glass_couriers";
+const COURIER_KEY = "shielded_csv_courier";
+const COURIERS_KEY = "shielded_csv_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
 const appData = createAppData({
   metadata, storage: pageStorage, gifts: createGivenGiftStore(pageStorage),
-  addressOf: (secret) => GlassWallet.gift_address(network, secret),
-  courierOf: (request) => GlassWallet.parse_request(network, request).courier,
+  addressOf: (secret) => ShieldedCsvWallet.gift_address(network, secret),
+  courierOf: (request) => ShieldedCsvWallet.parse_request(network, request).courier,
 });
 // The wallet whose app data this tab has put back (`syncAppData`), and the
 // gift rows of its app data this browser could not store: they go back into
@@ -128,7 +128,7 @@ function couriersChosen() {
 // could not be saved, in memory for that copy of the wallet alone (its
 // identity and keyfile instance, wallet-view.js), dropped once another is
 // open.
-const RECOVERED_COURIERS_KEY = "glass_x_couriers";
+const RECOVERED_COURIERS_KEY = "shielded_csv_x_couriers";
 const RECOVERED_COURIERS_KEPT = 16;
 let recoveredHeld = { identity: null, instance: null, couriers: [] };
 const courierUrl = (c) => typeof c === "string" && /^https?:\/\//.test(c);
@@ -182,14 +182,14 @@ function rememberCouriers(view, couriers) {
 }
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
-const KEYFILE_KEY = "glass_wallet_keyfile";
+const KEYFILE_KEY = "shielded_csv_wallet_keyfile";
 // Per tab (sessionStorage): two tabs taking from one shared list could hand
 // out one address twice. The list an older version kept for all tabs goes.
-const NEXT_REQUEST_KEY = "glass_next_request";
+const NEXT_REQUEST_KEY = "shielded_csv_next_request";
 try { localStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
 // When a tab last ran the background cycle, which an older version kept so
 // that a hidden tab ran it when none shown had.
-try { localStorage.removeItem("glass_cycled_at"); } catch {}
+try { localStorage.removeItem("shielded_csv_cycled_at"); } catch {}
 // Under validator sequencing a block takes seconds, not a Bitcoin block, so
 // the wallet looks for its payments' blocks more often.
 const BACKGROUND_MS_VALIDATOR_SEQUENCED = 1000;
@@ -219,13 +219,13 @@ function viewOf(w) {
 const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, tip, tipMany, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
-  giftSecret: () => GlassWallet.gift_secret(), viewOf,
+  giftSecret: () => ShieldedCsvWallet.gift_secret(), viewOf,
 });
 const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
   storage: pageStorage, network, defaultCourier: DEFAULT_COURIER,
   // A claim's crediting turn runs while it holds the gift's lock, which a
   // tab opening the same link waits for: it is urgent (wallet-lock.js).
-  walletDriver: { bound: (view, fn) => bound(view, fn, { urgent: true }) }, ensureReady, glassWallet: GlassWallet,
+  walletDriver: { bound: (view, fn) => bound(view, fn, { urgent: true }) }, ensureReady, shieldedCsvWallet: ShieldedCsvWallet,
   takeRequest: takeIssuedRequest,
   // A request of the claim's wallet's own, issued only while it is the one
   // `view` names.
@@ -254,7 +254,7 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
         }
         return sign(w.contact_card(index), w);
       }
-      const held = addresses.has(GlassWallet.parse_request(network, issued).address);
+      const held = addresses.has(ShieldedCsvWallet.parse_request(network, issued).address);
       if (held) return sign(issued, w);
       // The keyfile that holds the fresh address is shared before anything
       // is signed for it (`requireShared`): this call's own share comes
@@ -288,7 +288,7 @@ function emitWalletEvent(event) {
 // before it. The count is in localStorage too (`SEQ_KEY`), so a keyfile the
 // wasm saved there in a call that never finished (its tab closed) is told
 // from one another tab has moved on from.
-const SEQ_KEY = "glass_keyfile_seq";
+const SEQ_KEY = "shielded_csv_keyfile_seq";
 
 // Whether this browser has no IndexedDB at all. No tab shares a copy then,
 // and this tab's localStorage holds the only one. A store that is there and
@@ -312,7 +312,7 @@ function sharedStore() {
   if (sharedMissing) return Promise.reject(new Error("This browser has no IndexedDB"));
   if (!sharedOpen) {
     const opening = new Promise((resolve, reject) => {
-      const open = indexedDB.open("glass-wallet", 1);
+      const open = indexedDB.open("shielded-csv-wallet", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("keyfile");
       open.onsuccess = () => resolve(open.result);
       open.onerror = () => reject(open.error);
@@ -376,7 +376,7 @@ const UNUSED = "unused";
 // found gone. Absent is a wallet an earlier build made, whose mark has not
 // been looked at yet (`settleUnusedHint`). The mark in IndexedDB stays the
 // one that decides (`stillUnused`).
-const UNUSED_HINT_KEY = "glass_wallet_unused";
+const UNUSED_HINT_KEY = "shielded_csv_wallet_unused";
 
 // Whether the copy was written: a full `localStorage` refuses it.
 function setUnusedHint(on) {
@@ -569,7 +569,7 @@ function commitRestore(hex, seq, owner, replaced = null) {
 // the last one asked is kept, since every call asks again of the same.
 let identityOf = { hex: null, owner: null };
 function keyfileIdentity(hex) {
-  if (identityOf.hex !== hex) identityOf = { hex, owner: GlassWallet.keyfile_identity(hex) ?? null };
+  if (identityOf.hex !== hex) identityOf = { hex, owner: ShieldedCsvWallet.keyfile_identity(hex) ?? null };
   return identityOf.owner;
 }
 
@@ -810,7 +810,7 @@ function locked(fn, options) {
         // held, the app is told; a keyfile that only adds to what was
         // checked is this wallet's own save, and says nothing.
         if (loadedAddresses.keyfile !== before) {
-          loadedAddresses = { keyfile: before, addresses: GlassWallet.keyfile_addresses(network, before) ?? [] };
+          loadedAddresses = { keyfile: before, addresses: ShieldedCsvWallet.keyfile_addresses(network, before) ?? [] };
         }
         const held = (loadedAddresses.set ??= new Set(loadedAddresses.addresses));
         for (const address of lastChecked.addresses) {
@@ -874,7 +874,7 @@ function locked(fn, options) {
         // it starts only after the restore can no longer be rolled back.
         // Should the open fail, `loaded` still names the old keyfile, and
         // the next call opens the wallet again from the restored one.
-        const restored = await GlassWallet.open(network);
+        const restored = await ShieldedCsvWallet.open(network);
         setLoaded(restore.hex);
         const priorWallet = wallet;
         attach(restored);
@@ -913,7 +913,7 @@ addEventListener("storage", (event) => {
 // wallet shows. The chain is no part of that identity, but payment requests
 // are written for one chain, so it is part of the scope.
 function activateMetadata(instance) {
-  metadata.activate(instance.identity(), [network.chain, GlassWallet.network_id(network)]);
+  metadata.activate(instance.identity(), [network.chain, ShieldedCsvWallet.network_id(network)]);
 }
 
 // A network whose proofs are MORPS's (network.json names its `morps_key`)
@@ -924,7 +924,7 @@ async function loadMorpsKeys() {
   const response = await fetch(new URL("/morps-keys.bin", location.origin));
   if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
   const keys = new Uint8Array(await response.arrayBuffer());
-  GlassWallet.set_morps_keys(keys);
+  ShieldedCsvWallet.set_morps_keys(keys);
 }
 
 // A browser whose policy refuses to compile the wasm still has
@@ -981,7 +981,7 @@ function hasStoredWallet() {
 // The backup words of the stored wallet, read from its keyfile.
 async function storedMnemonic() {
   await ensureReady();
-  return GlassWallet.stored_mnemonic() || "";
+  return ShieldedCsvWallet.stored_mnemonic() || "";
 }
 
 // The backup words of the wallet `view` names, which the backup view the
@@ -1294,7 +1294,7 @@ function handOverHandoff(file, checked) {
 async function openStored() {
   await ensureReady();
   return serialized(async () => {
-    attach(await GlassWallet.open(network));
+    attach(await ShieldedCsvWallet.open(network));
     await issueAhead(wallet);
   });
 }
@@ -1326,9 +1326,9 @@ async function createFresh(ahead, mint) {
     );
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
-    GlassWallet.clear_keyfile();
+    ShieldedCsvWallet.clear_keyfile();
     try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
-    const created = await GlassWallet.create(network);
+    const created = await ShieldedCsvWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (mint && DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
@@ -1354,14 +1354,14 @@ async function initialize(mnemonic) {
     // it may replace; with none typed, there is nothing else to open.
     let stored = "";
     try {
-      stored = GlassWallet.stored_mnemonic() || "";
+      stored = ShieldedCsvWallet.stored_mnemonic() || "";
     } catch (e) {
       if (!typed) throw e;
     }
     words = typed || stored;
     if (!words) throw new Error("mnemonic is required");
     if (!stored || words !== stored) return true;
-    attach(await GlassWallet.open(network));
+    attach(await ShieldedCsvWallet.open(network));
     await issueAhead(wallet);
     backups = true;
     await clearUnused();
@@ -1414,7 +1414,7 @@ async function restoreWords(words) {
   await serialized(async () => {
     const replace = await storedUnused();
     // Fetched and checked, not stored: the lock commits it (`restoring`).
-    const hex = await GlassWallet.restored_keyfile(network, words, replace).catch((e) => {
+    const hex = await ShieldedCsvWallet.restored_keyfile(network, words, replace).catch((e) => {
       throw /no backup/.test(e.message) ? new Error("No backup found for these words") : refusal(e);
     });
     restoring = staged = { hex, replace };
@@ -1437,7 +1437,7 @@ async function restoreKeyfile(file) {
     // Checked, not stored: the lock commits it (`restoring`).
     let hex;
     try {
-      hex = GlassWallet.checked_keyfile(network, bytes, replace);
+      hex = ShieldedCsvWallet.checked_keyfile(network, bytes, replace);
     } catch (e) {
       throw refusal(e);
     }
@@ -1479,7 +1479,7 @@ async function saveKeyfile(view) {
 // file's bytes are decoded from, and the revision recorded as saved.
 async function savePreviousNetworkKeyfile() {
   const revision = localStorage.getItem(KEYFILE_KEY);
-  const bytes = storedOtherNetwork && revision !== null ? GlassWallet.previous_network_keyfile(network, revision) : null;
+  const bytes = storedOtherNetwork && revision !== null ? ShieldedCsvWallet.previous_network_keyfile(network, revision) : null;
   if (!bytes) throw new Error("This browser's wallet has changed: reload to open it");
   // It counts as saved only once the file is handed over: a share sheet the
   // user closes saves nothing, and leaves whatever was saved before as the
@@ -1558,7 +1558,7 @@ function storedIsOtherNetwork() {
 async function unlockStored() {
   backups = true;
   await ensureReady();
-  if (!GlassWallet.exists()) return { unlocked: false };
+  if (!ShieldedCsvWallet.exists()) return { unlocked: false };
   try {
     await openStored();
     await takeWallet();
@@ -1567,7 +1567,7 @@ async function unlockStored() {
     // copy, which may not be the latest, is not judged either.
     if (err?.code === "WalletUnreconciled") throw err;
     // The lock found the wallet removed in another tab (`removalOf`).
-    if (!GlassWallet.exists()) throw new Error("This wallet was removed from this browser");
+    if (!ShieldedCsvWallet.exists()) throw new Error("This wallet was removed from this browser");
     if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
       storedUnreadable = true;
       throw new Error("This wallet was saved by an older version of the app and can't be opened");
@@ -1575,7 +1575,7 @@ async function unlockStored() {
     // Asked of the keyfile itself, not read from the message.
     let otherNetwork = false;
     try {
-      otherNetwork = GlassWallet.stored_on_other_network(network);
+      otherNetwork = ShieldedCsvWallet.stored_on_other_network(network);
     } catch {}
     if (otherNetwork) {
       storedOtherNetwork = true;
@@ -1611,7 +1611,7 @@ async function discardPreviousNetworkWallet() {
     // Read once, as in `savePreviousNetworkKeyfile`: the text checked is
     // the text compared with what the user saved.
     const stored = localStorage.getItem(KEYFILE_KEY);
-    if (stored === null || !GlassWallet.previous_network_keyfile(network, stored)) {
+    if (stored === null || !ShieldedCsvWallet.previous_network_keyfile(network, stored)) {
       storedOtherNetwork = false;
       throw new Error("This browser holds a wallet already: reload to open it");
     }
@@ -1628,18 +1628,18 @@ async function discardPreviousNetworkWallet() {
       // identity, with the count of its last save: a tab that still reads
       // the keyfile in its localStorage then knows it for the one removed
       // (`removalOf`).
-      const owner = GlassWallet.keyfile_identity(stored);
+      const owner = ShieldedCsvWallet.keyfile_identity(stored);
       if (typeof owner !== "string") throw new Error("This browser's wallet has changed: reload to open it");
       const seq = Math.max(Number(localStorage.getItem(SEQ_KEY)) || 0, latest?.seq ?? 0);
       await writeRemoval(owner, seq);
       if (latest) await sharedRecord("latest", null);
       await sharedRecord(UNUSED, null).then(() => setUnusedHint(false), () => {});
-      GlassWallet.clear_keyfile();
+      ShieldedCsvWallet.clear_keyfile();
       // After the keyfile, and one past the record: whatever is saved here
       // next is past the removal from its first byte, counted or not.
       localStorage.setItem(SEQ_KEY, String(seq + 1));
     } else {
-      GlassWallet.clear_keyfile();
+      ShieldedCsvWallet.clear_keyfile();
     }
     try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
   });
@@ -1724,7 +1724,7 @@ function announceReplaced(stored, owner, addresses) {
     compared = true;
     was ??= metadata.identity;
     if (loadedAddresses.keyfile !== loaded) {
-      loadedAddresses = { keyfile: loaded, addresses: GlassWallet.keyfile_addresses(network, loaded) ?? [] };
+      loadedAddresses = { keyfile: loaded, addresses: ShieldedCsvWallet.keyfile_addresses(network, loaded) ?? [] };
     }
     replaced ||= lacks(loadedAddresses.addresses);
   }
@@ -1763,12 +1763,12 @@ async function storedWallet() {
       return { owner: null, addresses: null };
     }
     if (verified.keyfile !== stored) {
-      verified = { keyfile: stored, owner: GlassWallet.keyfile_owner(network, stored) ?? null };
+      verified = { keyfile: stored, owner: ShieldedCsvWallet.keyfile_owner(network, stored) ?? null };
     }
     const { owner } = verified;
     // Read at each check from the same keyfile text the owner was read
     // from, so the two come from one reading.
-    const addresses = owner ? new Set(GlassWallet.keyfile_addresses(network, stored) ?? []) : null;
+    const addresses = owner ? new Set(ShieldedCsvWallet.keyfile_addresses(network, stored) ?? []) : null;
     announceReplaced(stored, owner, addresses);
     toldUnverified = false;
     return { owner, addresses, unused, unshared };
@@ -1871,7 +1871,7 @@ async function checkStored() {
   const holds = (request) => {
     if (!addresses || typeof request !== "string" || !request) return false;
     try {
-      return addresses.has(GlassWallet.parse_request(network, request).address);
+      return addresses.has(ShieldedCsvWallet.parse_request(network, request).address);
     } catch {
       return false;
     }
@@ -1902,7 +1902,7 @@ async function checkStored() {
 async function savedAddresses() {
   await requireShared();
   const stored = localStorage.getItem(KEYFILE_KEY);
-  return new Set(stored === null ? [] : (GlassWallet.keyfile_addresses(network, stored) ?? []));
+  return new Set(stored === null ? [] : (ShieldedCsvWallet.keyfile_addresses(network, stored) ?? []));
 }
 
 // Inside a wallet call: the keyfile stored now is the one shared between
@@ -1948,8 +1948,8 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
 // that receiver until its payment is observed; only then is it retired.
 // Both name this network's own courier whichever courier is chosen: the
 // wallet always pulls from it.
-const FAUCET_REQUEST_KEY = "glass_faucet_request";
-const FAUCET_CLAIM_REQUEST_PREFIX = "glass_faucet_claim_request:";
+const FAUCET_REQUEST_KEY = "shielded_csv_faucet_request";
+const FAUCET_CLAIM_REQUEST_PREFIX = "shielded_csv_faucet_claim_request:";
 // A successful SDK issuance is retained while a failed cache write is retried.
 // Nothing is returned for OAuth until that public request is durable too.
 const unsavedClaimRequests = new Map();
@@ -1967,7 +1967,7 @@ function faucetRequest({ provider = null, reuse = null } = {}) {
       const stored = localStorage.getItem(key);
       const canonical = localStorage.getItem(FAUCET_REQUEST_KEY);
       let welcomeAddress = null;
-      try { welcomeAddress = canonical && GlassWallet.parse_request(network, canonical).address; } catch {}
+      try { welcomeAddress = canonical && ShieldedCsvWallet.parse_request(network, canonical).address; } catch {}
       const pendingKey = JSON.stringify([metadata.bind().token, provider]);
       const addresses = await savedAddresses();
       const paid = new Set([
@@ -1977,7 +1977,7 @@ function faucetRequest({ provider = null, reuse = null } = {}) {
       const reusable = (request) => {
         if (!request) return false;
         try {
-          const { address } = GlassWallet.parse_request(network, request);
+          const { address } = ShieldedCsvWallet.parse_request(network, request);
           return address !== welcomeAddress && addresses.has(address) && !paid.has(address);
         } catch { return false; }
       };
@@ -2034,7 +2034,7 @@ const withdrawRails = createWithdrawRails({
   url: network.withdraw,
   usable: async (body) => {
     await ensureReady();
-    return GlassWallet.usable_bridge_status(body);
+    return ShieldedCsvWallet.usable_bridge_status(body);
   },
 });
 withdrawRails.check();
@@ -2100,7 +2100,7 @@ function namesBoundTo(view) {
   return {
     // `{ courier, escrow_days, max_bundles, login }`.
     status: call((w) => w.names_status()),
-    // Who `handle` names, keeping a registered one's bundle (`GlassWallet.resolve_handle`).
+    // Who `handle` names, keeping a registered one's bundle (`ShieldedCsvWallet.resolve_handle`).
     resolve: call((w, handle) => w.resolve_handle(String(handle))),
     // Drop the bundle kept for a handle whose wallet changed.
     forget: call((w, handle) => w.forget_handle(String(handle))),
@@ -2387,7 +2387,7 @@ const contactBook = {
 function handOutRequest(request, start) {
   let checked = false;
   return serialized(async () => {
-    if ((await storedUnused()) || !(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
+    if ((await storedUnused()) || !(await savedAddresses()).has(ShieldedCsvWallet.parse_request(network, request).address)) {
       throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
         code: "RequestAddressMissing",
       });
@@ -2412,7 +2412,7 @@ function handOutRequest(request, start) {
 function requireRequestHeld(request) {
   return serialized(async () => {
     requireWallet();
-    if (!(await savedAddresses()).has(GlassWallet.parse_request(network, request).address)) {
+    if (!(await savedAddresses()).has(ShieldedCsvWallet.parse_request(network, request).address)) {
       throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), {
         code: "RequestAddressMissing",
       });
@@ -2434,7 +2434,7 @@ function deliverPending() {
 // only the wasm, not an open wallet.
 async function parseRequest(request) {
   await ensureReady();
-  return GlassWallet.parse_request(network, String(request || "").trim());
+  return ShieldedCsvWallet.parse_request(network, String(request || "").trim());
 }
 
 function subscribeEvents(listener) {
@@ -2466,7 +2466,7 @@ function prepareHandoff(view, id) {
 // carries none: that coin arrives through the courier.
 async function importProof(view, file) {
   await ensureReady();
-  if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Coin proof file is too large");
+  if (file.size > ShieldedCsvWallet.max_handoff_file_bytes()) throw new Error("Coin proof file is too large");
   // Keep a leading BOM for the shared wire parser to reject.
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };

@@ -62,7 +62,7 @@ issuance. Operators must accept and bound that risk independently.
    `dev-faucet.shieldedcsv.com`, on its own host) is not part of this
    shutdown and keeps running; upgrade it with a `Deploy staging` dispatch
    alone.
-7. Check the current invocation of `glasscoins-node-mainnet` on the host.
+7. Check the current invocation of `shieldedcsv-node-mainnet` on the host.
    Confirm the publisher address against the independently controlled DA
    key. The watch-only wallet imports it without a rescan. Only payments
    arriving after import are seen. DA fee funding requires its own approval.
@@ -74,7 +74,7 @@ and 2-second blocks. Witness carriage, the 2–20 sat/vB fee range, target
 of three blocks and bump after three blocks are deliberate. Check the
 [fee and pruning assumptions](../../docs/architecture.md) before launch.
 The validator is also the publisher identity. Wallets derive their identity
-from the same [rendered TOML](../glass_coins_mainnet.toml) as the backend
+from the same [rendered TOML](../shielded_csv_mainnet.toml) as the backend
 and pin its validator. The workflow checks the native and WASM identities
 and the main-chain request family (`scsv1…`) before packaging.
 
@@ -120,10 +120,10 @@ public test credentials.
 | --- | --- |
 | `MAINNET_DEPLOY_HOST`, `MAINNET_DEPLOY_HOST_KEY` | SSH host and its independently verified known-hosts line |
 | `MAINNET_WALLET_HOST`, `MAINNET_FAUCET_HOST` | `wallet.shieldedcsv.com` and `faucet.shieldedcsv.com`, both pointed at the public host at cutover. Staging keeps its own names. |
-| `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `glass node keygen` printed on the host (below) |
+| `MAINNET_VALIDATOR_SERVICE_KEY` | The validator's public service key (98 hex digits), which `shielded_csv node keygen` printed on the host (below) |
 | `MAINNET_SCAN_START_HEIGHT` | Positive retained height at or before the first batch, fixed forever after start |
 | `MAINNET_GITHUB_CLIENT_ID`, `MAINNET_X_CLIENT_ID` | Dedicated OAuth apps with callbacks at `https://<faucet>/faucet/callback/github` and `https://<faucet>/faucet/callback/x` respectively |
-| Secrets `MAINNET_DEPLOY_SSH_KEY`, `GLASS_MAINNET_DA_SECRET` | Deployment SSH credential and the DA key. Only the node gets the latter, via a root-only systemd environment file. |
+| Secrets `MAINNET_DEPLOY_SSH_KEY`, `SHIELDED_CSV_MAINNET_DA_SECRET` | Deployment SSH credential and the DA key. Only the node gets the latter, via a root-only systemd environment file. |
 
 The validator's secret key is no input of the workflow, and no GitHub secret
 holds it: it is a file made on the host, below.
@@ -140,12 +140,12 @@ public HTTPS sites. Keep Core RPC and service listeners private. Check that
 faucet and payout status units set: at 1024, bursts of new wallets ran out.
 
 Provision system users with matching private groups and no interactive
-login for `glass-mainnet-node`, `glass-mainnet-faucet`, `glass-mainnet-app`
-and `glass-mainnet-status`. Keep `/etc/glasscoins` root-owned and traversable.
+login for `shielded-csv-mainnet-node`, `shielded-csv-mainnet-faucet`, `shielded-csv-mainnet-app`
+and `shielded-csv-mainnet-status`. Keep `/etc/shieldedcsv` root-owned and traversable.
 Install these host-only files there before the first dispatch.
 
 - `faucet-mainnet.env` (root, 0600) contains nonempty
-  `GLASS_FAUCET_GITHUB_SECRET` and `GLASS_FAUCET_X_SECRET` assignments.
+  `SHIELDED_CSV_FAUCET_GITHUB_SECRET` and `SHIELDED_CSV_FAUCET_X_SECRET` assignments.
   Use one assignment per line. Both providers must be available.
 - Optional `app-mainnet.env` (root, 0600) holds dedicated [reporting
   credentials](../../web/README.md#report-an-issue). Without these, reports
@@ -153,34 +153,34 @@ Install these host-only files there before the first dispatch.
 - `payouts-mainnet.json` (root, 0644) holds public pins and limits only.
   Establish them independently with each operator as described below.
   No payout key, LND credential or OAuth secret belongs in Git or this file.
-- The validator's key file `/var/lib/glasscoins/mainnet-validator-key/validator.key`
-  (`glass-mainnet-node`, 0600, in a directory of its own that the node may
+- The validator's key file `/var/lib/shieldedcsv/mainnet-validator-key/validator.key`
+  (`shielded-csv-mainnet-node`, 0600, in a directory of its own that the node may
   write) and, beside it on this host, its leaf stores in
-  `/var/lib/glasscoins/validator-mainnet` (`glass-mainnet-node`, 0700), as
-  `[validator]` in [the config](../glass_coins_mainnet.toml) names them.
+  `/var/lib/shieldedcsv/validator-mainnet` (`shielded-csv-mainnet-node`, 0700), as
+  `[validator]` in [the config](../shielded_csv_mainnet.toml) names them.
 
 The validator signs roots, blocks and receipts with one stateful XMSS
 service key ([The validator key](../../docs/consensus.md#the-validator-key)).
-Generate it once, on this host, before the first dispatch, with a `glass`
+Generate it once, on this host, before the first dispatch, with a `shielded_csv`
 built from the release for this host's system (as for the identity below)
 and copied there for the purpose. Keygen builds the eighty subtrees one
 after another on one thread, about 100 minutes, and prints the key last, so
 run it where a dropped connection does not end it (tmux):
 
 ```sh
-install -d -m 700 -o glass-mainnet-node -g glass-mainnet-node \
-  /var/lib/glasscoins/mainnet-validator-key
-GLASS_SERVICE_SEED=$(openssl rand -hex 32) ./glass node keygen \
-  --out /var/lib/glasscoins/mainnet-validator-key/validator.key --leaves 0 5242880 \
-  --data-dir /var/lib/glasscoins/validator-mainnet
-chown -R glass-mainnet-node:glass-mainnet-node \
-  /var/lib/glasscoins/mainnet-validator-key /var/lib/glasscoins/validator-mainnet
-chmod 700 /var/lib/glasscoins/validator-mainnet
+install -d -m 700 -o shielded-csv-mainnet-node -g shielded-csv-mainnet-node \
+  /var/lib/shieldedcsv/mainnet-validator-key
+SHIELDED_CSV_SERVICE_SEED=$(openssl rand -hex 32) ./shielded_csv node keygen \
+  --out /var/lib/shieldedcsv/mainnet-validator-key/validator.key --leaves 0 5242880 \
+  --data-dir /var/lib/shieldedcsv/validator-mainnet
+chown -R shielded-csv-mainnet-node:shielded-csv-mainnet-node \
+  /var/lib/shieldedcsv/mainnet-validator-key /var/lib/shieldedcsv/validator-mainnet
+chmod 700 /var/lib/shieldedcsv/validator-mainnet
 ```
 
 It prints `service_key = "<98 hex digits>"` last. Set
 `MAINNET_VALIDATOR_SERVICE_KEY` to the digits alone, then delete the copied
-binary, and delete the `GLASS_MAINNET_VALIDATOR_SECRET` repository secret if
+binary, and delete the `SHIELDED_CSV_MAINNET_VALIDATOR_SECRET` repository secret if
 one was ever set: nothing reads it. The seed exists only in that command's
 environment: keep it nowhere. If keygen is interrupted after it wrote the key
 file and before it printed the key, that key has signed nothing: delete the
@@ -241,18 +241,18 @@ settings. Compare the resulting ID privately with both operators.
 
 ```sh
 python3 deploy/mainnet/check-baseline.py
-cargo build --release --locked -p glass-cli
+cargo build --release --locked -p shielded-csv-cli
 stage=$(mktemp -d)
 cp web/client/network.json "$stage/network.json"
 python3 deploy/mainnet/render.py "$stage" "$stage/network.json" "$(git rev-parse --short HEAD)"
-target/release/glass faucet --config "$stage/glass_coins_mainnet.toml" network > "$stage/network-id"
+target/release/shielded_csv faucet --config "$stage/shielded_csv_mainnet.toml" network > "$stage/network-id"
 ```
 
 ## Payout services
 
 The DA node keeps `[bridge] enable = false`. It refuses a funded
 `payout_secret`, and recording-only mode could consume a coin without
-paying BTC. The bundled `glass lightning` refuses mainnet too. **This
+paying BTC. The bundled `shielded_csv lightning` refuses mainnet too. **This
 release includes no mainnet payout signer.** Operators must independently
 supply both compatible services, including their own dedicated funds,
 persistent state and recovery. A staging binary or recording bridge cannot
@@ -292,16 +292,16 @@ caller bypasses the wallet or reuses a previous status.
   `daily_sats = 500000` and `budget_sats` in its status. Check the
   amountless, signed, identity-bearing `scsv1…` request against this
   network and its public courier. Pin its address, mailbox and signed
-  account `identity` from `GlassWallet.parse_request`: a payout coin pays
+  account `identity` from `ShieldedCsvWallet.parse_request`: a payout coin pays
   an address derived from that identity and the payment's note, so a
   request re-signed under another identity is refused. The service may
   re-sign the same request.
-  Lightning uses an ordinary Glass payment and no post token. Operator
+  Lightning uses an ordinary Shielded CSV payment and no post token. Operator
   policy must account for preconfirmation risk.
 
 Both providers must report `opens = "2026-12-25"` for date-based clients
 and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
-Set the same values in `/etc/glasscoins/payouts-mainnet.json`. First start
+Set the same values in `/etc/shieldedcsv/payouts-mainnet.json`. First start
 rejects missing or mismatched times. Verify that each provider independently
 rejects new withdrawals before that instant, including direct requests.
 Before opening, healthy providers give a public bridge response with
@@ -364,12 +364,12 @@ check its example settings against the rendered wallet and Caddy routes.
 
 ## Recovery and verification
 
-The node lives under `/var/lib/glasscoins/node-mainnet`, including its
+The node lives under `/var/lib/shieldedcsv/node-mainnet`, including its
 signed publisher log, ledger and courier. The faucet and names data live
-under `/var/lib/glass-mainnet-faucet`. Keep the wallet, ledger, queues,
+under `/var/lib/shielded-csv-mainnet-faucet`. Keep the wallet, ledger, queues,
 backups, and each names registry's `names.json`, `used.bin` and `escrow/`
 together. Retain the installed configuration, node credentials and root
-record `/etc/glasscoins/network-mainnet` of the network ID, genesis amount
+record `/etc/shieldedcsv/network-mainnet` of the network ID, genesis amount
 and faucet address. The validator's key file, its used marker and its
 leaf stores stay on this host as they are: a lost leaf store cannot be restored from a backup,
 since an older one would sign its used leaves again; lost, this network's
@@ -386,7 +386,7 @@ staging layouts. So the faucet's unit runs
 start, a plain restart included, and the installer runs it before an
 upgrade. Until the campaign ends it refuses `tokens.key` without both
 records, `spent.json` without `issued.json`, and, once the root marker
-`/etc/glasscoins/faucet-mainnet-campaign` exists, any of the three missing
+`/etc/shieldedcsv/faucet-mainnet-campaign` exists, any of the three missing
 or a missing `welcomed.json`. The check writes that marker when it first
 sees all three. It outlives a restore of the faucet's directory, so a
 restore that lost all three is refused too. A window that opened at the

@@ -3,7 +3,7 @@
 //! content they sign, and the courier's signed reads.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example load_data -- [--config node.toml] [--reuse] [--mailboxes N] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
+//! cargo run --release -p shielded-csv-cli --example load_data -- [--config node.toml] [--reuse] [--mailboxes N] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
 //! ```
 //!
 //! Writes `sigils.json` (`[[nullifier, transaction]]`), `cas.json` (`[[key,
@@ -36,15 +36,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use clap::Parser;
-use glass_cli::wallet::NetworkArgs;
-use glass_core::backup::{backup_digest, sign_backup};
-use glass_core::courier::{PublicUrl, authorization, mailbox_message, sign};
-use glass_core::hash::{Untagged, ZERO_DIGEST, hash};
-use glass_core::ledger::StateRoot;
-use glass_core::resource::id::{IDSeed, MailboxOpening, PrivateKey};
-use glass_core::testing::sigil_anchored;
-use glass_core::transaction::{Transaction, TxProof};
-use glass_node::config::Config;
+use shielded_csv_cli::wallet::NetworkArgs;
+use shielded_csv_core::backup::{backup_digest, sign_backup};
+use shielded_csv_core::courier::{PublicUrl, authorization, mailbox_message, sign};
+use shielded_csv_core::hash::{Untagged, ZERO_DIGEST, hash};
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::resource::id::{IDSeed, MailboxOpening, PrivateKey};
+use shielded_csv_core::testing::sigil_anchored;
+use shielded_csv_core::transaction::{Transaction, TxProof};
+use shielded_csv_node::config::Config;
 
 const CONTENT_BYTES: usize = 1024 * 1024;
 /// Backup sizes of the fill keys, cycled: 4 KiB, 32 KiB, 256 KiB, 1 MiB.
@@ -172,7 +172,7 @@ fn fixtures(
     stamp: &std::path::Path,
     expected: &str,
     origin: &str,
-    genesis: glass_core::ledger::LedgerRef,
+    genesis: shielded_csv_core::ledger::LedgerRef,
     seed: u64,
     [sigils, cas_keys, cas_steps, fill_keys]: [u64; 4],
     key_of: impl Fn(u64) -> IDSeed,
@@ -380,7 +380,7 @@ mod tests {
             &format!(
                 "\"{}\"",
                 hex::encode(
-                    glass_core::testing::test_service_key(5)
+                    shielded_csv_core::testing::test_service_key(5)
                         .public_key()
                         .to_bytes()
                 )
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn reuse_requires_the_same_counts_and_seed() {
-        let out = std::env::temp_dir().join(format!("glass-load-{}", rand::random::<u64>()));
+        let out = std::env::temp_dir().join(format!("shielded-csv-load-{}", rand::random::<u64>()));
         fs::create_dir(&out).unwrap();
         let config = out.join("node.toml");
         fs::write(&config, node_toml()).unwrap();
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn reuse_regenerates_sigils_after_a_marker_change() {
-        let out = std::env::temp_dir().join(format!("glass-load-{}", rand::random::<u64>()));
+        let out = std::env::temp_dir().join(format!("shielded-csv-load-{}", rand::random::<u64>()));
         fs::create_dir(&out).unwrap();
         let config = out.join("node.toml");
         let template = node_toml();

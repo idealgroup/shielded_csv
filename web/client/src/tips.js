@@ -14,7 +14,7 @@ const HANDLE = /^[A-Za-z0-9_]{1,15}$/;
 // a handle, then lowercased; null for anything else. Nothing is cut short or
 // mended to fit: a handle too long, or with anything else in it, is
 // refused, since reading it as a shorter one would pay someone else.
-// (`glass_wallet::names::normalise_handle` reads it the same way.)
+// (`shielded_csv_wallet::names::normalise_handle` reads it the same way.)
 export function normaliseHandle(value) {
   const text = String(value ?? "").trim();
   const handle = text.startsWith("@") ? text.slice(1) : text;
@@ -251,7 +251,7 @@ export function shortDate(seconds) {
 
 // A sent tip, as Activity shows it: its label, the line under it and, while
 // it is in escrow, when it comes back. `tip` is `{ handle, status?,
-// expires_at? }`: an escrowed tip (`GlassWallet.tips`) has a status, a
+// expires_at? }`: an escrowed tip (`ShieldedCsvWallet.tips`) has a status, a
 // direct one none. An escrowed tip is `landing` until the tip service holds
 // it (it is final and handed over), and only then waits for a claim.
 export function tipLabel(tip) {
@@ -282,7 +282,7 @@ export function tipRevocable(tip) {
 }
 
 // Activity's transfers with each sent tip marked (`tip`): an escrowed tip
-// with its escrow's state, by its payment id (`tips`, `GlassWallet.tips`);
+// with its escrow's state, by its payment id (`tips`, `ShieldedCsvWallet.tips`);
 // any other by the handle its payment recorded when paid (`tipHandle`,
 // activity.js), which forgetting the handle's kept bundle leaves as it is.
 export function markTips(transfers, tips) {
@@ -509,7 +509,7 @@ export function releases(error) {
 // an answer settles only the question of the same restore, and stands only
 // while the wallet that restore installed is the one installed
 // (`restoreShown`).
-export const RESTORE_KEY = "glass_x_restore";
+export const RESTORE_KEY = "shielded_csv_x_restore";
 export const RESTORE_ASKED = "ask";
 export const RESTORE_NONE = "none";
 export const RESTORE_OWED = "owed";
@@ -1055,7 +1055,7 @@ const NAME_CHARS = 64;
 
 // A display name as a remote party gave it (the tip service's profile or
 // lookup, or one saved from either), for showing, cleaned as the service and
-// the wallet clean it (glass_wallet::names::display_name): control
+// the wallet clean it (shielded_csv_wallet::names::display_name): control
 // characters, the zero-width space, the direction marks, the bidi
 // embeddings, overrides and isolates, and the byte-order mark dropped, so a
 // name cannot reorder or hide what is shown beside it; the zero-width joiner

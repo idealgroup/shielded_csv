@@ -1,11 +1,11 @@
 //! Helpers shared by the CLI's integration tests.
 
-use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::{Ledger, SigilStore, StateRoot};
-use glass_core::relations::AccountProver;
-use glass_core::relations::landing::Landing;
-use glass_core::relations::prepare::PrepareStatement;
-use glass_wallet::Wallet;
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::ledger::{Ledger, SigilStore, StateRoot};
+use shielded_csv_core::relations::AccountProver;
+use shielded_csv_core::relations::landing::Landing;
+use shielded_csv_core::relations::prepare::PrepareStatement;
+use shielded_csv_wallet::Wallet;
 
 /// Where `wallet`'s pending sigil landed in `ledger`: its published record
 /// after the statement's excluded anchor, its block the newest of its own

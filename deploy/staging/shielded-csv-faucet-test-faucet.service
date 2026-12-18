@@ -1,0 +1,37 @@
+[Unit]
+Description=Shielded CSV staging faucet (campaign sign-ins and welcomes)
+After=network-online.target shielded-csv-faucet-test-node.service
+Wants=network-online.target
+Requires=shielded-csv-faucet-test-node.service
+PartOf=shielded-csv-faucet-test-node.service
+
+[Service]
+User=shielded-csv-faucet-test
+# The OAuth client secrets, SHIELDED_CSV_FAUCET_GITHUB_SECRET and
+# SHIELDED_CSV_FAUCET_X_SECRET, made on the host by hand; no deploy writes this file.
+EnvironmentFile=-/etc/shielded-csv-faucet-test/faucet.env
+ExecStart=/opt/shielded-csv-faucet-test/shielded_csv faucet --config /opt/shielded-csv-faucet-test/shielded_csv.toml
+# The CLI wallet's keyfile ([wallet] keyfile), unused by the faucet, goes
+# with every start: the directory is emptied before the faucet starts,
+# whatever systemd left in it.
+RuntimeDirectory=shielded-csv-faucet-test-faucet
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/find /run/shielded-csv-faucet-test-faucet -mindepth 1 -delete
+# Kept across upgrades and restarts, and writable under ProtectSystem=strict.
+# An explicit reset sets them aside (restart-node.sh).
+# - /var/lib/shielded-csv-faucet-test/faucet ([faucet] data_dir): the faucet's
+#   wallet, which the network's genesis deposit pays, made by the deploy
+#   before the node first starts, and its token secret and enrolment records.
+# - /var/lib/shielded-csv-faucet-test/names ([names] data_dir): the names service's
+#   registry and the escrowed tips' accounts.
+StateDirectory=shielded-csv-faucet-test/faucet shielded-csv-faucet-test/names
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

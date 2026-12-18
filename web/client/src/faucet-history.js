@@ -2,7 +2,7 @@ import { keepRequestHistory } from "./request-history.js";
 import { preserveFaucetOwnership } from "./faucet-asks.js";
 import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 
-const REQUESTS_KEY = "glass_requests";
+const REQUESTS_KEY = "shielded_csv_requests";
 const readJson = (storage, key, fallback) => {
   const raw = storage.getItem(key);
   if (raw === null) return fallback;

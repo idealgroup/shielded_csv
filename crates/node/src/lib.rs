@@ -1,5 +1,5 @@
-//! The Glass Coins node: the DA layer, the publisher, and the HTTP servers
-//! for the proof services, plus the `glass node` command.
+//! The Shielded CSV node: the DA layer, the publisher, and the HTTP servers
+//! for the proof services, plus the `shielded_csv node` command.
 
 pub mod archive;
 pub mod bridge;

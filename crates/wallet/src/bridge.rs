@@ -1,5 +1,5 @@
 //! HTTP client for the bridge, which takes withdrawal claims and pays them
-//! (`glass_node::bridge`); building the claim and checking the
+//! (`shielded_csv_node::bridge`); building the claim and checking the
 //! acknowledgement belong to the wallet.
 
 use std::collections::HashMap;
@@ -10,16 +10,16 @@ use crate::lightning::PayoutClient;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
 use crate::withdrawal_tokens::Gate;
-use glass_core::claim::sigil::Signature;
-use glass_core::claim::withdrawal::{
+use shielded_csv_core::claim::sigil::Signature;
+use shielded_csv_core::claim::withdrawal::{
     ScriptType, WithdrawalClaim, WithdrawalPolicy, WithdrawalWindow,
 };
-use glass_core::hash::Digest;
-use glass_core::relations::AccountProver;
-use glass_core::resource::id::PublicKey;
-use glass_core::resource::value::Value;
-use glass_core::service_url::is_service_url;
-use glass_core::wire;
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::relations::AccountProver;
+use shielded_csv_core::resource::id::PublicKey;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::service_url::is_service_url;
+use shielded_csv_core::wire;
 
 /// Most of a bridge's response the wallet reads. A bridge is configured, not
 /// named by a peer, but a wrong URL must not make the wallet buffer an
@@ -62,7 +62,7 @@ pub struct BridgeStatus {
 }
 
 /// A payout record with the destination, value and record time. The bridge
-/// keeps the Glass ledger location private because a payout's withdrawal
+/// keeps the Shielded CSV ledger location private because a payout's withdrawal
 /// key is public.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Payout {
@@ -131,7 +131,7 @@ pub enum ClientError {
     /// The bridge's status names no bridge key or no usable Lightning payout
     /// service (whichever this says): withdrawing needs both. A Lightning
     /// URL that is not a service base URL
-    /// ([`glass_core::service_url::is_service_url`], the rule the bridge
+    /// ([`shielded_csv_core::service_url::is_service_url`], the rule the bridge
     /// checks its own against at startup) is none.
     Incomplete(&'static str),
     /// The bridge's post gate would not issue tokens for the post, with its
@@ -292,7 +292,7 @@ struct WireTokens {
 /// A bridge's `/status` answer as the wallet reads it
 /// ([`BridgeClient::status`]): refused unless it names the bridge's key and a
 /// Lightning payout service URL that is a service base URL
-/// ([`glass_core::service_url::is_service_url`]), and its policy parses. The
+/// ([`shielded_csv_core::service_url::is_service_url`]), and its policy parses. The
 /// browser asks this of a status before it offers Withdraw, so it offers
 /// Withdraw only for a status every withdrawal would accept; a body longer
 /// than [`MAX_RESPONSE_BYTES`], which no withdrawal reads, is refused too
@@ -752,7 +752,7 @@ mod tests {
         };
         let too_long = format!(
             "https://example.com/{}",
-            "x".repeat(glass_core::service_url::MAX_SERVICE_URL_BYTES)
+            "x".repeat(shielded_csv_core::service_url::MAX_SERVICE_URL_BYTES)
         );
         for url in [
             "",
@@ -801,7 +801,7 @@ mod tests {
             "epoch": "1",
             "key": "02aa",
             "tokens": 3,
-            "require": ["#glass"],
+            "require": ["#ShieldedCSV"],
         });
         let expected: Gate = serde_json::from_value(gate.clone()).unwrap();
         let full = serde_json::json!({

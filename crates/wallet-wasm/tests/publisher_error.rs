@@ -4,8 +4,8 @@
 #[path = "../src/errors.rs"]
 mod errors;
 
-use glass_wallet::publisher::ClientError;
-use glass_wallet::service::Error;
+use shielded_csv_wallet::publisher::ClientError;
+use shielded_csv_wallet::service::Error;
 
 #[test]
 fn permanent_publisher_capacity_has_a_distinct_browser_code() {
@@ -32,7 +32,7 @@ fn permanent_publisher_capacity_has_a_distinct_browser_code() {
 
 #[test]
 fn another_service_cannot_impersonate_a_permanent_publisher_refusal() {
-    let refusal = Error::Courier(glass_wallet::courier::ClientError::Rejected {
+    let refusal = Error::Courier(shielded_csv_wallet::courier::ClientError::Rejected {
         status: 507,
         message: "persistence-required: configure durable publisher storage".into(),
     });
@@ -43,7 +43,7 @@ fn another_service_cannot_impersonate_a_permanent_publisher_refusal() {
 
 #[test]
 fn names_codes_come_from_documented_status_and_word_pairs_only() {
-    use glass_wallet::names::ClientError as Names;
+    use shielded_csv_wallet::names::ClientError as Names;
     let refused = |status, error: &str| {
         Error::Names(Names::Refused {
             status,

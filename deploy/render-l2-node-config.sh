@@ -11,7 +11,7 @@
 # (network-identity.py) and the node's installed config from <output>:
 # whatever the substitution does, the app and its node are built from the
 # same text. .github/workflows/deploy-mainnet.yml renders
-# deploy/glass_coins_mainnet.toml with it, from that Environment's MAINNET_*
+# deploy/shielded_csv_mainnet.toml with it, from that Environment's MAINNET_*
 # settings under these names; DEPLOY_HOST there names the public wallet,
 # independent of the SSH target. The output holds public values only; it is
 # still written private (umask 077), and a partial file is never left at

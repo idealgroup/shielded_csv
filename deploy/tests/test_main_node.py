@@ -2,7 +2,7 @@
 started is never reset by a deploy, and a new one starts only under a new
 nonce, with the start permit the node needs to start a ledger from nothing.
 Runs the script against a temporary directory with stand-ins for systemd,
-the node, curl and `glass faucet address`; no host service is touched."""
+the node, curl and `shielded_csv faucet address`; no host service is touched."""
 import getpass
 import grp
 import hashlib
@@ -18,46 +18,46 @@ from deploy_test_support import ROOT, workflow_step
 from l2_deploy_test_support import Host
 
 SCRIPT = ROOT / 'deploy/install-node.sh'
-UNIT = ROOT / 'deploy/glasscoins-node.service'
-CONFIG = (ROOT / 'deploy/glass_coins.toml').read_text()
+UNIT = ROOT / 'deploy/shieldedcsv-node.service'
+CONFIG = (ROOT / 'deploy/shielded_csv.toml').read_text()
 NONCE = re.search(r'(?m)^nonce = "([0-9a-f]{64})"$', CONFIG).group(1)
 AMOUNT = re.search(r'(?m)^amount = ([0-9]+)$', CONFIG).group(1)
-PERMIT = '/var/lib/glasscoins/permit/first-start'
+PERMIT = '/var/lib/shieldedcsv/permit/first-start'
 OTHER_NONCE = '11' * 32
 FIRST, SECOND, ELSEWHERE, OLD = 'cd' * 32, 'ce' * 32, 'ef' * 32, 'aa' * 32
 STAMP = re.compile(r'^(node|faucet)\.bak-[0-9]{8}T[0-9]{6}Z$')
 
-# The identity `glass faucet network` prints for a config's nonce under a
+# The identity `shielded_csv faucet network` prints for a config's nonce under a
 # binary of consensus `version`: what the stand-in below prints.
 def identity(nonce, version='24'):
     return hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest()
 
 
-# `glass faucet network`: prints the identity of the config's nonce under
-# the consensus version GLASS_VERSION (24 by default), logging nothing.
-# `glass faucet address`: prints the keyfile's address, making the keyfile
-# (from NEW_ADDRESS) when there is none. GLASS_ADDRESS=fail refuses, as the
+# `shielded_csv faucet network`: prints the identity of the config's nonce under
+# the consensus version SHIELDED_CSV_VERSION (24 by default), logging nothing.
+# `shielded_csv faucet address`: prints the keyfile's address, making the keyfile
+# (from NEW_ADDRESS) when there is none. SHIELDED_CSV_ADDRESS=fail refuses, as the
 # command does for a keyfile of an older format or another network, with
 # nothing on stdout; `other` prints another address; `garbled` makes the
-# wallet and prints no address. GLASS_INSTALLED_ADDRESS applies the same
+# wallet and prints no address. SHIELDED_CSV_INSTALLED_ADDRESS applies the same
 # modes to the installed binary instead of the candidate.
-FAKE_GLASS = r'''#!/usr/bin/env python3
+FAKE_SHIELDED_CSV = r'''#!/usr/bin/env python3
 import hashlib, json, os, pathlib, re, sys
 args = sys.argv[1:]
 config = pathlib.Path(args[args.index('--config') + 1]).read_text()
 if args[-1] == 'network':
     nonce = re.search(r'(?m)^nonce = "(.*)"$', config.split('\n[', 1)[0]).group(1)
-    version = os.environ.get('GLASS_VERSION', '24')
+    version = os.environ.get('SHIELDED_CSV_VERSION', '24')
     print(hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest())
     sys.exit(0)
-with open(os.environ['GLASS_LOG'], 'a') as log:
+with open(os.environ['SHIELDED_CSV_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\n')
 if os.environ.get('RECOVER_CHECK_LOCK') and json.loads(pathlib.Path(os.environ['HOST_STATE']).read_text())['faucet_active']:
     sys.exit('faucet owns the wallet lock')
 directory = re.search(r'(?ms)^\[faucet\]$.*?^data_dir = "(.*?)"$', config).group(1)
 keyfile = pathlib.Path(directory) / 'wallet/wallet.bin'
-mode = os.environ.get('GLASS_INSTALLED_ADDRESS' if pathlib.Path(sys.argv[0]).name == 'glass'
-                      else 'GLASS_ADDRESS', '')
+mode = os.environ.get('SHIELDED_CSV_INSTALLED_ADDRESS' if pathlib.Path(sys.argv[0]).name == 'shielded_csv'
+                      else 'SHIELDED_CSV_ADDRESS', '')
 if mode == 'fail':
     print('Error: the faucet keyfile is of an older format', file=sys.stderr)
     sys.exit(1)
@@ -92,9 +92,9 @@ SYSTEMCTL = r'''#!/usr/bin/env python3
 import json, os, pathlib, re, sys
 args = sys.argv[1:]
 refused = pathlib.Path(os.environ['NODE_LOG'] + '.refused')
-if args[-1] == 'glasscoins-faucet':
+if args[-1] == 'shieldedcsv-faucet':
     path = pathlib.Path(os.environ['HOST_STATE'])
-    loaded = (pathlib.Path(os.environ['GLASS_UNIT_DIR']) / 'glasscoins-faucet.service').exists()
+    loaded = (pathlib.Path(os.environ['SHIELDED_CSV_UNIT_DIR']) / 'shieldedcsv-faucet.service').exists()
     state = json.loads(path.read_text())
     state['calls'].append(['systemctl', *args])
     status = 0
@@ -115,8 +115,8 @@ if args[-1] == 'glasscoins-faucet':
         raise AssertionError(args)
     path.write_text(json.dumps(state))
     sys.exit(status)
-if args[:1] in (['start'], ['restart']) and args[-1] == 'glasscoins-node':
-    config = (pathlib.Path(os.environ['GLASS_ETC']) / 'glass_coins.toml').read_text()
+if args[:1] in (['start'], ['restart']) and args[-1] == 'shieldedcsv-node':
+    config = (pathlib.Path(os.environ['SHIELDED_CSV_ETC']) / 'shielded_csv.toml').read_text()
     head = config.split('\n[', 1)[0]
     nonce = re.search(r'(?m)^nonce = "(.*)"$', head).group(1)
     permit = pathlib.Path(re.search(r'(?m)^ledger_start_permit = "(.*)"$', head).group(1))
@@ -145,7 +145,7 @@ if args[:1] in (['start'], ['restart']) and args[-1] == 'glasscoins-node':
         refused.write_text('77' if outcome == 'refused' else candidate_status)
     else:
         refused.unlink(missing_ok=True)
-elif refused.exists() and args[-1] == 'glasscoins-node':
+elif refused.exists() and args[-1] == 'shieldedcsv-node':
     if args[:1] == ['is-failed']:
         sys.exit(0)
     if args[:3] == ['show', '-p', 'ExecMainStatus']:
@@ -164,8 +164,8 @@ mock = os.environ['MOCK_CURL']
 os.execv(mock, [mock, *sys.argv[1:]])
 '''
 
-STAGED = ['glasscoins-node.service', 'glasscoins-faucet.service', 'glasscoins-prune',
-          'glasscoins-prune.service', 'glasscoins-prune.timer']
+STAGED = ['shieldedcsv-node.service', 'shieldedcsv-faucet.service', 'shieldedcsv-prune',
+          'shieldedcsv-prune.service', 'shieldedcsv-prune.timer']
 
 
 class MainNode(unittest.TestCase):
@@ -182,14 +182,14 @@ class MainNode(unittest.TestCase):
         for name, text in [('systemctl', SYSTEMCTL), ('curl', CURL)]:
             (self.wrap / name).write_text(text)
             (self.wrap / name).chmod(0o755)
-        # The start permit, /var/lib/glasscoins/permit/first-start on the host.
+        # The start permit, /var/lib/shieldedcsv/permit/first-start on the host.
         self.permit_dir = self.var / 'permit'
         self.permit = self.permit_dir / 'first-start'
         self.node_log = self.base / 'node.log'
         self.records = self.base / 'deploy-state'
         self.record = self.records / 'network'
         self.retired = self.records / 'retired-networks'
-        self.log = self.base / 'glass.log'
+        self.log = self.base / 'shielded_csv.log'
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -200,19 +200,19 @@ class MainNode(unittest.TestCase):
         self.setUp()
 
     def staged(self, nonce=NONCE, change=None):
-        config = CONFIG.replace('/var/lib/glasscoins/', f'{self.var}/')
+        config = CONFIG.replace('/var/lib/shieldedcsv/', f'{self.var}/')
         config = config.replace(f'nonce = "{NONCE}"', f'nonce = "{nonce}"')
         return change(config) if change else config
 
     def run_script(self, statuses='0', nonce=NONCE, change=None, new_address=FIRST, build='1',
-                   faucet_active=True, **env):
+                   faucet_active=True, user=None, **env):
         """One deploy: stage the files and run the script on the stand-in
         host, whose node exits with `statuses` (see l2_deploy_test_support).
         `build` tells the staged binary apart from an installed one."""
-        (self.stage / 'glass_coins.toml').write_text(self.staged(nonce, change))
-        (self.stage / 'glass').write_text(f'{FAKE_GLASS}# build {build}\n')
-        (self.stage / 'glass').chmod(0o755)
-        (self.stage / 'node.env').write_text('GLASS_DA_SECRET=00\n')
+        (self.stage / 'shielded_csv.toml').write_text(self.staged(nonce, change))
+        (self.stage / 'shielded_csv').write_text(f'{FAKE_SHIELDED_CSV}# build {build}\n')
+        (self.stage / 'shielded_csv').chmod(0o755)
+        (self.stage / 'node.env').write_text('SHIELDED_CSV_DA_SECRET=00\n')
         for name in STAGED:
             (self.stage / name).write_text((ROOT / 'deploy' / name).read_text())
         self.host.state.write_text(json.dumps(dict(calls=[], clock=0, curls=0, restarts=0,
@@ -222,11 +222,11 @@ class MainNode(unittest.TestCase):
         Path(f'{self.node_log}.refused').unlink(missing_ok=True)
         return self.host.run(
             SCRIPT, self.stage, EXIT_STATUS=statuses, NEW_ADDRESS=new_address,
-            GLASS_ETC=str(self.etc), GLASS_NODE_DIR=str(self.var / 'node'),
-            GLASS_RECORD_DIR=str(self.records), GLASS_BIN_DIR=str(self.bin),
-            GLASS_UNIT_DIR=str(self.units), GLASS_USER=getpass.getuser(),
-            GLASS_GROUP=grp.getgrgid(os.getgid()).gr_name, GLASS_LOG=str(self.log),
-            GLASS_PERMIT_DIR=str(self.permit_dir), NODE_LOG=str(self.node_log),
+            SHIELDED_CSV_ETC=str(self.etc), SHIELDED_CSV_NODE_DIR=str(self.var / 'node'),
+            SHIELDED_CSV_RECORD_DIR=str(self.records), SHIELDED_CSV_BIN_DIR=str(self.bin),
+            SHIELDED_CSV_UNIT_DIR=str(self.units), SHIELDED_CSV_USER=user or getpass.getuser(),
+            SHIELDED_CSV_GROUP=grp.getgrgid(os.getgid()).gr_name, SHIELDED_CSV_LOG=str(self.log),
+            SHIELDED_CSV_PERMIT_DIR=str(self.permit_dir), NODE_LOG=str(self.node_log),
             MOCK_SYSTEMCTL=str(self.host.bin / 'systemctl'), MOCK_CURL=str(self.host.bin / 'curl'),
             PATH=f"{self.wrap}:{self.host.env['PATH']}",
             DATE_COUNTER=str(self.base / 'date-counter'), **env)
@@ -244,11 +244,11 @@ class MainNode(unittest.TestCase):
 
     def node_actions(self):
         return [call[1] for call in self.calls()
-                if call[0] == 'systemctl' and call[-1] == 'glasscoins-node']
+                if call[0] == 'systemctl' and call[-1] == 'shieldedcsv-node']
 
     def faucet_actions(self):
         actions = [call[1] for call in self.calls() if call[0] == 'systemctl'
-                   and call[-1] == 'glasscoins-faucet' and call[1] != 'reset-failed']
+                   and call[-1] == 'shieldedcsv-faucet' and call[1] != 'reset-failed']
         # Readiness queries after the restart are separate from the initial
         # activity check which determines whether the installer should restore it.
         return actions[:1] + [action for action in actions[1:] if action != 'is-active']
@@ -257,7 +257,7 @@ class MainNode(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def recipient(self):
-        return re.search(r'(?m)^recipient = "(.*)"$', (self.etc / 'glass_coins.toml').read_text()).group(1)
+        return re.search(r'(?m)^recipient = "(.*)"$', (self.etc / 'shielded_csv.toml').read_text()).group(1)
 
     def record_of(self, nonce, recipient, version='24'):
         return f'network={identity(nonce, version)}\nnonce={nonce}\nrecipient={recipient}\namount={AMOUNT}\n'
@@ -320,25 +320,25 @@ class MainNode(unittest.TestCase):
             'node/courier/mailbox': 'mail',
             **self.checkpoint(),
         })
-        # Names glasscoins-prune takes for backups; the permit's directory
+        # Names shieldedcsv-prune takes for backups; the permit's directory
         # is not one of them.
         backups = sorted(p.name for p in self.var.glob('*.bak-*'))
         self.assertEqual(len(backups), 2)
         for name in backups:
             self.assertRegex(name, STAMP)
-        self.assertIn('for d in /var/lib/glasscoins/*.bak-*; do', (ROOT / 'deploy/glasscoins-prune').read_text())
+        self.assertIn('for d in /var/lib/shieldedcsv/*.bak-*; do', (ROOT / 'deploy/shieldedcsv-prune').read_text())
         self.assertTrue(self.permit_dir.is_dir())
         self.assertEqual(self.permit_dir.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.permit_dir.stat().st_uid, os.getuid())
         self.assertEqual(self.record.read_text(), self.record_of(NONCE, FIRST))
         self.assertEqual(self.recipient(), FIRST)
-        self.assertNotIn('recipient = "FAUCET_ADDRESS"', (self.etc / 'glass_coins.toml').read_text())
-        self.assertFalse((self.etc / 'glass_coins.toml.new').exists())
+        self.assertNotIn('recipient = "FAUCET_ADDRESS"', (self.etc / 'shielded_csv.toml').read_text())
+        self.assertFalse((self.etc / 'shielded_csv.toml.new').exists())
         # The permit is synced before the record, the record before the
         # config naming it is installed, and both before the node starts.
         calls = self.calls()
-        start = calls.index(['systemctl', 'start', 'glasscoins-node'])
-        installed = calls.index(['sync', str(self.etc / 'glass_coins.toml'), str(self.etc)])
+        start = calls.index(['systemctl', 'start', 'shieldedcsv-node'])
+        installed = calls.index(['sync', str(self.etc / 'shielded_csv.toml'), str(self.etc)])
         self.assertEqual(len(self.permit_syncs()), 1)
         self.assertEqual(len(self.record_syncs()), 1)
         self.assertLess(self.permit_syncs()[0], self.record_syncs()[0])
@@ -355,10 +355,10 @@ class MainNode(unittest.TestCase):
         self.assertNotIn('restart', self.node_actions())
         self.assertLess(self.node_actions().index('stop'), self.node_actions().index('start'))
         self.assertEqual(len(self.address_calls()), 1)
-        for name in ['glasscoins-node.service', 'glasscoins-faucet.service']:
+        for name in ['shieldedcsv-node.service', 'shieldedcsv-faucet.service']:
             self.assertTrue((self.units / name).exists())
-        self.assertFalse((self.units / 'glasscoins-prune.timer').exists())
-        self.assertFalse((self.bin / 'glasscoins-node-guard').exists())
+        self.assertFalse((self.units / 'shieldedcsv-prune.timer').exists())
+        self.assertFalse((self.bin / 'shieldedcsv-node-guard').exists())
         self.assertTrue((self.etc / 'node.env').exists())
         self.assertFalse((self.stage / 'node.env').exists())
 
@@ -405,7 +405,7 @@ class MainNode(unittest.TestCase):
                     self.started()
                     before = self.everything()
                     result = self.run_script(change=lambda c: c.replace('retention = 400', 'retention = 500'),
-                                             build='2', GLASS_ADDRESS=mode, faucet_active=active)
+                                             build='2', SHIELDED_CSV_ADDRESS=mode, faucet_active=active)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('Could not verify the faucet wallet', result.stderr)
                     self.assertIn('Nothing was reset', result.stderr)
@@ -413,9 +413,9 @@ class MainNode(unittest.TestCase):
                     self.assertEqual(self.node_actions(), ['is-active'] if active else [])
                     self.assertEqual(self.faucet_actions(), ['is-active', 'stop'] + (['start'] if active else []))
                     self.assertEqual(self.host.read()['faucet_active'], active)
-                    expected = [['faucet', '--config', str(self.etc / 'glass_coins.toml.new'), 'address']]
+                    expected = [['faucet', '--config', str(self.etc / 'shielded_csv.toml.new'), 'address']]
                     if active:
-                        expected.append(['faucet', '--config', str(self.etc / 'glass_coins.toml'), 'address'])
+                        expected.append(['faucet', '--config', str(self.etc / 'shielded_csv.toml'), 'address'])
                         self.assertIn('Started the previously running faucet', result.stderr)
                     self.assertEqual(self.address_calls(), expected)
 
@@ -436,7 +436,7 @@ class MainNode(unittest.TestCase):
                 self.fresh()
                 self.started()
                 before = self.everything()
-                result = self.run_script(build='2', GLASS_ADDRESS='fail', GLASS_INSTALLED_ADDRESS=mode)
+                result = self.run_script(build='2', SHIELDED_CSV_ADDRESS='fail', SHIELDED_CSV_INSTALLED_ADDRESS=mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('could not verify the recorded faucet wallet', result.stderr)
                 self.assertEqual(self.everything(), before)
@@ -448,7 +448,7 @@ class MainNode(unittest.TestCase):
         before = self.everything()
         result = self.run_script(build='2', FAUCET_STOP_FAIL='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Could not stop glasscoins-faucet', result.stderr)
+        self.assertIn('Could not stop shieldedcsv-faucet', result.stderr)
         self.assertEqual(self.everything(), before)
         self.assertEqual(self.faucet_actions(), ['is-active', 'stop', 'show'])
         self.assertEqual(self.address_calls(), [])
@@ -457,7 +457,7 @@ class MainNode(unittest.TestCase):
     def test_the_deploy_reports_a_failed_faucet_restore(self):
         self.started()
         before = self.everything()
-        result = self.run_script(build='2', GLASS_ADDRESS='fail', FAUCET_START_FAIL='1')
+        result = self.run_script(build='2', SHIELDED_CSV_ADDRESS='fail', FAUCET_START_FAIL='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Could not start the previously running faucet', result.stderr)
         self.assertEqual(self.everything(), before)
@@ -474,16 +474,25 @@ class MainNode(unittest.TestCase):
                     self.record.write_text(self.record.read_text().replace(f'nonce={NONCE}', f'nonce={OTHER_NONCE}'))
                 before = self.everything()
                 result = self.run_script(nonce=OTHER_NONCE if mode == 'different nonce' else NONCE,
-                                         GLASS_VERSION='25' if mode == 'different version' else '24',
-                                         GLASS_REQUIRE_EXISTING_NETWORK='yes' if mode == 'invalid flag' else '1')
-                self.assert_refused_before_anything_changes(result, before, 'GLASS_REQUIRE_EXISTING_NETWORK')
+                                         SHIELDED_CSV_VERSION='25' if mode == 'different version' else '24',
+                                         SHIELDED_CSV_REQUIRE_EXISTING_NETWORK='yes' if mode == 'invalid flag' else '1')
+                self.assert_refused_before_anything_changes(result, before, 'SHIELDED_CSV_REQUIRE_EXISTING_NETWORK')
                 if mode in ('different nonce', 'different version'):
                     self.assertIn('Deploy from main with reset_network=true', result.stderr)
+
+    def test_a_host_without_the_services_user_is_refused_before_anything_changes(self):
+        for require_existing in ['0', '1']:
+            with self.subTest(require_existing=require_existing):
+                self.fresh()
+                before = self.everything()
+                result = self.run_script(user='no-such-shielded-csv-user',
+                                         SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=require_existing)
+                self.assert_refused_before_anything_changes(result, before, 'no user no-such-shielded-csv-user')
 
     def test_preserve_mode_allows_a_redeploy_of_the_recorded_network(self):
         self.started()
         before = self.snapshot()
-        result = self.run_script(GLASS_REQUIRE_EXISTING_NETWORK='1')
+        result = self.run_script(SHIELDED_CSV_REQUIRE_EXISTING_NETWORK='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.node_starts(), [('restart', None, 'resumed')])
@@ -502,7 +511,7 @@ class MainNode(unittest.TestCase):
                     self.assertIn(f'exit status {status}', result.stderr)
                     self.assertEqual('no ledger checkpoint and no start permit' in result.stderr, status == '77')
                     self.assertIn('never starts a started network over', result.stderr)
-                    self.assertIn('new nonce in deploy/glass_coins.toml', result.stderr)
+                    self.assertIn('new nonce in deploy/shielded_csv.toml', result.stderr)
                     self.assertEqual((self.files(self.var), self.files(self.records)), before)
                     self.assertEqual(list(self.var.glob('*.bak-2026110[2-9]*')), [])
                     self.assertEqual(self.recipient(), FIRST)
@@ -532,10 +541,10 @@ class MainNode(unittest.TestCase):
                 self.fresh()
                 self.started()
                 if not unit_present:
-                    (self.units / 'glasscoins-faucet.service').unlink()
-                (self.bin / 'glasscoins-prune').write_text('previous pruner')
-                (self.units / 'glasscoins-prune.service').write_text('previous prune service')
-                (self.units / 'glasscoins-prune.timer').write_text('previous prune timer')
+                    (self.units / 'shieldedcsv-faucet.service').unlink()
+                (self.bin / 'shieldedcsv-prune').write_text('previous pruner')
+                (self.units / 'shieldedcsv-prune.service').write_text('previous prune service')
+                (self.units / 'shieldedcsv-prune.timer').write_text('previous prune timer')
                 before = self.everything()
 
                 result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65', faucet_active=False)
@@ -548,12 +557,12 @@ class MainNode(unittest.TestCase):
                 self.assertFalse(self.host.read()['faucet_active'])
                 self.assertEqual(len(self.address_calls()), 1)
                 self.assertEqual(self.everything(), before)
-                self.assertFalse(any('glasscoins-prune.timer' in call for call in self.calls()))
+                self.assertFalse(any('shieldedcsv-prune.timer' in call for call in self.calls()))
 
     def test_failed_candidate_node_does_not_start_an_unverified_previous_faucet(self):
         self.started()
         before = self.files(self.var)
-        result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65', GLASS_INSTALLED_ADDRESS='other')
+        result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65', SHIELDED_CSV_INSTALLED_ADDRESS='other')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('could not verify the recorded faucet wallet', result.stderr)
         self.assertNotIn('Started the previously running faucet', result.stderr)
@@ -592,7 +601,7 @@ class MainNode(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     for message in ['exit status 77', 'no ledger checkpoint and no start permit',
                                     'Nothing was reset', 'no new wallet or start permit',
-                                    'never starts a started network over', 'new nonce in deploy/glass_coins.toml']:
+                                    'never starts a started network over', 'new nonce in deploy/shielded_csv.toml']:
                         self.assertIn(message, result.stderr)
                     # Nothing moved, no permit written or removed, the
                     # record untouched; the node's refusal ended the wait.
@@ -631,14 +640,14 @@ class MainNode(unittest.TestCase):
         # Retired, then stopped, then the permit, then the record.
         calls = self.calls()
         retired = calls.index(['sync', str(self.retired), str(self.records), str(self.base)])
-        stop = calls.index(['systemctl', 'stop', 'glasscoins-node'])
+        stop = calls.index(['systemctl', 'stop', 'shieldedcsv-node'])
         self.assertLess(retired, stop)
         self.assertLess(stop, self.permit_syncs()[0])
         self.assertLess(self.permit_syncs()[0], self.record_syncs()[0])
 
     def test_a_consensus_bump_under_the_same_nonce_starts_a_new_network(self):
         self.started()
-        result = self.run_script(new_address=SECOND, build='2', GLASS_VERSION='25')
+        result = self.run_script(new_address=SECOND, build='2', SHIELDED_CSV_VERSION='25')
         self.assertEqual(result.returncode, 0, result.stderr)
         files = self.files(self.var)
         self.assertEqual(files['node.bak-20261102T000000Z/archive/ledger.bin'], 'this network')
@@ -651,7 +660,7 @@ class MainNode(unittest.TestCase):
         # The permit names the nonce, which the node checks; it is consumed.
         self.assertEqual(self.node_starts(), [('start', NONCE + '\n', 'initialised')])
         self.assertFalse(self.permit.exists())
-        self.assertTrue((self.bin / 'glass').read_text().endswith('# build 2\n'))
+        self.assertTrue((self.bin / 'shielded_csv').read_text().endswith('# build 2\n'))
         # A rollback to the binary before, under the same config, names the
         # retired network.
         before = self.everything()
@@ -711,11 +720,11 @@ class MainNode(unittest.TestCase):
     def test_the_checked_in_config_names_the_permit_outside_every_moved_directory(self):
         head = CONFIG.split('\n[', 1)[0]
         self.assertIn(f'\nledger_start_permit = "{PERMIT}"\n', head)
-        self.assertIn(f'GLASS_PERMIT_DIR:-{PERMIT.rsplit("/", 1)[0]}}}', SCRIPT.read_text())
+        self.assertIn(f'SHIELDED_CSV_PERMIT_DIR:-{PERMIT.rsplit("/", 1)[0]}}}', SCRIPT.read_text())
         for section in ['faucet', 'courier', 'archive', 'vrpc', 'publisher']:
             directory = re.search(rf'(?ms)^\[{section}\]$.*?^data_dir = "(.*?)"$', CONFIG).group(1)
             self.assertFalse(PERMIT.startswith(directory + '/'), section)
-        self.assertFalse(PERMIT.startswith('/var/lib/glasscoins/node/'))
+        self.assertFalse(PERMIT.startswith('/var/lib/shieldedcsv/node/'))
         self.assertNotRegex(PERMIT, r'\.bak-')
 
     def test_a_started_network_keeps_its_amount_and_an_unreadable_record_stops_the_deploy(self):
@@ -761,8 +770,8 @@ class MainNode(unittest.TestCase):
                     self.assertFalse((self.var / 'node/archive/state.bin').exists())
                     if lose_config:
                         # As if cut short between the record and the config.
-                        (self.etc / 'glass_coins.toml').unlink()
-                        (self.units / 'glasscoins-faucet.service').unlink()
+                        (self.etc / 'shielded_csv.toml').unlink()
+                        (self.units / 'shieldedcsv-faucet.service').unlink()
                     before = self.files(self.var)
                     result = self.run_script(new_address=SECOND)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -790,7 +799,7 @@ class MainNode(unittest.TestCase):
                 try:
                     self.old_network()
                     if cut == 'before the permit':
-                        result = self.run_script(GLASS_ADDRESS='garbled')
+                        result = self.run_script(SHIELDED_CSV_ADDRESS='garbled')
                     else:
                         self.records.write_text('in the way')
                         result = self.run_script()
@@ -798,7 +807,7 @@ class MainNode(unittest.TestCase):
                         self.assertEqual(self.permit.read_text(), NONCE + '\n')
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(self.record.exists())
-                    self.assertFalse((self.etc / 'glass_coins.toml').exists(), 'no config of the old network is left to start')
+                    self.assertFalse((self.etc / 'shielded_csv.toml').exists(), 'no config of the old network is left to start')
                     self.assertEqual(self.node_starts(), [])
                     result = self.run_script(new_address=SECOND)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -889,7 +898,7 @@ class MainNode(unittest.TestCase):
         self.started()
         # The first nonce is retired and the old data set aside, but the
         # deploy stops before the new permit and record.
-        result = self.run_script(nonce=OTHER_NONCE, GLASS_ADDRESS='garbled')
+        result = self.run_script(nonce=OTHER_NONCE, SHIELDED_CSV_ADDRESS='garbled')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.record.read_text(), self.record_of(NONCE, FIRST))
@@ -952,9 +961,9 @@ class MainNode(unittest.TestCase):
         self.log.write_text('')
         return self.host.run(
             ROOT / 'deploy/recover-main-faucet.sh',
-            GLASS_ETC=str(self.etc), GLASS_BIN_DIR=str(self.bin), GLASS_RECORD_DIR=str(self.records),
-            GLASS_FAUCET_DIR=str(self.var / 'faucet'), GLASS_UNIT_DIR=str(self.units),
-            GLASS_LOG=str(self.log), NODE_LOG=str(self.node_log), RECOVER_CHECK_LOCK='1',
+            SHIELDED_CSV_ETC=str(self.etc), SHIELDED_CSV_BIN_DIR=str(self.bin), SHIELDED_CSV_RECORD_DIR=str(self.records),
+            SHIELDED_CSV_FAUCET_DIR=str(self.var / 'faucet'), SHIELDED_CSV_UNIT_DIR=str(self.units),
+            SHIELDED_CSV_LOG=str(self.log), NODE_LOG=str(self.node_log), RECOVER_CHECK_LOCK='1',
             MOCK_SYSTEMCTL=str(self.host.bin / 'systemctl'), MOCK_CURL=str(self.host.bin / 'curl'),
             PATH=f"{self.wrap}:{self.host.env['PATH']}", **env)
 
@@ -967,14 +976,14 @@ class MainNode(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('Verified the recorded genesis recipient', result.stdout)
                 self.assertEqual(self.address_calls(),
-                                 [['faucet', '--config', str(self.etc / 'glass_coins.toml'), 'address']])
+                                 [['faucet', '--config', str(self.etc / 'shielded_csv.toml'), 'address']])
                 self.assertTrue(self.host.read()['faucet_active'])
                 self.assertEqual(self.everything(), before)
 
     def test_recovery_cannot_report_success_after_a_failed_stop_or_wallet_check(self):
         self.started()
-        for failure in ({'FAUCET_STOP_FAIL': '1'}, {'GLASS_INSTALLED_ADDRESS': 'fail'},
-                        {'GLASS_INSTALLED_ADDRESS': 'other'}):
+        for failure in ({'FAUCET_STOP_FAIL': '1'}, {'SHIELDED_CSV_INSTALLED_ADDRESS': 'fail'},
+                        {'SHIELDED_CSV_INSTALLED_ADDRESS': 'other'}):
             with self.subTest(failure=failure):
                 result = self.recover_faucet(**failure)
                 self.assertNotEqual(result.returncode, 0)
@@ -987,7 +996,7 @@ class MainNode(unittest.TestCase):
         payload = step.split("<<'REMOTE'\n", 1)[1].rsplit('\nREMOTE', 1)[0] + '\n'
         self.assertIn('ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" '
                       '"$REQUIRE_EXISTING_NETWORK" <<\'REMOTE\'\n', step)
-        self.assertEqual(payload.split(), ['set', '-e', 'stage=$1', 'GLASS_REQUIRE_EXISTING_NETWORK=$2',
+        self.assertEqual(payload.split(), ['set', '-e', 'stage=$1', 'SHIELDED_CSV_REQUIRE_EXISTING_NETWORK=$2',
                                           'bash', '"$stage/install-node.sh"', '"$stage"'])
         for reset in ['mv ', '.bak-', 'ExecMainStatus', 'faucet address', 'FAUCET_ADDRESS', 'rm ', 'permit']:
             self.assertNotIn(reset, step)
@@ -1000,7 +1009,7 @@ class MainNode(unittest.TestCase):
         for name in STAGED:
             self.assertIn(f'deploy/{name} ', copy)
         self.assertNotIn('guard', copy)
-        self.assertFalse((ROOT / 'deploy/glasscoins-node-guard').exists())
+        self.assertFalse((ROOT / 'deploy/shieldedcsv-node-guard').exists())
         checked = subprocess.run(['bash', '-n', str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
@@ -1009,15 +1018,15 @@ class MainNode(unittest.TestCase):
         self.assertLess(workflow.index('      - name: Check HTTPS'),
                         workflow.index('      - name: Install the backup prune timer'))
         step = workflow_step('Install the backup prune timer')
-        self.assertIn('install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune', step)
-        self.assertIn('"$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer"', step)
-        self.assertIn('systemctl enable --now glasscoins-prune.timer', step)
+        self.assertIn('install -m 755 "$stage/shieldedcsv-prune" /usr/local/bin/shieldedcsv-prune', step)
+        self.assertIn('"$stage/shieldedcsv-prune.service" "$stage/shieldedcsv-prune.timer"', step)
+        self.assertIn('systemctl enable --now shieldedcsv-prune.timer', step)
 
     def test_the_unit_leaves_the_start_to_the_node_and_never_restarts_its_refusal(self):
         unit = UNIT.read_text()
         for directive in ['ExecCondition', 'ExecStartPre']:
             self.assertNotRegex(unit, rf'(?m)^{directive}')
-        self.assertIn('\nExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml\n', unit)
+        self.assertIn('\nExecStart=/usr/local/bin/shielded_csv node --config /etc/shieldedcsv/shielded_csv.toml\n', unit)
         self.assertIn('\nRestart=always\n', unit)
         self.assertIn('\nRestartPreventExitStatus=65 66 77 78\n', unit)
 
@@ -1032,7 +1041,7 @@ class MainNode(unittest.TestCase):
                 directory.mkdir()
                 (directory / 'state.bin').write_text('old ledger')
             script = base / 'prune'
-            script.write_text((ROOT / 'deploy/glasscoins-prune').read_text().replace('/var/lib/glasscoins', str(base)))
+            script.write_text((ROOT / 'deploy/shieldedcsv-prune').read_text().replace('/var/lib/shieldedcsv', str(base)))
             result = host.run(script)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(any(directory.exists() for directory in old))

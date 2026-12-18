@@ -3,7 +3,7 @@
 `fresh-network.py <config> <deploy> <tip> <record> [<other config> ...]`.
 
 An explicit staging reset starts a new network. This rewrites two settings of <config>
-(deploy/staging/glass_coins.toml) that make it new, and prints both:
+(deploy/staging/shielded_csv.toml) that make it new, and prints both:
 
 - `marker`, the DA txid marker. It is part of the network identity, so
   wallets and services of the deploy before refuse this network as another

@@ -4,7 +4,7 @@
 // validator sequencing the validator is the publisher, so a `publisher_key`
 // left out and one naming the validator are the same network and keep the
 // same pause; under L1 sequencing the validator key is no part of it.
-const PREFIX = "glass_publication_pause:";
+const PREFIX = "shielded_csv_publication_pause:";
 const MESSAGE = "This network's publisher needs durable storage. Your signed publication is saved and automatic publication retries are paused. Contact the network operator, then retry this publication.";
 
 export function createPublicationRetries({ storage, network, changed = () => {} }) {

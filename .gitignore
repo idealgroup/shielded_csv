@@ -1,8 +1,8 @@
 /target
 /docs/.mdbook-tikz-cache
 /result
-/glass_coins.toml
-/config/glass_coins.toml
+/shielded_csv.toml
+/config/shielded_csv.toml
 
 # Deploy secrets and local keyfiles
 node.env

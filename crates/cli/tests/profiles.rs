@@ -2,7 +2,7 @@
 //! `GET /names/profile/<handle>` and its picture relay, reading profile
 //! pages from a stub standing in for X on a local port.
 
-use glass_morps::network::NetworkProver;
+use shielded_csv_morps::network::NetworkProver;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -13,14 +13,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oauth2::url::Url;
 
-use glass_core::parameters::Consensus;
-use glass_node::config::NamesSection;
-use glass_node::testing::spawn_router;
-use glass_wallet::Network;
-use glass_wallet::request::Chain;
-use glass_wallet::transport::ReqwestTransport;
+use shielded_csv_core::parameters::Consensus;
+use shielded_csv_node::config::NamesSection;
+use shielded_csv_node::testing::spawn_router;
+use shielded_csv_wallet::Network;
+use shielded_csv_wallet::request::Chain;
+use shielded_csv_wallet::transport::ReqwestTransport;
 
-use glass_cli::names::{Names, routes};
+use shielded_csv_cli::names::{Names, routes};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really a png";
 
@@ -124,7 +124,10 @@ fn network() -> Network {
 }
 
 async fn serve_names(name: &str, profiles: Option<String>) -> String {
-    let dir = std::env::temp_dir().join(format!("glass-profiles-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-profiles-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let names = Names::open(
         network(),

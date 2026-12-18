@@ -57,7 +57,7 @@ pub async fn run(args: LightningArgs) -> anyhow::Result<()> {
 
 /// Serve [`router`] on `listener` until the process exits.
 pub async fn serve(listener: TcpListener, payouts: Arc<Payouts>) -> std::io::Result<()> {
-    glass_node::rpc::serve(listener, router(payouts)).await
+    shielded_csv_node::rpc::serve(listener, router(payouts)).await
 }
 
 pub fn router(payouts: Arc<Payouts>) -> Router {
@@ -70,8 +70,8 @@ pub fn router(payouts: Arc<Payouts>) -> Router {
         .route("/address/{address}", get(address))
         .route("/fee-quote", axum::routing::post(fee_quote))
         .route("/payouts/{id}", get(payout))
-        .layer(glass_node::rpc::timeout())
-        .layer(glass_node::rpc::cors())
+        .layer(shielded_csv_node::rpc::timeout())
+        .layer(shielded_csv_node::rpc::cors())
         .with_state(payouts)
 }
 

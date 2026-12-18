@@ -4,7 +4,7 @@
 // <html>, which Tailwind's dark variant follows); this module applies a new
 // choice and, under System, the device switching.
 
-export const THEME_KEY = "glass_theme";
+export const THEME_KEY = "shielded_csv_theme";
 
 const systemDark = () => (typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null);
 

@@ -1,5 +1,5 @@
 // Paying Lightning from Send (web/README.md, Lightning): through the
-// network's payout service, as an ordinary Glass payment to the service's
+// network's payout service, as an ordinary Shielded CSV payment to the service's
 // standing request with the payout's instructions sealed with the coin
 // (docs/wallet.md, Lightning payments). The service pays the Lightning
 // address or invoice within seconds of holding the coin, or returns the coin
@@ -92,7 +92,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
       return { ...payee, address: asked, description: lightningDescription(payee.metadata) };
     },
     // Parse a BOLT11 invoice (signature, `network` when given, two minutes
-    // of lifetime left), independently of Glass requests.
+    // of lifetime left), independently of Shielded CSV requests.
     invoice: (text, network) => serialized(() => requireWallet().parse_lightning_invoice(String(text), network ?? undefined)),
     // Pay `sats` to `to`, a Lightning address or a canonical invoice, from
     // the wallet `view` names. For an address, `metadata` is its payment
@@ -205,7 +205,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
 
 // Only digests and opaque intents are stored. The production journal runs
 // under the wallet lock and belongs to the current wallet's metadata.
-const PENDING_KEY = "glass_lightning_pending";
+const PENDING_KEY = "shielded_csv_lightning_pending";
 
 async function fingerprint(value) {
   const bytes = new TextEncoder().encode(JSON.stringify(value));

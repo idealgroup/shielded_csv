@@ -4,7 +4,7 @@
 //!
 //! The scheme is leanSig's generalized XMSS (revision `3fec7a64`,
 //! `src/signature/generalized_xmss.rs`) with checksum Winternitz over FIPS 202
-//! SHA3-256, at the Glass sizes: 31-byte nodes, an 18-byte public parameter, a
+//! SHA3-256, at the Shielded CSV sizes: 31-byte nodes, an 18-byte public parameter, a
 //! 21-byte randomizer, 18 message digits and 2 checksum digits of radix 256.
 //! It is written out here because leanSig keeps its SHA3 components private to
 //! its crate and instantiates only heights 18 and 20; the tests pin it to
@@ -16,13 +16,13 @@
 //! [`crate::validator::root_digest`] and [`crate::validator::block_digest`].
 //!
 //! The tree height `H` is a type parameter, even and at most [`MAX_HEIGHT`]
-//! (the size bounds hold only up to it); [`GLASS_HEIGHT`] is deployed. Neither
+//! (the size bounds hold only up to it); [`SHIELDED_CSV_HEIGHT`] is deployed. Neither
 //! a public key nor its service ID names the height: the network's parameters
 //! fix it. A key covers an active range of whole bottom subtrees; nodes outside
 //! it are padding derived from the key, so a key need not compute all `2^H`
 //! leaves. Signing state and its rules: [`LeafStore`].
 //!
-//! Outside this module the height is [`GLASS_HEIGHT`] alone: [`Signature`],
+//! Outside this module the height is [`SHIELDED_CSV_HEIGHT`] alone: [`Signature`],
 //! [`SecretKey`] and [`Signer`] name it ([`PublicKey`] has none), and
 //! nothing else carries `H`.
 
@@ -37,15 +37,15 @@ use crate::hash::{Digest, hash};
 use crate::resource::id::tag;
 
 /// The deployed tree height: one leaf for every `u32` index.
-pub const GLASS_HEIGHT: usize = 32;
+pub const SHIELDED_CSV_HEIGHT: usize = 32;
 /// A service public key (it names no height).
 pub type PublicKey = ServicePublicKey;
 /// A service signature at the deployed height.
-pub type Signature = ServiceSignature<GLASS_HEIGHT>;
+pub type Signature = ServiceSignature<SHIELDED_CSV_HEIGHT>;
 /// A service secret key at the deployed height.
-pub type SecretKey = ServiceSecretKey<GLASS_HEIGHT>;
+pub type SecretKey = ServiceSecretKey<SHIELDED_CSV_HEIGHT>;
 /// A signer at the deployed height over the store `S`.
-pub type Signer<S> = ServiceSigner<GLASS_HEIGHT, S>;
+pub type Signer<S> = ServiceSigner<SHIELDED_CSV_HEIGHT, S>;
 /// The largest height the sizes below are secure for.
 pub const MAX_HEIGHT: usize = 32;
 /// A public key's encoding: `root[31] ‖ public_parameter[18]`.
@@ -173,7 +173,7 @@ impl ServicePublicKey {
 impl<const H: usize> ServiceSignature<H> {
     const HEIGHT: () = assert!(H >= 2 && H <= MAX_HEIGHT && H.is_multiple_of(2));
 
-    /// The encoding's length: 1,637 bytes at [`GLASS_HEIGHT`].
+    /// The encoding's length: 1,637 bytes at [`SHIELDED_CSV_HEIGHT`].
     pub const LEN: usize = 4 + RANDOMIZER + (CHAINS + H) * NODE;
 
     /// The leaf index this signature used.

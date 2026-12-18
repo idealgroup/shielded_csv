@@ -2,14 +2,16 @@
 //! All clocks advance through signed L2 blocks, with no batch posted to DA.
 
 use super::*;
-use glass_core::claim::coin::CoinHandoff;
-use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
-use glass_node::courier::{CourierLimits, CourierStore};
-use glass_wallet::service::{Error, Handoff, Origin};
-use glass_wallet::storage::{MemoryStorage, Storage};
-use glass_wallet::transport::{BoxFuture, Response, SharedTransport, Transport, TransportError};
-use glass_wallet::{Confirmation, Wallet};
+use shielded_csv_core::claim::coin::CoinHandoff;
+use shielded_csv_core::validator::AttestedResponse;
+use shielded_csv_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
+use shielded_csv_node::courier::{CourierLimits, CourierStore};
+use shielded_csv_wallet::service::{Error, Handoff, Origin};
+use shielded_csv_wallet::storage::{MemoryStorage, Storage};
+use shielded_csv_wallet::transport::{
+    BoxFuture, Response, SharedTransport, Transport, TransportError,
+};
+use shielded_csv_wallet::{Confirmation, Wallet};
 use std::sync::atomic::AtomicUsize;
 
 struct Payments {
@@ -22,8 +24,10 @@ struct Payments {
 
 impl Payments {
     async fn start(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("glass-l2-pending-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-l2-pending-{}-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let da = MemoryDa::default();
@@ -32,7 +36,8 @@ impl Payments {
             Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
         let refuse_delivery = Arc::new(AtomicBool::new(false));
         let refusal = refuse_delivery.clone();
-        let (listener, router, url) = glass_node::testing::courier_router(courier.clone()).await;
+        let (listener, router, url) =
+            shielded_csv_node::testing::courier_router(courier.clone()).await;
         let router = router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let refusal = refusal.clone();
@@ -57,7 +62,7 @@ impl Payments {
         assert!(node.network.publisher_key.is_none());
         assert_eq!(
             node.network.pinned_publisher(),
-            Some(glass_core::claim::sigil::ReceiptKey::Validator(
+            Some(shielded_csv_core::claim::sigil::ReceiptKey::Validator(
                 node.key.service_key()
             ))
         );
@@ -110,12 +115,12 @@ impl Payments {
         let mut network = self.node.network.clone();
         // On the wallet's consensus, so the sigil is signed for it, and
         // taking none.
-        network.publisher = glass_node::testing::spawn_router(
+        network.publisher = shielded_csv_node::testing::spawn_router(
             axum::Router::new()
                 .route(
                     "/status",
                     axum::routing::get(|| async {
-                        axum::Json(glass_wallet::publisher::PublisherStatus {
+                        axum::Json(shielded_csv_wallet::publisher::PublisherStatus {
                             consensus_version: CONSENSUS.version,
                             pending: 0,
                             uniqueness_window: CONSENSUS.uniqueness_window,
@@ -150,14 +155,19 @@ impl Payments {
         let mut saved = Wallet::from_keyfile(&sender.wallet().to_keyfile()).unwrap();
         let sigil = *saved.pending_sigil().unwrap();
         saved.mark_published(&sigil.nullifier());
-        let Some(glass_core::relations::prepare::PrepareStatement::Sigil { sigil_anchor, .. }) =
-            saved.pending_prepared().map(|prepared| &prepared.statement)
+        let Some(shielded_csv_core::relations::prepare::PrepareStatement::Sigil {
+            sigil_anchor,
+            ..
+        }) = saved.pending_prepared().map(|prepared| &prepared.statement)
         else {
             panic!("a pending sigil");
         };
-        let d =
-            glass_core::claim::sigil::sigil_digest(&sigil.nullifier().0, &sigil.msg, sigil_anchor);
-        saved.set_receipt(glass_core::claim::sigil::Receipt::Validator(
+        let d = shielded_csv_core::claim::sigil::sigil_digest(
+            &sigil.nullifier().0,
+            &sigil.msg,
+            sigil_anchor,
+        );
+        saved.set_receipt(shielded_csv_core::claim::sigil::Receipt::Validator(
             self.node.key.receipt(&d, &sigil.t).unwrap(),
         ));
         self.open(&saved.to_keyfile(), ReqwestTransport::shared())
@@ -178,7 +188,7 @@ impl Payments {
                 .publisher
                 .lock()
                 .await
-                .submit(glass_core::testing::sigil_anchored(
+                .submit(shielded_csv_core::testing::sigil_anchored(
                     900_000 + u128::from(count),
                     root,
                 ))
@@ -199,7 +209,10 @@ impl Payments {
     }
 }
 
-async fn pending(sender: &WalletService, id: u64) -> Box<glass_core::claim::coin::PendingCoin> {
+async fn pending(
+    sender: &WalletService,
+    id: u64,
+) -> Box<shielded_csv_core::claim::coin::PendingCoin> {
     let CoinHandoff::Pending(pending) = sender.handoff_for(id).await.unwrap() else {
         panic!("expected a pending handoff");
     };
@@ -263,7 +276,7 @@ impl Transport for ProofFault {
                     });
                 }
                 let mut proof: AttestedResponse<CandidateExpiryResponse> =
-                    glass_core::wire::decode_exact(&response.body).unwrap();
+                    shielded_csv_core::wire::decode_exact(&response.body).unwrap();
                 match self.fault {
                     Fault::ExpiryOrdinal => proof.response.window.block.ordinal = u64::MAX,
                     Fault::ExpiryRoot => {
@@ -272,15 +285,15 @@ impl Transport for ProofFault {
                     }
                     _ => unreachable!(),
                 }
-                response.body = glass_core::wire::encode(&proof);
+                response.body = shielded_csv_core::wire::encode(&proof);
             } else if url.contains("/consistency-roots/")
                 && matches!(self.fault, Fault::Consistency)
             {
                 self.hits.fetch_add(1, Ordering::SeqCst);
                 let mut proof: RootConsistencyResponse =
-                    glass_core::wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::testing::unchained();
-                response.body = glass_core::wire::encode(&proof);
+                    shielded_csv_core::wire::decode_exact(&response.body).unwrap();
+                proof.proof = shielded_csv_core::testing::unchained();
+                response.body = shielded_csv_core::wire::encode(&proof);
             }
             Ok(response)
         })
@@ -314,7 +327,7 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     // A publisher signature is not an L2 receipt, even for this exact sigil.
     let mut wrong_receipt = old.clone();
     wrong_receipt.receipt =
-        glass_core::claim::sigil::Receipt::L1(publisher_key().receipt(&old.sigil));
+        shielded_csv_core::claim::sigil::Receipt::L1(publisher_key().receipt(&old.sigil));
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(wrong_receipt)))
             .await,
@@ -578,7 +591,7 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
     let expiry_url = format!(
         "{vrpc_url}/non-inclusion-range/{}/{}/deadline",
         signed.nullifier(),
-        hex::encode(glass_core::ledger::StateRoot::of(&anchor.unwrap()).digest()),
+        hex::encode(shielded_csv_core::ledger::StateRoot::of(&anchor.unwrap()).digest()),
     );
     // Before the deadline there is no expiry evidence: the vRPC that stays
     // there answers this way after it too.
@@ -599,7 +612,7 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
         fixture.node.ledger.clone(),
     )));
     let (url, task) = serve(
-        glass_node::vrpc::router(
+        shielded_csv_node::vrpc::router(
             shadow,
             fixture.node.index.clone(),
             Attestations::local(
@@ -633,10 +646,10 @@ async fn l2_full_queue_overflow_is_retried_and_credited_once_after_landing() {
     let mut alice = fixture.wallet().await;
     let mut bob = fixture.wallet().await;
     alice
-        .mint(Value((glass_wallet::INCOMING_KEPT + 1) as u64))
+        .mint(Value((shielded_csv_wallet::INCOMING_KEPT + 1) as u64))
         .await
         .unwrap();
-    for _ in 0..=glass_wallet::INCOMING_KEPT {
+    for _ in 0..=shielded_csv_wallet::INCOMING_KEPT {
         alice
             .create_outgoing_coin(&fixture.request(&bob), Value(1))
             .await
@@ -651,7 +664,7 @@ async fn l2_full_queue_overflow_is_retried_and_credited_once_after_landing() {
             .all(|t| t.status == Status::Delivered)
     );
     let receipts = bob.receive(Origin::Courier).await.unwrap();
-    assert_eq!(receipts.pending, glass_wallet::INCOMING_KEPT);
+    assert_eq!(receipts.pending, shielded_csv_wallet::INCOMING_KEPT);
     // The overflowed coin, and the sigil the kept ones wait on before its
     // deadline.
     assert_eq!(receipts.deferred, 2);
@@ -661,11 +674,14 @@ async fn l2_full_queue_overflow_is_retried_and_credited_once_after_landing() {
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().deferred, 2);
     fixture.sequence().await;
     let receipts = bob.receive(Origin::Courier).await.unwrap();
-    assert_eq!(receipts.received.len(), glass_wallet::INCOMING_KEPT + 1);
+    assert_eq!(
+        receipts.received.len(),
+        shielded_csv_wallet::INCOMING_KEPT + 1
+    );
     assert_eq!(receipts.pending, 0);
     assert_eq!(
         bob.balance(),
-        Value((glass_wallet::INCOMING_KEPT + 1) as u64)
+        Value((shielded_csv_wallet::INCOMING_KEPT + 1) as u64)
     );
     bob = fixture
         .open(&bob.wallet().to_keyfile(), ReqwestTransport::shared())
@@ -683,12 +699,12 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     let fixture = Payments::start("full-live-queue").await;
     let mut bob = fixture.wallet().await;
     let mut spammer = fixture
-        .withheld(&bob, &vec![1; glass_wallet::INCOMING_KEPT])
+        .withheld(&bob, &vec![1; shielded_csv_wallet::INCOMING_KEPT])
         .await;
     spammer.deliver_pending().await;
     assert_eq!(
         bob.receive(Origin::Courier).await.unwrap().pending,
-        glass_wallet::INCOMING_KEPT
+        shielded_csv_wallet::INCOMING_KEPT
     );
     let saved = bob.wallet().to_keyfile();
     let mut alice = fixture.wallet().await;
@@ -723,11 +739,14 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     ));
     assert!(transport.hits.load(Ordering::SeqCst) > 0);
     assert_eq!(receiver.balance(), Value(0));
-    assert_eq!(receiver.incoming().count(), glass_wallet::INCOMING_KEPT);
+    assert_eq!(
+        receiver.incoming().count(),
+        shielded_csv_wallet::INCOMING_KEPT
+    );
     transport.active.store(false, Ordering::SeqCst);
     let receipts = receiver.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), 1);
-    assert_eq!(receipts.pending, glass_wallet::INCOMING_KEPT);
+    assert_eq!(receipts.pending, shielded_csv_wallet::INCOMING_KEPT);
     assert_eq!(receiver.balance(), Value(3));
     let mut reopened = fixture
         .open(&receiver.wallet().to_keyfile(), ReqwestTransport::shared())
@@ -752,7 +771,10 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
             .len(),
         1
     );
-    assert_eq!(manual.incoming().count(), glass_wallet::INCOMING_KEPT);
+    assert_eq!(
+        manual.incoming().count(),
+        shielded_csv_wallet::INCOMING_KEPT
+    );
     assert!(alice.ratchet_pending());
     // The pulls above deleted the pending handoff: it is posted again.
     let now = std::time::SystemTime::now()
@@ -763,12 +785,12 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .courier
         .post(
             &bob.opening().mailbox(),
-            &glass_wallet::message::seal_message(
+            &shielded_csv_wallet::message::seal_message(
                 "rscsv",
                 &bob.opening(),
                 None,
-                &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: glass_core::claim::coin::CoinHandoff::Pending(handoff),
+                &shielded_csv_wallet::message::CourierMessage::Handoff {
+                    handoff: shielded_csv_core::claim::coin::CoinHandoff::Pending(handoff),
                 },
             )
             .unwrap(),
@@ -792,11 +814,11 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .courier
         .post(
             &other.mailbox(),
-            &glass_wallet::message::seal_message(
+            &shielded_csv_wallet::message::seal_message(
                 "rscsv",
                 &other.opening,
                 Some(&alice.wallet().mailbox_key(0)),
-                &glass_wallet::message::CourierMessage::Introduction {
+                &shielded_csv_wallet::message::CourierMessage::Introduction {
                     card: PaymentRequest {
                         card: true,
                         ..fixture.request(&alice)
@@ -831,7 +853,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         1
     );
     assert_eq!(busy.balance(), Value(3));
-    assert_eq!(busy.incoming().count(), glass_wallet::INCOMING_KEPT);
+    assert_eq!(busy.incoming().count(), shielded_csv_wallet::INCOMING_KEPT);
     fixture.finish().await;
 }
 

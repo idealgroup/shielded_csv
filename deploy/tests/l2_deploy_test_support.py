@@ -62,7 +62,7 @@ elif name=='systemctl':
             code=1 if (new and os.environ.get('FAIL_NEW_ACTIVATION')) or (not new and os.environ.get('FAIL_OLD_ACTIVATION')) else 0
             if code==0: s['caddy_active']=True; s['caddy_runtime_config']=current
         else:
-            code=1 if args[-1]=='glasscoins-app' and os.environ.get('FAIL_APP_START') else 0
+            code=1 if args[-1]=='shieldedcsv-app' and os.environ.get('FAIL_APP_START') else 0
             if code==0: s['running']=True
             if args[0]=='start': s['starts']=starts+1
     elif args[0]=='reload':

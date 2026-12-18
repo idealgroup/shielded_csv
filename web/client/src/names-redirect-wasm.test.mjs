@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // The compiled binding's transport, against local servers and the runtime's
 // own fetch: a names call is never forwarded by a redirect; other uploads
@@ -54,7 +54,7 @@ test("WASM fails a names call answered by a 307 or 308 and sends its body nowher
     timer.unref();
     return timer;
   };
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   for (const status of [307, 308]) {
     const other = await serve((req, res) => res.writeHead(200).end("{}"));
     const names = await serve((req, res) => res.writeHead(status, { location: `${other.origin}${req.url}` }).end());
@@ -63,7 +63,7 @@ test("WASM fails a names call answered by a 307 or 308 and sends its body nowher
     });
     saved.clear();
     const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100, names: names.origin };
-    const made = await GlassWallet.create(network);
+    const made = await ShieldedCsvWallet.create(network);
     made.wallet.set_clock(() => Math.floor(Date.now() / 1000));
     await assert.rejects(made.wallet.register_name("code", "42", false), /names service request failed/, `${status} was followed`);
     assert.equal(names.seen.length, 1, `${status}: the names service saw the call`);
@@ -82,7 +82,7 @@ test("WASM fails a names call answered by a 307 or 308 and sends its body nowher
   t.after(() => { direct.server.closeAllConnections(); direct.server.close(); });
   saved.clear();
   const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100, names: direct.origin };
-  const made = await GlassWallet.create(network);
+  const made = await ShieldedCsvWallet.create(network);
   made.wallet.set_clock(() => Math.floor(Date.now() / 1000));
   await assert.rejects(made.wallet.register_name("code", "42", false), (e) => e.namesCode === "bound" && /refused \(409\)/.test(e.message));
   await assert.rejects(made.wallet.name_account("someone", "42"), /response body too large/);
@@ -104,7 +104,7 @@ test("WASM follows a courier's same-origin 307 on a backup upload", async (t) =>
   sent.splice(0);
   saved.clear();
   const network = { publisher: "http://publisher.invalid", courier: "http://courier.invalid", backup: courier.origin, chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
-  const made = await GlassWallet.create(network);
+  const made = await ShieldedCsvWallet.create(network);
   await made.wallet.back_up();
   const puts = courier.seen.filter((r) => r.method === "PUT");
   assert.deepEqual(puts.map((r) => r.path.split("/")[1]), ["backup", "stored"]);

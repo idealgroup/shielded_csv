@@ -30,7 +30,7 @@ const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
 async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, contact = null, introductions = [] } = {}) {
   const copied = [];
-  const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
+  const stored = new Map([["shielded_csv_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
@@ -488,7 +488,7 @@ test("real RequestPanel: a saved request opens on its code, and a normal visit o
     assert.ok(app.card());
     assert.ok(app.button("Copy link"));
     assert.equal(app.output("Amount"), "5");
-    assert.equal(app.stored.get("glass_request_mode"), '"contacts"');
+    assert.equal(app.stored.get("shielded_csv_request_mode"), '"contacts"');
   } finally { await app.close(); }
   const nextVisit = await harness({ preferredMode: "contacts", shown: null });
   try { assert.ok(nextVisit.button("Add amount")); assert.equal(nextVisit.output("Amount"), "any amount"); }

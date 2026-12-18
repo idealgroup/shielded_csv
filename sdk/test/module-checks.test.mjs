@@ -8,14 +8,14 @@ const network = { publisher: "http://publisher.invalid", chain: "local", uniquen
 
 test("a named wallet needs a module whose calls take a name", async () => {
   // Main's module before named wallets: its calls take no name.
-  const older = { GlassWallet: { use_storage() {}, exists() { return false; } } };
+  const older = { ShieldedCsvWallet: { use_storage() {}, exists() { return false; } } };
   await assert.rejects(ShieldedWallet.exists({ module: older, network, name: "alice" }), /keeps one wallet only: it does not take options\.name yet/);
-  const noStorage = { GlassWallet: { exists(name) { return name !== undefined; } } };
+  const noStorage = { ShieldedCsvWallet: { exists(name) { return name !== undefined; } } };
   await assert.rejects(ShieldedWallet.exists({ module: noStorage, network, name: "alice" }), /does not take options\.name yet/);
 });
 
 test("a page without Web Locks is refused; Node without them is not", async () => {
-  const older = { GlassWallet: { use_storage() {}, exists() { return false; } } };
+  const older = { ShieldedCsvWallet: { use_storage() {}, exists() { return false; } } };
   const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const process = globalThis.process;
   Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
@@ -44,7 +44,7 @@ test("a name the module would refuse is refused before anything is loaded", asyn
 });
 
 test("the unnamed wallet of localStorage is refused where it is the wallet app's", async () => {
-  const older = { GlassWallet: { use_storage() {}, exists() { return false; } } };
+  const older = { ShieldedCsvWallet: { use_storage() {}, exists() { return false; } } };
   const process = globalThis.process;
   const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const values = new Map();
@@ -74,7 +74,7 @@ test("the unnamed wallet of localStorage is refused where it is the wallet app's
   await assert.rejects(page("https://wallet.example", () => ShieldedWallet.exists({ module: older, network, source, storage: globalThis.localStorage })), app);
   // Elsewhere, until the app kept a wallet there.
   await assert.rejects(page("https://shop.example", () => ShieldedWallet.exists({ module: older, network, source })), /lacks calls this SDK makes/);
-  values.set("glass_keyfile_seq", "3");
+  values.set("shielded_csv_keyfile_seq", "3");
   await assert.rejects(page("https://shop.example", () => ShieldedWallet.exists({ module: older, network, source })), app);
   // A named wallet, or one in a storage of the page's own, is the SDK's.
   await assert.rejects(page("https://wallet.example", () => ShieldedWallet.exists({ module: older, network, source, name: "shop" })), /does not take options\.name yet/);

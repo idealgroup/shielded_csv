@@ -67,7 +67,7 @@ pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
 const ESPLORA_TIMEOUT_SECS: u64 = 30;
 
 /// Default name of the watch-only wallet maintained on RPC backends.
-pub const DEFAULT_WATCH_WALLET: &str = "glass-coins-watch";
+pub const DEFAULT_WATCH_WALLET: &str = "shielded-csv-watch";
 
 /// How far back to rescan when the publisher descriptor is first imported.
 /// A rescan is required to see funds the address received *before* the

@@ -1,14 +1,18 @@
 //! Stable browser-facing classifications of service errors. Peer messages
 //! alone never supply a code: the service variant and HTTP status must match.
 
-pub(crate) fn publisher_code(error: &glass_wallet::service::Error) -> Option<&'static str> {
+pub(crate) fn publisher_code(error: &shielded_csv_wallet::service::Error) -> Option<&'static str> {
     match error {
-        glass_wallet::service::Error::Publisher(error) if error.is_persistence_required() => {
+        shielded_csv_wallet::service::Error::Publisher(error)
+            if error.is_persistence_required() =>
+        {
             Some("PersistenceRequired")
         }
         // A failure that names the payments it left in the wallet is still
         // the publisher's refusal underneath.
-        glass_wallet::service::Error::PaymentAfterSpend { cause, .. } => publisher_code(cause),
+        shielded_csv_wallet::service::Error::PaymentAfterSpend { cause, .. } => {
+            publisher_code(cause)
+        }
         _ => None,
     }
 }
@@ -17,9 +21,9 @@ pub(crate) fn publisher_code(error: &glass_wallet::service::Error) -> Option<&'s
 /// only when its HTTP status and the service's error word are a pair the
 /// service documents (API.md, Names); any other refusal is `refused`, and a
 /// service that could not be reached is `unreachable`.
-pub(crate) fn names_code(error: &glass_wallet::service::Error) -> Option<&'static str> {
-    use glass_wallet::names::ClientError;
-    use glass_wallet::service::Error;
+pub(crate) fn names_code(error: &shielded_csv_wallet::service::Error) -> Option<&'static str> {
+    use shielded_csv_wallet::names::ClientError;
+    use shielded_csv_wallet::service::Error;
     Some(match error {
         Error::Names(ClientError::Http(_)) => "unreachable",
         Error::Names(ClientError::Exhausted) => "exhausted",

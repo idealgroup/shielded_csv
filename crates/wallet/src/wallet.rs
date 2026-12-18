@@ -9,7 +9,7 @@
 //!
 //! # Account ID, addresses, and keys
 //!
-//! Everything hangs off an [`ID`](glass_core::resource::id::ID) — a seed
+//! Everything hangs off an [`ID`](shielded_csv_core::resource::id::ID) — a seed
 //! bound to a ledger — fixed once at [`Wallet::generate`] and never moved:
 //!
 //! - the **identity** ([`IDSeed::identity`]), the account id
@@ -136,37 +136,37 @@ use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, Receive
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
-use glass_core::account::{
+use shielded_csv_core::account::{
     AccountRecord, AccountState, BalanceError, ExcludedPoint, Finalisation, Mode,
 };
-use glass_core::claim::coin::{Coin, Received};
-use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
-use glass_core::claim::sigil::list::{Entry, ListBlock, segment, tag};
-use glass_core::claim::sigil::{
+use shielded_csv_core::claim::coin::{Coin, Received};
+use shielded_csv_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
+use shielded_csv_core::claim::sigil::list::{Entry, ListBlock, segment, tag};
+use shielded_csv_core::claim::sigil::{
     AccountStateCommitment, Nullifier, Receipt, Sigil, Signature, sigil_digest,
 };
-use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
-use glass_core::hash::Digest;
-use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
-use glass_core::parameters::{
+use shielded_csv_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
+use shielded_csv_core::parameters::{
     Consensus, DISPROVE_ENTRIES, NetworkId, SEND_SLOTS, UNIQUENESS_WINDOW,
 };
-use glass_core::relations::landing::Landing;
-use glass_core::relations::prepare::{Form, PrepareStatement, PrepareWitness, Prepared};
-use glass_core::relations::state_transition::{
+use shielded_csv_core::relations::landing::Landing;
+use shielded_csv_core::relations::prepare::{Form, PrepareStatement, PrepareWitness, Prepared};
+use shielded_csv_core::relations::state_transition::{
     Account, AccountValidityProof,
     deposit::DepositCoin,
     disprove::{Disproof, Fold, Own},
     exclude::Exclusion,
 };
-use glass_core::relations::{self, AccountProver, Mock, RelationError};
-use glass_core::resource::id::{
+use shielded_csv_core::relations::{self, AccountProver, Mock, RelationError};
+use shielded_csv_core::resource::id::{
     Address, ID, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey,
 };
-use glass_core::resource::value::Value;
-use glass_core::transaction::{Transaction, TxProof};
-use glass_core::validator::AttestedRoot;
-use glass_core::vrpc::{CandidateExpiryResponse, ListResponse, RangeNonInclusionResponse};
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::transaction::{Transaction, TxProof};
+use shielded_csv_core::validator::AttestedRoot;
+use shielded_csv_core::vrpc::{CandidateExpiryResponse, ListResponse, RangeNonInclusionResponse};
 
 pub use crate::history::{Confirmation, Direction, Status, Transfer};
 pub use crate::publisher::PublisherClient;
@@ -337,6 +337,14 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 56 holds what the wallet keeps under the `shielded_csv tip list`,
+// `shielded-csv-names/1` and `shielded_csv withdrawal token` labels: a tip
+// list's digest ([`crate::history::TipBatch`]), the name key's signature on
+// a registered handle's bundle ([`TipPayee`]) and the token an
+// unacknowledged claim goes to a gated bridge with ([`Withdrawal::token`]).
+// Its layout is format 55's, whose keyfiles hold these under other labels:
+// read as this format, a paid tip list would be refused as another list's
+// and a kept bundle as signed by another key.
 // Format 55 holds sigils and list entries with a 16-byte tag.
 // Format 54 holds sigils anchored by their anchor's leaf count, 8 bytes,
 // in place of its 32-byte root (consensus version 28).
@@ -353,7 +361,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // derived from the seed and not stored. A new network: formats before 51
 // are refused, with no migration.
 // Format 50 holds proofs that carry their proof system: a binary saves its
-// wallet under its network's prover (`glass_morps::network::NetworkProver`).
+// wallet under its network's prover (`shielded_csv_morps::network::NetworkProver`).
 // Format 49 keeps the requests introductions carried that the wallet paid,
 // once each introduction is dismissed as settled: the introducer's card
 // mailbox, the signed request, and when it was first posted and paid
@@ -431,7 +439,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 55;
+const KEYFILE_FORMAT: u32 = 56;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -726,7 +734,7 @@ impl LightningPayment {
                 } => {
                     address.eq_ignore_ascii_case(to)
                         && metadata.is_none_or(|m| {
-                            glass_core::lightning::lnurl_metadata_hash(m) == *metadata_hash
+                            shielded_csv_core::lightning::lnurl_metadata_hash(m) == *metadata_hash
                         })
                 }
                 LightningDestination::Invoice { invoice } => invoice.eq_ignore_ascii_case(to),
@@ -1165,8 +1173,8 @@ struct SavedAccount<P: AccountProver, C = Contacts> {
 /// whole coins. Any other coin is saved whole, so the list read is the list
 /// written.
 mod saved_sent {
-    use glass_core::claim::coin::Coin;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use shielded_csv_core::claim::coin::Coin;
 
     #[derive(Serialize, Deserialize)]
     enum Saved {
@@ -1205,7 +1213,7 @@ mod saved_sent {
 impl Wallet {
     /// A **cold** wallet on no network: fresh seed, zero balance, ID bound
     /// to the genesis root of the unbound identity
-    /// ([`NetworkId::unbound`](glass_core::parameters::NetworkId::unbound)),
+    /// ([`NetworkId::unbound`](shielded_csv_core::parameters::NetworkId::unbound)),
     /// where unbound test ledgers start. For tests
     /// and fixtures. A wallet for a network binds that network's genesis
     /// root, or a later root of it, through [`Self::generate_at`]: a
@@ -1569,7 +1577,7 @@ impl<P: AccountProver> Wallet<P> {
             || wallet
                 .incoming
                 .iter()
-                .map(|i| glass_core::wire::encode(i).len())
+                .map(|i| shielded_csv_core::wire::encode(i).len())
                 .sum::<usize>()
                 > INCOMING_BYTES
             || wallet.incoming.iter().any(|i| {
@@ -1606,7 +1614,7 @@ impl<P: AccountProver> Wallet<P> {
             || wallet
                 .kept_proofs
                 .iter()
-                .map(|proof| glass_core::wire::encode(proof).len())
+                .map(|proof| shielded_csv_core::wire::encode(proof).len())
                 .sum::<usize>()
                 > KEPT_PROOF_BYTES
             || wallet.kept_proofs.iter().enumerate().any(|(at, proof)| {
@@ -2262,7 +2270,7 @@ impl<P: AccountProver> Wallet<P> {
     /// One Exclude step: move the anchor to `to` over `tiles`, the window
     /// tiles opened under `to` that prove the current key unpublished in
     /// every block after the anchor through `to`'s newest, oldest first, at
-    /// most [`EXCLUSION_TILES`](glass_core::parameters::EXCLUSION_TILES)
+    /// most [`EXCLUSION_TILES`](shielded_csv_core::parameters::EXCLUSION_TILES)
     /// (padded by repeating the first, [`Exclusion::padded`]). The ledger
     /// state moves to the newer of it and `to`, which `chain` must place on
     /// one chain ([`relations::Chain::newer`]) — so an untrusted server cannot feed the
@@ -3042,7 +3050,7 @@ impl<P: AccountProver> Wallet<P> {
     /// caller's checks: the first since the key is the network's, the second
     /// so that a proof already verified for the sigil is not verified again.
     ///
-    /// [`PendingRoot::opens`]: glass_core::claim::coin::PendingRoot::opens
+    /// [`PendingRoot::opens`]: shielded_csv_core::claim::coin::PendingRoot::opens
     /// True when newly kept; false when it was kept
     /// already. Needs no transition, so a pending ratchet does not refuse
     /// it.
@@ -3117,9 +3125,9 @@ impl<P: AccountProver> Wallet<P> {
             || self
                 .incoming
                 .iter()
-                .map(|i| glass_core::wire::encode(i).len())
+                .map(|i| shielded_csv_core::wire::encode(i).len())
                 .sum::<usize>()
-                + glass_core::wire::encode(&incoming).len()
+                + shielded_csv_core::wire::encode(&incoming).len()
                 > INCOMING_BYTES
         {
             return Err(WalletError::IncomingFull);
@@ -3160,7 +3168,9 @@ impl<P: AccountProver> Wallet<P> {
             .incoming
             .iter()
             .enumerate()
-            .map(|(i, held)| glass_core::wire::encode(if i == at { &noted } else { held }).len())
+            .map(|(i, held)| {
+                shielded_csv_core::wire::encode(if i == at { &noted } else { held }).len()
+            })
             .sum::<usize>();
         if bytes > INCOMING_BYTES {
             return Err(WalletError::IncomingFull);
@@ -3278,7 +3288,7 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     fn add_kept_proof(&mut self, proof: SentCoin<P>, evict: bool) -> bool {
-        let size = glass_core::wire::encode(&proof).len();
+        let size = shielded_csv_core::wire::encode(&proof).len();
         if self.has_received(&proof.coin.id())
             || self
                 .kept_proofs
@@ -3291,7 +3301,7 @@ impl<P: AccountProver> Wallet<P> {
         }
         let bytes = |kept: &[SentCoin<P>]| {
             kept.iter()
-                .map(|proof| glass_core::wire::encode(proof).len())
+                .map(|proof| shielded_csv_core::wire::encode(proof).len())
                 .sum::<usize>()
         };
         let full = |kept: &[SentCoin<P>]| {
@@ -3641,7 +3651,8 @@ impl<P: AccountProver> Wallet<P> {
     pub fn set_withdrawal_token(&mut self, payment: u64, token: Vec<u8>) -> bool {
         match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
             Some(withdrawal) => {
-                let id = glass_core::hash::hash(glass_core::hash::Untagged, &[&token]);
+                let id =
+                    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&token]);
                 if !withdrawal.token_ids.contains(&id) {
                     withdrawal.token_ids.push(id);
                 }
@@ -3658,7 +3669,7 @@ impl<P: AccountProver> Wallet<P> {
     /// The record is in the keyfile and the backup, so it survives a
     /// restore and is the same for every holder of the keyfile.
     pub fn used_withdrawal_token(&self, token: &[u8]) -> bool {
-        let id = glass_core::hash::hash(glass_core::hash::Untagged, &[token]);
+        let id = shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[token]);
         self.withdrawals.iter().any(|w| w.token_ids.contains(&id))
     }
 
@@ -4175,7 +4186,7 @@ impl<P: AccountProver> Wallet<P> {
     pub fn escrow_account(&self, escrow: &Escrow<P>) -> Result<Self, WalletError> {
         let record = escrow.sweep.as_deref().ok_or(WalletError::BadKeyfile)?;
         let entropy = IDSeed(self.seed).escrow_secret(&escrow.handle, escrow.epoch);
-        let backup = glass_core::wire::decode_exact::<Backup<P>>(record)
+        let backup = shielded_csv_core::wire::decode_exact::<Backup<P>>(record)
             .filter(|b| {
                 b.format == KEYFILE_FORMAT
                     && b.account.escrows.is_empty()
@@ -4654,14 +4665,14 @@ impl Wallet {
         fn open<C: serde::de::DeserializeOwned + Into<Contacts>>(
             bytes: &[u8],
         ) -> Result<Wallet, WalletError> {
-            let saved = glass_core::wire::decode_exact::<Persisted<Mock, C>>(bytes)
+            let saved = shielded_csv_core::wire::decode_exact::<Persisted<Mock, C>>(bytes)
                 .ok_or(WalletError::BadKeyfile)?;
             let prover = Mock {
                 uniqueness_window: saved.account.proof.uniqueness_window,
             };
             Wallet::build(saved, prover)
         }
-        match glass_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
+        match shielded_csv_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
             Some(47) => open::<Contacts47>(bytes),
             Some(48) => open::<Contacts48>(bytes),
             Some(49) => open::<Contacts>(bytes),
@@ -4675,14 +4686,14 @@ impl Wallet {
     /// and start afresh; the current format, and anything that is no keyfile
     /// at all, are not older.
     pub fn keyfile_is_older(bytes: &[u8]) -> bool {
-        glass_core::wire::decode_prefix::<u32>(bytes)
+        shielded_csv_core::wire::decode_prefix::<u32>(bytes)
             .is_some_and(|(format, _)| format < KEYFILE_FORMAT)
     }
 }
 
 impl<P: AccountProver> Wallet<P> {
     fn decode_keyfile(bytes: &[u8]) -> Result<Persisted<P>, WalletError> {
-        glass_core::wire::decode_exact::<Persisted<P>>(bytes)
+        shielded_csv_core::wire::decode_exact::<Persisted<P>>(bytes)
             .filter(|p| p.format == KEYFILE_FORMAT)
             .ok_or(WalletError::BadKeyfile)
     }
@@ -4791,7 +4802,7 @@ impl<P: AccountProver> Wallet<P> {
     /// The secret this wallet's faucet claim tokens derive from
     /// ([`crate::faucet_tokens`]); the seed alone derives it. Not to be
     /// logged or shown.
-    pub fn faucet_token_key(&self) -> glass_core::hash::Digest {
+    pub fn faucet_token_key(&self) -> shielded_csv_core::hash::Digest {
         IDSeed(self.seed).faucet_token_key()
     }
 
@@ -4829,9 +4840,9 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// Sign `backup` as the replacement of the backup hashing to `previous`
-    /// ([`glass_core::backup`]).
+    /// ([`shielded_csv_core::backup`]).
     pub fn sign_backup(&self, origin: &str, previous: &Digest, backup: &[u8]) -> Signature {
-        glass_core::backup::sign_backup(&self.backup_signing_key(), origin, previous, backup)
+        shielded_csv_core::backup::sign_backup(&self.backup_signing_key(), origin, previous, backup)
     }
 }
 
@@ -4939,17 +4950,19 @@ impl<P: AccountProver> Wallet<P> {
                 },
             )
             .map_err(|_| WalletError::BadBackup)?;
-        let Some(backup) = glass_core::wire::decode_exact::<Backup<P>>(&plaintext)
+        let Some(backup) = shielded_csv_core::wire::decode_exact::<Backup<P>>(&plaintext)
             .filter(|b| b.format == KEYFILE_FORMAT)
         else {
             // It opened under this seed, so a wallet of this seed sealed it.
             // It is an older one only if its leading format number says so;
             // anything else this wallet does not read is not a backup it can
             // tell apart from another.
-            return Err(match glass_core::wire::decode_prefix::<u32>(&plaintext) {
-                Some((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
-                _ => WalletError::BadBackup,
-            });
+            return Err(
+                match shielded_csv_core::wire::decode_prefix::<u32>(&plaintext) {
+                    Some((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
+                    _ => WalletError::BadBackup,
+                },
+            );
         };
         let prover = prover(backup.account.proof.uniqueness_window);
         Self::build(
@@ -5022,7 +5035,7 @@ impl CoinCode {
             amount: Value(self.amount),
             // A coin code carries no time: the receiver learns it from the
             // coin's check (`SentCoin::check`).
-            anchor: glass_core::ledger::StateRoot::empty(),
+            anchor: shielded_csv_core::ledger::StateRoot::empty(),
         }
     }
 }
@@ -5035,14 +5048,14 @@ impl std::fmt::Display for CoinCode {
     }
 }
 
-pub use glass_core::relations::coin::SentCoin;
+pub use shielded_csv_core::relations::coin::SentCoin;
 
 impl std::str::FromStr for CoinCode {
     type Err = WalletError;
 
     fn from_str(s: &str) -> Result<Self, WalletError> {
         let bytes = hex::decode(s.trim()).map_err(|_| WalletError::BadCoinCode)?;
-        glass_core::wire::decode_exact(&bytes).ok_or(WalletError::BadCoinCode)
+        shielded_csv_core::wire::decode_exact(&bytes).ok_or(WalletError::BadCoinCode)
     }
 }
 
@@ -5177,7 +5190,7 @@ impl std::fmt::Display for WalletError {
                 write!(
                     f,
                     "withdrawal script exceeds {} bytes",
-                    glass_core::claim::withdrawal::MAX_SCRIPT_BYTES
+                    shielded_csv_core::claim::withdrawal::MAX_SCRIPT_BYTES
                 )
             }
             WalletError::NotAWithdrawal => write!(f, "this payment is not a withdrawal"),
@@ -5208,8 +5221,8 @@ impl std::error::Error for WalletError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::hash::ZERO_DIGEST;
-    use glass_core::testing::{Ranges, unchained};
+    use shielded_csv_core::hash::ZERO_DIGEST;
+    use shielded_csv_core::testing::{Ranges, unchained};
 
     fn wallet(secret: u8) -> Wallet {
         wallet_with_window(secret, B)
@@ -5282,7 +5295,7 @@ mod tests {
     /// commitment opens again and the next transition proves.
     #[test]
     fn an_unmade_payment_restores_the_blind_its_prover_returned() {
-        let prover = glass_core::testing::Shim {
+        let prover = shielded_csv_core::testing::Shim {
             mock: MOCK,
             rejects: false,
             reblind: true,
@@ -5375,7 +5388,7 @@ mod tests {
     #[test]
     fn a_keyfile_holding_a_request_above_the_maximum_money_opens_without_it() {
         use crate::contacts::{Arrival, Card, RequestState, SentRequest};
-        use glass_core::parameters::MAX_MONEY;
+        use shielded_csv_core::parameters::MAX_MONEY;
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
         let mut payee = wallet(2);
@@ -5388,7 +5401,8 @@ mod tests {
             // Signed as a wallet signed before the bound, which `signed`
             // refuses now.
             let key = payee.mailbox_key(payee.addresses_issued() - 1);
-            let signature = glass_core::courier::sign(&key, &request.request_hash().unwrap());
+            let signature =
+                shielded_csv_core::courier::sign(&key, &request.request_hash().unwrap());
             PaymentRequest {
                 signature: Some(signature),
                 ..request
@@ -5483,7 +5497,7 @@ mod tests {
 
     #[test]
     fn the_wallet_keeps_the_blind_its_prover_returns() {
-        let prover = glass_core::testing::Shim {
+        let prover = shielded_csv_core::testing::Shim {
             mock: MOCK,
             rejects: false,
             reblind: true,
@@ -5502,7 +5516,7 @@ mod tests {
     }
 
     fn test_bridge_key() -> PublicKey {
-        glass_core::claim::withdrawal::BridgeKey::new(
+        shielded_csv_core::claim::withdrawal::BridgeKey::new(
             secp256k1::SecretKey::from_slice(&[24; 32]).unwrap(),
         )
         .public()
@@ -5515,7 +5529,7 @@ mod tests {
         assert!(matches!(
             wallet.withdraw(
                 WithdrawalOpening::Onchain {
-                    script: vec![0; glass_core::claim::withdrawal::MAX_SCRIPT_BYTES + 1],
+                    script: vec![0; shielded_csv_core::claim::withdrawal::MAX_SCRIPT_BYTES + 1],
                     salt: [0; 32],
                 },
                 Value(1),
@@ -5546,7 +5560,7 @@ mod tests {
             )
             .unwrap();
         let key = wallet.withdrawal_key(0).unwrap();
-        let acknowledgement = glass_core::claim::withdrawal::BridgeKey::new(
+        let acknowledgement = shielded_csv_core::claim::withdrawal::BridgeKey::new(
             secp256k1::SecretKey::from_slice(&[24; 32]).unwrap(),
         )
         .acknowledge(&key);
@@ -5575,9 +5589,9 @@ mod tests {
     }
 
     /// Catch `w` up onto `to`, a root of `ranges`'s ledger: one Exclude
-    /// step ([`glass_core::testing::catch_up`]).
+    /// step ([`shielded_csv_core::testing::catch_up`]).
     fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) -> Result<(), WalletError> {
-        let (ledger, tiles, chain) = glass_core::testing::catch_up(
+        let (ledger, tiles, chain) = shielded_csv_core::testing::catch_up(
             ranges,
             w.next_nullifier(),
             &w.anchor(),
@@ -5593,7 +5607,7 @@ mod tests {
     /// its stub proof made for it, signed and receipted. What a sender
     /// re-signing its state hands over.
     fn replaced(w: &Wallet, pending: &PendingCoin, n: u128) -> PendingCoin {
-        use glass_core::relations::prepare::PrepareProof;
+        use shielded_csv_core::relations::prepare::PrepareProof;
         let mut replacement = pending.clone();
         let sigil_anchor = fake_ledger(n as u8);
         let core = AccountStateCommitment::dummy(n);
@@ -5626,39 +5640,39 @@ mod tests {
             .ephemeral_privkey()
             .sign_account_state(&core, &sigil_anchor, entry.t);
         replacement.receipt =
-            Receipt::L1(glass_core::testing::test_publisher().receipt(&replacement.sigil));
+            Receipt::L1(shielded_csv_core::testing::test_publisher().receipt(&replacement.sigil));
         replacement
     }
 
     /// Credit `coin` to `w` ([`Wallet::receive_proof`]), its time placed
-    /// against `w`'s ledger state ([`glass_core::testing::chain_between`]).
+    /// against `w`'s ledger state ([`shielded_csv_core::testing::chain_between`]).
     fn credit(
         w: &mut Wallet,
         ranges: &impl Ranges,
         coin: &SentCoin,
     ) -> Result<LedgerRef, WalletError> {
         let time = coin.time().expect("a coin with its time");
-        let chain = glass_core::testing::chain_between(ranges, &w.ledger(), &time);
+        let chain = shielded_csv_core::testing::chain_between(ranges, &w.ledger(), &time);
         w.receive_proof(coin, &chain)
     }
 
     /// The ledger behind `root` in `ledger`'s history.
     fn ledger_of(
-        ledger: &glass_core::ledger::Ledger<impl glass_core::ledger::SigilStore>,
+        ledger: &shielded_csv_core::ledger::Ledger<impl shielded_csv_core::ledger::SigilStore>,
         root: &StateRoot,
     ) -> LedgerRef {
         ledger.ledger_ref_of(root).expect("a root of this ledger")
     }
 
     /// The consensus window the stand-in ranges are tiled to.
-    const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
+    const B: u32 = shielded_csv_core::parameters::UNIQUENESS_WINDOW;
     const MOCK: Mock = Mock {
         uniqueness_window: B,
     };
 
     /// `root` as the pinned validator attested it.
     fn attest(root: StateRoot) -> AttestedRoot {
-        glass_core::testing::attested(&glass_core::testing::validator_key(5), root)
+        shielded_csv_core::testing::attested(&shielded_csv_core::testing::validator_key(5), root)
     }
 
     /// `coin` as its sender would hand it over once finalised: timed at some
@@ -5691,8 +5705,8 @@ mod tests {
     /// answers `Proofs::locate`: its published record after the excluded
     /// anchor, its block the newest of its ledger, the segment after it,
     /// and the prefix from that anchor. `None` before it lands.
-    pub(super) fn landing_in<I: glass_core::ledger::SigilStore>(
-        ledger: &glass_core::ledger::Ledger<I>,
+    pub(super) fn landing_in<I: shielded_csv_core::ledger::SigilStore>(
+        ledger: &shielded_csv_core::ledger::Ledger<I>,
         prepared: &Prepared,
     ) -> Option<Landing> {
         let PrepareStatement::Sigil {
@@ -5709,8 +5723,8 @@ mod tests {
 
     /// [`landing_in`] for the first entry under `nf` after `anchor` that
     /// `landed` picks, whoever's sigil it is.
-    fn landing_at<I: glass_core::ledger::SigilStore>(
-        ledger: &glass_core::ledger::Ledger<I>,
+    fn landing_at<I: shielded_csv_core::ledger::SigilStore>(
+        ledger: &shielded_csv_core::ledger::Ledger<I>,
         nf: Nullifier,
         anchor: &LedgerRef,
         landed: impl Fn(&Entry) -> bool,
@@ -5727,7 +5741,7 @@ mod tests {
     }
 
     /// Where `w`'s pending sigil landed on `archive`.
-    fn landing(w: &Wallet, archive: &glass_core::archive::Archive) -> Landing {
+    fn landing(w: &Wallet, archive: &shielded_csv_core::archive::Archive) -> Landing {
         landing_in(
             archive.ledger(),
             w.pending_prepared().expect("a pending sigil"),
@@ -5749,18 +5763,18 @@ mod tests {
     /// CLI's `ratchet` — so the wallet can publish again.
     fn land(
         w: &mut Wallet,
-        archive: &mut glass_core::archive::Archive,
+        archive: &mut shielded_csv_core::archive::Archive,
         height: u32,
         tx: &Transaction,
     ) -> Landing {
-        archive.ingest_block(height, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(height, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing(w, archive);
         w.ratchet(&landing, &attest(root_of(&landing))).unwrap();
         landing
     }
 
-    fn test_archive() -> glass_core::archive::Archive {
-        glass_core::archive::Archive::new_for_testing(B)
+    fn test_archive() -> shielded_csv_core::archive::Archive {
+        shielded_csv_core::archive::Archive::new_for_testing(B)
     }
 
     /// A genesis wallet on `seed`, bound to `ledger`. `build` re-derives
@@ -5915,9 +5929,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut w = Wallet::generate_at(
             &mut rng,
@@ -6220,6 +6234,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_format_55_keyfile_is_refused_by_every_open() {
+        // The same demo wallet as the build before format 56 wrote it:
+        // format 56's layout, with other labels behind what it derives.
+        let bytes = include_bytes!("../tests/fixtures/pending-format55-no-sent.bin");
+        assert!(Wallet::keyfile_is_older(bytes));
+        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+        assert_eq!(
+            Wallet::from_faucet_keyfile(bytes),
+            Err(WalletError::BadKeyfile)
+        );
+    }
+
     /// A paid introduced request recorded in the contacts is saved with the
     /// keyfile, and a reload holds it as it was.
     #[test]
@@ -6281,7 +6308,7 @@ mod tests {
         // Refuse both earlier branches' schemas, even if their trailing
         // fields cannot decode as the current wallet.
         for format in 14..KEYFILE_FORMAT {
-            let prefix = glass_core::wire::encode(&format);
+            let prefix = shielded_csv_core::wire::encode(&format);
             assert!(Wallet::keyfile_is_older(&prefix));
             assert_eq!(Wallet::from_keyfile(&prefix), Err(WalletError::BadKeyfile));
             bytes[0] = format as u8;
@@ -6314,7 +6341,7 @@ mod tests {
         let payee = wallet(2).address();
         let mut clean = w.clone();
         let proof = w.proof.clone();
-        w.proof.commitment = glass_core::claim::sigil::AccountStateCommitment([9u8; 32]);
+        w.proof.commitment = shielded_csv_core::claim::sigil::AccountStateCommitment([9u8; 32]);
         let before = w.clone();
         assert_eq!(
             w.send(payee, Value(3)),
@@ -6380,21 +6407,24 @@ mod tests {
     /// once abandoned, a fresh sigil commits a different state.
     #[test]
     fn a_dead_finalisation_is_abandoned() {
-        use glass_core::parameters::MAX_ANCHOR_AGE;
-        use glass_core::testing::{bundle, sigil};
-        use glass_core::vrpc::candidate_expiry;
+        use shielded_csv_core::parameters::MAX_ANCHOR_AGE;
+        use shielded_csv_core::testing::{bundle, sigil};
+        use shielded_csv_core::vrpc::candidate_expiry;
 
-        let mut vrpc = glass_core::testing::range_vrpc();
+        let mut vrpc = shielded_csv_core::testing::range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, glass_core::testing::ledger_ref(&vrpc, &root1));
+        let mut w = Wallet::generate_at(
+            &mut rng,
+            shielded_csv_core::testing::ledger_ref(&vrpc, &root1),
+        );
         w.mint(Value(5)).unwrap();
         let (_, tx) = pay_on(&mut w, &vrpc, wallet(2).address(), Value(1));
         let nullifier = tx.sigil.nullifier();
         assert_eq!(
             tx.sigil.anchor,
-            glass_core::testing::ledger_ref(&vrpc, &root1).n
+            shielded_csv_core::testing::ledger_ref(&vrpc, &root1).n
         );
 
         // One block on: unpublished, but still fresh — no evidence yet.
@@ -6444,7 +6474,7 @@ mod tests {
         assert_eq!(fresh.sigil.nullifier(), nullifier);
         assert_eq!(
             fresh.sigil.anchor,
-            glass_core::testing::ledger_ref(&vrpc, &tip).n
+            shielded_csv_core::testing::ledger_ref(&vrpc, &tip).n
         );
 
         // A sigil that did land is never abandoned: its entry is in the
@@ -6473,9 +6503,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut sender = wallet(3);
         sender.mint(Value(20)).unwrap();
@@ -6495,9 +6525,9 @@ mod tests {
         assert_eq!(w.state.finalised_sent().len(), 2 * SEND_SLOTS);
         archive.ingest_block(
             4,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                4,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(4),
+            ])],
         );
         catch_up(&mut w, &archive, archive.ledger().root()).unwrap();
         assert_eq!(w.anchor(), archive.ledger().root());
@@ -6518,9 +6548,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let mut w = wallet(3);
         w.mint(Value(200)).unwrap();
@@ -6647,9 +6677,9 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let root = archive.ledger().root();
         w.set_ledger_state(ledger_of(archive.ledger(), &root));
@@ -6793,8 +6823,8 @@ mod tests {
     /// point.
     #[test]
     fn cold_and_warm_generate_both_yield_a_sound_range_anchor() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(B);
         let mut roots = Vec::new();
@@ -6850,8 +6880,8 @@ mod tests {
     /// append-only successor of it.
     #[test]
     fn warm_generate_anchors_the_ledger_state_at_the_bound_root() {
-        use glass_core::ledger::{Archival, Ledger, LedgerConfig};
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::ledger::{Archival, Ledger, LedgerConfig};
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut ledger = Ledger::<Archival>::new_for_testing(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -6924,8 +6954,8 @@ mod tests {
     /// anchor history.
     #[test]
     fn lifetime_range_is_anchored_at_the_key_and_cannot_be_trivialised() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         // A tiny window, so the range has to cover uniqueness beyond it.
         const B: u32 = 2;
@@ -6982,7 +7012,7 @@ mod tests {
 
     #[test]
     fn the_anchor_advances_with_each_ratchet() {
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = test_archive();
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -7045,14 +7075,14 @@ mod tests {
         assert_eq!(
             (
                 keyfile.len(),
-                hex::encode(glass_core::hash::hash(
-                    glass_core::hash::Untagged,
+                hex::encode(shielded_csv_core::hash::hash(
+                    shielded_csv_core::hash::Untagged,
                     &[&keyfile]
                 ))
             ),
             (
                 4226,
-                "39aebcb46f7f2b216dbe08a384c3a358a4db1b8bc518986288bff02a0f1cb0e1".to_string()
+                "b3385580fff4185ca6a50a7dd9d65f3e45ed14668d52ed01c6f82a164464da42".to_string()
             )
         );
     }
@@ -7061,8 +7091,8 @@ mod tests {
     /// key that happened longer than `B` blocks ago.
     #[test]
     fn lifetime_range_rejects_a_key_already_spent_outside_the_window() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
         let mut archive = Archive::new_for_testing(B);
@@ -7145,7 +7175,7 @@ mod tests {
         };
         assert_ne!(
             doctored.identifier,
-            glass_core::claim::coin::coin_seed(
+            shielded_csv_core::claim::coin::coin_seed(
                 alice.state.record().hash(),
                 3983,
                 mallory.address(),
@@ -7181,8 +7211,8 @@ mod tests {
     /// validator signs that contains that anchor.
     #[test]
     fn a_coin_proof_carries_the_senders_anchor_and_round_trips() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         const B: u32 = 3;
         let mut archive = Archive::new_for_testing(B);
@@ -7216,7 +7246,7 @@ mod tests {
         // committed to: the one Send, finalised.
         assert_eq!(
             proof.prepared.statement,
-            glass_core::relations::prepare::PrepareStatement::Finalised(
+            shielded_csv_core::relations::prepare::PrepareStatement::Finalised(
                 alice.state.finalisations()[0]
             )
         );
@@ -7229,7 +7259,7 @@ mod tests {
         assert_eq!(wire, proof);
         assert_eq!(wire.check(&alice.prover), Ok(published));
         // The time over itself, from the landing block.
-        use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History};
+        use shielded_csv_core::ledger::accumulator::{AppendOnlyAccumulator, History};
         let block = &landing.inclusion.block;
         let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
         assert!(wire.anchor_is_attested(&attest(root_of(&landing)), &itself));
@@ -7256,7 +7286,7 @@ mod tests {
         // Garbage does not parse.
         assert_eq!(
             "not hex".parse::<SentCoin>().err(),
-            Some(glass_core::claim::coin::ParseCoinProofError)
+            Some(shielded_csv_core::claim::coin::ParseCoinProofError)
         );
     }
 
@@ -7266,8 +7296,8 @@ mod tests {
     /// root.
     #[test]
     fn ratcheting_late_anchors_at_the_landing_blocks_own_point() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
         let (mut alice, bob) = (
@@ -7302,8 +7332,8 @@ mod tests {
     /// serves.
     #[test]
     fn an_older_coin_is_proven_from_a_later_anchor_by_consistency() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::bundle;
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::bundle;
 
         let mut archive = Archive::new_for_testing(2);
         let (mut alice, mut bob) = (
@@ -7348,7 +7378,7 @@ mod tests {
         assert_eq!(proof.time().map(|time| StateRoot::of(&time)), Some(root1));
         assert_eq!(
             proof.prepared.statement,
-            glass_core::relations::prepare::PrepareStatement::Finalised(
+            shielded_csv_core::relations::prepare::PrepareStatement::Finalised(
                 alice.state.finalisations()[0]
             )
         );
@@ -7369,7 +7399,7 @@ mod tests {
     /// `next` refuses it.
     #[test]
     fn a_landing_of_another_sigil_under_the_same_key_is_refused() {
-        use glass_core::testing::{bundle, sigil_committing_to_key};
+        use shielded_csv_core::testing::{bundle, sigil_committing_to_key};
 
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
@@ -7406,7 +7436,7 @@ mod tests {
     /// another nullifier's sigil by `next`.
     #[test]
     fn a_landing_is_verified_under_the_attested_root() {
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
@@ -7441,7 +7471,7 @@ mod tests {
         )
         .unwrap();
         let wrong_block = Landing {
-            inclusion: glass_core::ledger::SigilInclusion {
+            inclusion: shielded_csv_core::ledger::SigilInclusion {
                 block: later.inclusion.block,
                 ..landing.inclusion.clone()
             },
@@ -7462,13 +7492,13 @@ mod tests {
     /// window is below the ledger's.
     #[test]
     fn a_landing_more_than_b_blocks_after_the_excluded_anchor_is_refused() {
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let (mut alice, bob) = (wallet_with_window(1, 2), wallet_with_window(2, 2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let mut archive = test_archive();
@@ -7491,8 +7521,8 @@ mod tests {
     /// a coin proof names, is unchanged.
     #[test]
     fn a_sigil_cannot_finalise_the_account_twice() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
         let (mut alice, bob) = (
@@ -7539,7 +7569,7 @@ mod tests {
         assert_eq!(w.index, 1);
 
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
         persisted.account.index = 2;
         let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
@@ -7557,7 +7587,7 @@ mod tests {
         let mut rng: StdRng = rand::make_rng();
         let w = Wallet::generate(&mut rng);
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
         persisted.entropy = Some([9u8; 16]);
         let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
@@ -7603,7 +7633,7 @@ mod tests {
         // which the account proof does not open to.
         let w = wallet(1);
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
         persisted.account.id_ledger = fake_ledger(7);
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
@@ -7614,14 +7644,14 @@ mod tests {
         w.send(wallet(2).address(), Value(1)).unwrap();
         w.sign().unwrap();
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
         persisted.account.state.balance = Value(8);
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
 
         // A pending sigil anchored elsewhere than its prepare proof states.
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         persisted.account.pending.as_mut().unwrap().sigil.anchor = 7;
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
 
@@ -7631,7 +7661,7 @@ mod tests {
         let tx = w.sign().unwrap();
         land(&mut w, &mut archive, 1, &tx);
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
         persisted.account.finalisations[0].published.n += 1;
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
@@ -7655,7 +7685,7 @@ mod tests {
             SEND_SLOTS
         );
         for count in [Some(0), Some(2 * SEND_SLOTS as u64), None] {
-            let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
+            let mut saved: Persisted<Mock> = shielded_csv_core::wire::decode_exact(&bytes).unwrap();
             match count {
                 Some(count) => saved.account.finalisations[0].pending.n = count,
                 None => saved.account.finalisations.clear(),
@@ -7667,7 +7697,7 @@ mod tests {
                 Some(WalletError::BadKeyfile)
             );
         }
-        let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
+        let mut saved: Persisted<Mock> = shielded_csv_core::wire::decode_exact(&bytes).unwrap();
         saved.account.sent_coins[0].amount = Value(2);
         let tampered =
             bincode::serde::encode_to_vec(&saved, bincode::config::standard()).expect("serialises");
@@ -7676,8 +7706,8 @@ mod tests {
             Some(WalletError::BadKeyfile)
         );
 
-        let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
-        let full_pending = 1 << (2 * glass_core::parameters::PENDING_DEPTH);
+        let mut saved: Persisted<Mock> = shielded_csv_core::wire::decode_exact(&bytes).unwrap();
+        let full_pending = 1 << (2 * shielded_csv_core::parameters::PENDING_DEPTH);
         saved
             .account
             .sent_coins
@@ -7757,7 +7787,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            glass_core::wire::decode_exact::<Sent>(&encode(&lookalikes)),
+            shielded_csv_core::wire::decode_exact::<Sent>(&encode(&lookalikes)),
             Some(Sent(lookalikes.to_vec()))
         );
         assert!(encode(&lookalikes[..1]).len() < whole);
@@ -7800,18 +7830,18 @@ mod tests {
         let mut archive = test_archive();
         archive.ingest_block(
             1,
-            [glass_core::testing::bundle(&[glass_core::testing::sigil(
-                1,
-            )])],
+            [shielded_csv_core::testing::bundle(&[
+                shielded_csv_core::testing::sigil(1),
+            ])],
         );
         let at_one = archive
-            .inclusion(glass_core::testing::sigil(1).nullifier())
+            .inclusion(shielded_csv_core::testing::sigil(1).nullifier())
             .unwrap();
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, at_one.inclusion.block.ledger());
         w.mint(Value(10)).unwrap();
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(3));
-        archive.ingest_block(2, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(2, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing(&w, &archive);
 
         let root1 = at_one.root;
@@ -7841,8 +7871,8 @@ mod tests {
     /// the ratchet lets them through again.
     #[test]
     fn every_transition_is_refused_while_a_publication_is_pending() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -7864,7 +7894,8 @@ mod tests {
         assert!(bob.ratchet_pending());
         assert_eq!(*bob.state.record(), frozen);
 
-        let payload = glass_core::testing::bundle_on(&[tx_a.sigil, tx_b.sigil], archive.ledger());
+        let payload =
+            shielded_csv_core::testing::bundle_on(&[tx_a.sigil, tx_b.sigil], archive.ledger());
         archive.ingest_block(2, [payload]);
         let landing_a = landing(&alice, &archive);
         alice
@@ -7924,8 +7955,8 @@ mod tests {
     /// wallet accepts exactly the cases the incoming-coin relation does.
     #[test]
     fn a_receiver_behind_the_coins_time_moves_onto_it() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -7985,8 +8016,8 @@ mod tests {
     /// credited once however it is timed.
     #[test]
     fn receiving_by_proof_places_the_coins_time_in_the_wallets_history() {
-        use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::archive::Archive;
+        use shielded_csv_core::testing::{bundle, sigil};
 
         let mut archive = Archive::new_for_testing(2);
         let (mut alice, mut bob) = (
@@ -8089,7 +8120,7 @@ mod tests {
         // comes first.
         assert_eq!(alice.pending_coin(&code), Err(WalletError::NoReceipt));
         assert_eq!(alice.handoff(&code, B), Err(WalletError::NoReceipt));
-        let receipt = Receipt::L1(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        let receipt = Receipt::L1(shielded_csv_core::testing::test_publisher().receipt(&tx.sigil));
         alice.set_receipt(receipt.clone());
         let pending = alice
             .pending_coin(&code)
@@ -8128,7 +8159,7 @@ mod tests {
 
         // The sigil lands. Bob completes the coin from the landing and
         // the chain from the sigil's anchor — Alice has not ratcheted.
-        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
         let proof = pending.clone().complete(landing.clone(), &MOCK).unwrap();
         assert!(alice.ratchet_pending());
@@ -8168,7 +8199,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
 
@@ -8194,7 +8225,7 @@ mod tests {
         // Kept, then dropped with its sigil.
         assert_eq!(bob.receive_pending(pending.clone(), None), Ok(true));
         assert!(
-            bob.drop_incoming(&glass_core::testing::sigil(77))
+            bob.drop_incoming(&shielded_csv_core::testing::sigil(77))
                 .is_empty()
         );
         assert_eq!(bob.incoming().len(), 1);
@@ -8209,7 +8240,7 @@ mod tests {
         // A keyfile whose pending coin is not addressed to its wallet.
         bob.receive_pending(pending, None).unwrap();
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&bob.to_keyfile()).expect("a wallet round-trips");
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).expect("a wallet round-trips");
         assert!(Wallet::from_keyfile(&bob.to_keyfile()).is_ok());
         persisted.account.incoming[0].pending.coin.coin.recipient = carol.address();
         let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
@@ -8289,7 +8320,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let old = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         // Candidate isolation is independent of the recursive stub: two
@@ -8322,7 +8353,7 @@ mod tests {
         assert_eq!(bob.incoming()[0].pending, replacement);
         // Successful credit, unlike refusal, consumes every candidate of a coin.
         let mut archive = test_archive();
-        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &old.coin.prepared).unwrap();
         let proof = old.complete(landing.clone(), &MOCK).unwrap();
         credit(&mut bob, &archive, &proof).unwrap();
@@ -8345,7 +8376,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, derived, Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
@@ -8384,8 +8415,9 @@ mod tests {
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert!(bob.accepts_noted_at(1));
         assert_eq!(bob.note(&coin.seed), Some(note.as_slice()));
-        let persisted =
-            || -> Persisted<Mock> { glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
+        let persisted = || -> Persisted<Mock> {
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap()
+        };
         let mut changed_note = persisted();
         changed_note.account.incoming[0].note.as_mut().unwrap()[0] ^= 1;
         let mut changed_index = persisted();
@@ -8396,18 +8428,21 @@ mod tests {
         unissued.account.noted_addresses.insert(2);
         for keyfile in [changed_note, changed_index, not_opted_in, unissued] {
             assert_eq!(
-                Wallet::from_keyfile(&glass_core::wire::encode(&keyfile)).err(),
+                Wallet::from_keyfile(&shielded_csv_core::wire::encode(&keyfile)).err(),
                 Some(WalletError::BadKeyfile)
             );
         }
 
         // Its proof, with no note of its own, inherits the kept candidate's.
         let mut archive = test_archive();
-        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
         let proof = pending.complete(landing.clone(), &MOCK).unwrap();
-        let chain =
-            glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
+        let chain = shielded_csv_core::testing::chain_between(
+            &archive,
+            &bob.ledger(),
+            &proof.time().unwrap(),
+        );
         // A note that does not open it is not its note: the kept one is.
         let mut wrong = note.clone();
         wrong[1] ^= 1;
@@ -8439,7 +8474,7 @@ mod tests {
         let plain = alice.send(bob.address(), Value(2)).unwrap();
         let tx = alice.sign().unwrap();
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = |coin| alice.pending_coin(&CoinCode::new(coin)).unwrap().unwrap();
         // A coin to issued address 0, under a note at opted-in mailbox 1, or
@@ -8478,10 +8513,10 @@ mod tests {
         // A keyfile keeping the issued address's coin under a mailbox's
         // index is refused.
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap();
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap();
         persisted.account.incoming[1].noted_at = Some(1);
         assert_eq!(
-            Wallet::from_keyfile(&glass_core::wire::encode(&persisted)).err(),
+            Wallet::from_keyfile(&shielded_csv_core::wire::encode(&persisted)).err(),
             Some(WalletError::BadKeyfile)
         );
     }
@@ -8525,15 +8560,18 @@ mod tests {
             Value(3),
         );
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let mut archive = test_archive();
-        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        archive.ingest_block(1, [shielded_csv_core::testing::bundle(&[tx.sigil])]);
         let landing = landing_in(archive.ledger(), &pending.coin.prepared).unwrap();
         let proof = pending.complete(landing.clone(), &MOCK).unwrap();
-        let tie =
-            glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
+        let tie = shielded_csv_core::testing::chain_between(
+            &archive,
+            &bob.ledger(),
+            &proof.time().unwrap(),
+        );
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
         assert_eq!(bob.receive_proof(&proof, &tie), refused);
         assert_eq!(
@@ -8622,7 +8660,7 @@ mod tests {
         coins.push(alice.send(bob.address(), Value(5)).unwrap());
         let tx = alice.sign().unwrap();
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice
             .pending_coin(&CoinCode::new(coins.last().unwrap()))
@@ -8678,8 +8716,9 @@ mod tests {
         assert_eq!(bob.kept_proofs().len(), KEPT_PROOFS - 1);
         assert!(!bob.keep_proof(own.clone()));
 
-        let persisted =
-            || -> Persisted<Mock> { glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
+        let persisted = || -> Persisted<Mock> {
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap()
+        };
         let mut copy = persisted();
         let first = copy.account.kept_proofs[0].clone();
         copy.account.kept_proofs.push(first);
@@ -8693,7 +8732,7 @@ mod tests {
         // The bound itself is within reach: one more than it is not.
         let mut at_bound = persisted();
         at_bound.account.kept_proofs.push(others[0].clone());
-        assert!(Wallet::from_keyfile(&glass_core::wire::encode(&at_bound)).is_ok());
+        assert!(Wallet::from_keyfile(&shielded_csv_core::wire::encode(&at_bound)).is_ok());
         for (case, keyfile) in [
             ("a copy", copy),
             ("over the bound", over),
@@ -8701,7 +8740,7 @@ mod tests {
             ("another window", unverified),
         ] {
             assert_eq!(
-                Wallet::from_keyfile(&glass_core::wire::encode(&keyfile)).err(),
+                Wallet::from_keyfile(&shielded_csv_core::wire::encode(&keyfile)).err(),
                 Some(WalletError::BadKeyfile),
                 "{case}"
             );
@@ -8720,7 +8759,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         land(&mut alice, &mut archive, 1, &tx);
@@ -8776,7 +8815,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         assert!(bob.receive_pending(pending.clone(), Some(7)).unwrap());
@@ -8805,7 +8844,7 @@ mod tests {
             .collect();
         let tx = alice.sign().unwrap();
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         for coin in &coins[..INCOMING_KEPT] {
             bob.receive_pending(
@@ -8824,7 +8863,7 @@ mod tests {
             Err(WalletError::IncomingFull)
         );
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap();
+            shielded_csv_core::wire::decode_exact(&bob.to_keyfile()).unwrap();
         persisted.account.incoming.push(IncomingCoin {
             pending: next.clone(),
             posted_at: None,
@@ -8832,7 +8871,7 @@ mod tests {
             noted_at: None,
         });
         assert_eq!(
-            Wallet::from_keyfile(&glass_core::wire::encode(&persisted)).err(),
+            Wallet::from_keyfile(&shielded_csv_core::wire::encode(&persisted)).err(),
             Some(WalletError::BadKeyfile)
         );
         // A rejected overflow never evicts a retained payment. Capacity is reusable.
@@ -8852,7 +8891,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         alice.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&tx.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&tx.sigil),
         ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         for index in 0..=INCOMING_PER_COIN {
@@ -8892,8 +8931,8 @@ mod tests {
 
     #[test]
     fn anchor_advances_only_on_a_valid_consistency_proof() {
-        use glass_core::ledger::{Archival, Ledger, LedgerConfig};
-        use glass_core::testing::{bundle, sigil};
+        use shielded_csv_core::ledger::{Archival, Ledger, LedgerConfig};
+        use shielded_csv_core::testing::{bundle, sigil};
 
         // A ledger produces the roots + consistency proofs a client chains on.
         let mut ledger = Ledger::<Archival>::new_for_testing(LedgerConfig::new(4));
@@ -8949,7 +8988,7 @@ mod tests {
         assert!(original.same_backup_state(&metadata));
         let mut receipt = metadata.clone();
         receipt.set_receipt(Receipt::L1(
-            glass_core::testing::test_publisher().receipt(&signed.sigil),
+            shielded_csv_core::testing::test_publisher().receipt(&signed.sigil),
         ));
         assert!(!receipt.same_backup_state(&original));
         let mut linked = metadata.clone();
@@ -8973,7 +9012,7 @@ mod tests {
             &LedgerRef::genesis(),
         );
         wallet.set_receipt(Receipt::Validator(
-            glass_core::testing::validator_key(4)
+            shielded_csv_core::testing::validator_key(4)
                 .receipt(&d, &signed.sigil.t)
                 .unwrap(),
         ));
@@ -9101,7 +9140,8 @@ mod tests {
         assert!(earlier.precedes(&later));
         let refused = |payees: Vec<TipPayee>| {
             let mut persisted: Persisted<Mock> =
-                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             persisted.account.payees = payees;
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9148,7 +9188,8 @@ mod tests {
         );
         let refused = |change: fn(&mut Transfer)| {
             let mut persisted: Persisted<Mock> =
-                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(persisted.account.history.last_mut().unwrap());
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9228,7 +9269,8 @@ mod tests {
         assert_eq!(reopened.upload_pending().unwrap().indexes, [3, 4, 9]);
         let refused = |change: &dyn Fn(&mut SavedAccount<Mock>)| {
             let mut persisted: Persisted<Mock> =
-                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(&mut persisted.account);
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9351,7 +9393,8 @@ mod tests {
 
         let refused = |change: &dyn Fn(&mut SavedAccount<Mock>)| {
             let mut persisted: Persisted<Mock> =
-                glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+                shielded_csv_core::wire::decode_exact(&w.to_keyfile())
+                    .expect("a wallet round-trips");
             change(&mut persisted.account);
             let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
                 .expect("serialises");
@@ -9690,7 +9733,7 @@ mod tests {
         assert_eq!(reopened.next_escrow_epoch(), ESCROWS_KEPT as u32 + 1);
         // A keyfile naming an epoch at or past its count is refused.
         let mut persisted: Persisted<Mock> =
-            glass_core::wire::decode_exact(&w.to_keyfile()).unwrap();
+            shielded_csv_core::wire::decode_exact(&w.to_keyfile()).unwrap();
         persisted.account.escrows_opened = epoch;
         let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard()).unwrap();
         assert_eq!(
@@ -9746,9 +9789,9 @@ mod tests {
 #[cfg(test)]
 mod contest_tests {
     use super::*;
-    use glass_core::testing::{bundle, chain_between, range_vrpc, test_publisher};
-    use glass_core::vrpc::FullVrpc;
     use rand::SeedableRng;
+    use shielded_csv_core::testing::{bundle, chain_between, range_vrpc, test_publisher};
+    use shielded_csv_core::vrpc::FullVrpc;
 
     /// The vRPC's current root.
     fn root(vrpc: &FullVrpc) -> StateRoot {
@@ -9878,8 +9921,8 @@ mod contest_tests {
     /// Alice ratchets on her sigil's landing.
     fn ratchet(alice: &mut Wallet, vrpc: &FullVrpc) {
         let landing = landing_on(vrpc, alice.pending_prepared().unwrap()).unwrap();
-        let attested = glass_core::testing::attested(
-            &glass_core::testing::validator_key(5),
+        let attested = shielded_csv_core::testing::attested(
+            &shielded_csv_core::testing::validator_key(5),
             StateRoot::of(&landing.published_at),
         );
         alice.ratchet(&landing, &attested).unwrap();
@@ -9899,9 +9942,9 @@ mod contest_tests {
         // Nothing moved after signing: the one prepare proof, the record and
         // its validity proof are the ones `finalise` left.
         assert!(alice == signed);
-        let original = glass_core::wire::encode(&pending.coin.prepared);
+        let original = shielded_csv_core::wire::encode(&pending.coin.prepared);
         let coin = complete(&mut bob, &vrpc, &pending);
-        assert_eq!(glass_core::wire::encode(&coin.prepared), original);
+        assert_eq!(shielded_csv_core::wire::encode(&coin.prepared), original);
         assert!(alice == signed, "Bob asked Alice for nothing");
         ratchet(&mut alice, &vrpc);
     }
@@ -10057,9 +10100,9 @@ mod contest_tests {
     /// network may configure (`Consensus::check_bounds`), and which retains
     /// every block a test here ingests.
     fn short_window_vrpc() -> FullVrpc {
-        FullVrpc::new_for_testing(glass_core::vrpc::VrpcConfig {
+        FullVrpc::new_for_testing(shielded_csv_core::vrpc::VrpcConfig {
             uniqueness_window: 8,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 64,
         })
     }
@@ -10068,7 +10111,7 @@ mod contest_tests {
     /// anchored at the root before it.
     fn fill(vrpc: &mut FullVrpc, from: u32, to: u32) {
         for height in from..=to {
-            let filler = glass_core::testing::sigil_anchored(height.into(), tip(vrpc));
+            let filler = shielded_csv_core::testing::sigil_anchored(height.into(), tip(vrpc));
             assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
         }
     }
@@ -10163,7 +10206,7 @@ mod contest_tests {
     #[test]
     fn a_list_restarted_after_the_nullifier_left_the_window_leaves_the_account_stuck_when_a_exceeds_b()
      {
-        use glass_core::claim::sigil::list::EMPTY;
+        use shielded_csv_core::claim::sigil::list::EMPTY;
         let mut vrpc = short_window_vrpc();
         let b = vrpc.uniqueness_window();
         let (mut alice, bob, sigil, pending) = paid_under(b);
@@ -10209,16 +10252,16 @@ mod contest_tests {
     /// sigil's. Without the spam the window leaf there is a gap.
     #[test]
     fn an_unlanded_sigil_with_spam_under_its_nullifier_is_shown_dead() {
-        let a = glass_core::parameters::MAX_ANCHOR_AGE;
+        let a = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
         let (alice, _, sigil, pending) = paid();
         let (entry, sigil_anchor) = stated(&pending.coin.prepared);
         let anchor = StateRoot::of(&sigil_anchor);
         let expired = |spam: &[Sigil]| {
             let mut vrpc = range_vrpc();
-            let filler = glass_core::testing::sigil_anchored(0, tip(&vrpc));
+            let filler = shielded_csv_core::testing::sigil_anchored(0, tip(&vrpc));
             vrpc.ingest_block(1, [bundle(&[&[filler], spam].concat())]);
             fill(&mut vrpc, 2, a + 1);
-            glass_core::vrpc::candidate_expiry(vrpc.ledger(), sigil.nullifier(), &anchor)
+            shielded_csv_core::vrpc::candidate_expiry(vrpc.ledger(), sigil.nullifier(), &anchor)
                 .is_some_and(|expiry| {
                     expiry.verify(&sigil.nullifier(), &entry, &anchor, &Consensus::DEFAULT)
                 })

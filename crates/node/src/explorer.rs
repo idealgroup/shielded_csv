@@ -92,10 +92,12 @@ use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
 use crate::rpc::reading;
-use glass_core::claim::sigil::{Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle};
-use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
-use glass_core::ledger::{SigilStore, StateRoot};
-use glass_core::parameters::Sequencing;
+use shielded_csv_core::claim::sigil::{
+    Nullifier, PublishedSigil, Sigil, anchor_groups, decode_bundle,
+};
+use shielded_csv_core::ledger::batch::{Batch, CarriedBlock, L2Block};
+use shielded_csv_core::ledger::{SigilStore, StateRoot};
+use shielded_csv_core::parameters::Sequencing;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
@@ -1050,8 +1052,8 @@ mod tests {
     use super::*;
     use crate::da::memory::MemoryDa;
     use crate::publisher::{Publisher, PublisherConfig};
-    use glass_core::parameters::MAX_ANCHOR_AGE;
-    use glass_core::testing::{sigil, test_publisher};
+    use shielded_csv_core::parameters::MAX_ANCHOR_AGE;
+    use shielded_csv_core::testing::{sigil, test_publisher};
 
     fn txid(i: u8) -> Txid {
         use ::bitcoin::hashes::Hash;
@@ -1349,7 +1351,7 @@ mod tests {
     #[tokio::test]
     async fn pending_names_expired_sigils_and_locates_their_replacements() {
         use crate::publications::PublishedBlock;
-        use glass_core::testing::{bundle, sigil_anchored};
+        use shielded_csv_core::testing::{bundle, sigil_anchored};
         let da = MemoryDa::default();
         let mut publisher = Publisher::new(
             da.clone(),
@@ -1494,8 +1496,8 @@ mod tests {
     async fn pending_caps_the_bundles_it_lists_and_counts_them_all() {
         use crate::da::memory::MemoryDa;
         use crate::publisher::{Publisher, PublisherConfig};
-        use glass_core::parameters::MAX_ANCHOR_AGE;
-        use glass_core::testing::{sigil, test_publisher};
+        use shielded_csv_core::parameters::MAX_ANCHOR_AGE;
+        use shielded_csv_core::testing::{sigil, test_publisher};
 
         let mut publisher = Publisher::new(
             MemoryDa::default(),
@@ -1545,9 +1547,9 @@ mod tests {
     #[tokio::test]
     async fn follower_pages_keep_ordinals_after_relanding_and_bound_large_pages() {
         use crate::publications::PublishedBlock;
-        use glass_core::ledger::{Ledger, LedgerConfig, Pruned, batch::Batch};
-        use glass_core::parameters::Consensus;
-        use glass_core::testing::{sigil_anchored, test_validator};
+        use shielded_csv_core::ledger::{Ledger, LedgerConfig, Pruned, batch::Batch};
+        use shielded_csv_core::parameters::Consensus;
+        use shielded_csv_core::testing::{sigil_anchored, test_validator};
         let cfg = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
             validator: Some(test_validator().service_key()),
@@ -1562,7 +1564,10 @@ mod tests {
             .sequence_block(&[sigil_anchored(2, ledger.tip())], &test_validator())
             .unwrap()
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("glass-follower-pages-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "shielded-csv-follower-pages-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let index = PublicationIndex::open(&dir).unwrap();
         for (height, block) in [(1, &first), (2, &second), (3, &first)] {
@@ -1645,9 +1650,9 @@ mod tests {
 
     #[tokio::test]
     async fn raw_bundle_and_batch_routes_explicitly_report_unverified_bytes() {
-        use glass_core::ledger::{Ledger, LedgerConfig, Pruned, batch::Batch};
-        use glass_core::parameters::Consensus;
-        use glass_core::testing::test_validator;
+        use shielded_csv_core::ledger::{Ledger, LedgerConfig, Pruned, batch::Batch};
+        use shielded_csv_core::parameters::Consensus;
+        use shielded_csv_core::testing::test_validator;
         let mut ledger = Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
             validator: Some(test_validator().service_key()),
@@ -1665,7 +1670,7 @@ mod tests {
             .unwrap()
             .signature;
         let payload = Batch::encode_blocks(&[block], &ledger);
-        let raw_bundle = glass_core::claim::sigil::encode_bundle(
+        let raw_bundle = shielded_csv_core::claim::sigil::encode_bundle(
             &test_publisher().sign(vec![sigil(1)], &ledger),
         );
         for (payload, sequencing, kind) in [

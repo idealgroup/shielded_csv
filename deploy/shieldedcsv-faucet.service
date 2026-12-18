@@ -1,0 +1,20 @@
+[Unit]
+Description=Shielded CSV faucet (pays each social login once a day, and new web wallets)
+After=network-online.target shieldedcsv-node.service
+Wants=network-online.target
+
+[Service]
+User=shieldedcsv
+Group=shieldedcsv
+WorkingDirectory=/var/lib/shieldedcsv/faucet
+# The OAuth client secrets: SHIELDED_CSV_FAUCET_GITHUB_SECRET and
+# SHIELDED_CSV_FAUCET_X_SECRET, for the logins [faucet] configures, written by
+# the deploy job from the repository's secrets. Optional: the file is absent
+# while the faucet offers no login.
+EnvironmentFile=-/etc/shieldedcsv/faucet.env
+ExecStart=/usr/local/bin/shielded_csv faucet --config /etc/shieldedcsv/shielded_csv.toml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

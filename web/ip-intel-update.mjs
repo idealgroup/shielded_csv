@@ -1,7 +1,7 @@
 // Compiles the address intelligence the admission handler reads
 // (ip-intel.js, IP_INTEL_FILE) from free lists, and writes it to the path
-// given: node ip-intel-update.mjs /var/lib/glasscoins/app/ip-intel.txt
-// Run daily (deploy/glasscoins-ip-intel.timer). Sources:
+// given: node ip-intel-update.mjs /var/lib/shieldedcsv/app/ip-intel.txt
+// Run daily (deploy/shieldedcsv-ip-intel.timer). Sources:
 // - iptoasn.com's address ranges by AS number (PDDL);
 // - X4BNet/lists_vpn's AS numbers of hosting and VPN providers and its VPN
 //   ranges (MIT);

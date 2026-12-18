@@ -15,9 +15,9 @@ async function server(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "sdk-files-"));
   fs.mkdirSync(path.join(dir, "dist/sdk/0123abcd"), { recursive: true });
   fs.writeFileSync(path.join(dir, "dist/network.json"), JSON.stringify({ network: "staging" }));
-  fs.writeFileSync(path.join(dir, "dist/sdk/manifest.json"), JSON.stringify({ glue: "0123abcd/glass_wallet.js", wasm: "0123abcd/glass_wallet_bg.wasm", network: { network: "staging" } }));
-  fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/glass_wallet.js"), "export default 1;\n");
-  fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/glass_wallet_bg.wasm"), Buffer.from([0, 97, 115, 109]));
+  fs.writeFileSync(path.join(dir, "dist/sdk/manifest.json"), JSON.stringify({ glue: "0123abcd/shielded_csv_wallet.js", wasm: "0123abcd/shielded_csv_wallet_bg.wasm", network: { network: "staging" } }));
+  fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/shielded_csv_wallet.js"), "export default 1;\n");
+  fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/shielded_csv_wallet_bg.wasm"), Buffer.from([0, 97, 115, 109]));
   const child = spawn(process.execPath, [path.join(WEB, "server.js")], {
     cwd: dir,
     env: { PATH: process.env.PATH, HOST: "127.0.0.1", PORT: "0" },
@@ -54,7 +54,7 @@ test("sdk/ is served to any origin: the manifest revalidated, the pair it names 
     await res.arrayBuffer();
   }
   // A build that is gone reads as gone from another origin, not as a failed request.
-  const gone = await fetch(`${url}/sdk/0000000000000000/glass_wallet.js`, from);
+  const gone = await fetch(`${url}/sdk/0000000000000000/shielded_csv_wallet.js`, from);
   assert.equal(gone.status, 404);
   assert.equal(gone.headers.get("access-control-allow-origin"), "*");
   await gone.arrayBuffer();

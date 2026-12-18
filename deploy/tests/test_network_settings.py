@@ -45,7 +45,7 @@ def run_generator(name, config):
     """Run generator `name` on `config` (text) and the checked-in local
     network.json, as its workflow does. Returns (result, network)."""
     with tempfile.TemporaryDirectory() as temporary:
-        toml = Path(temporary) / 'glass_coins.toml'
+        toml = Path(temporary) / 'shielded_csv.toml'
         toml.write_text(config)
         network_path = Path(temporary) / 'network.json'
         network_path.write_text(json.dumps(LOCAL, indent=2) + '\n')
@@ -59,8 +59,8 @@ def run_generator(name, config):
 
 
 SHIPPED = {
-    'main': (ROOT / 'deploy/glass_coins.toml').read_text(),
-    'staging': (ROOT / 'deploy/staging/glass_coins.toml').read_text(),
+    'main': (ROOT / 'deploy/shielded_csv.toml').read_text(),
+    'staging': (ROOT / 'deploy/staging/shielded_csv.toml').read_text(),
 }
 # Each generator's input with a service key in place of its placeholder.
 PLACEHOLDERS = {'main': 'VALIDATOR_SERVICE_KEY', 'staging': 'STAGING_VALIDATOR_SERVICE_KEY'}
@@ -130,14 +130,14 @@ def disguises(section, key, value):
 class Generators(unittest.TestCase):
     def test_the_checked_in_configs_are_all_read(self):
         for name, config in [*GENERATORS.items(),
-                             ('example', (ROOT / 'config/glass_coins.example.toml').read_text())]:
+                             ('example', (ROOT / 'config/shielded_csv.example.toml').read_text())]:
             with self.subTest(config=name):
                 self.assertTrue(node_config.read(config))
         for name in GENERATORS:
             with self.subTest(generator=name):
                 result, _ = run_generator(name, GENERATORS[name])
                 self.assertEqual(result.returncode, 0, result.stderr)
-        example = (ROOT / 'config/glass_coins.example.toml').read_text()
+        example = (ROOT / 'config/shielded_csv.example.toml').read_text()
         values = node_config.app_settings(example.replace('service_key = "VALIDATOR_SERVICE_KEY"',
                                                           f'service_key = "{SERVICE_KEY}"'))
         self.assertEqual((values['uniqueness_window'], values['max_anchor_age']), (200, 100))
@@ -360,7 +360,7 @@ class Generators(unittest.TestCase):
                 result, network = run_generator(name, SHIPPED[name])
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('[validator] service_key', result.stderr)
-                self.assertIn('glass node keygen', result.stderr)
+                self.assertIn('shielded_csv node keygen', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertEqual(network['chain'], 'local')
         # The checked-in local network.json pins the placeholder, not a key.
@@ -390,7 +390,7 @@ class Generators(unittest.TestCase):
         template = in_section(without(GENERATORS['staging'], 'validator', 'service_key'), 'validator',
                               'service_key = "L2_VALIDATOR_SERVICE_KEY"')
         with tempfile.TemporaryDirectory() as temporary:
-            toml = Path(temporary) / 'glass_coins.toml'
+            toml = Path(temporary) / 'shielded_csv.toml'
             toml.write_text(template)
             path = Path(temporary) / 'network.json'
             path.write_text(json.dumps(LOCAL))

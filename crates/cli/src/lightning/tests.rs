@@ -71,7 +71,10 @@ fn a_coin_is_received_once() {
     assert_eq!(book.withdrawal("another").count(), 0);
 
     // Replayed, a log naming a coin twice is refused.
-    let dir = std::env::temp_dir().join(format!("glass-lightning-twice-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-lightning-twice-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(LOG_FILE);
     let line = |entry: &Entry| format!("{}\n", serde_json::to_string(entry).unwrap());
@@ -254,7 +257,10 @@ fn a_payment_hash_is_spoken_for_until_its_attempt_fails() {
 /// needs to settle it with LND, is not cut off.
 #[test]
 fn a_refused_log_keeps_its_torn_last_line() {
-    let dir = std::env::temp_dir().join(format!("glass-lightning-refused-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-lightning-refused-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(LOG_FILE);
     let header = format!(
@@ -315,7 +321,8 @@ fn a_refused_log_keeps_its_torn_last_line() {
 /// parse, or a log of another format, refuses the log.
 #[test]
 fn a_torn_last_line_is_cut_off_and_any_other_refused() {
-    let dir = std::env::temp_dir().join(format!("glass-lightning-log-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-lightning-log-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(LOG_FILE);
     let failed = |coin: &str| Entry::Failed {
@@ -407,12 +414,15 @@ fn a_torn_last_line_is_cut_off_and_any_other_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A log is bound to the Glass wallet whose coins it records, as to its LND
+/// A log is bound to the Shielded CSV wallet whose coins it records, as to its LND
 /// node: its first line names the wallet's account identity, and a log
 /// naming another wallet, or none, is refused and left as it was.
 #[test]
 fn a_log_is_refused_with_another_wallet() {
-    let dir = std::env::temp_dir().join(format!("glass-lightning-wallet-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-lightning-wallet-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(LOG_FILE);
     let open = |wallet: &Digest| {
@@ -432,7 +442,7 @@ fn a_log_is_refused_with_another_wallet() {
     let refused = open(&other).err().unwrap().to_string();
     assert!(
         refused.contains(&format!(
-            "records the coins of Glass wallet {}, not {}",
+            "records the coins of Shielded CSV wallet {}, not {}",
             hex::encode(WALLET),
             hex::encode(other)
         )),
@@ -453,7 +463,10 @@ fn a_log_is_refused_with_another_wallet() {
     for header in [unbound, unnamed] {
         std::fs::write(&path, &header).unwrap();
         let refused = open(&WALLET).err().unwrap().to_string();
-        assert!(refused.contains("names no Glass wallet"), "{refused}");
+        assert!(
+            refused.contains("names no Shielded CSV wallet"),
+            "{refused}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), header);
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -464,7 +477,7 @@ fn a_log_is_refused_with_another_wallet() {
 /// address it issued whose mailbox takes note-derived coins.
 #[test]
 fn the_standing_request_is_checked_against_the_wallet_that_takes_its_coins() {
-    use glass_wallet::Wallet;
+    use shielded_csv_wallet::Wallet;
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
     let mut wallet = Wallet::generate(&mut rng);
     let mut other = Wallet::generate(&mut rng);

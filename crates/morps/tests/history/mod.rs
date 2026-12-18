@@ -1,5 +1,5 @@
 //! Three wallet histories, generic over the prover, built with
-//! glass-core's ledger and test helpers (`docs/morps.md` §8,
+//! shielded-csv-core's ledger and test helpers (`docs/morps.md` §8,
 //! `docs/shielded-csv-sigil-mac.md` §7). In each, Alice is funded by the
 //! genesis deposit, pays Bob and Carol in one Send, catches up, prepares,
 //! signs and publishes; then:
@@ -16,7 +16,7 @@
 //!
 //! Spam is signed under her nullifier's key with a tag that is not her MAC.
 
-use glass_core::{
+use shielded_csv_core::{
     account::{AccountRecord, AccountState},
     archive::Archive,
     claim::{

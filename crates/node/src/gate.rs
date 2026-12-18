@@ -65,7 +65,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::rpc::Caller;
-use glass_core::hash::{Untagged, hash};
+use shielded_csv_core::hash::{Untagged, hash};
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 type Suite = NistP384;
@@ -107,10 +107,10 @@ const LOOKUPS_PER_CALLER: usize = 6;
 
 /// The word a post must carry to be claimed with `secret`:
 /// `shielded-` and the first twelve hex digits of
-/// `H("glass withdrawal post" ‖ secret)`. The wallet derives the same word
-/// (`glass_wallet::withdrawal_tokens::post_code`).
+/// `H("shielded_csv withdrawal post" ‖ secret)`. The wallet derives the same word
+/// (`shielded_csv_wallet::withdrawal_tokens::post_code`).
 pub fn post_code(secret: &[u8; 32]) -> String {
-    let mut preimage = b"glass withdrawal post".to_vec();
+    let mut preimage = b"shielded_csv withdrawal post".to_vec();
     preimage.extend_from_slice(secret);
     format!(
         "shielded-{}",
@@ -481,7 +481,7 @@ impl Gate {
         };
         let seed = mac(
             &secret,
-            "glass withdrawal token key",
+            "shielded_csv withdrawal token key",
             config.epoch.as_bytes(),
         );
         let key = OneKey(
@@ -697,7 +697,7 @@ impl Gate {
         }
         let nullifier = hex::encode(mac(
             &self.secret,
-            "glass withdrawal gate account",
+            "shielded_csv withdrawal gate account",
             post.author.as_bytes(),
         ));
         let mut issued = self.issued.lock().await;
@@ -839,12 +839,12 @@ mod tests {
     #[test]
     fn post_text_is_the_first_paragraph_without_markup() {
         let html = "<blockquote class=\"twitter-tweet\"><p lang=\"en\" dir=\"ltr\">Withdrew \
-                    from <a href=\"https://twitter.com/glass?ref_src=x\">@glass</a> &amp; \
-                    it worked<br>shielded-0123456789ab <a href=\"https://t.co/abc\">glass.example/…</a>\
+                    from <a href=\"https://twitter.com/ShieldedCSV?ref_src=x\">@ShieldedCSV</a> &amp; \
+                    it worked<br>shielded-0123456789ab <a href=\"https://t.co/abc\">shieldedcsv.example/…</a>\
                     </p>&mdash; a (@a) <a href=\"https://x.com/a/status/1\">May 1, 2026</a>\
                     </blockquote>";
         let text = post_text(html);
-        assert!(text.contains("@glass"), "{text}");
+        assert!(text.contains("@ShieldedCSV"), "{text}");
         assert!(text.contains("& it worked shielded-0123456789ab"), "{text}");
         assert!(!text.contains("May 1"), "{text}");
         assert!(!text.contains("href"), "{text}");
@@ -988,7 +988,8 @@ mod tests {
     /// A gate for a test, keeping its files in a directory named for `name`
     /// and looking posts up at `oembed`.
     fn test_gate(name: &str, tokens: usize, oembed: String) -> (Gate, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("glass-gate-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-gate-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = GateConfig {
             issuer: "https://bridge.example".into(),
@@ -1059,9 +1060,9 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_claims_from_one_address_leaves_the_lookups_of_others() {
         use crate::bridge::{Bridge, BridgeConfig, router};
-        use glass_core::claim::sigil::PublisherKey;
-        use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
         use secp256k1::SecretKey;
+        use shielded_csv_core::claim::sigil::PublisherKey;
+        use shielded_csv_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
 
         // An oEmbed endpoint with no posts, counting what it is asked.
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1083,14 +1084,16 @@ mod tests {
         let bridge = Bridge::open(
             BridgeConfig {
                 key: BridgeKey::new(key(3)),
-                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                receipt_key: shielded_csv_core::claim::sigil::ReceiptKey::L1(
                     PublisherKey::new(key(9)).public(),
                 ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),
             },
-            Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
+            Arc::new(tokio::sync::Mutex::new(
+                shielded_csv_core::testing::range_vrpc(),
+            )),
             Default::default(),
             Some(&dir),
         )
@@ -1136,7 +1139,8 @@ mod tests {
         // An endpoint that takes the connection and never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let dir = std::env::temp_dir().join(format!("glass-gate-cancel-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-gate-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gate = Arc::new(
             Gate::open(
@@ -1207,9 +1211,9 @@ mod tests {
     #[tokio::test]
     async fn after_the_close_a_batch_on_record_is_signed_again_and_no_new_one() {
         use crate::bridge::{Bridge, BridgeConfig, router};
-        use glass_core::claim::sigil::PublisherKey;
-        use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
         use secp256k1::SecretKey;
+        use shielded_csv_core::claim::sigil::PublisherKey;
+        use shielded_csv_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
         // X, standing in: post 1 by alice and post 2 by bob, each carrying
@@ -1240,21 +1244,23 @@ mod tests {
 
         let (gate, dir) = test_gate("window", 2, oembed_url);
         let (alice, bob, other) = (requests(&gate), requests(&gate), requests(&gate));
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let clock = Arc::new(AtomicU64::new(day("2026-12-31")));
         let time = clock.clone();
         let key = |byte| SecretKey::from_slice(&[byte; 32]).unwrap();
         let bridge = Bridge::open(
             BridgeConfig {
                 key: BridgeKey::new(key(3)),
-                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                receipt_key: shielded_csv_core::claim::sigil::ReceiptKey::L1(
                     PublisherKey::new(key(9)).public(),
                 ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),
             },
-            Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
+            Arc::new(tokio::sync::Mutex::new(
+                shielded_csv_core::testing::range_vrpc(),
+            )),
             Default::default(),
             Some(&dir),
         )

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 const network = {
   publisher: "http://publisher.invalid", courier: "https://courier.invalid", withdraw: "http://bridge.invalid", chain: "local",
@@ -64,8 +64,8 @@ test("WASM Lightning lookups: the wallet can be freed while one is out, and its 
   };
   let wallet;
   try {
-    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-    wallet = (await GlassWallet.create(network)).wallet;
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
+    wallet = (await ShieldedCsvWallet.create(network)).wallet;
     const address = wallet.lightning_address("bob@pay.test");
     const terms = wallet.lightning_terms();
     // The statuses ask nothing here (no payment is open), but return a
@@ -100,23 +100,23 @@ test("WASM Lightning lookups: the wallet can be freed while one is out, and its 
 
 test("WASM Lightning refresh preserves a removed, restored, or newer stored wallet", async () => {
   const saved = installStorage();
-  const stored = () => saved.get("glass_wallet_keyfile");
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const other = (await GlassWallet.create(network)).wallet;
+  const stored = () => saved.get("shielded_csv_wallet_keyfile");
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
+  const other = (await ShieldedCsvWallet.create(network)).wallet;
   const replacement = other.export_keyfile();
   other.free();
-  GlassWallet.clear_keyfile();
+  ShieldedCsvWallet.clear_keyfile();
 
-  const original = (await GlassWallet.create(network)).wallet;
+  const original = (await ShieldedCsvWallet.create(network)).wallet;
   const backup = original.export_keyfile();
   original.free();
   for (const change of ["free and replace", "replace", "restore same wallet", "remove"]) {
-    GlassWallet.import_keyfile(network, backup, true);
-    const wallet = await GlassWallet.open(network);
+    ShieldedCsvWallet.import_keyfile(network, backup, true);
+    const wallet = await ShieldedCsvWallet.open(network);
     const refresh = wallet.lightning_payments(true);
     if (change === "free and replace") wallet.free();
-    if (change === "remove") GlassWallet.clear_keyfile();
-    else GlassWallet.import_keyfile(network, change === "restore same wallet" ? backup : replacement, true);
+    if (change === "remove") ShieldedCsvWallet.clear_keyfile();
+    else ShieldedCsvWallet.import_keyfile(network, change === "restore same wallet" ? backup : replacement, true);
     const expected = stored();
     assert.deepEqual(await refresh, []);
     assert.ok(stored() === expected, change);
@@ -125,9 +125,9 @@ test("WASM Lightning refresh preserves a removed, restored, or newer stored wall
 
   // Another live handle of the same instance advances its keyfile. The
   // original handle can still read its history, but cannot save over it.
-  GlassWallet.import_keyfile(network, backup, true);
-  const wallet = await GlassWallet.open(network);
-  const newer = await GlassWallet.open(network);
+  ShieldedCsvWallet.import_keyfile(network, backup, true);
+  const wallet = await ShieldedCsvWallet.open(network);
+  const newer = await ShieldedCsvWallet.open(network);
   await newer.new_address();
   const expected = stored();
   assert.deepEqual(await wallet.lightning_payments(true), []);
@@ -142,31 +142,31 @@ test("WASM Lightning refresh preserves a removed, restored, or newer stored wall
 // batch included, and returns the payments as it holds them.
 test("WASM Lightning split refresh preserves a removed, restored, or newer stored wallet", async () => {
   const saved = installStorage();
-  const stored = () => saved.get("glass_wallet_keyfile");
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
-  const other = (await GlassWallet.create(network)).wallet;
+  const stored = () => saved.get("shielded_csv_wallet_keyfile");
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
+  const other = (await ShieldedCsvWallet.create(network)).wallet;
   const replacement = other.export_keyfile();
   other.free();
-  GlassWallet.clear_keyfile();
+  ShieldedCsvWallet.clear_keyfile();
 
-  const original = (await GlassWallet.create(network)).wallet;
+  const original = (await ShieldedCsvWallet.create(network)).wallet;
   const backup = original.export_keyfile();
   original.free();
   for (const change of ["replace", "restore same wallet", "remove"]) {
-    GlassWallet.import_keyfile(network, backup, true);
-    const wallet = await GlassWallet.open(network);
+    ShieldedCsvWallet.import_keyfile(network, backup, true);
+    const wallet = await ShieldedCsvWallet.open(network);
     const statuses = await wallet.lightning_statuses();
-    if (change === "remove") GlassWallet.clear_keyfile();
-    else GlassWallet.import_keyfile(network, change === "restore same wallet" ? backup : replacement, true);
+    if (change === "remove") ShieldedCsvWallet.clear_keyfile();
+    else ShieldedCsvWallet.import_keyfile(network, change === "restore same wallet" ? backup : replacement, true);
     const expected = stored();
     assert.deepEqual(await wallet.apply_lightning_statuses(statuses), []);
     assert.ok(stored() === expected, change);
     wallet.free();
   }
 
-  GlassWallet.import_keyfile(network, backup, true);
-  const wallet = await GlassWallet.open(network);
-  const newer = await GlassWallet.open(network);
+  ShieldedCsvWallet.import_keyfile(network, backup, true);
+  const wallet = await ShieldedCsvWallet.open(network);
+  const newer = await ShieldedCsvWallet.open(network);
   const statuses = await wallet.lightning_statuses();
   await newer.new_address();
   const expected = stored();

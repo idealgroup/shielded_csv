@@ -21,7 +21,7 @@
 // once those that went past it have finished, so a wait is for another
 // tab's call.
 
-export const WALLET_LOCK = "glass-wallet";
+export const WALLET_LOCK = "shielded-csv-wallet";
 // Long enough that another tab's call over the network does not raise it,
 // short enough that a frozen tab is named before the user gives up.
 export const BUSY_NOTICE_MS = 4000;

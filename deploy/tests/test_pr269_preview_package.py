@@ -29,7 +29,7 @@ class Pr269PreviewPackage(unittest.TestCase):
             shutil.copy2(PREVIEW / 'network.json', source / 'dist/network.json')
             package = base / 'package'
             subprocess.run([sys.executable, str(PREVIEW / 'prepare.py'), str(source), str(package),
-                            '/opt/glass-gift-preview/release-test'], check=True, capture_output=True, text=True)
+                            '/opt/shielded-csv-gift-preview/release-test'], check=True, capture_output=True, text=True)
             # The host installs the dependencies; stand-ins that load suffice.
             modules = package / 'node_modules'
             for name, body in [

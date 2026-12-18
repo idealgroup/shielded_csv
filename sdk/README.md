@@ -132,7 +132,7 @@ or newer.
   anywhere else (another host, or above the source's directory) is
   refused, and so is a redirect.
 - **It needs a module with the storage option.** A wallet module without
-  `GlassWallet.use_storage` is refused.
+  `ShieldedCsvWallet.use_storage` is refused.
 - **One directory per process,** loaded from one `source` for one network: a
   call that names another directory, source or network is refused. Its
   wallets are told apart by `name`. `options.storage` and `options.module`
@@ -550,7 +550,7 @@ slow lookups can take minutes; its failure comes as `sync:error
   on any origin where the app has kept a wallet; there, open a wallet by
   `name` or pass a storage of your own as `options.storage` (`localStorage`
   itself, or `null`, passed so, is the same store and refused the same). Elsewhere, while the SDK has it open it
-  holds the app's lock (`glass-wallet`), and a gift claim holds the one the
+  holds the app's lock (`shielded-csv-wallet`), and a gift claim holds the one the
   app's claim of that gift takes, so an app opened on the origin later
   waits for the SDK rather than save over it.
 - **The 12 words and the keyfile are the money.** Never log or send them.
@@ -580,8 +580,8 @@ slow lookups can take minutes; its failure comes as `sync:error
 `https://wallet.shieldedcsv.com/sdk/`, and loads what it names:
 
 ```json
-{ "glue": "326f4412b0d5fd91/glass_wallet.js",
-  "wasm": "326f4412b0d5fd91/glass_wallet_bg.wasm",
+{ "glue": "326f4412b0d5fd91/shielded_csv_wallet.js",
+  "wasm": "326f4412b0d5fd91/shielded_csv_wallet_bg.wasm",
   "network": { "publisher": "...", "chain": "test" } }
 ```
 
@@ -589,9 +589,9 @@ slow lookups can take minutes; its failure comes as `sync:error
   web`), so they never change under their names and are cached for good.
   The directory's name is fixed, since a pinned app goes to it without the
   manifest: the first 16 hex digits of the build's hash (see Pinning the
-  module), with the files called `glass_wallet.js` and
-  `glass_wallet_bg.wasm`. A host that names them otherwise serves unpinned
-  apps and no pinned one;
+  module), with the files called `shielded_csv_wallet.js` and
+  `shielded_csv_wallet_bg.wasm`. A host that names them otherwise serves
+  unpinned apps and no pinned one;
 - `network` is the network description the wallet app itself uses.
 
 One reading of the manifest names both files, so the glue and the wasm are
@@ -627,7 +627,7 @@ const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
 
 - The hash is the SHA-256 of the two files' own SHA-256s, in lowercase
   hex, the glue's then the wasm's, each followed by a newline: in a shell,
-  `{ sha256sum <glass_wallet.js | cut -c1-64; sha256sum <glass_wallet_bg.wasm | cut -c1-64; } | sha256sum`.
+  `{ sha256sum <shielded_csv_wallet.js | cut -c1-64; sha256sum <shielded_csv_wallet_bg.wasm | cut -c1-64; } | sha256sum`.
   `await ShieldedWallet.getModuleHash()` gives it for the build the source
   serves now. That says what is served, not that it is good: take the hash
   of a build you have reason to trust.

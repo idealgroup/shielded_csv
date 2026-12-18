@@ -58,7 +58,7 @@ test("a wallet link names no nullifier before /pending answers, nor after it tur
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     document, location: dom.window.location, fetch, setTimeout, clearTimeout,
-    localStorage: { getItem: key => (key === "glass_app_cache" ? JSON.stringify(cache) : null) },
+    localStorage: { getItem: key => (key === "shielded_csv_app_cache" ? JSON.stringify(cache) : null) },
     setInterval: callback => { poll = callback; return 1; }, clearInterval() {},
     require(name) {
       if (name === "react") return React;

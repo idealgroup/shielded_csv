@@ -9,7 +9,7 @@ const network = JSON.parse(document.getElementById("network").textContent);
 
 export function milestone(name) {
   if (!network.metrics) return;
-  const key = `glass_metric_${name}`;
+  const key = `shielded_csv_metric_${name}`;
   try {
     if (localStorage.getItem(key)) return;
     localStorage.setItem(key, "1");

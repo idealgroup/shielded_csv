@@ -85,19 +85,19 @@ const starterXContacts = () => xContacts(null);
 // again. Kept with the wallet's other browser metadata, not in its keyfile
 // or backup: a wallet with none saved yet lists the starters
 // (`starterXContacts`).
-const X_CONTACTS_KEY = "glass_x_contacts";
+const X_CONTACTS_KEY = "shielded_csv_x_contacts";
 // The X handles this wallet is linked to at the names service, each with
 // its account's numeric id (`[{ handle, id }]`, at most MAX_LINKED_HANDLES),
 // kept with the wallet's other browser metadata: the service is asked by
 // handle, each call signed by the account's own name key.
-const NAME_KEY = "glass_x_handle";
+const NAME_KEY = "shielded_csv_x_handle";
 // The entries this wallet was linked to before, whose claims' payouts the
 // service may still list to it (`payoutEntries`): the sync collects them on.
-const OWED_KEY = "glass_x_owed";
+const OWED_KEY = "shielded_csv_x_owed";
 // The X profiles of the handles this wallet tipped, display only (tips.js,
 // `tipProfiles`): their names and whether the tip service had a picture.
 // Saved when a tip is sent, and read for Send's suggestions and Activity.
-const PROFILES_KEY = "glass_x_profiles";
+const PROFILES_KEY = "shielded_csv_x_profiles";
 // Set in this tab while an X sign-in it started is under way, to the wallet
 // it was started for (`view`: its view token, wallet-view.js, public values
 // that name its identity and its keyfile's instance) and the origin of the
@@ -107,11 +107,11 @@ const PROFILES_KEY = "glass_x_profiles";
 // names call of the return is bound to that view, and refused otherwise),
 // and only while the app's names service is that one still, so that its
 // one-time code goes to no other.
-const SIGN_IN_KEY = "glass_names_sign_in";
+const SIGN_IN_KEY = "shielded_csv_names_sign_in";
 // Set once the line offered after a tip is sent with no X handle linked
 // ("Link your X account to receive tips") is dismissed: it is not offered
 // again in this browser. Not the wallet's: kept in `localStorage`.
-const TIP_LINK_PROMPT_KEY = "glass_tip_link_prompt_dismissed";
+const TIP_LINK_PROMPT_KEY = "shielded_csv_tip_link_prompt_dismissed";
 
 // The view token (wallet-view.js) of the wallet whose data the screen shows,
 // from the history read that the screen last took in: what an action taken
@@ -126,30 +126,30 @@ const sameShown = (a, b) => a === b || sameView(a, b);
 // registry cannot be saved).
 const sameWallet = (a, b) => !!a && !!b && a.identity === b.identity && a.instance === b.instance;
 
-const CACHE_KEY = "glass_app_cache";
+const CACHE_KEY = "shielded_csv_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
 // `[{ request, address, amount, memo, created, retired? }]` (`retired`: asked
 // of a contact instead, `retiredOpen`). How each stands is the wallet's to
 // say (`requestStatus`), not kept here; an entry an earlier
 // version saved may still carry its own `paid` and `payments`, unread.
-const REQUESTS_KEY = "glass_requests";
+const REQUESTS_KEY = "shielded_csv_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
-const SHOWN_REQUEST_KEY = "glass_shown_request";
+const SHOWN_REQUEST_KEY = "shielded_csv_shown_request";
 // Who this wallet paid, for Activity's rows once the request it paid is
 // gone: `{ [address hex]: contact id, or "faucet" }`, the newest 200. The
 // contacts themselves are the wallet's. A gift claimed into this wallet
 // marks the coin its sweep paid, `{ "coin:<coin>": "gift" }`, so its row
 // reads Gift claimed.
-const PAYEES_KEY = "glass_payees";
+const PAYEES_KEY = "shielded_csv_payees";
 const PAYEES_KEPT = 200;
 // Settled requests between contacts kept out of Activity (their markers):
 // local, the wallet keeps their outcome. Nothing here adds one; a list
 // restored with the app data (`app-data.js`) still hides the rows it names.
-const HIDDEN_REQUESTS_KEY = "glass_hidden_requests";
-const ACCEPT_CARDS_KEY = "glass_accept_cards";
+const HIDDEN_REQUESTS_KEY = "shielded_csv_hidden_requests";
+const ACCEPT_CARDS_KEY = "shielded_csv_accept_cards";
 // Payments to send again later: `[{ id, address, amount, created }]`.
-const QUEUED_KEY = "glass_queued";
+const QUEUED_KEY = "shielded_csv_queued";
 // Each giver gift and its status have independent storage entries, so no
 // tab writes another gift's secret from its cached Activity state.
 const givenGiftStore = createGivenGiftStore(localStorage);
@@ -522,7 +522,7 @@ function normalizeScannedPayment(value) {
   return address.trim();
 }
 
-// Lists accept ordinary request links, request strings and Glass addresses.
+// Lists accept ordinary request links, request strings and Shielded CSV addresses.
 function ordinaryListRequest(value) {
   if (/^https?:\/\//i.test(value)) {
     try {
@@ -992,7 +992,7 @@ function WalletBusyNotice({ className = "" }) {
         <Collapse key="busy">
           <div className={className}>
             <div role="status" className="flex items-center gap-2.5 rounded-[11px] border border-black bg-white p-2.5 text-[14px] font-medium dark:border-white dark:bg-black">
-              <Icon path={HOURGLASS_ICON} className="size-[20px] shrink-0" />
+              <Icon path={SAND_TIMER_ICON} className="size-[20px] shrink-0" />
               <span className="min-w-0 flex-1">{WALLET_BUSY}</span>
             </div>
           </div>
@@ -1050,7 +1050,7 @@ registerProtocolHandler();
 // the link is taken out of the address bar as it is read, so a reload would
 // otherwise lose the gift. Kept until the claim has saved it for the wallet
 // (`claimGift`'s "saved") or the gift is claimed, or the landing dismissed.
-const GIFT_LANDING_KEY = "glass_gift_landing";
+const GIFT_LANDING_KEY = "shielded_csv_gift_landing";
 // Whether it was stored (or cleared): a full or blocked `sessionStorage`
 // refuses it.
 const keepLandingGift = (secret) => {
@@ -1316,7 +1316,7 @@ const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
 const CLOCK_ICON = "m612-292 56-56-148-148v-184h-80v216l172 172ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-400Zm0 320q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Z";
-const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
+const SAND_TIMER_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
@@ -3614,7 +3614,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     move("list");
   };
 
-  // Whether text is something Send would take on its own: a link, a Glass
+  // Whether text is something Send would take on its own: a link, a Shielded CSV
   // request, or a withdrawal destination, each by the parser that reads it. Text marked as a request by its scheme counts even when
   // it does not read, so a mistyped one is shown for correction.
   const readsAsRecipient = async (piece) => {
@@ -3665,7 +3665,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         if (meta === "Lightning") return { error: "A Lightning payment is made on its own" };
         if (meta === "Tip on X") return { error: "A tip is made on its own" };
       }
-      return { error: "Use a Glass payment request", unread: true };
+      return { error: "Use a Shielded CSV payment request", unread: true };
     };
     const rows = await Promise.all(values.map(one));
     return rows.map((row, n) => {
@@ -7896,7 +7896,7 @@ function paidIntroducedRow(item, payment) {
   };
 }
 
-// A failed incoming payment (`failed_incoming`), as `glass wallet receive`
+// A failed incoming payment (`failed_incoming`), as `shielded_csv wallet receive`
 // reports it.
 function failedIncomingRow(row) {
   return {
@@ -9308,7 +9308,7 @@ export function App() {
   // The withdrawals whose claim the bridge refused for its token with no
   // kept token left to try, by payment id: Activity offers to unlock.
   const [needingToken, setNeedingToken] = useState([]);
-  // The escrowed tips this wallet sent (`GlassWallet.tips`), so Activity
+  // The escrowed tips this wallet sent (`ShieldedCsvWallet.tips`), so Activity
   // shows their state; every tip's label is its payment's own (`tipHandle`).
   const [tipBook, setTipBook] = useState({ tips: [] });
   // The X handles this wallet is linked to and those it is owed payouts
@@ -10730,7 +10730,7 @@ export function App() {
   };
 
   // A tip to an X handle: its kept address when the handle has a wallet,
-  // else escrow (`GlassWallet.tip`), by the route the user confirmed on the
+  // else escrow (`ShieldedCsvWallet.tip`), by the route the user confirmed on the
   // pad. If the handle resolves elsewhere now (it linked a wallet since,
   // so the tip would no longer be revocable), nothing is paid
   // (`route_changed`): a pad still open reads the handle again and shows
@@ -11321,7 +11321,7 @@ export function App() {
         description={failure.detail}
         icon={
           failure.landing ? (
-            <Icon path={HOURGLASS_ICON} className="size-[20px]" />
+            <Icon path={SAND_TIMER_ICON} className="size-[20px]" />
           ) : (
             <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>
           )

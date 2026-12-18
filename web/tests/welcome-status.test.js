@@ -30,7 +30,7 @@ async function app(t, welcomeUrl, { trustProxy = false } = {}) {
   reserve.listen(0, "127.0.0.1"); await once(reserve, "listening");
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
-  const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-status-test-"));
+  const cwd = await mkdtemp(path.join(tmpdir(), "shielded-csv-welcome-status-test-"));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd, env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: CAPTCHA_KEY, CAPTCHA_MEMORY: "8",
       TRUST_PROXY: trustProxy ? "loopback" : "" },

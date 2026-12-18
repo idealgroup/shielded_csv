@@ -160,7 +160,7 @@ test("reload during shared wallet save recovers the debit even after the address
   stalled.pay(viewAt("wallet-a"), "bob@pay.test", 5, METADATA);
   await committed.promise;
   const intent = wallet.calls[0][4];
-  const journal = storage.getItem("glass_lightning_pending");
+  const journal = storage.getItem("shielded_csv_lightning_pending");
   for (const value of ["wallet-a", "bob@pay.test", METADATA]) assert.ok(!journal.includes(value));
   wallet.lightning_payments = async () => [{ intent, payment: 7, state: "sending" }];
   const resumed = createLightning({ ...turns({ wallet }), rails: { available: true }, storage });
@@ -169,9 +169,9 @@ test("reload during shared wallet save recovers the debit even after the address
   assert.equal(payment.recovered, true);
   assert.equal(wallet.calls.filter(([call]) => call === "pay").length, 1);
   // The UI has its result before the later cleanup task can erase the intent.
-  assert.ok(storage.getItem("glass_lightning_pending").includes(intent));
+  assert.ok(storage.getItem("shielded_csv_lightning_pending").includes(intent));
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(storage.getItem("glass_lightning_pending"), null);
+  assert.equal(storage.getItem("shielded_csv_lightning_pending"), null);
 });
 
 test("changed details need a separate authorization while a previous outcome is unknown", async () => {
@@ -363,7 +363,7 @@ test("a failed payment says what it made", async () => {
   await assert.rejects(createLightning({ ...turns({ wallet: unreadable }), rails: { available: true } }).pay(viewAt("wallet-a"), "lntbs1invoice", 5), (e) => e.paymentOutcome === "unknown");
 });
 
-test("Lightning prefixes choose the signed-invoice parser without accepting Glass requests", () => {
+test("Lightning prefixes choose the signed-invoice parser without accepting Shielded CSV requests", () => {
   for (const invoice of ["lnbc1invoice", "lntb1invoice", "lntbs1invoice", "lnbcrt1invoice", "LIGHTNING:LNTBS1INVOICE"]) {
     assert.equal(isLightningInvoice(invoice), true);
   }

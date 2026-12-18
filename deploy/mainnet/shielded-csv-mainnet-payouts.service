@@ -1,0 +1,21 @@
+[Unit]
+Description=Check the public wallet's independently operated payout services
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shielded-csv-mainnet-status
+WorkingDirectory=/opt/shielded-csv-mainnet/app
+ExecStart=/usr/bin/node /opt/shielded-csv-mainnet/app/payouts.mjs
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

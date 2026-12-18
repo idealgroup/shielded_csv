@@ -1,0 +1,40 @@
+[Unit]
+Description=Shielded CSV node, validator-sequenced network on Bitcoin mainnet (publisher, vRPC, archive, validator, explorer, courier)
+# The DA layer is the pruned bitcoind on this host (deploy/mainnet-bitcoin.conf).
+After=network-online.target bitcoind.service
+Wants=network-online.target bitcoind.service
+
+[Service]
+User=shielded-csv-mainnet-node
+Group=shielded-csv-mainnet-node
+# Reads bitcoind's RPC cookie, which bitcoind makes readable by its group.
+SupplementaryGroups=bitcoin
+WorkingDirectory=/var/lib/shieldedcsv/node-mainnet
+EnvironmentFile=/etc/shieldedcsv/node-mainnet.env
+# As root (+): refuse a start, a plain restart included, without the
+# validator's key file and leaf stores in place (deploy/check-validator-key.py).
+ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/shielded-csv-mainnet/check-validator-key.py /etc/shieldedcsv/shielded_csv_mainnet.toml shielded-csv-mainnet-node /var/lib/shieldedcsv/node-mainnet /var/lib/shielded-csv-mainnet-faucet /opt/shielded-csv-mainnet
+ExecStart=/usr/local/bin/shielded-csv-mainnet node --config /etc/shieldedcsv/shielded_csv_mainnet.toml
+# Every connection is a descriptor; systemd's default limit of 1024 runs
+# out under a burst of new wallets.
+LimitNOFILE=65536
+Restart=always
+RestartSec=10
+# 65: the data directory cannot be resumed; 66: the signed publisher log is
+# of another consensus version; 78: a bridge claim log the verifier cannot
+# read. Restarting fixes none of them, and on this network no deploy job
+# resets anything: they are left to an operator.
+# 77: missing checkpoint without the first-start permit.
+RestartPreventExitStatus=65 66 77 78
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The validator's key file's directory, where the node writes its used
+# marker, and its leaf stores ([validator] data_dir), outside the node's
+# directory.
+ReadWritePaths=/var/lib/shieldedcsv/node-mainnet /var/lib/shieldedcsv/mainnet-validator-key /var/lib/shieldedcsv/validator-mainnet
+
+[Install]
+WantedBy=multi-user.target

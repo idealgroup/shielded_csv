@@ -1,6 +1,6 @@
-//! `glass lightning`: Lightning paid for Glass coins.
+//! `shielded_csv lightning`: Lightning paid for Shielded CSV coins.
 //!
-//! The Lightning payout service runs a Glass wallet of its own and an LND
+//! The Lightning payout service runs a Shielded CSV wallet of its own and an LND
 //! node, and publishes one standing payment request, naming no amount, on
 //! an address of that wallet. A wallet that wants sats paid over Lightning
 //! pays that request as it pays anyone, through the service's courier, and
@@ -87,7 +87,7 @@
 //! older copy of its account, or LND holds a payout carrying this service's
 //! tag, [`PAYOUT_RECORD`], that the log does not record), payouts and
 //! refunds pause ([`Payouts::paused`]). The log is bound to the LND node it
-//! pays through and to the Glass wallet whose coins it records (its account
+//! pays through and to the Shielded CSV wallet whose coins it records (its account
 //! identity), and refused with any other. The data directory stays locked while the service runs.
 //!
 //! ```text
@@ -120,20 +120,20 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
-use glass_core::claim::withdrawal::{L1Network as LightningNetwork, WithdrawalWindow};
-use glass_core::hash::{Digest, Untagged, hash};
-use glass_core::lightning::parse_lightning_invoice;
-use glass_core::parameters::NetworkId;
-use glass_core::resource::id::Address;
-use glass_core::resource::value::Value;
-use glass_morps::network::NetworkProver;
-use glass_node::config::{Config, LIGHTNING_ADDR, LightningSection};
-use glass_node::lightning::{Listing, Lnd, LndConfig, Payment, base64_std};
-use glass_node::lnurl::{self, AddressInvoice, Lnurl};
-use glass_wallet::lightning::Instructions;
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{Error, Origin, RatchetOutcome, Recipient};
-use glass_wallet::{Direction, Network, Status, WalletService};
+use shielded_csv_core::claim::withdrawal::{L1Network as LightningNetwork, WithdrawalWindow};
+use shielded_csv_core::hash::{Digest, Untagged, hash};
+use shielded_csv_core::lightning::parse_lightning_invoice;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::resource::id::Address;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_node::config::{Config, LIGHTNING_ADDR, LightningSection};
+use shielded_csv_node::lightning::{Listing, Lnd, LndConfig, Payment, base64_std};
+use shielded_csv_node::lnurl::{self, AddressInvoice, Lnurl};
+use shielded_csv_wallet::lightning::Instructions;
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{Error, Origin, RatchetOutcome, Recipient};
+use shielded_csv_wallet::{Direction, Network, Status, WalletService};
 
 use crate::wallet::NetworkArgs;
 
@@ -150,8 +150,8 @@ pub use http::{router, run, serve};
 
 #[derive(Args, Debug)]
 pub struct LightningArgs {
-    /// The shared `glass_coins.toml` config file: the service reads
-    /// `[lightning]`, and its wallet the same as `glass wallet` does.
+    /// The shared `shielded_csv.toml` config file: the service reads
+    /// `[lightning]`, and its wallet the same as `shielded_csv wallet` does.
     #[arg(long)]
     config: Option<PathBuf>,
     #[command(flatten)]
@@ -179,7 +179,7 @@ pub const POLL: Duration = Duration::from_secs(2);
 /// (`pay::tag`). LND keeps it with the payment and lists it, which is how a
 /// payout the log no longer records is noticed ([`Payouts::paused`]). It goes to
 /// LND's peer on the first hop, which on a direct channel is the payee.
-pub const PAYOUT_RECORD: u64 = 0x676c_6173;
+pub const PAYOUT_RECORD: u64 = 0x7368_6965;
 /// Coins due back LND is asked about in one refund pass ([`Payouts::refund`]).
 const REFUND_LOOKUPS: usize = 16;
 /// Pages of LND's payment listing read per pass ([`Payouts::reconcile`]).
@@ -412,7 +412,7 @@ const LOG_FORMAT: u32 = 3;
 enum Entry {
     /// The log's format, [`LOG_FORMAT`], the LND node it pays through
     /// (another node's history says nothing of its payouts, so the log is
-    /// refused over one) and the account identity, in hex, of the Glass
+    /// refused over one) and the account identity, in hex, of the Shielded CSV
     /// wallet whose coins it records (another wallet holds none of them, so
     /// the log is refused with one too, and with a header naming none): its
     /// first line, and only there.
@@ -1000,7 +1000,7 @@ impl Payouts {
         // checked against the DA backend's chain.
         let chain = match (file.da.as_deref(), lightning) {
             (Some("mutinynet"), LightningNetwork::Signet) => {
-                Some(glass_node::da::network::BitcoinNetwork::mutinynet_esplora()?)
+                Some(shielded_csv_node::da::network::BitcoinNetwork::mutinynet_esplora()?)
             }
             _ => None,
         };
@@ -1410,9 +1410,9 @@ impl Payouts {
 /// issued address that takes note-derived coins, and the coin it makes a
 /// payer pay for a note, derived from the request alone
 /// ([`PaymentRequest::address_for`]), must be taken at that mailbox by the
-/// wallet's own rule ([`glass_wallet::Wallet::takes_noted`]).
+/// wallet's own rule ([`shielded_csv_wallet::Wallet::takes_noted`]).
 fn check_standing_request(
-    wallet: &glass_wallet::Wallet<impl glass_core::relations::AccountProver>,
+    wallet: &shielded_csv_wallet::Wallet<impl shielded_csv_core::relations::AccountProver>,
     encoded: &str,
     chain: Chain,
     network: NetworkId,
@@ -1437,7 +1437,7 @@ fn check_standing_request(
             "is on an address whose mailbox does not take note-derived coins",
         ));
     }
-    const PROBE: &[u8] = b"glass lightning: standing request check";
+    const PROBE: &[u8] = b"shielded_csv lightning: standing request check";
     if !wallet.takes_noted(request.mailbox(), request.address_for(Some(PROBE)), PROBE) {
         return Err(refused(
             "derives addresses for notes that the service's wallet does not take",

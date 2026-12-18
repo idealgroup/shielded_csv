@@ -1,4 +1,4 @@
-//! HTTP client for the Lightning payout service (`glass lightning`), which pays
+//! HTTP client for the Lightning payout service (`shielded_csv lightning`), which pays
 //! Lightning for coins paid to it; checking its answers belongs to the
 //! wallet ([`crate::WalletService::pay_lightning`]).
 
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
-use glass_core::claim::withdrawal::{L1Network, WindowError, WithdrawalWindow};
+use shielded_csv_core::claim::withdrawal::{L1Network, WindowError, WithdrawalWindow};
 
 /// Most of a Lightning payout service's response the wallet reads.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -150,7 +150,7 @@ fn is_zero(value: &u64) -> bool {
 impl Instructions {
     /// What [`Self::metadata_hash`] names for LNURL-pay `metadata`.
     pub fn metadata_hash(metadata: &str) -> String {
-        hex::encode(glass_core::lightning::lnurl_metadata_hash(metadata))
+        hex::encode(shielded_csv_core::lightning::lnurl_metadata_hash(metadata))
     }
 
     pub fn encode(&self) -> Vec<u8> {

@@ -7,7 +7,7 @@
 //! ```text
 //! <key> OP_CHECKSIG
 //! OP_FALSE OP_IF
-//!   "glass"           protocol tag
+//!   "shielded_csv"    protocol tag
 //!   <data[0..520]>    the payload, in pushes of at most 520 bytes
 //!   <data[520..1040]>
 //!   ...
@@ -33,7 +33,7 @@ use ::bitcoin::{
 };
 
 /// The protocol tag, the envelope's first push.
-pub(super) const TAG: &[u8] = b"glass";
+pub(super) const TAG: &[u8] = b"shielded_csv";
 
 /// The most bytes one push may carry (`MAX_SCRIPT_ELEMENT_SIZE`).
 const MAX_PUSH: usize = 520;

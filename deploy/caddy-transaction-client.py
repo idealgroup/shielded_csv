@@ -6,8 +6,8 @@ import shlex
 import subprocess
 import sys
 
-READY = "GLASS_CADDY_READY"
-HELPER = "/usr/local/sbin/glasscoins-caddy-transaction"
+READY = "SHIELDED_CSV_CADDY_READY"
+HELPER = "/usr/local/sbin/shieldedcsv-caddy-transaction"
 
 
 def close_input(process):
@@ -46,8 +46,8 @@ def bootstrap_command(stage, version, checksum, origin, helper=HELPER):
         'temporary_helper=""',
         'temporary_recovery=""',
         "trap 'rm -f \"$temporary_helper\" \"$temporary_recovery\"' EXIT",
-        "temporary_helper=$(mktemp " + shlex.quote(str(directory / ".glasscoins-caddy.XXXXXXXX")) + ")",
-        "temporary_recovery=$(mktemp " + shlex.quote(str(directory / ".glasscoins-l2-caddy.XXXXXXXX")) + ")",
+        "temporary_helper=$(mktemp " + shlex.quote(str(directory / ".shieldedcsv-caddy.XXXXXXXX")) + ")",
+        "temporary_recovery=$(mktemp " + shlex.quote(str(directory / ".shieldedcsv-l2-caddy.XXXXXXXX")) + ")",
         'install -m 644 "$stage/recover-l2-caddy.sh" "$temporary_recovery"',
         'install -m 755 "$stage/caddy-transaction.sh" "$temporary_helper"',
         'mv -f "$temporary_recovery" ' + shlex.quote(recovery_helper),

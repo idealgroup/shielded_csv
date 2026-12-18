@@ -1,6 +1,6 @@
 //! One config file for both binaries, `bitcoin.conf`-style.
 //!
-//! The `node` and `wallet` binaries read the *same* `glass_coins.toml`:
+//! The `node` and `wallet` binaries read the *same* `shielded_csv.toml`:
 //! shared settings (the DA backend, the consensus window, the funded key)
 //! live at the top level, per-role settings in
 //! `[publisher]` / `[vrpc]` / `[archive]` / `[validator]` / `[wallet]` sections. The node
@@ -13,7 +13,7 @@
 //! `[vrpc] addr` once and both the daemon and the wallet agree on it.
 //!
 //! Precedence everywhere: CLI flag > config file > built-in default. When
-//! `--config` is not given, `glass_coins.toml` in the current directory is
+//! `--config` is not given, `shielded_csv.toml` in the current directory is
 //! used if present. Unknown keys are hard errors, so typos don't silently
 //! fall back to defaults.
 
@@ -24,7 +24,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 /// The file every binary looks for when `--config` is not given.
-pub const DEFAULT_FILE: &str = "glass_coins.toml";
+pub const DEFAULT_FILE: &str = "shielded_csv.toml";
 
 /// The shared config file: every field optional; missing sections are empty.
 #[derive(Debug, Default, Deserialize)]
@@ -36,11 +36,11 @@ pub struct Config {
     pub da: Option<String>,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
     /// protocol parameter, identical for every service and every wallet.
-    /// Unset means the protocol's [`B`](glass_core::parameters::UNIQUENESS_WINDOW).
+    /// Unset means the protocol's [`B`](shielded_csv_core::parameters::UNIQUENESS_WINDOW).
     pub uniqueness_window: Option<u32>,
     /// The consensus maximum anchor age `A`, in nullifier-bearing blocks — a
     /// protocol parameter like `B`, at most `B`. Unset means the protocol's
-    /// [`A`](glass_core::parameters::MAX_ANCHOR_AGE).
+    /// [`A`](shielded_csv_core::parameters::MAX_ANCHOR_AGE).
     pub max_anchor_age: Option<u32>,
     /// The sequencing mode, a consensus parameter like `A` and `B`: `l1`
     /// (the default: one ledger block per DA block) or `validator` (the
@@ -133,7 +133,7 @@ pub struct BitcoindSection {
 }
 
 /// `[genesis_deposit]`: the coin block 1 pays, `amount` to the address
-/// `recipient` (hex, 32 bytes), which `glass faucet address` prints for the
+/// `recipient` (hex, 32 bytes), which `shielded_csv faucet address` prints for the
 /// faucet's wallet. Consensus configuration outside the network identity
 /// (`docs/consensus.md`).
 #[derive(Debug, Deserialize)]
@@ -151,7 +151,7 @@ pub struct PublisherSection {
     /// The publisher's *protocol identity* signing key (hex, 32 bytes) — what
     /// its DA bundles are signed with, and what accepted sigils are attributed
     /// to. Distinct from the DA funding `secret` and from `[validator] secret`;
-    /// unset reads the environment variable `GLASS_PUBLISHER_SECRET`, then
+    /// unset reads the environment variable `SHIELDED_CSV_PUBLISHER_SECRET`, then
     /// uses the fixed demo key. The file wins over the environment.
     pub secret: Option<String>,
     /// The publisher's x-only *public* key (hex) — the one publisher whose
@@ -243,12 +243,12 @@ pub struct ValidatorSection {
     /// what blocks and receipts verify under and the network identity
     /// names. Checked against `service_key_file` on a node that runs the validator.
     pub service_key: Option<String>,
-    /// The service key's secret key file, written by `glass node keygen`.
+    /// The service key's secret key file, written by `shielded_csv node keygen`.
     /// Required to run the validator.
     pub service_key_file: Option<PathBuf>,
     /// The service key's active leaves `[start, end]`, which the key file
     /// must hold: roots sign in its first quarter, blocks in its second,
-    /// receipts in its second half (`glass_core::validator::Duties`).
+    /// receipts in its second half (`shielded_csv_core::validator::Duties`).
     /// Required to run the validator.
     pub service_leaves: Option<[u64; 2]>,
     /// Directory the duties' leaf stores are kept in. Required to run the
@@ -278,7 +278,7 @@ pub struct BridgeSection {
     pub enable: Option<bool>,
     /// Address the bridge binds its REST API on.
     pub addr: Option<String>,
-    /// The Lightning payout service's public URL (`glass lightning`), which
+    /// The Lightning payout service's public URL (`shielded_csv lightning`), which
     /// `GET /status` names so that a wallet given the bridge's address finds
     /// both ways to withdraw. Defaults to `http://<[lightning] addr>`, which
     /// suits a local network; a deployment sets the URL wallets reach. The
@@ -302,7 +302,7 @@ pub struct BridgeSection {
     pub scripts: Option<Vec<String>>,
     /// The first day new withdrawals are taken, `YYYY-MM-DD` in UTC, from
     /// 00:00 UTC; none before it when set. The Lightning payout service
-    /// (`glass lightning`, reading the same file) keeps the same window.
+    /// (`shielded_csv lightning`, reading the same file) keeps the same window.
     pub opens: Option<String>,
     /// The last day new withdrawals are taken, `YYYY-MM-DD` in UTC,
     /// inclusive: no tokens from 00:00 UTC the day after, and, six hours
@@ -316,7 +316,7 @@ pub struct BridgeSection {
     /// each payout as a Bitcoin transaction from this key's P2TR address,
     /// which needs a Bitcoin DA backend and a persistent `data_dir`; unset,
     /// payouts are recorded only.
-    /// `GLASS_BRIDGE_PAYOUT_SECRET` in the environment may hold it instead.
+    /// `SHIELDED_CSV_BRIDGE_PAYOUT_SECRET` in the environment may hold it instead.
     /// Test keys only, and not the DA `secret`: both would spend the same
     /// outputs.
     pub payout_secret: Option<String>,
@@ -330,8 +330,8 @@ pub struct BridgeSection {
 impl BridgeSection {
     /// The withdrawal window `opens` and `closes` give: refused when either
     /// is not a `YYYY-MM-DD` date or `closes` is before `opens`.
-    pub fn window(&self) -> anyhow::Result<glass_core::claim::withdrawal::WithdrawalWindow> {
-        glass_core::claim::withdrawal::WithdrawalWindow::parse(
+    pub fn window(&self) -> anyhow::Result<shielded_csv_core::claim::withdrawal::WithdrawalWindow> {
+        shielded_csv_core::claim::withdrawal::WithdrawalWindow::parse(
             self.opens.as_deref(),
             self.closes.as_deref(),
         )
@@ -440,11 +440,11 @@ pub struct WalletSection {
     pub explorer: Option<String>,
 }
 
-/// The faucet (`glass faucet`): a wallet of its own, run as a service, that
+/// The faucet (`shielded_csv faucet`): a wallet of its own, run as a service, that
 /// pays each social login once a day during a campaign (the login signs in
 /// once, for a first claim token and one for each day left), and each new web wallet
 /// the app's server asks it to welcome. Its wallet talks to the
-/// services `[wallet]` and the service sections name, as `glass wallet` does.
+/// services `[wallet]` and the service sections name, as `shielded_csv wallet` does.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaucetSection {
@@ -509,10 +509,10 @@ pub struct FaucetSection {
     pub x: ProviderSection,
 }
 
-/// `[lightning]`: `glass lightning`, which pays Lightning for Glass coins paid to a
-/// wallet of its own, and pays the coins back when Lightning fails. Its
+/// `[lightning]`: `shielded_csv lightning`, which pays Lightning for Shielded CSV coins
+/// paid to a wallet of its own, and pays the coins back when Lightning fails. Its
 /// wallet talks to the services `[wallet]` and the service sections name,
-/// as `glass wallet` does.
+/// as `shielded_csv wallet` does.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightningSection {
@@ -546,14 +546,14 @@ pub struct LightningSection {
 }
 
 /// The names service: X handles bound to wallets, and tips to handles with
-/// none held in escrow until claimed. It runs inside `glass faucet`, under
+/// none held in escrow until claimed. It runs inside `shielded_csv faucet`, under
 /// `/names` on the faucet's address, and signs accounts in with the
 /// faucet's X login (`[faucet.x]`, the same callback URL), whether or not a
 /// faucet campaign is running. Off unless `enable` is true.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamesSection {
-    /// Whether `glass faucet` serves the names service.
+    /// Whether `shielded_csv faucet` serves the names service.
     pub enable: Option<bool>,
     /// Directory holding the registry, `used.bin` and the escrow accounts'
     /// keyfiles, which hold tips until they are claimed: durable, backed up
@@ -587,7 +587,7 @@ pub struct NamesSection {
 
 /// One social login of the faucet. It is offered once `client_id` and
 /// `client_secret` are set; the secret may come from the environment
-/// instead (`GLASS_FAUCET_<PROVIDER>_SECRET`). The endpoints default to the
+/// instead (`SHIELDED_CSV_FAUCET_<PROVIDER>_SECRET`). The endpoints default to the
 /// provider's own.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -606,7 +606,7 @@ pub struct ProviderSection {
 
 impl Config {
     /// The network nonce `nonce` names, the zero nonce when unset.
-    pub fn nonce(&self) -> anyhow::Result<glass_core::hash::Digest> {
+    pub fn nonce(&self) -> anyhow::Result<shielded_csv_core::hash::Digest> {
         self.nonce.as_ref().map_or(Ok([0; 32]), |hex| {
             hex::decode(hex)
                 .ok()
@@ -617,8 +617,8 @@ impl Config {
 
     /// The proof system `morps_key` names: MORPS under that family key, or
     /// Mock when unset.
-    pub fn proof_system(&self) -> anyhow::Result<glass_core::parameters::ProofSystem> {
-        use glass_core::parameters::ProofSystem;
+    pub fn proof_system(&self) -> anyhow::Result<shielded_csv_core::parameters::ProofSystem> {
+        use shielded_csv_core::parameters::ProofSystem;
         self.morps_key
             .as_ref()
             .map_or(Ok(ProofSystem::Mock), |hex| {
@@ -644,7 +644,7 @@ impl Config {
     /// The genesis deposit `[genesis_deposit]` names, if any.
     pub fn genesis_deposit(
         &self,
-    ) -> anyhow::Result<Option<glass_core::claim::deposit::GenesisDeposit>> {
+    ) -> anyhow::Result<Option<shielded_csv_core::claim::deposit::GenesisDeposit>> {
         self.genesis_deposit
             .as_ref()
             .map(|section| {
@@ -652,9 +652,9 @@ impl Config {
                     .ok()
                     .and_then(|bytes| bytes.try_into().ok())
                     .context("[genesis_deposit] recipient must be 32 bytes of hex")?;
-                Ok(glass_core::claim::deposit::GenesisDeposit {
-                    recipient: glass_core::resource::id::Address(recipient),
-                    amount: glass_core::resource::value::Value(section.amount),
+                Ok(shielded_csv_core::claim::deposit::GenesisDeposit {
+                    recipient: shielded_csv_core::resource::id::Address(recipient),
+                    amount: shielded_csv_core::resource::value::Value(section.amount),
                 })
             })
             .transpose()
@@ -760,7 +760,7 @@ impl Config {
     }
 }
 
-/// Where `glass lightning` binds when `[lightning] addr` is unset.
+/// Where `shielded_csv lightning` binds when `[lightning] addr` is unset.
 pub const LIGHTNING_ADDR: &str = "127.0.0.1:8160";
 
 /// An explicit endpoint override, else `http://{bind_addr}`, else — when the
@@ -826,7 +826,7 @@ mod tests {
         );
     }
 
-    /// The Bitcoin mainnet network's config (`deploy/glass_coins_mainnet.toml`):
+    /// The Bitcoin mainnet network's config (`deploy/shielded_csv_mainnet.toml`):
     /// it parses, publishes batches in witness envelopes through a local
     /// bitcoind by its cookie, under a marker and nonce of its own, with the
     /// mainnet fee settings, and carries placeholders, never a key.
@@ -838,12 +838,12 @@ mod tests {
                 .join(name);
             toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
         };
-        let config = read("glass_coins_mainnet.toml");
+        let config = read("shielded_csv_mainnet.toml");
         assert_eq!(config.da.as_deref(), Some("bitcoin"));
         assert_eq!(config.da_publish.as_deref(), Some("witness"));
         assert_eq!(config.sequencing.as_deref(), Some("validator"));
         assert_eq!(config.scan_start_height, Some(0), "the deploy sets it");
-        for other in ["glass_coins.toml", "staging/glass_coins.toml"] {
+        for other in ["shielded_csv.toml", "staging/shielded_csv.toml"] {
             let other = read(other);
             assert_ne!(config.marker, other.marker);
             assert_ne!(config.nonce, other.nonce);
@@ -874,7 +874,7 @@ mod tests {
             assert!(
                 !path
                     .unwrap()
-                    .starts_with("/var/lib/glasscoins/node-mainnet")
+                    .starts_with("/var/lib/shieldedcsv/node-mainnet")
             );
         }
         for addr in [
@@ -888,7 +888,7 @@ mod tests {
         }
     }
 
-    /// The staging site's config (`deploy/staging/glass_coins.toml`), which
+    /// The staging site's config (`deploy/staging/shielded_csv.toml`), which
     /// every push to main is deployed with: it parses, so an option main
     /// renames or removes fails here and not at the deploy, and it carries
     /// the four things staging has beyond the demo network (validator
@@ -897,12 +897,12 @@ mod tests {
     #[test]
     fn the_staging_config_parses_with_its_four_differences_and_no_keys() {
         let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/glass_coins.toml");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/shielded_csv.toml");
         let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(config.da.as_deref(), Some("mutinynet"));
         let demo: Config = toml::from_str(
             &fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/shielded_csv.toml"),
             )
             .unwrap(),
         )
@@ -955,7 +955,7 @@ mod tests {
         // sign-ins come back to the wallet's origin.
         assert_eq!(config.names.enable, Some(true));
         let names_dir = config.names.data_dir.as_deref().unwrap();
-        assert!(names_dir.starts_with("/var/lib/glass-faucet-test/"));
+        assert!(names_dir.starts_with("/var/lib/shielded-csv-faucet-test/"));
         assert!(!names_dir.starts_with(config.faucet.data_dir.as_deref().unwrap()));
         assert_eq!(config.names.app.as_deref(), Some("https://DEPLOY_HOST/"));
         assert_eq!(
@@ -979,7 +979,7 @@ mod tests {
     #[test]
     fn the_example_config_covers_every_option_and_stays_valid() {
         let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/glass_coins.example.toml");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/shielded_csv.example.toml");
         let text = fs::read_to_string(path).unwrap();
 
         // As shipped: an offline demo with the built-in service defaults
@@ -1227,7 +1227,7 @@ mod tests {
     fn a_missing_file_is_an_empty_config() {
         let config = Config::load(Some(Path::new("/nonexistent/nope.toml")));
         assert!(config.is_err()); // explicit path must exist
-        // ...but no path at all (and no glass_coins.toml in cwd) is fine —
+        // ...but no path at all (and no shielded_csv.toml in cwd) is fine —
         // covered implicitly by Config::default() above.
     }
 }

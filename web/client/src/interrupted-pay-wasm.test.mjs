@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 
 // The compiled wallet, as a tab that is closed or reloaded while `pay`
 // waits on the publisher: the next open finds what the call had saved.
@@ -37,12 +37,12 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     assert.equal(request.url, "http://publisher.invalid/status");
     return new Promise((_, reject) => { abort = () => reject(new TypeError("Failed to fetch")); });
   };
-  const keyfile = () => saved.get("glass_wallet_keyfile");
+  const keyfile = () => saved.get("shielded_csv_wallet_keyfile");
   const sent = (wallet) => wallet.history().filter((t) => t.direction === "sent").map((t) => t.status);
   try {
-    await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+    await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
     const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
-    const { wallet } = await GlassWallet.create(network);
+    const { wallet } = await ShieldedCsvWallet.create(network);
     await wallet.mint(5n);
     const to = await wallet.new_request();
     // How a request stands carries its amounts as decimal strings, which
@@ -75,14 +75,14 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     abort();
     await pause();
     assert.deepEqual(failure?.paymentIds, [0]);
-    const kept = await GlassWallet.open(network);
+    const kept = await ShieldedCsvWallet.open(network);
     assert.equal(kept.balance(), 4n);
     assert.deepEqual(sent(kept), ["pending"]);
 
     // A storage failure after the unsigned payment was saved can leave a
     // marker which reverts that payment on open. Keep the send intent.
     saved.clear();
-    const { wallet: uncertain } = await GlassWallet.create(network);
+    const { wallet: uncertain } = await ShieldedCsvWallet.create(network);
     await uncertain.mint(5n);
     const unpaid = await uncertain.new_request();
     const attempt = uncertain.pay([{ to: unpaid, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "unpaid" }], 0);
@@ -92,12 +92,12 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     abort();
     await assert.rejects(attempt, (error) => error.reviewPayment === true && !error.paymentIds);
     localStorage.setItem = save;
-    assert.equal((await GlassWallet.open(network)).balance(), 5n);
+    assert.equal((await ShieldedCsvWallet.open(network)).balance(), 5n);
 
     // A queued send paid under its queue id, whose tab then lost the
     // answer: asked again under that id, the wallet pays nothing more.
     saved.clear();
-    const { wallet: queuing } = await GlassWallet.create(network);
+    const { wallet: queuing } = await ShieldedCsvWallet.create(network);
     await queuing.mint(5n);
     const queuedTo = await queuing.new_request();
     let first = null;
@@ -106,7 +106,7 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     abort();
     await pause();
     assert.deepEqual(first?.paymentIds, [0]);
-    const retried = await GlassWallet.open(network);
+    const retried = await ShieldedCsvWallet.open(network);
     await assert.rejects(
       retried.pay([{ to: queuedTo, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "queued-1" }], 0),
       (error) => error.paidIntents?.[0] === "queued-1" && error.paymentIdsPaid?.[0] === 0 && !error.paymentIds,
@@ -116,7 +116,7 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
 
     // A new wallet, whose pay is cut short by the page being left.
     saved.clear();
-    const { wallet: leaving } = await GlassWallet.create(network);
+    const { wallet: leaving } = await ShieldedCsvWallet.create(network);
     await leaving.mint(5n);
     const request = await leaving.new_request();
     let returned = false;
@@ -134,12 +134,12 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     // The wallet opened next has no such payment, and saves itself without it.
     listeners.pageshow();
     assert.equal(reloads, 1);
-    const reopened = await GlassWallet.open(network);
+    const reopened = await ShieldedCsvWallet.open(network);
     assert.equal(reopened.balance(), 5n);
     assert.deepEqual(sent(reopened), []);
     await reopened.new_request();
     assert.ok(keyfile().length < left.length);
-    const again = await GlassWallet.open(network);
+    const again = await ShieldedCsvWallet.open(network);
     assert.equal(again.balance(), 5n);
     assert.deepEqual(sent(again), []);
   } finally {

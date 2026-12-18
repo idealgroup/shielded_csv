@@ -107,8 +107,8 @@ class DeployAutomation(unittest.TestCase):
             local = remote.replace(' /etc/', f' {root}/etc/')
             run = lambda: subprocess.run(['sh', '-c', local], capture_output=True, text=True)
             self.assertEqual(run().returncode, 0, 'a host without the mainnet network is deployed to')
-            for marker in ['etc/glasscoins/glass_coins_mainnet.toml', 'etc/glasscoins/network-mainnet',
-                           'etc/systemd/system/glasscoins-node-mainnet.service']:
+            for marker in ['etc/shieldedcsv/shielded_csv_mainnet.toml', 'etc/shieldedcsv/network-mainnet',
+                           'etc/systemd/system/shieldedcsv-node-mainnet.service']:
                 with self.subTest(marker=marker):
                     path = Path(root) / marker
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -159,9 +159,9 @@ class DeployAutomation(unittest.TestCase):
         step = workflow_step('Build the web app')
         network_sed = re.search(r"(?ms)^sed -i .*?client/network.json$", step).group()
         configure = re.search(r'(?m)^python3 ../deploy/configure-main-faucet\.py .*$', step).group()
-        host_sed = re.search(r"(?ms)^sed -i 's#https://DEPLOY_HOST.*?glass_coins\.toml$", step).group()
+        host_sed = re.search(r"(?ms)^sed -i 's#https://DEPLOY_HOST.*?shielded_csv\.toml$", step).group()
         identity = re.search(r'(?m)^python3 ../deploy/network-identity\.py .*$', step).group()
-        self.assertEqual(identity, 'python3 ../deploy/network-identity.py ../deploy/glass_coins.toml client/network.json')
+        self.assertEqual(identity, 'python3 ../deploy/network-identity.py ../deploy/shielded_csv.toml client/network.json')
         commands = [bsd(network_sed), configure.replace('python3 ', sys.executable + ' ', 1),
                     identity.replace('python3 ', sys.executable + ' ', 1), bsd(host_sed)]
         script = '\n'.join(commands).replace('${{ vars.DEPLOY_HOST }}', 'wallet.shieldedcsv.com')
@@ -172,7 +172,7 @@ class DeployAutomation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             copy_main_fixture(root)
-            config = root / 'deploy/glass_coins.toml'
+            config = root / 'deploy/shielded_csv.toml'
             if service_key is not None:
                 config.write_text(config.read_text().replace(
                     'service_key = "VALIDATOR_SERVICE_KEY"', f'service_key = "{service_key}"'))
@@ -185,7 +185,7 @@ class DeployAutomation(unittest.TestCase):
                 return result.stderr
             self.assertEqual(result.returncode, 0, result.stderr)
             return (json.loads((root / 'web/client/network.json').read_text()),
-                    (root / 'deploy/Caddyfile').read_text(), (root / 'deploy/glass_coins.toml').read_text())
+                    (root / 'deploy/Caddyfile').read_text(), (root / 'deploy/shielded_csv.toml').read_text())
 
     def test_main_build_configures_the_faucet_trusted_wallet_origin(self):
         for enabled in ['false', 'true']:
@@ -205,17 +205,17 @@ class DeployAutomation(unittest.TestCase):
                 self.assertEqual(network['build'], '65d3149')
                 # The wallet's network identity is the node's: same marker
                 # as the config deployed beside it.
-                top = (ROOT / 'deploy/glass_coins.toml').read_text().split('\n[', 1)[0]
+                top = (ROOT / 'deploy/shielded_csv.toml').read_text().split('\n[', 1)[0]
                 self.assertEqual(network['marker'],
                                  re.search(r'(?m)^marker = "([0-9a-f]*)"$', top).group(1))
                 # So is the publisher it pins, which the identity covers too.
-                publisher = (ROOT / 'deploy/glass_coins.toml').read_text().split('\n[publisher]\n', 1)[1].split('\n[', 1)[0]
+                publisher = (ROOT / 'deploy/shielded_csv.toml').read_text().split('\n[publisher]\n', 1)[1].split('\n[', 1)[0]
                 self.assertEqual(network['publisher_key'],
                                  re.search(r'(?m)^pubkey = "([0-9a-f]{64})"$', publisher).group(1))
 
     def test_main_build_pins_the_publisher_key_the_node_config_sets(self):
-        # A custom publisher key (GLASS_PUBLISHER_SECRET) needs `pubkey` in
-        # deploy/glass_coins.toml changed to match, or the node refuses to
+        # A custom publisher key (SHIELDED_CSV_PUBLISHER_SECRET) needs `pubkey` in
+        # deploy/shielded_csv.toml changed to match, or the node refuses to
         # start; the app must then pin that key, not the checked-in one.
         demo = json.loads((ROOT / 'web/client/network.json').read_text())['publisher_key']
         custom = 'c0ffee' + '1' * 58
@@ -242,8 +242,8 @@ class DeployAutomation(unittest.TestCase):
                 self.assertIn('pubkey', stderr)
 
     def test_main_build_takes_the_validator_key_windows_and_sequencing_from_the_node_config(self):
-        # The validator's service key (`glass node keygen`) and other consensus
-        # windows in deploy/glass_coins.toml are the node's network: the app
+        # The validator's service key (`shielded_csv node keygen`) and other consensus
+        # windows in deploy/shielded_csv.toml are the node's network: the app
         # must pin that key and derive its identity under those windows, not
         # keep the checked-in local ones.
         local = json.loads((ROOT / 'web/client/network.json').read_text())
@@ -289,11 +289,11 @@ class DeployAutomation(unittest.TestCase):
 
     def test_a_placeholder_service_key_stops_the_build(self):
         # No service key exists for main yet: the shipped config's placeholder
-        # stops the app build, naming the setting and `glass node keygen`,
+        # stops the app build, naming the setting and `shielded_csv node keygen`,
         # instead of building an app that pins no key its node signs with.
         stderr = self.build_main('false', service_key=None, fails=True)
         self.assertIn('[validator] service_key', stderr)
-        self.assertIn('glass node keygen', stderr)
+        self.assertIn('shielded_csv node keygen', stderr)
         self.assertNotIn('Traceback', stderr)
 
     def test_no_workflow_carries_a_validator_secret_or_seed(self):
@@ -302,12 +302,12 @@ class DeployAutomation(unittest.TestCase):
         # the service seed.
         for name in ['deploy.yml', 'deploy-staging.yml', 'deploy-mainnet.yml']:
             text = (ROOT / '.github/workflows' / name).read_text().split('\njobs:', 1)[1]
-            for secret in ['VALIDATOR_SECRET', 'GLASS_SERVICE_SEED', 'service_key_file']:
+            for secret in ['VALIDATOR_SECRET', 'SHIELDED_CSV_SERVICE_SEED', 'service_key_file']:
                 with self.subTest(workflow=name, secret=secret):
                     self.assertNotIn(secret, text)
         copy = workflow_step('Copy binary, config, units, app and DA key')
         node_env = copy.split(') > node.env', 1)[0].rsplit('(', 1)[1]
-        self.assertEqual(re.findall(r"printf '([A-Z_]+)=", node_env), ['GLASS_DA_SECRET', 'GLASS_PUBLISHER_SECRET'])
+        self.assertEqual(re.findall(r"printf '([A-Z_]+)=", node_env), ['SHIELDED_CSV_DA_SECRET', 'SHIELDED_CSV_PUBLISHER_SECRET'])
 
     def test_each_workflow_names_its_faucet_host_once(self):
         main_host = re.compile(r'(?<![\w-])faucet\.shieldedcsv\.com')
@@ -323,8 +323,8 @@ class DeployAutomation(unittest.TestCase):
         self.assertRegex(block(self.main, 'env'), r'(?m)^  FAUCET_HOST: faucet\.shieldedcsv\.com$')
         dev_job = block(block(self.dev, 'jobs'), 'deploy', 2)
         self.assertRegex(block(dev_job, 'env', 4), r'(?m)^      FAUCET_HOST: dev-faucet\.shieldedcsv\.com$')
-        for name in ['deploy/Caddyfile', 'deploy/faucet.caddy', 'deploy/glass_coins.toml', 'deploy/staging/site.caddy',
-                     'deploy/staging/glass_coins.toml', 'deploy/staging/network-json.py']:
+        for name in ['deploy/Caddyfile', 'deploy/faucet.caddy', 'deploy/shielded_csv.toml', 'deploy/staging/site.caddy',
+                     'deploy/staging/shielded_csv.toml', 'deploy/staging/network-json.py']:
             with self.subTest(file=name):
                 self.assertNotRegex((ROOT / name).read_text(), r'faucet\.shieldedcsv\.com',
                                     'the host comes from the workflow, in place of FAUCET_HOST')
@@ -400,11 +400,11 @@ class DeployAutomation(unittest.TestCase):
             root = Path(temporary)
             (root / 'deploy/staging').mkdir(parents=True)
             (root / 'web/client').mkdir(parents=True)
-            for name in ['glass_coins.toml', 'site.caddy', 'network-json.py']:
+            for name in ['shielded_csv.toml', 'site.caddy', 'network-json.py']:
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
             (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
-            config = root / 'deploy/staging/glass_coins.toml'
+            config = root / 'deploy/staging/shielded_csv.toml'
             config.write_text(config.read_text().replace(
                 'service_key = "STAGING_VALIDATOR_SERVICE_KEY"', f'service_key = "{SERVICE_KEY}"'))
             script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
@@ -412,7 +412,7 @@ class DeployAutomation(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             network = json.loads((root / 'web/client/network.json').read_text())
             caddy = (root / 'deploy/staging/site.caddy').read_text()
-            config = (root / 'deploy/staging/glass_coins.toml').read_text()
+            config = (root / 'deploy/staging/shielded_csv.toml').read_text()
         self.assertEqual(network['faucet'], 'https://dev-faucet.shieldedcsv.com/faucet')
         self.assertEqual(network['faucet_page'], 'https://dev-faucet.shieldedcsv.com/')
         self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.shieldedcsv.com')

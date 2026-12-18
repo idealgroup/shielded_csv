@@ -1,17 +1,17 @@
 [package]
-name = "glass-node"
-description = "Glass Coins node: DA layer, publisher, and proof services"
+name = "shielded-csv-node"
+description = "Shielded CSV node: DA layer, publisher, and proof services"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Shared test fixtures (`glass_node::testing`) for downstream crates' tests.
+# Shared test fixtures (`shielded_csv_node::testing`) for downstream crates' tests.
 testing = []
 
 [dependencies]
-glass-core.workspace = true
-glass-morps.workspace = true
+shielded-csv-core.workspace = true
+shielded-csv-morps.workspace = true
 bitcoin.workspace = true
 secp256k1.workspace = true
 esplora-client.workspace = true
@@ -41,5 +41,5 @@ rand.workspace = true
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 
 [dev-dependencies]
-glass-core = { workspace = true, features = ["testing"] }
+shielded-csv-core = { workspace = true, features = ["testing"] }
 lightning-invoice.workspace = true

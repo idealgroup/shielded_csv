@@ -1,12 +1,12 @@
 [package]
-name = "glass-core"
-description = "Glass Coins protocol: data formats, relations, and the consensus ledger"
+name = "shielded-csv-core"
+description = "Shielded CSV protocol: data formats, relations, and the consensus ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Shared test fixtures (`glass_core::testing`) for downstream crates' tests.
+# Shared test fixtures (`shielded_csv_core::testing`) for downstream crates' tests.
 testing = []
 
 [dependencies]

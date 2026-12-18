@@ -10,7 +10,7 @@ CAMPAIGN = ("campaign_start", "campaign_start_hour_utc", "campaign_days", "campa
 
 
 def check(stage, etc, first):
-    name = "glass_coins_mainnet.toml"
+    name = "shielded_csv_mainnet.toml"
     text = node_config.read_file(stage / name)
     settings = node_config.read(text)
     network = (stage / "network-id").read_text().strip()
@@ -20,7 +20,7 @@ def check(stage, etc, first):
     amount = node_config.integer(text, "genesis_deposit", "amount")
     if (not amount or node_config.setting(text, "genesis_deposit", "recipient") != "FAUCET_ADDRESS"
             or node_config.setting(text, "", "ledger_start_permit") !=
-            "/var/lib/glasscoins/node-mainnet/first-start"
+            "/var/lib/shieldedcsv/node-mainnet/first-start"
             or node_config.setting(text, "", "da") != "bitcoin"
             or node_config.setting(text, "", "da_publish") != "witness"
             or node_config.boolean(text, "bridge", "enable") is not False

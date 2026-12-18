@@ -1,0 +1,18 @@
+[Unit]
+Description=Shielded CSV PR 269 test preview (ln)
+After=network-online.target
+[Service]
+DynamicUser=yes
+StateDirectory=shielded-csv-pr269-ln
+WorkingDirectory=@RELEASE@
+ExecStart=@RELEASE@/preview-ln --ignored --exact preview::local_fee_preview --nocapture
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+MemoryMax=800M
+
+[Install]
+WantedBy=multi-user.target

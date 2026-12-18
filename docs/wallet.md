@@ -430,7 +430,8 @@ verify under the validator key, not the publisher key, and every scenario
 finishes before any batch is posted to the DA layer. The replacement and
 expiry fixtures explicitly model an issuer that signs a receipt but withholds
 the candidate. These are functional checks; recursive PCD remains stubbed.
-Run them with `cargo test --locked -p glass-cli --test validator_sequencing pending_payments`.
+Run them with
+`cargo test --locked -p shielded-csv-cli --test validator_sequencing pending_payments`.
 
 ## Account ID, addresses, and keys
 
@@ -634,7 +635,7 @@ A ratchet that fails after recording `L2Confirmed` leaves that status and
 the signed pending sigil intact. A manual `publish` preserves `L2Confirmed`
 and settled or delivered statuses; the next `ratchet` finishes the job.
 The SDK exposes the saved pending sigil's public nullifier independently of
-transfer history (`WalletService::pending_nullifier`; `GlassWallet.pending_nullifier`).
+transfer history (`WalletService::pending_nullifier`; `ShieldedCsvWallet.pending_nullifier`).
 Browser publication pauses use that key even for an imported CLI account whose
 pending finalisation follows minting or receipt and has no outgoing transfers.
 With a receipt in hand, every coin
@@ -725,11 +726,11 @@ still retain pending candidates within these bounds and process requests.
 Handoffs requiring a credit transition are counted deferred without being
 marked seen, including landed overflow and coins handed over whole. They retry after
 the ratchet; the signed pending state is never modified by the pull.
-`glass wallet receive` reports that incoming credits are waiting for this
-wallet's pending sigil and suggests `glass wallet ratchet`. Its deferred-entry
-summary does not attribute all deferrals to proof services, and it does not
-report an empty courier when entries were deferred. Incoming payment lines are
-deduplicated by coin seed, while the wallet retains every prepared
+`shielded_csv wallet receive` reports that incoming credits are waiting for this
+wallet's pending sigil and suggests `shielded_csv wallet ratchet`. Its
+deferred-entry summary does not attribute all deferrals to proof services, and it
+does not report an empty courier when entries were deferred. Incoming payment lines
+are deduplicated by coin seed, while the wallet retains every prepared
 candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
@@ -770,8 +771,8 @@ nullifier after the point the proof excluded to) fails
 sigil, is deleted and counted rejected, and the wallet keeps only the coin's
 code (identifier, the address it pays and its amount) in
 `Wallet::failed_incoming`, one a coin, the newest 50 (`INCOMING_KEPT`), which
-`glass wallet receive` lists as failed and the browser wallet
-(`GlassWallet::failed_incoming`) shows in Activity. A sender cannot make the
+`shielded_csv wallet receive` lists as failed and the browser wallet
+(`ShieldedCsvWallet::failed_incoming`) shows in Activity. A sender cannot make the
 payee store payment data without limit by publishing a conflicting entry
 first. The
 sender hands the coin over again whole with a newer prepare proof for the
@@ -1102,7 +1103,7 @@ pull going on with them that moves none of them on (each refused again before
 listing or fetching anything) is followed by a full one, so a courier refusing
 pull after pull does not keep the others from being pulled. Any other failure
 to list before a mailbox is listed, or to fetch, is a failure to reach the
-courier. Since the positions live in one service, `glass wallet receive`,
+courier. Since the positions live in one service, `shielded_csv wallet receive`,
 which builds a fresh service each run, finishes the pull within the run: while
 a pull leaves some courier unfinished, it prints what was credited, waits 4 s
 for the budget to refill (256 mailboxes) and pulls again, until every courier
@@ -1120,7 +1121,7 @@ the couriers that never finished. It prints `nothing new at the courier` only
 after a complete pull (no courier left unfinished or unreachable), and
 otherwise, if nothing came, that the pull was incomplete. An error from any
 pull fails the command, after the credits of the pulls before it were printed.
-The `glass wallet contact` and `glass wallet request` commands that pull first
+The `shielded_csv wallet contact` and `shielded_csv wallet request` commands that pull first
 do so the same way, and warn of the couriers they could not reach: `contact
 introductions` says the pull was incomplete instead of that none are waiting,
 and the request commands that their requests were refreshed from the mailboxes
@@ -1228,7 +1229,7 @@ that carries the account's secret.
   paying fails: a signed or submitted payment may exist despite an error, and
   a failed wallet-state read cannot prove otherwise. This can leave an
   unfunded gift entry, which the giver can remove explicitly. Each giver gift
-  is stored separately (`glass_given_gift:<id>`, with a random record id),
+  is stored separately (`shielded_csv_given_gift:<id>`, with a random record id),
   with the address its secret names on the network it was made on. The same
   secret names another address on every other network, so Activity offers a
   gift's link, and asks for its status, only while the stored address is the
@@ -1248,7 +1249,7 @@ that carries the account's secret.
   status replies write only
   independent status markers, never a tab's cached list of secrets. Status
   markers advance monotonically even when replies arrive out of order.
-  Older `glass_gifts` arrays remain readable without being rewritten. Their
+  Older `shielded_csv_gifts` arrays remain readable without being rewritten. Their
   record ids are domain-separated SHA-256 digests of the gift secret, used only
   for local UI storage, so reordering or compacting an old array cannot move a
   removal or status marker to another gift. Old index-based markers are ignored:
@@ -1805,7 +1806,7 @@ couriers (acceptances owed, settled requests' entries, pending coins) run on
 every pull, a continuing one included.
 
 A pull tries base mode first. A handoff always opens with the receiving address
-key. With opt-in attribution (`Recipient::tell_sender`, `glass wallet pay --tell`),
+key. With opt-in attribution (`Recipient::tell_sender`, `shielded_csv wallet pay --tell`),
 the base envelope also carries a separate HPKE-authenticated commitment to the
 handoff. The receiving wallet checks it under the card keys of the one contact
 this mailbox is kept for, current first. While a rotation is pending, payments
@@ -2022,11 +2023,11 @@ meantime. A pull first sends the updates that are due
 (`send_contact_updates`, to the due contacts only): a send clears its contact's
 flag, and a failure leaves only that contact due and does not stop the pull.
 
-**Removing a contact.** `remove_contact(id)` (`glass wallet contact remove`)
-cancels the open requests sent to the contact and then deletes it. The contact
-is told of each cancellation and of nothing else: no message says it was
-removed. An unknown id, or one already removed, is refused
-(`Error::NoSuchContact`). Ids are not used again.
+**Removing a contact.** `remove_contact(id)`
+(`shielded_csv wallet contact remove`) cancels the open requests sent to the
+contact and then deletes it. The contact is told of each cancellation and of
+nothing else: no message says it was removed. An unknown id, or one already
+removed, is refused (`Error::NoSuchContact`). Ids are not used again.
 
 - *Requests sent to it.* Each open one is cancelled as `cancel_contact_request`
   does, so the contact's wallet stops offering to pay it. Each cancellation is
@@ -2188,7 +2189,7 @@ contested or names the forwarder there, and the payment still names whom it
 paid. `payee(transfer)` gives that contact, else the contact holding the paid
 mailbox as a card (one added since); front ends name a past payment and label
 it with the requests it paid by it, never by the requests to its mailbox now;
-`glass wallet history` prints it (`to contact <name> (<id>)`). Before a payment
+`shielded_csv wallet history` prints it (`to contact <name> (<id>)`). Before a payment
 is made, `payee_at(recipient)` names its payee by the same rule, which a front
 end shows on the payment, and `attribution` names that contact or nobody. A
 payee says who asked, not whose mailbox it is, so it is not whom to pay again:
@@ -2210,7 +2211,7 @@ nobody, even once the payee adds its holder as a contact: its attribution shows
 that the card's holder delivered this copy of the handoff, not that it spent the
 coin, since anyone holding the handoff can post it again with a card of their
 own, and a coin credited with no card takes the first card a later copy brings.
-The card is offered to add as a contact (`add_contact`), nothing more. `glass wallet
+The card is offered to add as a contact (`add_contact`), nothing more. `shielded_csv wallet
 history` prints it (`from contact <name> (<id>)`). A signed request can still be posted again by
 anyone who has it, which its record, or the tombstone a dropped one leaves, handles
 once the wallet has dealt with it.
@@ -2479,7 +2480,7 @@ that is acceptable.
 
 `courier::CourierClient` is one courier as the wallet uses it: built from the
 courier's URL, which is parsed into the origin and path prefix its signatures
-cover (`glass_core::courier::PublicUrl`, the node's own implementation), and
+cover (`shielded_csv_core::courier::PublicUrl`, the node's own implementation), and
 the network's request prefix, which envelopes are bound to. Listing, reading and
 deleting a mailbox entry, and reading a backup, carry `Authorization: Mailbox …`,
 a signature by the address's mailbox key (the backup key, for a backup) over the
@@ -2494,9 +2495,9 @@ address, so a replayed signature shows a replayer no mailbox.
 
 ## Names and tips
 
-A wallet can tip an X account by its handle (`WalletService::tip`, `glass
+A wallet can tip an X account by its handle (`WalletService::tip`, `shielded_csv
 wallet tip @handle <amount>`), through a **names service** (`[names]`, served
-by `glass faucet` under `/names`; [API](../API.md#names)), found at
+by `shielded_csv faucet` under `/names`; [API](../API.md#names)), found at
 `Network::names` (`[wallet] names`, `--names`, the browser config's `names`).
 
 The browser also sends a confirmed list of up to 25 handles through
@@ -2513,11 +2514,7 @@ amount, in order: `TipBatch`), and repeating a saved batch returns the
 original payment IDs only for that very list: each recorded payment must
 match its row's handle and amount and carry the list's digest. A changed
 list under the same token, one row's amount included, is refused
-(`BadTipBatch`) before any ID is returned. Earlier builds hashed a single
-shared amount before the ordered recipient rows. The wallet recognizes that
-digest only when looking up already-recorded payments for a batch whose rows
-all carry the original amount. It checks the recorded handles, amounts and
-digest before returning the original IDs. New payments use the per-row digest.
+(`BadTipBatch`) before any ID is returned.
 This digest belongs only to wallet history and retry metadata. The wallet's publication and delivery cycle finishes
 those transfers independently of
 the browser's saved review. A changed or refused route leaves the batch
@@ -2543,17 +2540,17 @@ chooses the key. The X sign-in (`WalletService::name_login_url`, `GET
 service's app with a one-time code for it, its handle and the account's
 numeric X id, in the address's fragment
 (`#names=signed_in&code=…&handle=…&id=…`), which the browser never sends to
-the app's server. A sign-in the CLI starts (`glass wallet name login-url`,
+the app's server. A sign-in the CLI starts (`shielded_csv wallet name login-url`,
 `WalletService::cli_name_login_url`, `GET /names/login/x?cli=1`) ends instead
 at a page of the names service's own, which shows the command to run next,
-`glass wallet name register --code=<code> --id=<id> --service="<origin>"`,
+`shielded_csv wallet name register --code=<code> --id=<id> --service="<origin>"`,
 `<origin>` the service that issued the code; the code is in the page's body,
 never in an address. Each value is joined to its flag, so a code that starts
 with `-` is not read as an option, and the origin is in double quotes, which
 a POSIX shell and Windows' cmd.exe and PowerShell all take off, so an IPv6
 one is not read as a filename pattern by zsh: the command runs as copied. The wallet then derives its **name key** for that account
 from the id and sends the code in a call signed by it and naming the id
-(`WalletService::register_name`, `glass wallet name register --code --id
+(`WalletService::register_name`, `shielded_csv wallet name register --code --id
 --service`),
 which binds the account — its numeric X id and current handle — to the key
 that signed. The service refuses an id that is not the code's account (`409
@@ -2574,7 +2571,7 @@ contact cards, and a wallet linked to several accounts shows the service and
 their senders a different key for each (see **Several handles**, below). A payment request is signed by the key of the address it pays
 ([payment requests](protocol.md#payment-requests)), which names no handle, so
 the name key signs each bundle's request as well
-(`glass_wallet::names::sign_bundle`), and a payer checks a bundle
+(`shielded_csv_wallet::names::sign_bundle`), and a payer checks a bundle
 against the name key its lookup returned. An account already bound to another
 key is refused (`409 bound`) unless the call asks to replace it, which drops
 the old key's bundles; a registration under a new handle moves the name, the
@@ -2621,7 +2618,7 @@ account's display name as X's API gave it at that sign-in, bound to the
 X id: lookups and key queries return it (`name`) as the name of the account
 a handle's bundles pay. Every display name a remote party gives — X's API
 here, a profile page's preview, a names service's answer to a wallet — goes
-through one cleanup (`glass_wallet::names::display_name`, and the web app's
+through one cleanup (`shielded_csv_wallet::names::display_name`, and the web app's
 `displayName`): control characters, the zero-width space, the direction
 marks, bidi embeddings, overrides and isolates, and the byte-order mark are
 dropped, so a name cannot reorder or hide what is shown beside it; the
@@ -2635,7 +2632,7 @@ An account a service answers a wallet with (`register_name`,
 handle is, and an X id of digits. The code is a bearer secret for ten minutes:
 whoever registers it first binds the account, and it reaches only the browser
 that signed in, at the app's address. The wallet then uploads a
-batch of **bundles** (`WalletService::top_up_bundles`, `glass wallet name
+batch of **bundles** (`WalletService::top_up_bundles`, `shielded_csv wallet name
 register`, which follows the registration, or `name top-up`): payment requests on fresh diversified addresses, naming its
 courier and no amount, each signed by its address key and, over the request,
 by the name key. The service checks every name-key
@@ -2747,7 +2744,7 @@ between:
   from a bundle that account's name key signed for this network (anything
   else is passed over): tips to the addresses taken up were delivered there,
   which need not be the courier the restored wallet's configuration names.
-  `glass wallet name recover [<handle>...]` runs it for every account the
+  `shielded_csv wallet name recover [<handle>...]` runs it for every account the
   keyfile records and every account a handle given names while this wallet
   holds it, each once, pulls from each of those couriers once, the one it
   names now included (the addresses just taken up were never pulled from,
@@ -2760,11 +2757,11 @@ between:
   be credited (one whose keyfile write fails, say): every payout is still
   collected and printed, and the next run credits it. An account that fails is said
   so (with `name recover` to run again) and the rest are still recovered;
-  the command then fails with the first failure. `glass wallet restore`
+  the command then fails with the first failure. `shielded_csv wallet restore`
   runs the same recovery for the accounts its backup records by itself (a
   failure there is said and the restore still succeeds), and says to run
   `name recover <handle>...` for handles linked since the backup. The web app keeps them with the
-  restored wallet alone, in its browser metadata (`glass_x_couriers`),
+  restored wallet alone, in its browser metadata (`shielded_csv_x_couriers`),
   apart from the couriers chosen in the browser: every sync of that wallet
   pulls from both, and no other wallet opened in the browser pulls from or
   lists them, which would show those couriers its own addresses. The
@@ -2779,7 +2776,7 @@ between:
   has a names service the restore asks once, "If you linked X handles to
   this wallet, enter them so tips sent to them are found again. Separate
   several with commas or spaces.", with Find my tips and I didn't link one. The question is saved in the restored
-  wallet's browser metadata (`glass_x_restore`) and asked again after a
+  wallet's browser metadata (`shielded_csv_x_restore`) and asked again after a
   reload until answered. It names the restore that asked it (the restored
   keyfile's instance, which every restore makes afresh), and so does its
   answer: an answer settles only its own restore's question, never a later
@@ -2944,7 +2941,7 @@ next lookup a first lookup. A later tip reuses the sender's saved pairwise addre
 `POST /names/key` verifies the same X account and key without taking a bundle.
 If the account or key changed, or the handle became unregistered, the wallet
 keeps the pin and reports `Error::NameKeyChanged`. The user can verify the
-change and run `glass wallet tip-forget` to resolve again. A legacy shared
+change and run `shielded_csv wallet tip-forget` to resolve again. A legacy shared
 bundle must be replaced with a different, pairwise address for the same X
 account and key before a new tip can spend. Updated wallets also refuse
 shared bundles from older servers. If a browser had already shown the
@@ -2980,8 +2977,8 @@ signature by the name key of the account it acts as over `H(0x18 ‖
 network ‖ statement)`, `network` the wallet's network identity
 (`Network::id`) and the statement naming
 the call, the handle, the time and the call's arguments
-(`glass_wallet::names::statement`); the service takes it within 300 s of its
-clock. The tag keeps it apart from a request signature.
+(`shielded_csv_wallet::names::statement`); the service takes it within 300 s of
+its clock. The tag keeps it apart from a request signature.
 
 **One network.** A names service serves one network: its names' bundles are
 that network's addresses and its escrow accounts hold that network's coins,
@@ -3028,7 +3025,7 @@ sender's proof. The ratchet that finalises the tip keeps its coin proof in
 the record (only the last finalisation proves a coin, and the courier keeps
 a coin for its TTL only), and the wallet then hands the service the secret
 with that proof (`POST /names/escrow`): `WalletService::hand_over_tip`,
-which `glass wallet tip` runs once the tip is reported and which hands over
+which `shielded_csv wallet tip` runs once the tip is reported and which hands over
 a tip final within the payment's timeout, and `refresh_tips`, which a
 frontend runs as it syncs and which hands over every final tip not handed
 over yet. `tip` itself hands nothing over: it returns as soon as the
@@ -3051,7 +3048,7 @@ as `names::service_origin` serialises them, which is what a browser's
 `URL.origin` gives too; two origins are the same only as these strings),
 and while the configured names URL has another origin, or none is
 configured, nothing is sent for it. A refresh then reports the tip
-(`TipChange::OtherService`: `glass wallet tips` says it was escrowed with
+(`TipChange::OtherService`: `shielded_csv wallet tips` says it was escrowed with
 that service and nothing was sent; the web app's Activity says "Not sent:
 this tip was made with another tip service than this app uses now. You can
 take it back."), `tips` lists it with `Tip::other_service`, the tip stays
@@ -3109,7 +3106,7 @@ refunded as any expired one.
 handle resolved anywhere else by the time the tip is paid — one that linked a
 wallet in between, so the tip would no longer be escrowed and revocable —
 pays nothing and fails with `Error::TipRouteChanged`, for the frontend to
-resolve and ask again. `glass wallet tip` shows nothing first and passes
+resolve and ask again. `shielded_csv wallet tip` shows nothing first and passes
 none; it prints where the tip went.
 
 **Claims and payouts.** The service keeps each account's keyfile under
@@ -3118,7 +3115,7 @@ root as a gift's is, its sweep its first and only spend. The handle's
 wallet, signed in as above, lists the tips held for it
 (`WalletService::waiting_tips`: amount, time, expiry and state per account,
 one per tip) and claims every waiting one in one `WalletService::claim_tips`
-(`glass wallet name claim`): one payment request per account, on a fresh
+(`shielded_csv wallet name claim`): one payment request per account, on a fresh
 address of the wallet's saved before the claim is sent (or the address of
 a claim the same call made that the service refused outright: a claim
 whose outcome is unknown may yet be swept to its address, which no other
@@ -3248,7 +3245,7 @@ opens; this is kept in the page's memory alone, so a reload starts afresh.
 So the sync issues at most five addresses for any one tip a page is open.
 With several handles linked, the sync lists each in turn, one listing a
 linked handle a sync, and claims for one handle at a time: one claim at a
-time per wallet holds across its handles. `glass wallet` claims only on
+time per wallet holds across its handles. `shielded_csv wallet` claims only on
 `name claim`: a tip that arrives after one is claimed by running it again
 (`name tips` lists what is waiting). It collects and prints every payout,
 tries and prints every claim, and prints the balance; a payout it could not
@@ -3357,8 +3354,8 @@ a backup holding it and its refund address is uploaded.
 
 The sender's wallet keeps, from the ratchet that finalised the tip, the
 tip's coin proof in its escrow record. A **take-back**
-(`WalletService::take_back`, `glass wallet tip-take-back`) names one tip by
-its escrow account (`Tip::escrow`; `--escrow`, which `glass wallet tips`
+(`WalletService::take_back`, `shielded_csv wallet tip-take-back`) names one tip by
+its escrow account (`Tip::escrow`; `--escrow`, which `shielded_csv wallet tips`
 lists), or, with none, every tip to the handle still in escrow — a
 frontend's row takes back its own tip alone. It re-derives the escrow
 account, credits it that proof (or, without one, whatever its courier still
@@ -3446,11 +3443,12 @@ when its escrow account's first key is in the ledger, on evidence the
 pinned validator attests, without this wallet having spent it.
 `WalletService::tips` lists the escrowed tips — the sent payments to escrow
 addresses — with their handle, time, amount and status: landing, waiting,
-spent, taken back, or refunded (taken back past expiry). `glass wallet tips`
-runs both: a tip `refresh_tips` could not bring up to date (a hand-over, a
-take-back cut short or an expiry refund that failed) is said so, the tips
-are still listed, and the command then fails, since running it again
-retries that tip; a take-back whose sweep has not landed yet is no failure.
+spent, taken back, or refunded (taken back past expiry).
+`shielded_csv wallet tips` runs both: a tip `refresh_tips` could not bring up to
+date (a hand-over, a take-back cut short or an expiry refund that failed) is
+said so, the tips are still listed, and the command then fails, since running it
+again retries that tip; a take-back whose sweep has not landed yet is no
+failure.
 
 **What a sender knows.** Each closed state records only what this copy of
 the sending wallet has evidence for. Taken back or refunded: this copy's own
@@ -3458,7 +3456,7 @@ sweep landed. Spent: the account's key is spent by a sweep this copy did
 not sign, which is either the handle's claim (the service's sweep) or a
 take-back by another copy of the same wallet: the ledger shows a key spent,
 not whose sweep spent it, so the wallet says neither (the web app shows
-"Claimed or taken back"; `glass wallet tips` "claimed, or taken back
+"Claimed or taken back"; `shielded_csv wallet tips` "claimed, or taken back
 elsewhere"). Take-back lost (`EscrowState::TakeBackLost`, shown as spent):
 this copy's own signed sweep found another sigil under the key, which again
 may be the claim or another copy's take-back; the record names the sweep
@@ -3561,7 +3559,7 @@ exists followed, `.` and `..` taken a component at a time), so neither
 lies inside the other however it is written (a path that cannot be
 resolved, a directory on it unreadable, is refused); otherwise the start is
 refused, naming both, and the operator sets `[names] data_dir` to a
-directory of its own. `glass faucet` checks all of this configuration
+directory of its own. `shielded_csv faucet` checks all of this configuration
 (`Names::prepare`) before it creates, locks or sets aside anything of its
 own, so a refused one leaves every directory as it was.
 
@@ -3822,11 +3820,11 @@ re-derive from the seed and the backup's accumulator. The CLI's
 `wallet restore` reads the words from stdin; the web login's "I already have a
 wallet" restores this way and says when there is no backup. It replaces
 only the unused wallet its login screen made ahead, or a keyfile this version
-cannot read: `GlassWallet.restore` and `import_keyfile` refuse to save over
+cannot read: `ShieldedCsvWallet.restore` and `import_keyfile` refuse to save over
 any other stored wallet unless the caller says it is that one, and the app
 says so only while no tab has taken that wallet as the user's. A stored
-wallet made on another network is also preserved: `GlassWallet.stored_on_other_network` tells it apart
-without opening it, `GlassWallet.previous_network_keyfile` hands its file out for
+wallet made on another network is also preserved: `ShieldedCsvWallet.stored_on_other_network` tells it apart
+without opening it, `ShieldedCsvWallet.previous_network_keyfile` hands its file out for
 saving, and only the user's explicit choice in the web app clears it
 (`clear_keyfile`) before a new wallet is made or restored
 ([web app](../web/README.md)).
@@ -3857,10 +3855,10 @@ A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
 recipient is not an account. `WalletService::withdraw` pays an on-chain
 **withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
 L1 `scriptPubKey` and a fresh random salt
-(`glass_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
-from addresses, so no account can ever receive it and the bridge can never pay
-an account's coin. `Send` constrains nothing about the recipient field, so the
-account relations are untouched; the wallet keeps the opening beside the
+(`shielded_csv_core::claim::withdrawal::WithdrawalOpening`), in a hash domain
+apart from addresses, so no account can ever receive it and the bridge can never
+pay an account's coin. `Send` constrains nothing about the recipient field, so
+the account relations are untouched; the wallet keeps the opening beside the
 payment (`Wallet::withdrawals`, in the keyfile and the backup: the script is
 the user's choice, so nothing re-derives it from the seed).
 
@@ -3988,8 +3986,8 @@ A user with a single L1 address can ask for the reuse explicitly
 then linked on L1 by it. Both frontends refuse first, say why, and take the
 reuse only as the user's own choice. The CLI's refusal names `wallet withdraw
 --reuse-script`. The browser binding says beforehand whether an address was
-withdrawn to (`GlassWallet.withdrawal_address_used`), so the app warns before
-an amount is entered and offers a new address or Use anyway
+withdrawn to (`ShieldedCsvWallet.withdrawal_address_used`), so the app warns
+before an amount is entered and offers a new address or Use anyway
 ([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
 with `scriptReused` on the error unless called with `reuse_script: true`.
 
@@ -4227,6 +4225,11 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 56, which holds a tip list's digest, a kept bundle's signature and a
+withdrawal token under the `shielded_csv tip list`, `shielded-csv-names/1` and
+`shielded_csv withdrawal token` labels, in the layout of format 55, which
+holds sigils and list entries with a 16-byte tag, on format 54, which holds
+sigils anchored by their anchor's leaf count, on
 format 53, which keeps the coins of failed incoming payments, on format 52,
 which keeps a pending sigil's receipt in its sequencing mode's form, on
 format 51, which holds the MAC-authenticated account, on format 50, whose
@@ -4285,10 +4288,10 @@ coin: the wallet keeps it and the failure names the payment
 (`WithdrawalAfterSpend`), as every failure after the save does.
 `WalletService::withdrawal_post_code` gives the word this wallet's post on X
 must carry, and `WalletService::withdrawal_tokens` claims the post for its
-tokens (`glass_wallet::withdrawal_tokens`). The post secret and every token's
-nonce and blind derive from the seed, the issuer, the epoch and the gate's
-key, so a restored wallet writes the same code and gets the same tokens from
-the post it already made; the caller keeps count of the tokens it has used.
+tokens (`shielded_csv_wallet::withdrawal_tokens`). The post secret and every
+token's nonce and blind derive from the seed, the issuer, the epoch and the
+gate's key, so a restored wallet writes the same code and gets the same tokens
+from the post it already made; the caller keeps count of the tokens it has used.
 Each response's proof is checked against the gate's published key, which
 like the policy is unsigned and rests on the endpoint's transport. The token
 is kept with the withdrawal in the keyfile until the bridge acknowledges the
@@ -4361,22 +4364,22 @@ the acknowledgement and the coin are its evidence of an unpaid claim.
 
 ## Lightning payments
 
-A wallet pays Lightning through the network's payout service (`glass lightning`,
+A wallet pays Lightning through the network's payout service (`shielded_csv lightning`,
 [API](../API.md#lightning-payout-service)), which the bridge at
 `Network::withdraw` names in its status ([withdrawals](#withdrawals)): the
 wallet asks the bridge for it before each new Lightning payment and each
 lookup of the service's terms, a Lightning address's or a routing fee quote,
 and has no setting
 for the service itself. A status whose URL is not a service base URL
-(`glass_core::service_url::is_service_url`: `http` or `https`, a host, no
+(`shielded_csv_core::service_url::is_service_url`: `http` or `https`, a host, no
 query or fragment, at most 2048 bytes, and parsed by the WHATWG URL rules a
 browser follows, so a host a browser refuses, such as `[1:2]` or
 `256.0.0.1`, is none) names no service, and the bridge refuses to start
 with one by the same rule. The browser wallet offers Withdraw only for a
-status this reading accepts (`GlassWallet.usable_bridge_status`). A new payment keeps the URL it was told, and is
+status this reading accepts (`ShieldedCsvWallet.usable_bridge_status`). A new payment keeps the URL it was told, and is
 asked about and retried there only. The service
-runs a Glass wallet of its own and an LND node; what it pays is an ordinary
-Glass payment to it, so there is no Lightning-specific opening, claim or
+runs a Shielded CSV wallet of its own and an LND node; what it pays is an ordinary
+Shielded CSV payment to it, so there is no Lightning-specific opening, claim or
 bridge state.
 
 `WalletService::pay_lightning` takes a Lightning address (`name@domain`) or
@@ -4643,8 +4646,8 @@ since each names its own.
 
 ## Faucet
 
-`glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
-wallet run as a service that gets new users their first coins. It is funded
+`shielded_csv faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is
+a wallet run as a service that gets new users their first coins. It is funded
 once, by the network's [genesis deposit](spec.md#genesis-deposit)
 (`[genesis_deposit] recipient, amount`): block 1 pays `amount` to the
 faucet's address, and on its first start the faucet credits that coin with
@@ -4663,7 +4666,7 @@ faucet is set up in this order:
    `nonce`). Under L1 sequencing the launching node needs no
    `scan_start_height`: block 1 is the first DA block it scans after the
    tip it starts at, and a node joining later is given block 1's DA height.
-2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
+2. Make the faucet's wallet: `shielded_csv faucet --config shielded_csv.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
    same address. It reads the current keyfile format without writing it. It
@@ -4686,7 +4689,7 @@ ledger started over under the same `nonce` would be accepted by the
 network's wallets and hold none of their coins. The node therefore starts a
 ledger from nothing only under a start permit: its config's
 `ledger_start_permit` names a file
-(`/var/lib/glasscoins/permit/first-start`, in a directory of its own owned
+(`/var/lib/shieldedcsv/permit/first-start`, in a directory of its own owned
 by the node's user), and a node whose ledger has no checkpoint goes on only
 if that file holds exactly the config's `nonce`, and otherwise exits 77,
 writing nothing, which its unit does not restart. Once the new ledger's
@@ -4694,17 +4697,17 @@ first checkpoint is durable, and before it serves, the node removes the
 permit, as it does whenever it starts on a checkpoint. That holds for every
 start, a boot and the unit's automatic restarts included, so a ledger
 directory lost at any time after the network started is never started over.
-The host records the network it runs in `/var/lib/glasscoins-deploy/network`
-(its identity as `glass faucet network` prints it, the `nonce`, and the
+The host records the network it runs in `/var/lib/shieldedcsv-deploy/network`
+(its identity as `shielded_csv faucet network` prints it, the `nonce`, and the
 deposit's recipient and amount), a root-owned file no service writes. A
 staged binary and config of the record's identity get the recorded
-recipient; the deploy checks that `glass faucet address` still prints it
+recipient; the deploy checks that `shielded_csv faucet address` still prints it
 before the node restarts, writes no permit, and fails, resetting nothing,
 if the wallet differs, if the amount differs, or if the node cannot resume
 its data (a lost ledger among them); the new binary is installed only
 once those checks pass. An identity with no record (a new `nonce`, or a
 consensus version bump) is a new network: the record's old identity is added
-to `/var/lib/glasscoins-deploy/retired-networks` (synced, before anything
+to `/var/lib/shieldedcsv-deploy/retired-networks` (synced, before anything
 moves),
 the old node data (all but the courier's directory) and the faucet's
 directory move to dated `.bak-` backups, step 2 makes a new wallet, the
@@ -4720,7 +4723,7 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. It reads the current format, 53, only:
+wallet and keeps its data in place. It reads the current format, 56, only:
 formats 47 to 49 belong to consensus version 24 and its networks, and a
 network of a later version is a new network with a new faucet wallet and genesis deposit.
 A faucet configured without a genesis deposit can set an older wallet's
@@ -4831,7 +4834,7 @@ for the wallet's side):
   for another try.
 - The **wallet** derives each token's nonce and blind from its seed
   (`faucet token key = H(0x11 ‖ seed)`, then
-  `H("glass faucet token" ‖ part ‖ key ‖ issuer ‖ slot ‖ day ‖ day key)`,
+  `H("shielded_csv faucet token" ‖ part ‖ key ‖ issuer ‖ slot ‖ day ‖ day key)`,
   the blind hashed to a P-384 scalar), where the slot is the provider's name
   and a first token's day is `0`. One wallet therefore always makes the same
   request of a faucet for a provider and key, which is what lets a restored
@@ -5113,7 +5116,7 @@ its own courier (`[faucet] courier`), since the delivery worker posts the
 coin's finalised proof to the courier its request names. The limit holds per login,
 so it is as strong as the providers' account creation: anyone with many
 accounts claims many times. Client secrets come from the config file or the
-environment (`GLASS_FAUCET_<PROVIDER>_SECRET`), never the command line, and
+environment (`SHIELDED_CSV_FAUCET_<PROVIDER>_SECRET`), never the command line, and
 the faucet logs neither them nor tokens. Its keyfile is an ordinary
 unencrypted wallet: whoever reads it spends what is left. Its wallet keeps no
 [backup](#backup-and-restore) at the courier (the faucet never calls
@@ -5337,7 +5340,7 @@ with `pending` but no target list, is likewise acknowledged without leaving
 a permanently pending row. The notice confirms acceptance, not coin receipt.
 
 Welcome and recovery reuse the saved faucet request. Each provider instead
-keeps one unpaid claim receiver under `glass_faucet_claim_request:<provider>`,
+keeps one unpaid claim receiver under `shielded_csv_faucet_claim_request:<provider>`,
 separate from the welcome and other providers. The wallet lock covers its
 read, network/ownership check, issuance and cache write. Retrying an unfinished
 claim preserves its request, creation time and original payment baseline while
@@ -5442,9 +5445,9 @@ same mailbox.
 Request acceptance or a duplicate proof creates no additional received entry.
 
 Welcome provenance is saved separately from contact labels as
-`{ address, created }` in the wallet-scoped `glass_faucet_welcome` metadata
-entry. The same bound wallet transaction saves it before removing the ask;
-a failed marker write retains the ask, and a failed row removal preserves
+`{ address, created }` in the wallet-scoped `shielded_csv_faucet_welcome`
+metadata entry. The same bound wallet transaction saves it before removing the
+ask; a failed marker write retains the ask, and a failed row removal preserves
 the already saved time for retry. An existing time is retained only for the
 same faucet address. Cross-tab storage events and reloads hydrate this entry.
 The browser-wide contact map and any legacy `welcomed` annotation there are
@@ -5496,6 +5499,14 @@ Retry welcome uses the same saved address; a queued sign-in lets the user
 choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
+
+Wallet keyfile and backup format 56 has format 55's layout. It holds what the
+wallet keeps under the `shielded_csv tip list`, `shielded-csv-names/1` and
+`shielded_csv withdrawal token` labels: the digest of a tip list it paid, the
+name key's signature on a registered handle's bundle, and the token an
+unacknowledged claim goes to a gated bridge with. A format 55 keyfile holds
+these under other labels, so every open and restore, the faucet's included,
+refuses format 55.
 
 Wallet keyfile and backup format 53 keeps the coins of failed incoming
 payments (`Wallet::failed_incoming`), without their proofs or sigils; it
@@ -5593,7 +5604,8 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 53.
+record and require format 56, format 55's layout with its label-derived
+values under the current labels.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

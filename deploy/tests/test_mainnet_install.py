@@ -17,7 +17,7 @@ from unittest import mock
 from deploy_test_support import ROOT
 
 DEPLOY = ROOT / 'deploy'
-CONFIG = 'glass_coins_mainnet.toml'
+CONFIG = 'shielded_csv_mainnet.toml'
 NETWORK, RECIPIENT = 'ab' * 32, 'cd' * 32
 
 # Every path used by a service points into HOST. The real rendered TOML is
@@ -41,24 +41,24 @@ case ${0##*/} in
   ss)
     port=${2##*:}
     echo "$port" >> "$HOST/ports"
-    if [[ $port == "${LISTENER:-}" ]]; then echo 'LISTEN users:(("glass",pid=123,fd=4))'; fi ;;
+    if [[ $port == "${LISTENER:-}" ]]; then echo 'LISTEN users:(("shielded_csv",pid=123,fd=4))'; fi ;;
   ps) echo "${OWNER:-other.service}" ;;
   runuser)
     [[ $1 == -u && $3 == -- ]]
-    if [[ $2 == glass-mainnet-status ]]; then
+    if [[ $2 == shielded-csv-mainnet-status ]]; then
       [[ $5 == ./payouts.mjs && $6 == --check && -f $5 && ($7 == first || $7 == upgrade) ]]
       echo "$7" >> "$HOST/payout-checks"
       [[ -z ${FAIL_PAYOUTS:-} ]]
       exit
     fi
-    [[ $2 == glass-mainnet-faucet ]]
+    [[ $2 == shielded-csv-mainnet-faucet ]]
     shift 3
     exec "$@" ;;
-  glass|glass-mainnet)
+  shielded_csv|shielded-csv-mainnet)
     case ${!#} in
       network) echo "$NETWORK" ;;
       address)
-        wallet=$HOST/var/lib/glass-mainnet-faucet/faucet/wallet/wallet.bin
+        wallet=$HOST/var/lib/shielded-csv-mainnet-faucet/faucet/wallet/wallet.bin
         if [[ ! -e $wallet ]]; then
           mkdir -p "${wallet%/*}"
           echo "$RECIPIENT" > "$wallet"
@@ -68,27 +68,27 @@ case ${0##*/} in
     esac ;;
   systemctl)
     echo "$*" >> "$HOST/calls"
-    if [[ $1 == start && $2 == glass-mainnet-faucet ]]; then
+    if [[ $1 == start && $2 == shielded-csv-mainnet-faucet ]]; then
       # The faucet writes its welcome record at start, and opens the
       # campaign's window, writing its secret and records, at any start
       # before the campaign ends on December 25.
-      records=$HOST/var/lib/glass-mainnet-faucet/faucet/wallet
+      records=$HOST/var/lib/shielded-csv-mainnet-faucet/faucet/wallet
       [[ -e $records/welcomed.json ]] || echo 0 > "$records/welcomed.json"
       if [[ ${TODAY:-2026-12-17}T${HOUR:-00} < 2026-12-25T08 ]]; then
         for name in tokens.key issued.json spent.json; do
           [[ -e $records/$name ]] || echo '{}' > "$records/$name"
         done
       fi
-      names=$HOST/var/lib/glass-mainnet-faucet/names/$NETWORK
+      names=$HOST/var/lib/shielded-csv-mainnet-faucet/names/$NETWORK
       if [[ ! -e $names ]]; then
         mkdir -p "$names/escrow"
         echo '{}' > "$names/names.json"
         echo 'used' > "$names/used.bin"
       fi
     fi
-    if [[ $1 == start && $2 == glasscoins-node-mainnet ]]; then
-      node=$HOST/var/lib/glasscoins/node-mainnet
-      config=$HOST/etc/glasscoins/glass_coins_mainnet.toml
+    if [[ $1 == start && $2 == shieldedcsv-node-mainnet ]]; then
+      node=$HOST/var/lib/shieldedcsv/node-mainnet
+      config=$HOST/etc/shieldedcsv/shielded_csv_mainnet.toml
       if [[ -s $node/archive/state.bin ]]; then
         [[ ! -e $node/first-start ]]
         echo resumed >> "$HOST/starts"
@@ -110,7 +110,7 @@ case ${0##*/} in
       http://127.0.0.3:9561/lightning/status)
         [[ $* == *%{http_code}* ]] || exit 2
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo 503; else echo 200; fi ;;
-      http://127.0.0.3:9550/network.json) cat "$HOST/opt/glass-mainnet/app/dist/network.json" ;;
+      http://127.0.0.3:9550/network.json) cat "$HOST/opt/shielded-csv-mainnet/app/dist/network.json" ;;
       http://127.0.0.3:9540/status) echo '{"providers":["github","x"]}' ;;
       http://127.0.0.3:9561/bridge/status)
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo "${PAYOUTS_CLOSED}"
@@ -127,17 +127,17 @@ class MainnetInstall(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.host = Path(temp.name)
-        self.etc = self.host / 'etc/glasscoins'
+        self.etc = self.host / 'etc/shieldedcsv'
         self.stage = self.host / 'stage'
-        self.node = self.host / 'var/lib/glasscoins/node-mainnet'
-        self.faucet = self.host / 'var/lib/glass-mainnet-faucet'
+        self.node = self.host / 'var/lib/shieldedcsv/node-mainnet'
+        self.faucet = self.host / 'var/lib/shielded-csv-mainnet-faucet'
         self.wallet = self.faucet / 'faucet/wallet/wallet.bin'
         self.permit = self.node / 'first-start'
         self.ledger = self.node / 'archive/state.bin'
         self.record = self.etc / 'network-mainnet'
         self.records = self.faucet / 'faucet/wallet'
         self.marker = self.etc / 'faucet-mainnet-campaign'
-        self.binary = self.host / 'usr/local/bin/glass-mainnet'
+        self.binary = self.host / 'usr/local/bin/shielded-csv-mainnet'
         self.calls = self.host / 'calls'
         self.config = self.stage / CONFIG
         commands = self.host / 'commands'
@@ -147,7 +147,7 @@ class MainnetInstall(unittest.TestCase):
                      self.host / 'etc/systemd/system', dist / 'sdk/abc'):
             path.mkdir(parents=True)
         (caddy / 'Caddyfile').write_text(f'import {caddy}/conf.d/*.caddy\n')
-        (self.etc / 'faucet-mainnet.env').write_text('GLASS_FAUCET_GITHUB_SECRET=test\nGLASS_FAUCET_X_SECRET=test\n')
+        (self.etc / 'faucet-mainnet.env').write_text('SHIELDED_CSV_FAUCET_GITHUB_SECRET=test\nSHIELDED_CSV_FAUCET_X_SECRET=test\n')
         self.policy = self.etc / 'payouts-mainnet.json'
         self.policy.write_text(json.dumps({'network_id': NETWORK}))
         (self.stage / 'network-id').write_text(NETWORK + '\n')
@@ -156,8 +156,8 @@ class MainnetInstall(unittest.TestCase):
             path = commands / name
             path.write_text(COMMAND)
             path.chmod(0o755)
-        (self.stage / 'glass').write_text(COMMAND)
-        (self.stage / 'glass').chmod(0o755)
+        (self.stage / 'shielded_csv').write_text(COMMAND)
+        (self.stage / 'shielded_csv').chmod(0o755)
         self.env = dict(os.environ, HOST=str(self.host), NETWORK=NETWORK, RECIPIENT=RECIPIENT,
                         REAL_INSTALL=shutil.which('install'), PATH=f"{commands}:{os.environ['PATH']}")
         source = (DEPLOY / 'install-mainnet-node.sh').read_text()
@@ -166,7 +166,7 @@ class MainnetInstall(unittest.TestCase):
         source = re.sub(r'(?<!\w)/(etc|var/lib|usr/local|opt)/', rf'{self.host}/\1/', source)
         self.script.write_text(source)
         for path in (DEPLOY / 'keep-sdk-builds.sh', DEPLOY / 'node_config.py',
-                     DEPLOY / 'glasscoins-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
+                     DEPLOY / 'shieldedcsv-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
                      DEPLOY / 'mainnet/check-faucet-records.py', DEPLOY / 'mainnet/check-discovery.py',
                      DEPLOY / 'mainnet/payouts.mjs', *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
@@ -185,7 +185,7 @@ class MainnetInstall(unittest.TestCase):
                                 MAINNET_FAUCET_HOST='faucet.example', MAINNET_SCAN_START_HEIGHT='880000',
                                 MAINNET_VALIDATOR_SERVICE_KEY='b0' * 49, MAINNET_GITHUB_CLIENT_ID='github',
                                 MAINNET_X_CLIENT_ID='x'), check=True)
-        (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
+        (dist / 'sdk/manifest.json').write_text('{"glue":"abc/shielded_csv_wallet.js"}')
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
 
@@ -219,8 +219,8 @@ class MainnetInstall(unittest.TestCase):
         backup.write_text('saved')
         self.deploy(first=True, refuse=True)
         self.unchanged()
-        (self.stage / 'glass').write_text(COMMAND + '# next build\n')
-        self.deploy(LISTENER='9510', OWNER='glasscoins-node-mainnet.service')
+        (self.stage / 'shielded_csv').write_text(COMMAND + '# next build\n')
+        self.deploy(LISTENER='9510', OWNER='shieldedcsv-node-mainnet.service')
         self.assertTrue(self.binary.read_text().endswith('# next build\n'))
         self.assertEqual((self.host / 'starts').read_text().splitlines(), ['initialized', 'resumed'])
         self.assertEqual(self.wallet.read_text().strip(), RECIPIENT)
@@ -253,8 +253,8 @@ class MainnetInstall(unittest.TestCase):
         self.assertFalse(self.wallet.exists())
         self.deploy(first=True)
         self.assertEqual((self.host / 'key-checks').read_text().splitlines()[-1],
-                         f'{self.config} glass-mainnet-node {self.node} {self.faucet} '
-                         f'{self.host}/opt/glass-mainnet')
+                         f'{self.config} shielded-csv-mainnet-node {self.node} {self.faucet} '
+                         f'{self.host}/opt/shielded-csv-mainnet')
         self.assertIn("validator's key", self.deploy(refuse=True, FAIL_KEY='1'))
         self.unchanged()
 
@@ -268,7 +268,7 @@ class MainnetInstall(unittest.TestCase):
             self.deploy(first=first, refuse=True)
             self.assertEqual(self.permit.stat().st_ino, before)
             self.assertFalse(self.ledger.exists())
-            self.assertNotIn('start glasscoins-node-mainnet', self.calls.read_text())
+            self.assertNotIn('start shieldedcsv-node-mainnet', self.calls.read_text())
 
     def test_missing_state_cannot_be_recreated_by_either_dispatch(self):
         self.deploy(first=True)
@@ -333,12 +333,12 @@ class MainnetInstall(unittest.TestCase):
     def test_wrong_faucet_wallet_restores_service_without_installing(self):
         self.deploy(first=True)
         self.wallet.write_text('ef' * 32)
-        (self.stage / 'glass').write_text(COMMAND + '# must not install\n')
+        (self.stage / 'shielded_csv').write_text(COMMAND + '# must not install\n')
         self.assertIn('recipient', self.deploy(refuse=True))
         calls = self.calls.read_text()
-        self.assertIn('stop glass-mainnet-faucet\n', calls)
-        self.assertIn('start glass-mainnet-faucet\n', calls)
-        self.assertNotIn('glasscoins-node-mainnet', calls)
+        self.assertIn('stop shielded-csv-mainnet-faucet\n', calls)
+        self.assertIn('start shielded-csv-mainnet-faucet\n', calls)
+        self.assertNotIn('shieldedcsv-node-mainnet', calls)
         self.assertEqual(self.binary.read_text(), COMMAND)
         self.assertEqual(self.record.read_text().splitlines(), [NETWORK, '2390000', RECIPIENT])
         self.assertFalse(self.permit.exists())
@@ -383,14 +383,14 @@ class MainnetInstall(unittest.TestCase):
 
     def test_every_faucet_start_runs_the_installed_campaign_check_as_root(self):
         self.deploy(first=True)
-        lib = self.host / 'usr/local/lib/glass-mainnet'
+        lib = self.host / 'usr/local/lib/shielded-csv-mainnet'
         for name in ('check-faucet-records.py', 'node_config.py'):
             self.assertEqual((lib / name).read_bytes(), (self.stage / name).read_bytes(), name)
-        unit = (self.host / 'etc/systemd/system/glass-mainnet-faucet.service').read_text()
+        unit = (self.host / 'etc/systemd/system/shielded-csv-mainnet-faucet.service').read_text()
         pre = re.findall(r'(?m)^ExecStartPre=(.*)$', unit)
-        self.assertEqual(pre, ['+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/check-faucet-records.py '
-                               '/etc/glasscoins/glass_coins_mainnet.toml /var/lib/glass-mainnet-faucet/faucet/wallet '
-                               '/etc/glasscoins/faucet-mainnet-campaign /etc/glasscoins/network-mainnet'])
+        self.assertEqual(pre, ['+/usr/bin/python3 -I /usr/local/lib/shielded-csv-mainnet/check-faucet-records.py '
+                               '/etc/shieldedcsv/shielded_csv_mainnet.toml /var/lib/shielded-csv-mainnet-faucet/faucet/wallet '
+                               '/etc/shieldedcsv/faucet-mainnet-campaign /etc/shieldedcsv/network-mainnet'])
         # The service's start path, run against this host: a full loss of
         # the window's records after the marker is refused.
         command = pre[0][1:].split()
@@ -408,7 +408,7 @@ class MainnetInstall(unittest.TestCase):
 
 
     def test_routine_upgrades_proceed_while_payouts_are_closed(self):
-        self.assertIn('Check glass-mainnet-payouts',
+        self.assertIn('Check shielded-csv-mainnet-payouts',
                       self.deploy(first=True, refuse=True, PAYOUTS_CLOSED='{}'))
         self.assertEqual((self.host / 'payout-checks').read_text().splitlines(), ['first'])
         recovery = json.dumps({'bridge': '33' * 32, 'gate': {'key': '02'}})
@@ -418,7 +418,7 @@ class MainnetInstall(unittest.TestCase):
                 self.assertIn('reload caddy', self.calls.read_text())
         self.assertEqual((self.host / 'payout-checks').read_text().splitlines()[1:], ['upgrade'] * 2)
         # A closed bridge may answer only `{}` or the recovery fields.
-        self.assertIn('Check glass-mainnet-payouts',
+        self.assertIn('Check shielded-csv-mainnet-payouts',
                       self.deploy(refuse=True, PAYOUTS_CLOSED=json.dumps({'bridge': '33' * 32, 'min_value': 1})))
         self.deploy()
 

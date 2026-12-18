@@ -1,0 +1,20 @@
+[Unit]
+Description=Shielded CSV PR 269 test preview (web)
+After=network-online.target
+[Service]
+DynamicUser=yes
+StateDirectory=shielded-csv-pr269-web
+WorkingDirectory=@RELEASE@
+ExecStart=/usr/bin/node @RELEASE@/server.js
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+MemoryMax=800M
+# Caddy supplies the client address the captcha counts by.
+Environment=TRUST_PROXY=loopback
+Environment=HOST=127.0.0.1 PORT=17690 FAUCET_WELCOME_URL=http://127.0.0.1:17689/welcome
+[Install]
+WantedBy=multi-user.target

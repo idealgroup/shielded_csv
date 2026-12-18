@@ -737,7 +737,8 @@ mod tests {
     use crate::da::memory::MemoryHandle;
 
     fn populated_index(tag: &str) -> (std::path::PathBuf, String, MemoryHandle) {
-        let dir = std::env::temp_dir().join(format!("glass-index-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-index-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let index = Index::open(Some(&dir), Sequencing::Validator).unwrap();

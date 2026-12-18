@@ -5,7 +5,9 @@
 //! system ([`Kind`]); a prover of one system refuses, and never decides, a
 //! proof of the other.
 
-use glass_core::{
+use morps::{Error, KeyDir};
+use serde::{Deserialize, Serialize};
+use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
     hash::Digest,
@@ -22,8 +24,6 @@ use glass_core::{
         },
     },
 };
-use morps::{Error, KeyDir};
-use serde::{Deserialize, Serialize};
 
 use crate::{MorpsProver, Proof};
 

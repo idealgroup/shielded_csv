@@ -5,7 +5,8 @@
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.
 
-use glass_core::{
+use rand::{RngExt, rngs::StdRng};
+use shielded_csv_core::{
     ledger::LedgerRef,
     resource::{
         id::{ID, IDSeed},
@@ -13,7 +14,6 @@ use glass_core::{
     },
     state::account::Account,
 };
-use rand::{RngExt, rngs::StdRng};
 
 fn account(rng: &mut StdRng) -> Account {
     // The account's identity and genesis key both derive from the seed *and*

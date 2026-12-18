@@ -1,4 +1,4 @@
-// Helpers over the wallet's contact list (`GlassWallet.contacts()`), which
+// Helpers over the wallet's contact list (`ShieldedCsvWallet.contacts()`), which
 // holds what the app shows by name. Whom a payment goes to, or is paid again
 // to, is the wallet's to say (`payee`, `pay_again_to`), not these helpers'.
 

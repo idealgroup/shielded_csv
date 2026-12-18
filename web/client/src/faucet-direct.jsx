@@ -11,12 +11,12 @@ import { faucetNamesReturn, faucetOffer } from "./tips.js";
 // key, so a key used for two accounts would get both the same tokens: with a
 // key each, several accounts of one provider each bring their own claims.
 // `at` is when the sign-in set out, in milliseconds.
-const KEYS = "glass_direct_faucet_keys";
+const KEYS = "shielded_csv_direct_faucet_keys";
 // How long a key the faucet knows nothing of is kept: longer than a sign-in
 // can stay open at the provider.
 const UNUSED_KEY_MS = 60 * 60 * 1000;
-const CLAIM_LOCK = "glass_direct_faucet_claim";
-const PENDING = "glass_direct_faucet_signin";
+const CLAIM_LOCK = "shielded_csv_direct_faucet_claim";
+const PENDING = "shielded_csv_direct_faucet_signin";
 const hex = bytes => Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
 const isKey = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const newKey = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -65,7 +65,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
     let live = true, unlisten = () => {};
     const start = async () => {
       const [{ default: init, destination, token_requests, finish_tokens }, { default: wasm }] = await Promise.all([
-        import("../pkg/glass_faucet.js"), import("../pkg/glass_faucet_bg.wasm"),
+        import("../pkg/shielded_csv_faucet.js"), import("../pkg/shielded_csv_faucet_bg.wasm"),
       ]);
       await init({ module_or_path: wasm });
       if (!live) return;
@@ -118,7 +118,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
       const stores = new Map();
       const store = new Proxy({}, {
         get: (_, method) => (owner, ...rest) => {
-          if (!stores.has(owner)) stores.set(owner, createTokenStore({ storage: localStorage, key: `glass_direct_faucet_tokens_${owner}` }));
+          if (!stores.has(owner)) stores.set(owner, createTokenStore({ storage: localStorage, key: `shielded_csv_direct_faucet_tokens_${owner}` }));
           return stores.get(owner)[method](owner, ...rest);
         },
       });

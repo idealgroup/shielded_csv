@@ -12,19 +12,19 @@
 //! validator, are waiting to write to.
 //!
 //! Each proof that names a root is served inside an
-//! [`AttestedResponse`](glass_core::validator::AttestedResponse) carrying the validator's
+//! [`AttestedResponse`](shielded_csv_core::validator::AttestedResponse) carrying the validator's
 //! signature over that root when the node has it ([`Attestations`]); a
 //! consistency proof names no root and is served bare.
 //!
 //! Routes:
 //! - `GET /health`          — liveness probe.
 //! - `GET /status`          — consensus, DA marker and tip height (JSON).
-//! - `GET /tip`             — an `AttestedResponse<`[`TipResponse`](glass_core::vrpc::TipResponse)`>`:
+//! - `GET /tip`             — an `AttestedResponse<`[`TipResponse`](shielded_csv_core::vrpc::TipResponse)`>`:
 //!   the ledger's current root (bincode).
-//! - `GET /inclusion/{hex}` — an `AttestedResponse<`[`InclusionResponse`](glass_core::vrpc::InclusionResponse)`>`
+//! - `GET /inclusion/{hex}` — an `AttestedResponse<`[`InclusionResponse`](shielded_csv_core::vrpc::InclusionResponse)`>`
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — an
-//!   `AttestedResponse<`[`RangeNonInclusionResponse`](glass_core::vrpc::RangeNonInclusionResponse)`>`
+//!   `AttestedResponse<`[`RangeNonInclusionResponse`](shielded_csv_core::vrpc::RangeNonInclusionResponse)`>`
 //!   tiling history from the account anchor root `anchor` (hex) to the tip
 //!   (bincode); with `?max_tiles=N`, ending at the ledger right after the
 //!   block of its `N`-th tile when the tip is further (400 for `0` or a
@@ -63,12 +63,12 @@ use crate::rpc::{
     self, ConsistencyQuery, ProofState, RangeQuery, parse_nullifier, proving, reading,
 };
 use crate::validator::Attestations;
-use glass_core::archive::{Archive, ArchiveApi};
-use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::serving::WithLedger;
-use glass_core::ledger::{Archival, Ledger, StateRoot};
-use glass_core::parameters::Consensus;
-use glass_core::vrpc::{self, FullVrpc};
+use shielded_csv_core::archive::{Archive, ArchiveApi};
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::ledger::serving::WithLedger;
+use shielded_csv_core::ledger::{Archival, Ledger, StateRoot};
+use shielded_csv_core::parameters::Consensus;
+use shielded_csv_core::vrpc::{self, FullVrpc};
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
@@ -174,7 +174,7 @@ impl<A: ServedArchive> ProofState for ArchiveState<A> {
 }
 
 /// Build the archive API router over any shared [`ArchiveApi`] provider —
-/// a standalone [`Archive`] or a [`FullVrpc`](glass_core::vrpc::FullVrpc) —
+/// a standalone [`Archive`] or a [`FullVrpc`](shielded_csv_core::vrpc::FullVrpc) —
 /// the node's publication index, and where it gets the roots its proofs
 /// name signed.
 pub fn router<A: ServedArchive>(

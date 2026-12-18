@@ -1,0 +1,12 @@
+[Unit]
+Description=PR 269 preview public courier
+After=network.target
+[Service]
+DynamicUser=yes
+StateDirectory=shielded-csv-pr269-courier
+StateDirectoryMode=0700
+ExecStart=@RELEASE@/shielded_csv node --config @RELEASE@/courier.toml
+Restart=on-failure
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

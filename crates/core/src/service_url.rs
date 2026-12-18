@@ -26,7 +26,7 @@ pub const MAX_SERVICE_URL_BYTES: usize = 2048;
 /// punycode (`xn--`) is refused here as a browser would refuse it, and a
 /// bridge does not advertise a URL its browser wallets cannot request.
 /// Punycode is checked for its form only: the wallet carries no Unicode
-/// tables (`idna_adapter` in glass-wallet), so a well-formed `xn--` label
+/// tables (`idna_adapter` in shielded-csv-wallet), so a well-formed `xn--` label
 /// that decodes to a code point UTS 46 disallows (`xn--a`) still passes
 /// here, where a browser refuses it.
 pub fn is_service_url(url: &str) -> bool {

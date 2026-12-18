@@ -81,7 +81,7 @@ const entryOf = (entryPoint) => {
   return { js: url(file), preload };
 };
 const { js, preload: modulepreload } = entryOf(ENTRY);
-const wasm = url(outputs.find(([file]) => path.basename(file).startsWith("glass_wallet_bg-") && file.endsWith(".wasm"))[0]);
+const wasm = url(outputs.find(([file]) => path.basename(file).startsWith("shielded_csv_wallet_bg-") && file.endsWith(".wasm"))[0]);
 
 const cssTmp = path.join(DIST, "app.css");
 execFileSync(path.join("node_modules", ".bin", "tailwindcss"), ["-i", "client/src/styles.css", "-o", cssTmp, "--minify"], {
@@ -181,16 +181,16 @@ for (const file of ["manifest.json", "network.json"]) {
 // serves its key directory at /morps-keys.bin (docs/morps.md, The prover).
 // MORPS's keygen draws nothing, so the file is built here rather than kept in
 // the repository: client/morps-keys.bin is reused while its family key is
-// the network's, written by `glass morps keygen` otherwise, and the build
+// the network's, written by `shielded_csv morps keygen` otherwise, and the build
 // stops on a key that is not the network's.
 const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
 if (morpsKey) {
   const keys = "client/morps-keys.bin";
-  const glass = (...args) =>
-    execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "glass-cli", "--bin", "glass", "--", "morps", ...args],
+  const shielded_csv = (...args) =>
+    execFileSync("cargo", ["run", "--quiet", "--release", "--locked", "-p", "shielded-csv-cli", "--bin", "shielded_csv", "--", "morps", ...args],
       { cwd: "..", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
-  const held = fs.existsSync(keys) ? glass("key", path.join("web", keys)) : null;
-  const built = held === morpsKey ? held : glass("keygen", path.join("web", keys));
+  const held = fs.existsSync(keys) ? shielded_csv("key", path.join("web", keys)) : null;
+  const built = held === morpsKey ? held : shielded_csv("keygen", path.join("web", keys));
   if (built !== morpsKey) {
     throw new Error(`this build's MORPS key ${built} is not the network's morps_key ${morpsKey}`);
   }
@@ -207,14 +207,14 @@ if (morpsKey) {
 // wasm, each followed by a newline: each file is bound whole, so no bytes can
 // move from one to the other under the same name. A deploy checks the builds
 // it keeps against it (deploy/keep-sdk-builds.sh).
-const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
+const sdkGlue = fs.readFileSync("client/pkg/shielded_csv_wallet.js");
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
-const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
+const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/shielded_csv_wallet_bg.wasm"))}\n`).slice(0, 16);
 fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
-fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
+fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "shielded_csv_wallet.js"), sdkGlue);
 fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
-  glue: `${sdkPair}/glass_wallet.js`,
-  wasm: `${sdkPair}/glass_wallet_bg.wasm`,
+  glue: `${sdkPair}/shielded_csv_wallet.js`,
+  wasm: `${sdkPair}/shielded_csv_wallet_bg.wasm`,
   network: networkDescription,
 }));
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
@@ -229,7 +229,7 @@ for (const file of fs.readdirSync(DIST, { recursive: true })) {
 }
 // sdk/'s wasm is the app's own, compressed once above under its hashed name.
 for (const suffix of ["", ".br", ".gz"]) {
-  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", sdkPair, "glass_wallet_bg.wasm") + suffix);
+  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", sdkPair, "shielded_csv_wallet_bg.wasm") + suffix);
 }
 
 for (const file of fs.readdirSync(ASSETS)) {

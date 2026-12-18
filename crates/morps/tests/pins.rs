@@ -1,15 +1,22 @@
-//! glass-core's record bytes against morps-scsv's worked history
+//! shielded-csv-core's record bytes against morps-scsv's worked history
 //! (`morps_scsv::testing::records`, `docs/shielded-csv-sigil-mac.md` §3,
-//! §4): each record's digest rebuilt by glass-core's own function from the
+//! §4): each record's digest rebuilt by shielded-csv-core's own function from the
 //! payload's fields, and a changed input byte changing it.
 //!
-//! `coins` has no glass-core function of its own (it is hashed inside the
+//! `coins` has no shielded-csv-core function of its own (it is hashed inside the
 //! core, from the record's frontiers), so it is pinned through `core`; the
 //! core and the account commitment are rebuilt only where the account's
 //! pending tree and history are empty, the one case a frontier is built
 //! from a root and count.
 
-use glass_core::{
+use morps_scsv::{
+    object::{
+        Payload, account, auth, coins, core, ent, excl, fin, gap, id, key_commit as kc,
+        key_slot as ks, keys, occ, prep, publ, tag as tg, xi,
+    },
+    testing::{self, Record, Witness},
+};
+use shielded_csv_core::{
     account::{AccountRecord, ExcludedPoint, Finalisation, Mode},
     claim::{
         coin::{PendingRoot, ReceivedCoinsRoot},
@@ -26,13 +33,6 @@ use glass_core::{
         id::{ID, IDSeed, identity},
         value::Value,
     },
-};
-use morps_scsv::{
-    object::{
-        Payload, account, auth, coins, core, ent, excl, fin, gap, id, key_commit as kc,
-        key_slot as ks, keys, occ, prep, publ, tag as tg, xi,
-    },
-    testing::{self, Record, Witness},
 };
 
 fn ledger(p: &Payload, root: morps::app::Field, n: morps::app::Field) -> LedgerRef {
@@ -121,10 +121,10 @@ fn core_record(
     Some((record, blind))
 }
 
-/// Each record's digest is glass-core's over its fields, and every input
+/// Each record's digest is shielded-csv-core's over its fields, and every input
 /// is bound.
 #[test]
-fn glass_core_rebuilds_every_record_of_the_worked_history() {
+fn shielded_csv_core_rebuilds_every_record_of_the_worked_history() {
     let (_, cases) = testing::history(&testing::network());
     let records = testing::records(&cases);
     let mut checked: Vec<&str> = Vec::new();

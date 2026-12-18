@@ -10,10 +10,10 @@ edition = "2024"
 rust-version = "1.89"
 
 [workspace.dependencies]
-glass-core = { path = "crates/core" }
-glass-wallet = { path = "crates/wallet" }
-glass-node = { path = "crates/node" }
-glass-morps = { path = "crates/morps" }
+shielded-csv-core = { path = "crates/core" }
+shielded-csv-wallet = { path = "crates/wallet" }
+shielded-csv-node = { path = "crates/node" }
+shielded-csv-morps = { path = "crates/morps" }
 # MORPS, pinned, and Shielded CSV's relations over it (docs/morps.md).
 morps = { git = "https://github.com/idealgroup/MORPS", rev = "d0f48a960adf61e711a66d33efcdcd5e13c3c57b" }
 morps-bench = { git = "https://github.com/idealgroup/MORPS", rev = "d0f48a960adf61e711a66d33efcdcd5e13c3c57b" }
@@ -28,7 +28,7 @@ esplora-client = { version = "0.12", default-features = false, features = ["asyn
 hex = "0.4"
 tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "net", "sync"] }
 keccak = "0.1"
-# Stock FIPS 202 SHA3-256 for the service signatures (glass_core::xmss),
+# Stock FIPS 202 SHA3-256 for the service signatures (shielded_csv_core::xmss),
 # whose hashes are leanSig's, not the framed protocol hash.
 sha3 = "0.10"
 bitcoincore-rpc = "0.19.0"
@@ -51,7 +51,7 @@ toml = "1.1.3"
 tower-http = { version = "0.7", features = ["cors", "timeout"] }
 bip39 = "2.2"
 bech32 = "0.11"
-# The faucet's social login (`glass faucet`): the authorization-code flow
+# The faucet's social login (`shielded_csv faucet`): the authorization-code flow
 # with PKCE, over the workspace's reqwest.
 oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
 sha2 = "0.10"
@@ -79,7 +79,7 @@ codegen-units = 1
 panic = "abort"
 
 # SHA3 optimised in debug builds: test validators build sparse service keys
-# (`glass_core::testing::validator_key`) of 64 one-time leaves each.
+# (`shielded_csv_core::testing::validator_key`) of 64 one-time leaves each.
 [profile.dev.package.sha3]
 opt-level = 3
 [profile.dev.package.keccak]

@@ -200,7 +200,7 @@ coin file (`morps_scsv::coin`), which also carried the family key: a receiver
 decides a coin's `P` under the key it has loaded, and a coin made under
 another key fails as an invalid proof.
 
-The MORPS `AccountProver` is `glass_morps::MorpsProver` (`crates/morps`),
+The MORPS `AccountProver` is `shielded_csv_morps::MorpsProver` (`crates/morps`),
 over MORPS's public API alone. It:
 
 - is built from a key directory and the window `B`
@@ -210,23 +210,23 @@ over MORPS's public API alone. It:
   window, and the setup binds the provers, the verifier and every step it
   fills to this one. Two provers are equal when their family keys and
   windows are;
-- carries each proof as its proof file's bytes (`glass_morps::Proof`);
+- carries each proof as its proof file's bytes (`shielded_csv_morps::Proof`);
 - decides each predecessor itself, as the trait requires (MORPS's prove
   decides no child), checks the step and proves it, and refuses Mint;
 - opens each output by its input's blind, as `Mock` does;
 - supplies Genesis with the claimed state's ledger, first key slot
   `(nf, C)` and next slot's digest, from which MORPS computes `H_ID`
   ([MAC sigils](shielded-csv-sigil-mac.md) §6.1);
-- converts each witness to MORPS's MAC layout (`glass_morps::step`): the
+- converts each witness to MORPS's MAC layout (`shielded_csv_morps::step`): the
   account's keys, coins, history, blind, excluded point, ledger state and
   mode, its current key slot, Disprove's slots padded to its 56, and a
-  prepared statement with its `Landing`, from the siblings glass-core's
+  prepared statement with its `Landing`, from the siblings shielded-csv-core's
   paths and frontiers hold; and refuses a step by the rule its witness
-  breaks, or where MORPS's `σ` is not the statement glass-core computes for
+  breaks, or where MORPS's `σ` is not the statement shielded-csv-core computes for
   the claimed output; a finalised Prepare opens the current key slot but
   no MAC key, so its key is zero.
 
-Its tests build three histories with glass-core's ledger and test helpers
+Its tests build three histories with shielded-csv-core's ledger and test helpers
 (`tests/history`): uncontested, the sender then re-delivering an old
 coin under a prepare proof of its finalisation, spam under the sender's nullifier in an
 earlier block, and spam ahead of her sigil in its own block
@@ -234,7 +234,7 @@ earlier block, and spam ahead of her sigil in its own block
 transition of each as a step against `Mock`, with no key: the step fills
 exactly where `Mock` accepts, and a one-edit tamper is refused by both.
 `tests/pins.rs` rebuilds each record of morps-scsv's worked history with
-glass-core's functions. `tests/end_to_end.rs`, run by name, proves and
+shielded-csv-core's functions. `tests/end_to_end.rs`, run by name, proves and
 decides the three histories over a key it generates, and holds the
 uncontested payees to the proofs the sender made, of her sigil and of its
 finalisation.
@@ -242,15 +242,15 @@ finalisation.
 A network names its proof system in its consensus (`ProofSystem`, the
 config's `morps_key`; [consensus](consensus.md)): Mock, or MORPS under a
 family key. Every binary proves and decides with
-`glass_morps::network::NetworkProver`, built from the consensus and the key
+`shielded_csv_morps::network::NetworkProver`, built from the consensus and the key
 directory file (`NetworkProver::new`), which is Mock or a `MorpsProver` and
 refuses a directory whose family key is not the network's. Its proofs carry
 their system, and a prover of one refuses the other's. The node and the CLI
 read the file `morps_keys` names; the browser wallet is handed the file the
-site serves at `/morps-keys.bin` (`GlassWallet.set_morps_keys`) and builds
+site serves at `/morps-keys.bin` (`ShieldedCsvWallet.set_morps_keys`) and builds
 its prover once a page. Every network configured here is still Mock's.
 
-`glass-morps` builds for `wasm32-unknown-unknown`. MORPS's `Setup`,
+`shielded-csv-morps` builds for `wasm32-unknown-unknown`. MORPS's `Setup`,
 `Prover` and `Verifier` are `Send + Sync`.
 
 In the browser the wallet's module makes its proofs itself, on the page's

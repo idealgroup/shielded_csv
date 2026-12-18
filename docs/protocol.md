@@ -62,11 +62,11 @@ set, must be the validator's key. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
 inclusion. That protection holds only while the pinned key is private. A publishing
-node whose `[publisher] secret` (and `GLASS_PUBLISHER_SECRET`) is unset signs with a fixed demo key that anyone with
-the repository has; it warns at startup, but it pins that key, so such a node is **not
+node whose `[publisher] secret` (and `SHIELDED_CSV_PUBLISHER_SECRET`) is unset signs with a fixed demo key that
+anyone with the repository has; it warns at startup, but it pins that key, so such a node is **not
 actually permissioned** — anyone can sign a bundle it accepts. The shipped
-`deploy/glass_coins.toml` sets no secret and has this property until one is provisioned
-(the deploy job writes `GLASS_PUBLISHER_SECRET` to the node's environment file when the repository has that
+`deploy/shielded_csv.toml` sets no secret and has this property until one is provisioned
+(the deploy job writes `SHIELDED_CSV_PUBLISHER_SECRET` to the node's environment file when the repository has that
 secret, and `pubkey` must then be changed to match).
 The signature also makes every accepted sigil attributable, which the
 `(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
@@ -107,7 +107,7 @@ On Bitcoin a bundle travels in one of two **carriers**
   `0x50 ‖ 0x00 ‖ bundle`. Mutinynet relays it; Bitcoin Core does not relay a
   transaction with an annex.
 - `witness`: a commit-reveal pair. The commit pays to a Taproot output whose
-  only leaf is the envelope `<key> OP_CHECKSIG OP_FALSE OP_IF "glass" <bundle>
+  only leaf is the envelope `<key> OP_CHECKSIG OP_FALSE OP_IF "shielded_csv" <bundle>
   OP_ENDIF`, the bundle split into pushes of at most 520 bytes (none when
   empty), with the DA funding key as both `<key>` and internal key. The reveal
   spends it by script path, so the leaf script in its input-0 witness carries
@@ -504,7 +504,7 @@ payload takes `40 + 1,673k + 9g + 112n` bytes (`BATCH_OVERHEAD`,
 
 ## Payment requests
 
-What a payee hands a payer (`glass_wallet::request`), modelled on Taproot
+What a payee hands a payer (`shielded_csv_wallet::request`), modelled on Taproot
 Assets addresses: a bech32m string whose human-readable part names the
 chain family — `scsv` (mainnet), `tscsv` (Mutinynet and other test networks),
 `rscsv` (a local, in-memory ledger) — and whose data is a TLV stream, each
@@ -558,7 +558,7 @@ over the **request hash**
 H_req(len ‖ hrp ‖ records)
 ```
 
-the BIP340 tagged SHA-256 hash with tag `scsv/request` (`glass_core::courier`),
+the BIP340 tagged SHA-256 hash with tag `scsv/request` (`shielded_csv_core::courier`),
 of the network's human-readable part, length-prefixed (BigSize), and the bytes
 of the records in order without the signature record (**protocol format**,
 pinned in tests). The signed records include the full deployment ID.
@@ -595,8 +595,8 @@ accounts linked to one wallet show the service and their senders no key in
 common), signs each request the wallet uploads for that account, beside the
 request's own mailbox key. A **bundle** is the request's text, a `.` and the
 name key's BIP340 signature, hex, over
-`H(0x18 ‖ network ‖ "glass-names/1 bundle " ‖ request)`
-(`glass_core::names`, `glass_wallet::names::sign_bundle`; **protocol format**,
+`H(0x18 ‖ network ‖ "shielded-csv-names/1 bundle " ‖ request)`
+(`shielded_csv_core::names`, `shielded_csv_wallet::names::sign_bundle`; **protocol format**,
 pinned in tests), and a payer checks a bundle against the name key the lookup
 returned. The wallet's calls to the service are signed over the same hash of
 the call's statement. `network` is the signing wallet's network identity, so a
@@ -636,8 +636,8 @@ What a payee accepts, and what publishing its identity reveals, is in
 A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
 uses two more labels, both unproven hashes of the seed alone
 (`IDSeed::{backup_key, backup_cipher_key}`; pinned in tests), and one courier
-hash over the upload (`glass_core::backup`; a test checks that the signature
-binds each field, with no fixed vector for the hash):
+hash over the upload (`shielded_csv_core::backup`; a test checks that the
+signature binds each field, with no fixed vector for the hash):
 
 ```
 backup key        = H(0x08 ‖ seed)                          // its x-only key names the backup
@@ -646,7 +646,7 @@ upload message    = H_bak(len ‖ origin ‖ d_old ‖ d_new)     // signed BIP3
 ```
 
 `H_bak` is the BIP340 tagged SHA-256 hash with tag `scsv/backup`
-(`glass_core::courier`), like `H_req` above and not a protocol preimage.
+(`shielded_csv_core::courier`), like `H_req` above and not a protocol preimage.
 It covers the courier's origin, length-prefixed (BigSize), then `d_old`, the
 SHA-256 of the backup the upload replaces, and `d_new`, the SHA-256 of the
 new backup. `d_old` is 32 zero bytes whenever the courier holds no backup
@@ -677,7 +677,8 @@ faucet token key = H(0x11 ‖ seed)
 ## Withdrawals
 
 A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
-uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests):
+uses separate destination tags (`shielded_csv_core::claim::withdrawal`; pinned in
+tests):
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
@@ -692,7 +693,7 @@ commitment until consensus version 22 removed it; it is retired and never
 reused. Lightning is paid through the Lightning payout service instead, as an ordinary
 payment to its wallet ([wallet](wallet.md#lightning-payments)): no Lightning
 invoice is committed to on the ledger, and the BOLT11 parsing both sides use
-(`glass_core::lightning`) is no protocol format.
+(`shielded_csv_core::lightning`) is no protocol format.
 
 The key hashes
 the same fields as the coin's outgoing leaf under its own label: a function of
@@ -723,9 +724,9 @@ Everything not hand-rolled above (proof responses, transactions, handoffs,
 claims, courier messages, keyfiles, backups and the node's block log and
 sidecar) is serde bincode in its standard configuration: little-endian,
 variable-length integers, a `u64` length before each string, byte buffer,
-sequence and map. `glass_core::wire` is the one decoder for it at run time
-(encoders call bincode directly or through `wire::encode`; the bytes are the
-same). `decode_exact` takes one value and refuses trailing bytes;
+sequence and map. `shielded_csv_core::wire` is the one decoder for it at run
+time (encoders call bincode directly or through `wire::encode`; the bytes are
+the same). `decode_exact` takes one value and refuses trailing bytes;
 `decode_prefix` takes one value off the front (the block log, a format
 number).
 

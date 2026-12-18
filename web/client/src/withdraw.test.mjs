@@ -416,7 +416,7 @@ test("the one record browsers once kept is still read, and survives a save for a
   const atB = { ...gate, issuer: "https://b.example", key: "02bb" };
   const storage = memory();
   // Kept before the gate's key was recorded: it matches on issuer and epoch.
-  storage.setItem("glass_withdrawal_tokens", JSON.stringify({ owner: "me", issuer: gate.issuer, epoch: gate.epoch, post: POST, tokens: ["t0", "t1", "t2"], spent: { t0: true, t1: true }, reserved: { t1: { at: 7 } } }));
+  storage.setItem("shielded_csv_withdrawal_tokens", JSON.stringify({ owner: "me", issuer: gate.issuer, epoch: gate.epoch, post: POST, tokens: ["t0", "t1", "t2"], spent: { t0: true, t1: true }, reserved: { t1: { at: 7 } } }));
   const store = createWithdrawalTokens({ storage });
   assert.equal(store.left("me", atA), 1);
   assert.equal(store.left("you", atA), 0, "only for its own wallet");
@@ -427,7 +427,7 @@ test("the one record browsers once kept is still read, and survives a save for a
   // Written for its gate, it moves to that gate's own record, marks and all,
   // and no longer stands for a gate under another key.
   assert.equal(store.take("me", atA), "t2");
-  assert.equal(storage.getItem("glass_withdrawal_tokens"), null);
+  assert.equal(storage.getItem("shielded_csv_withdrawal_tokens"), null);
   assert.equal(store.left("me", atA), 0);
   assert.deepEqual(store.reserved("me", atA), [{ token: "t1", at: 7 }]);
   assert.equal(store.left("me", { ...atA, key: "02cc" }), 0);
@@ -825,7 +825,7 @@ test("the default post says what is done and where to, the code, the required wo
   assert.equal(createWithdrawals({ serialized: (fn) => fn(), requireWallet: () => null, rails: { available: true }, chain: "main" }).l1, "mainnet");
 });
 
-const draftKey = (owner) => `glass_withdrawal_draft:${JSON.stringify([owner])}`;
+const draftKey = (owner) => `shielded_csv_withdrawal_draft:${JSON.stringify([owner])}`;
 
 test("a withdrawal kept at the post step is its wallet's alone, the latest only, and expires", () => {
   const storage = memory();

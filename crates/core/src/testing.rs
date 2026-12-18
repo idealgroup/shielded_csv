@@ -43,7 +43,7 @@ pub fn lightning_invoice(
         timestamp,
         expiry,
         amount_msat,
-        "Glass Coins withdrawal fixture",
+        "Shielded CSV withdrawal fixture",
     )
 }
 
@@ -85,7 +85,7 @@ pub fn lightning_invoice_routed(
         timestamp,
         expiry,
         amount_msat,
-        "Glass Coins withdrawal fixture",
+        "Shielded CSV withdrawal fixture",
         hints,
     )
 }

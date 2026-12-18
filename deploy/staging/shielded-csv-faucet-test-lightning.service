@@ -1,0 +1,23 @@
+[Unit]
+Description=Shielded CSV staging Lightning payout service
+After=network-online.target shielded-csv-faucet-test-node.service
+Wants=network-online.target
+Requires=shielded-csv-faucet-test-node.service
+PartOf=shielded-csv-faucet-test-node.service
+
+[Service]
+User=shielded-csv-faucet-test
+ExecStart=/opt/shielded-csv-faucet-test/shielded_csv lightning --config /opt/shielded-csv-faucet-test/shielded_csv.toml
+# /var/lib/shielded-csv-faucet-test/lightning: the payout wallet and its payout log outlive
+# a restart, since refunds are owed from them ([lightning] data_dir).
+StateDirectory=shielded-csv-faucet-test/lightning
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

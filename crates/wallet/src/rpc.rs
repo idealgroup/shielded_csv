@@ -11,13 +11,15 @@
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
-use glass_core::claim::sigil::Nullifier;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::ledger::StateRoot;
-use glass_core::ledger::accumulator::HistoryExtension;
-use glass_core::parameters::{Consensus, ConsensusMismatch};
-use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{LandingResponse, ListResponse, RootConsistencyResponse, SightingResponse};
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::ledger::accumulator::HistoryExtension;
+use shielded_csv_core::parameters::{Consensus, ConsensusMismatch};
+use shielded_csv_core::validator::AttestedResponse;
+use shielded_csv_core::vrpc::{
+    LandingResponse, ListResponse, RootConsistencyResponse, SightingResponse,
+};
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -147,7 +149,7 @@ impl HttpClient {
     /// answers `404`).
     pub async fn get_one<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         let bytes = self.get_bytes(path).await?;
-        glass_core::wire::decode_exact(&bytes).ok_or(ClientError::Malformed)
+        shielded_csv_core::wire::decode_exact(&bytes).ok_or(ClientError::Malformed)
     }
 
     /// `GET path` and decode an optional response; `404` → `Ok(None)` (the RPC
@@ -157,7 +159,7 @@ impl HttpClient {
         path: &str,
     ) -> Result<Option<T>, ClientError> {
         match self.get_bytes(path).await {
-            Ok(bytes) => glass_core::wire::decode_exact(&bytes)
+            Ok(bytes) => shielded_csv_core::wire::decode_exact(&bytes)
                 .map(Some)
                 .ok_or(ClientError::Malformed),
             Err(ClientError::Status(404)) => Ok(None),

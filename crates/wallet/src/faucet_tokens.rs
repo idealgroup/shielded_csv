@@ -1,6 +1,6 @@
 //! The wallet's side of the faucet's claim tokens.
 //!
-//! The faucet (`glass faucet`) limits claims per account, during a campaign
+//! The faucet (`shielded_csv faucet`) limits claims per account, during a campaign
 //! of a fixed run of days. An account signs in once, which issues it a first
 //! token, good on any day of the campaign, and one token for each day after
 //! the sign-in; a token redeemed with a payment request and no sign-in is a
@@ -37,7 +37,7 @@ use privacypass::private_tokens::{
 use privacypass::{Deserialize as _, Serialize as _, TokenType};
 use serde::{Deserialize, Serialize};
 
-use glass_core::hash::{Digest, Untagged, hash};
+use shielded_csv_core::hash::{Digest, Untagged, hash};
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 pub type Suite = NistP384;
@@ -104,11 +104,11 @@ pub fn challenge(issuer: &str) -> TokenChallenge {
     TokenChallenge::new(TokenType::PrivateP384, issuer, None, &[issuer.to_owned()])
 }
 
-/// `H("glass faucet token" ‖ part ‖ key ‖ len(issuer) ‖ issuer ‖ len(slot) ‖
+/// `H("shielded_csv faucet token" ‖ part ‖ key ‖ len(issuer) ‖ issuer ‖ len(slot) ‖
 /// slot ‖ day_le ‖ day_key)`: the secret one token's nonce (`part` 0) and
 /// blind (`part` 1) come from.
 fn derive(key: &Digest, issuer: &str, slot: &str, day: u32, day_key: &[u8], part: u8) -> Digest {
-    let mut preimage = b"glass faucet token".to_vec();
+    let mut preimage = b"shielded_csv faucet token".to_vec();
     preimage.push(part);
     preimage.extend_from_slice(key);
     for text in [issuer, slot] {
@@ -134,7 +134,7 @@ fn request(
     // over the group's order, from a secret only this wallet's seed gives.
     let blind = <Suite as CipherSuite>::Group::hash_to_scalar::<<Suite as CipherSuite>::Hash>(
         &[&derive(key, issuer, slot, day.day, &day_key, 1)],
-        &[b"glass faucet token blind"],
+        &[b"shielded_csv faucet token blind"],
     )
     .map_err(|_| Error::Key)?;
     TokenRequest::issue_token_request_with_params(public_key, &challenge(issuer), nonce, blind)
@@ -276,7 +276,7 @@ mod tests {
         // tokens they were issued.
         assert_eq!(
             hex::encode(&asked[..REQUEST_LEN]),
-            "0001f302de24e253a5d8663e42503c89653037a369a22124b64239deb73dd0ec01af298608164c90bf76007667c0311dd2fe1707"
+            "0001f30377047d453d9fe63d12ddd01c59ee0e53d32f82326ea4d6cf5f153e17bbbc63d5df13c9524dd8419f196aeadf145f3298"
         );
         // Another wallet, issuer, slot, day or key each makes other requests.
         let other = |wallet: &[u8; 32], issuer, slot, days: &[DayKey]| {

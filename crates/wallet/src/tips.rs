@@ -20,11 +20,11 @@ use super::*;
 use crate::names::{self, Lookup, NamesClient, Signed};
 use crate::wallet::{PENDING_PREVIOUS_CHARS, PendingUpload};
 use crate::{Escrow, EscrowState, PAYEE_REQUEST_BYTES, PAYEE_USER_ID_BYTES, TipPayee};
-use glass_core::claim::coin::CoinId;
-use glass_core::relations::AccountProver;
+use shielded_csv_core::claim::coin::CoinId;
+use shielded_csv_core::relations::AccountProver;
 
 use crate::transport::MaybeSendSync;
-use glass_core::resource::id::PublicKey;
+use shielded_csv_core::resource::id::PublicKey;
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -683,25 +683,13 @@ where
         self.save_settled().await?;
         let mark = crate::history::TipBatch {
             id: batch,
-            list: tip_list_digest(batch, &recipients, None),
+            list: tip_list_digest(batch, &recipients),
         };
         let ids = self.tip_batch_ids(batch);
         if !ids.is_empty() {
             // Only the very list the token was paid for: every row's handle,
-            // route, address and amount, and the order. Older wallets saved
-            // one amount for all recipients and used a different digest.
-            let recorded = self
-                .transfer(ids[0])
-                .and_then(|transfer| transfer.tip_batch);
-            let verified = recorded.filter(|recorded| {
-                let shared = recipients[0].2;
-                *recorded == mark
-                    || (recorded.id == batch
-                        && recipients.iter().all(|(_, _, amount)| *amount == shared)
-                        && recorded.list == tip_list_digest(batch, &recipients, Some(shared)))
-            });
+            // route, address and amount, and the order.
             if ids.len() != recipients.len()
-                || verified.is_none()
                 || !ids
                     .iter()
                     .zip(&recipients)
@@ -709,7 +697,7 @@ where
                         self.transfer(id).is_some_and(|transfer| {
                             transfer.tip.as_ref() == Some(handle)
                                 && transfer.amount == *amount
-                                && transfer.tip_batch == verified
+                                && transfer.tip_batch == Some(mark)
                         })
                     })
             {
@@ -2365,19 +2353,10 @@ fn acknowledgements(credited: &[String]) -> std::slice::Chunks<'_, String> {
 
 /// The digest a tip list's payments record ([`crate::history::TipBatch`]):
 /// the token, then each row's handle (normalised), route (0 escrow, 1 a
-/// direct tip with the address it pays) and amount, in order. The old
-/// digest put its shared amount before the count and omitted each row's
-/// amount. Only use it to check history written by an earlier wallet.
-fn tip_list_digest(
-    batch: [u8; 16],
-    recipients: &[(String, ConfirmedRoute, Value)],
-    legacy_amount: Option<Value>,
-) -> [u8; 32] {
-    let mut bytes = b"glass tip list".to_vec();
+/// direct tip with the address it pays) and amount, in order.
+fn tip_list_digest(batch: [u8; 16], recipients: &[(String, ConfirmedRoute, Value)]) -> [u8; 32] {
+    let mut bytes = b"shielded_csv tip list".to_vec();
     bytes.extend_from_slice(&batch);
-    if let Some(amount) = legacy_amount {
-        bytes.extend_from_slice(&amount.0.to_le_bytes());
-    }
     bytes.extend_from_slice(&(recipients.len() as u64).to_le_bytes());
     for (handle, route, amount) in recipients {
         bytes.extend_from_slice(&(handle.len() as u64).to_le_bytes());
@@ -2389,11 +2368,9 @@ fn tip_list_digest(
                 bytes.extend_from_slice(&address.to_bytes());
             }
         }
-        if legacy_amount.is_none() {
-            bytes.extend_from_slice(&amount.0.to_le_bytes());
-        }
+        bytes.extend_from_slice(&amount.0.to_le_bytes());
     }
-    glass_core::hash::hash(glass_core::hash::Untagged, &[&bytes])
+    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&bytes])
 }
 
 /// The coin a handoff carries.
@@ -2818,7 +2795,7 @@ mod tests {
             validator: None,
             publisher_key: None,
             validator_url: None,
-            consensus: glass_core::parameters::Consensus::new(4, 8),
+            consensus: shielded_csv_core::parameters::Consensus::new(4, 8),
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
@@ -3361,7 +3338,7 @@ mod tests {
         let gift =
             Gift::from_secret(erin.network(), &erin.wallet().escrow_secret("erin", 0)).unwrap();
         // The tip's coin as a sender hands it over, from a test payment.
-        let proof = glass_core::testing::payment(&[(gift.address, Value(30))]).coin(0);
+        let proof = shielded_csv_core::testing::payment(&[(gift.address, Value(30))]).coin(0);
         assert!(erin.wallet.add_escrow(Escrow {
             handle: "erin".into(),
             epoch: 0,
@@ -3517,7 +3494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_legacy_tip_batch_returns_only_the_existing_payment_ids() {
+    async fn a_recorded_tip_batch_returns_only_the_existing_payment_ids() {
         let service = Service::new(account(3, None), 0);
         let (mut wallet, storage) = flaky_at(&service).await;
         let batch = [0x31; 16];
@@ -3532,12 +3509,7 @@ mod tests {
         ];
         let recorded = crate::history::TipBatch {
             id: batch,
-            // Digest with one amount before the recipient count, produced
-            // by the shared-amount encoding for these two routes.
-            list: hex::decode("563008db6aa56105bdad77baf802836663e83fc26a284cba7d8a3c27b3559f41")
-                .unwrap()
-                .try_into()
-                .unwrap(),
+            list: tip_list_digest(batch, &recipients),
         };
         wallet.wallet.mint(Value(30)).unwrap();
         wallet

@@ -9,10 +9,10 @@ const network = { publisher: "http://publisher.invalid", chain: "local", uniquen
 // A stand-in for the module with every call, which records the storage it is given.
 const given = [];
 const prototype = new Proxy({}, { get: () => () => {} });
-const GlassWallet = new Proxy(function GlassWallet() {}, {
+const ShieldedCsvWallet = new Proxy(function ShieldedCsvWallet() {}, {
   get: (target, key) => (key === "prototype" ? prototype : key === "use_storage" ? (storage) => void given.push(storage) : () => false),
 });
-const module = { GlassWallet };
+const module = { ShieldedCsvWallet };
 
 // A call made as from a page of `origin`, with Web Locks and a localStorage
 // of its own; the checks it is asked about run before its first await.

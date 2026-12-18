@@ -161,7 +161,7 @@ function statusHasCapacity(client, res) {
   }
   return true;
 }
-// The faucet's welcome listener (`glass faucet`, [faucet] welcome_addr), on
+// The faucet's welcome listener (`shielded_csv faucet`, [faucet] welcome_addr), on
 // this host: it pays each new wallet let through a welcome.
 const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
 

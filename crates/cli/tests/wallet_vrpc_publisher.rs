@@ -15,28 +15,33 @@ mod common;
 
 use secp256k1::SecretKey;
 
-use glass_core::archive::Archive;
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
-use glass_core::ledger::{LedgerRef, StateRoot};
-use glass_core::resource::value::Value;
-use glass_core::testing::Ranges;
-use glass_core::validator::AttestedRoot;
-use glass_core::vrpc::{Vrpc, VrpcConfig};
-use glass_node::da::memory::{MemoryDa, MemoryScanner};
-use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::publisher::{Publisher, PublisherConfig, SubmitError};
-use glass_wallet::{CoinCode, Wallet, WalletError};
+use shielded_csv_core::archive::Archive;
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
+use shielded_csv_core::ledger::{LedgerRef, StateRoot};
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::testing::Ranges;
+use shielded_csv_core::validator::AttestedRoot;
+use shielded_csv_core::vrpc::{Vrpc, VrpcConfig};
+use shielded_csv_node::da::memory::{MemoryDa, MemoryScanner};
+use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+use shielded_csv_node::publisher::{Publisher, PublisherConfig, SubmitError};
+use shielded_csv_wallet::{CoinCode, Wallet, WalletError};
 
 /// The smallest consensus window a network may configure: the maximum anchor
 /// age `A`.
-const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const WINDOW: u32 = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
 
 /// Catch `w` up onto `to`: one Exclude step
-/// ([`glass_core::testing::catch_up`]).
+/// ([`shielded_csv_core::testing::catch_up`]).
 fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) {
-    let (ledger, tiles, chain) =
-        glass_core::testing::catch_up(ranges, w.next_nullifier(), &w.anchor(), &w.ledger(), &to);
+    let (ledger, tiles, chain) = shielded_csv_core::testing::catch_up(
+        ranges,
+        w.next_nullifier(),
+        &w.anchor(),
+        &w.ledger(),
+        &to,
+    );
     w.exclude(ledger, &tiles, chain).unwrap();
 }
 
@@ -46,11 +51,11 @@ fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) {
 fn pay(
     w: &mut Wallet,
     ranges: &impl Ranges,
-    to: glass_core::resource::id::Address,
+    to: shielded_csv_core::resource::id::Address,
     amount: Value,
 ) -> (
-    glass_core::claim::coin::Coin,
-    glass_core::transaction::Transaction,
+    shielded_csv_core::claim::coin::Coin,
+    shielded_csv_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
     catch_up(w, ranges, w.ledger_state());
@@ -59,8 +64,8 @@ fn pay(
 
 /// `root` as the validator a wallet pins attests it.
 fn attest(root: StateRoot) -> AttestedRoot {
-    let key = glass_core::testing::validator_key(5);
-    glass_core::testing::attested(&key, root)
+    let key = shielded_csv_core::testing::validator_key(5);
+    shielded_csv_core::testing::attested(&key, root)
 }
 
 /// The vRPC's current root and its history point — what a wallet anchors to.
@@ -81,7 +86,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // node must); the vRPC additionally retains B'=2B blocks of history.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: WINDOW,
-        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
         retention: 2 * WINDOW,
     });
     let mut publisher = Publisher::new(
@@ -90,7 +95,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
             max_bundle_size: 4,
             max_queue: 10_000,
             uniqueness_window: WINDOW,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -159,7 +164,10 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .unwrap()
         .proof;
     recipient_wallet
-        .receive_proof(&proof, &glass_core::relations::Chain::Extends(itself))
+        .receive_proof(
+            &proof,
+            &shielded_csv_core::relations::Chain::Extends(itself),
+        )
         .unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 
@@ -315,9 +323,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         max_anchor_age: B,
         retention: 4,
     });
-    let mut archive = Archive::with_config(glass_core::ledger::LedgerConfig {
-        consensus: glass_core::parameters::Consensus::new(B, B),
-        ..glass_core::ledger::LedgerConfig::unbounded_retention(B)
+    let mut archive = Archive::with_config(shielded_csv_core::ledger::LedgerConfig {
+        consensus: shielded_csv_core::parameters::Consensus::new(B, B),
+        ..shielded_csv_core::ledger::LedgerConfig::unbounded_retention(B)
     });
     let mut publisher = Publisher::new(
         da.clone(),
@@ -441,7 +449,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // the archive's chain from the root he holds — the proof names the
     // payee, so one for someone else would be refused here.
     let chain = archive.chain(&bob.ledger_state(), &landed.root);
-    bob.receive_proof(&proof, &glass_core::relations::Chain::Extends(chain))
+    bob.receive_proof(&proof, &shielded_csv_core::relations::Chain::Extends(chain))
         .unwrap();
     assert_eq!(bob.balance(), Value(3));
 }
@@ -462,11 +470,11 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
             max_bundle_size: 4,
             max_queue: 10_000,
             uniqueness_window: WINDOW,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
         },
         publisher_key,
     );
-    let attributed = glass_core::claim::sigil::PublisherId::from(identity);
+    let attributed = shielded_csv_core::claim::sigil::PublisherId::from(identity);
     assert_eq!(publisher.publisher_pubkey(), attributed);
 
     let mut rng: rand::rngs::StdRng = rand::make_rng();

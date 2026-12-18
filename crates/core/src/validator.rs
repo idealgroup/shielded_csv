@@ -164,7 +164,7 @@ impl Duties {
 }
 
 /// The durable record of one duty's leaves: the node's file
-/// (`glass_node::validator::FileLeafStore`), or memory in tests.
+/// (`shielded_csv_node::validator::FileLeafStore`), or memory in tests.
 pub type DutyStore = Box<dyn LeafStore<Error = std::io::Error> + Send>;
 
 /// One store a duty, each opened at that duty's [`Duties`] range.
@@ -455,7 +455,7 @@ pub struct AttestedResponse<T> {
 /// The type cannot know which key a client pins or which network it is on.
 /// That the key and the identity checked are the client's own is the maker's
 /// responsibility; the wallet's only maker is
-/// `glass_wallet::validator::ValidatorClient`, which is built with both.
+/// `shielded_csv_wallet::validator::ValidatorClient`, which is built with both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttestedRoot(StateRoot);
 

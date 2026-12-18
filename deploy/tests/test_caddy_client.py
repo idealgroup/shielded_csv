@@ -26,7 +26,7 @@ if mode == 'eof':
     sys.exit(0)
 if mode == 'broken-pipe':
     os.close(0)
-print('GLASS_CADDY_READY', flush=True)
+print('SHIELDED_CSV_CADDY_READY', flush=True)
 if mode == 'broken-pipe':
     sys.exit(0)
 decision = sys.stdin.readline().strip()
@@ -69,7 +69,7 @@ class CaddyClient(unittest.TestCase):
             result, state, curl_state = self.run_client(Path(tmp))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(state['decision'], 'accept')
-            self.assertIn('mv -f "$temporary_helper" /usr/local/sbin/glasscoins-caddy-transaction', state['remote'])
+            self.assertIn('mv -f "$temporary_helper" /usr/local/sbin/shieldedcsv-caddy-transaction', state['remote'])
             self.assertEqual(json.loads(curl_state.read_text())[-1], 'https://example.test/network.json')
             self.assertNotIn('/vrpc/', curl_state.read_text())
 
@@ -118,7 +118,7 @@ class CaddyClient(unittest.TestCase):
                 if self.ready_sent:
                     raise AssertionError('client kept reading stdout instead of entering bounded wait')
                 self.ready_sent = True
-                return 'GLASS_CADDY_READY\n'
+                return 'SHIELDED_CSV_CADDY_READY\n'
 
         class HostInput:
             decision = ''
@@ -173,7 +173,7 @@ class DurableBootstrap(unittest.TestCase):
             renamed = base / "stage with 'quote"
             stage.rename(renamed); stage = renamed
             directory = base / "sbin with 'quote"; directory.mkdir()
-            helper = directory / 'glasscoins-caddy-transaction'
+            helper = directory / 'shieldedcsv-caddy-transaction'
             bootstrap = base / 'bootstrap'
             bootstrap.write_text(self.client().bootstrap_command(
                 str(stage), '2.11.1', 'fixture', 'https://example.test', helper=str(helper)))
@@ -185,7 +185,7 @@ class DurableBootstrap(unittest.TestCase):
             self.assertEqual(recovery.read_bytes(), (ROOT / 'deploy/recover-l2-caddy.sh').read_bytes())
             self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o644)
-            self.assertEqual(list(directory.glob('.glasscoins-*')), [])
+            self.assertEqual(list(directory.glob('.shieldedcsv-*')), [])
             shutil.rmtree(stage)
             recovered = host.run(helper, 'recover')
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
@@ -203,7 +203,7 @@ class DurableBootstrap(unittest.TestCase):
                     if name != missing:
                         shutil.copy2(ROOT / 'deploy' / name, stage / name)
                 directory = base / "sbin with 'quote"; directory.mkdir()
-                helper = directory / 'glasscoins-caddy-transaction'
+                helper = directory / 'shieldedcsv-caddy-transaction'
                 helper.write_text('original main helper')
                 recovery = directory / 'recover-l2-caddy.sh'
                 recovery.write_text('original recovery helper')
@@ -213,4 +213,4 @@ class DurableBootstrap(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(helper.read_text(), 'original main helper')
                 self.assertEqual(recovery.read_text(), 'original recovery helper')
-                self.assertEqual(list(directory.glob('.glasscoins-*')), [])
+                self.assertEqual(list(directory.glob('.shieldedcsv-*')), [])

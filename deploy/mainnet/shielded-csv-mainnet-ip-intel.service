@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh the public wallet captcha address lists
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=shielded-csv-mainnet-app
+WorkingDirectory=/opt/shielded-csv-mainnet/app
+ExecStart=/usr/bin/node ip-intel-update.mjs /var/lib/shielded-csv-mainnet-app/ip-intel.txt
+StateDirectory=shielded-csv-mainnet-app
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

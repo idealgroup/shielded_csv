@@ -15,7 +15,7 @@ with <faucet-host> in place of FAUCET_HOST; and, where <config> enables
 `withdraw` is the bridge's address: its status names the bridge's key and
 the Lightning payout service ([bridge] lightning in <config>), so neither is
 written here. Every network setting also comes from <config>
-(deploy/staging/glass_coins.toml), so the app pins the node it deploys
+(deploy/staging/shielded_csv.toml), so the app pins the node it deploys
 with: the DA marker, the nonce, consensus windows, sequencing mode and validator key
 (and under L1 sequencing the publisher key; under validator sequencing the
 validator is the publisher), as node_config.app_settings reads them for the

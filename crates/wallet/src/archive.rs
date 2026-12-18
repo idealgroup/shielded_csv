@@ -1,4 +1,4 @@
-//! HTTP client for an archive's REST API (served by `glass_node::archive`).
+//! HTTP client for an archive's REST API (served by `shielded_csv_node::archive`).
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the archive is untrusted
 //! and unsigned, so a response is a hash-only proof under the root it names
@@ -12,16 +12,16 @@ use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation
 use crate::transport::SharedTransport;
 use std::num::NonZeroU32;
 
-use glass_core::claim::sigil::Nullifier;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::ledger::StateRoot;
-use glass_core::parameters::Consensus;
-use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::parameters::Consensus;
+use shielded_csv_core::validator::AttestedResponse;
+use shielded_csv_core::vrpc::{
     CandidateExpiryResponse, LandingResponse, ListResponse, RangeNonInclusionResponse,
     RootConsistencyResponse, SightingResponse,
 };
-use glass_core::vrpc::{InclusionResponse, InclusionStart, TipResponse};
+use shielded_csv_core::vrpc::{InclusionResponse, InclusionStart, TipResponse};
 
 /// A thin HTTP client for an archive endpoint, pinned to the wallet's
 /// consensus.
@@ -109,7 +109,7 @@ impl ArchiveClient {
     }
 
     /// Fetch the expiry evidence of a candidate anchored at `anchor`
-    /// ([`glass_core::vrpc::candidate_expiry`],
+    /// ([`shielded_csv_core::vrpc::candidate_expiry`],
     /// `GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
@@ -262,11 +262,11 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
-    use glass_core::archive::Archive;
-    use glass_core::parameters::MAX_ANCHOR_AGE;
-    use glass_core::testing::{bundle, sigil};
-    use glass_node::archive as server;
-    use glass_node::testing::spawn_router;
+    use shielded_csv_core::archive::Archive;
+    use shielded_csv_core::parameters::MAX_ANCHOR_AGE;
+    use shielded_csv_core::testing::{bundle, sigil};
+    use shielded_csv_node::archive as server;
+    use shielded_csv_node::testing::spawn_router;
 
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL.

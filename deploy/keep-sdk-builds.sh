@@ -36,7 +36,7 @@
 #
 # What is kept is served again from the new app, so `save` carries over
 # only what the build wrote and only what it can check: the regular files
-# glass_wallet.js and glass_wallet_bg.wasm, copied (never a link, nor
+# shielded_csv_wallet.js and shielded_csv_wallet_bg.wasm, copied (never a link, nor
 # anything else the directory holds), when they hash to the directory's
 # name as web/build.mjs names it: the first 16 hex digits of the SHA-256 of
 # the two files' own SHA-256s in hex, glue then wasm, each followed by a
@@ -85,15 +85,15 @@ keep() {
   part=$kept/.part
   rm -rf "$part"
   mkdir "$part"
-  for file in glass_wallet.js glass_wallet_bg.wasm; do
+  for file in shielded_csv_wallet.js shielded_csv_wallet_bg.wasm; do
     if [ -f "$from/$file" ] && [ ! -L "$from/$file" ]; then
       # One that cannot be read whole fails the check below.
       cp -p "$from/$file" "$part/$file" || true
     fi
   done
-  if [ -f "$part/glass_wallet.js" ] && [ -f "$part/glass_wallet_bg.wasm" ] &&
-    [ "$({ sha256 <"$part/glass_wallet.js"; sha256 <"$part/glass_wallet_bg.wasm"; } | sha256 | cut -c1-16)" = "$1" ]; then
-    for file in glass_wallet.js glass_wallet_bg.wasm; do
+  if [ -f "$part/shielded_csv_wallet.js" ] && [ -f "$part/shielded_csv_wallet_bg.wasm" ] &&
+    [ "$({ sha256 <"$part/shielded_csv_wallet.js"; sha256 <"$part/shielded_csv_wallet_bg.wasm"; } | sha256 | cut -c1-16)" = "$1" ]; then
+    for file in shielded_csv_wallet.js shielded_csv_wallet_bg.wasm; do
       if ! gzip -9 -n -c "$part/$file" >"$part/$file.gz"; then
         rm -f "$part/$file.gz"
       fi
@@ -105,9 +105,9 @@ keep() {
 }
 case $mode in
   release)
-    # {"glue":"<build>/glass_wallet.js",...}, as web/build.mjs writes it.
+    # {"glue":"<build>/shielded_csv_wallet.js",...}, as web/build.mjs writes it.
     new=$(tar -xzOf "$2" dist/sdk/manifest.json |
-      sed -n 's/.*"glue":"\([^"/]*\)\/glass_wallet\.js".*/\1/p')
+      sed -n 's/.*"glue":"\([^"/]*\)\/shielded_csv_wallet\.js".*/\1/p')
     hex "$new"
     echo "$new"
     ;;

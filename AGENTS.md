@@ -1,4 +1,4 @@
-# Glass Coins: working context
+# Shielded CSV: working context
 
 Rust workspace implementing an experimental private payment protocol over the
 Bitcoin Taproot annex. Start with this map; open only the references your task
@@ -18,13 +18,14 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
   (exit 65) and re-synced; once it is, keyfile, backup, browser-storage and
   unrebuildable store changes need a migration from the previous format.
   On the main demo a change its faucet or node cannot resume also draws a
-  new `nonce` in `deploy/glass_coins.toml`, which starts a new network: its
+  new `nonce` in `deploy/shielded_csv.toml`, which starts a new network: its
   deploy never resets one that has started
   ([the nonce rule](CONTRIBUTING.md#the-nonce-rule)).
 - Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,
   or keyfile contents. Live publication and deployment need task authorization.
-- Keep `glass-core` synchronous and network-free; keep core and wallet usable on
-  wasm32. Shared payment orchestration belongs in `glass-wallet::WalletService`.
+- Keep `shielded-csv-core` synchronous and network-free; keep core and wallet
+  usable on wasm32. Shared payment orchestration belongs in
+  `shielded-csv-wallet::WalletService`.
 - Verify changed behavior and update its local documentation. Report checks
   actually run and any gaps; a passing demo does not establish protocol security.
 - Mark any GitHub comment, review, or PR/issue text written by an AI agent as

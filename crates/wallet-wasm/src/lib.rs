@@ -1,13 +1,13 @@
-//! The browser wallet: [`GlassWallet`] wraps a
-//! [`WalletService`](glass_wallet::WalletService) for JavaScript. Methods
+//! The browser wallet: [`ShieldedCsvWallet`] wraps a
+//! [`WalletService`](shielded_csv_wallet::WalletService) for JavaScript. Methods
 //! return plain objects (hex strings, numbers); the keyfile lives in the
 //! page's `localStorage`, or in the storage a host without one gives
-//! (`GlassWallet.use_storage`, for Node.js or a worker). A host that keeps
+//! (`ShieldedCsvWallet.use_storage`, for Node.js or a worker). A host that keeps
 //! several wallets in one storage names each (the `name` of `create`, `open`
 //! and the other calls on a stored keyfile); the app's own is the unnamed one.
 //!
 //! ```js
-//! const wallet = await GlassWallet.open(network);   // or .create
+//! const wallet = await ShieldedCsvWallet.open(network);   // or .create
 //! const request = await wallet.new_request();      // `tscsv1…`, naming this wallet's courier
 //! // Every recipient names what its payer reviewed: whom it tells (`tell`, a
 //! // contact id, or null) and whether it carries a card, and an intent id the
@@ -80,30 +80,32 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use glass_core::claim::withdrawal::{L1Network, ScriptType, address_of_script, script_of_address};
-use glass_core::lightning::parse_lightning_invoice;
-use glass_core::parameters::NetworkId;
-use glass_core::resource::value::Value;
-use glass_morps::network::NetworkProver;
-use glass_wallet::faucet_tokens;
-use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{
+use shielded_csv_core::claim::withdrawal::{
+    L1Network, ScriptType, address_of_script, script_of_address,
+};
+use shielded_csv_core::lightning::parse_lightning_invoice;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_wallet::faucet_tokens;
+use shielded_csv_wallet::request::{Chain, PaymentRequest};
+use shielded_csv_wallet::service::{
     Binding, Checks, ConfirmedRoute, Delivered, Destination, Disclosure, Event, Gift, GiftStatus,
     LedgerStateAdvance, Listed, Origin, PaymentOutcome, PayoutState, PreparedGiftSweep,
     Publication, RatchetOutcome, Ratcheted, Recipient, RequestPaid, Resolved, TakenBack, TipChange,
     TipRoute, TipStatus,
 };
-use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
-use glass_wallet::transport::{
+use shielded_csv_wallet::storage::{MemoryStorage, Storage, StorageError};
+use shielded_csv_wallet::transport::{
     BoxFuture, ReqwestTransport, Response, SharedTransport, Transport, TransportError,
 };
-use glass_wallet::withdrawal_tokens;
-use glass_wallet::{Direction, Network, Status, Transfer, WalletService};
+use shielded_csv_wallet::withdrawal_tokens;
+use shielded_csv_wallet::{Direction, Network, Status, Transfer, WalletService};
 
 #[wasm_bindgen]
 extern "C" {
     /// A storage as the wallet calls it: the page's `localStorage`, or what
-    /// its host gave in its place ([`GlassWallet::use_storage`]). What each
+    /// its host gave in its place ([`ShieldedCsvWallet::use_storage`]). What each
     /// call returns is read here, since a host's may be anything.
     #[derive(Clone)]
     type KeyValueStorage;
@@ -193,7 +195,9 @@ impl Store {
         Ok(self
             .get(key)?
             .and_then(|stored| hex::decode(stored).ok())
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .map(|wallet| hex::encode(wallet.identity())))
     }
 
@@ -241,14 +245,14 @@ fn done(returned: JsValue, call: &str) -> Result<(), StorageError> {
 
 /// A wallet's keyfile, hex under `key` of the storage it was opened in:
 /// [`KEYFILE_KEY`] for the storage's unnamed wallet, which is the app's, and
-/// `glass_wallet_keyfile_<name>` for one its host named.
+/// `shielded_csv_wallet_keyfile_<name>` for one its host named.
 #[derive(Clone)]
 struct BrowserStorage {
     store: Store,
     key: String,
 }
 
-const KEYFILE_KEY: &str = "glass_wallet_keyfile";
+const KEYFILE_KEY: &str = "shielded_csv_wallet_keyfile";
 
 impl BrowserStorage {
     /// The wallet `name` names, or the unnamed one, in the storage in use
@@ -293,7 +297,7 @@ impl BrowserStorage {
         let identity = self.store.identity_at(&self.key)?;
         self.store.remove(&self.key)?;
         if let Some(identity) = identity {
-            let record = format!("glass_wallet_name_{identity}");
+            let record = format!("shielded_csv_wallet_name_{identity}");
             if self.store.get(&record)?.as_deref() == Some(self.key.as_str()) {
                 self.store.remove(&record)?;
             }
@@ -318,7 +322,7 @@ impl BrowserStorage {
     /// not one per name, around `create`, `open`, `restore`,
     /// `import_keyfile` and `clear_keyfile`.
     ///
-    /// A named wallet leaves `glass_wallet_name_<identity>`, holding its
+    /// A named wallet leaves `shielded_csv_wallet_name_<identity>`, holding its
     /// key, written before its keyfile is stored (by `restore`,
     /// `import_keyfile`, and `create` as it first saves). The unnamed one
     /// leaves nothing, so the app's storage is as it was, and is looked at
@@ -328,7 +332,7 @@ impl BrowserStorage {
     /// keyfile was replaced, or never stored) is taken over. Keys are
     /// compared as written.
     fn claim(&self, identity: &str) -> Result<(), StorageError> {
-        let record = format!("glass_wallet_name_{identity}");
+        let record = format!("shielded_csv_wallet_name_{identity}");
         let recorded = self.store.get(&record)?;
         let ours = recorded.as_deref() == Some(self.key.as_str());
         for other in [recorded.as_deref(), Some(KEYFILE_KEY)]
@@ -353,7 +357,7 @@ impl BrowserStorage {
     /// after a keyfile that was claimed for could not be stored. One left
     /// behind is only stale ([`Self::claim`]).
     fn unclaim(&self, identity: &str) {
-        let record = format!("glass_wallet_name_{identity}");
+        let record = format!("shielded_csv_wallet_name_{identity}");
         if self
             .store
             .get(&record)
@@ -369,7 +373,7 @@ impl BrowserStorage {
     /// for a wallet the storage keeps under another name ([`Self::claim`]).
     fn replace_sync(&self, bytes: &[u8], replace: bool) -> Result<(), StorageError> {
         self.may_replace(replace)?;
-        let wallet = glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
+        let wallet = shielded_csv_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
             .map_err(|e| StorageError::from(e.to_string()))?;
         let identity = hex::encode(wallet.identity());
         self.claim(&identity)?;
@@ -388,7 +392,7 @@ impl BrowserStorage {
         // removed does not fail the replace: it is only stale, and taken
         // over by the next claim of that wallet.
         if let Some(replaced) = replaced {
-            let record = format!("glass_wallet_name_{replaced}");
+            let record = format!("shielded_csv_wallet_name_{replaced}");
             if self
                 .store
                 .get(&record)
@@ -414,7 +418,7 @@ impl BrowserStorage {
             return Ok(());
         };
         let readable = hex::decode(stored).is_ok_and(|bytes| {
-            glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).is_ok()
+            shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).is_ok()
         });
         if readable {
             let holder = if self.store.host {
@@ -464,7 +468,7 @@ impl Storage for CreatedStorage {
             if self.claimed.get() {
                 return self.storage.save_sync(bytes);
             }
-            let wallet = glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
+            let wallet = shielded_csv_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover)
                 .map_err(|e| StorageError::from(e.to_string()))?;
             let identity = hex::encode(wallet.identity());
             // The service found the key empty before it awaited the network,
@@ -497,7 +501,7 @@ impl Storage for CreatedStorage {
     }
 }
 
-/// A gift account's keyfile, hex under `glass_gift_<address>` of the storage
+/// A gift account's keyfile, hex under `shielded_csv_gift_<address>` of the storage
 /// in use when the call that opens it is made, kept until the destination wallet
 /// credits the sweep coin so an interrupted sweep resumes from the same
 /// signed state. It is the gift account's own, whichever wallet claims the
@@ -514,7 +518,7 @@ impl GiftStorage {
     fn new(gift: &Gift) -> Result<Self, StorageError> {
         Ok(Self {
             store: Store::current()?,
-            key: format!("glass_gift_{}", hex::encode(gift.address.to_bytes())),
+            key: format!("shielded_csv_gift_{}", hex::encode(gift.address.to_bytes())),
         })
     }
 
@@ -570,7 +574,7 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
 /// made on `network`, and re-encoded with a fresh instance.
 fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     let mut wallet =
-        glass_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover).map_err(error)?;
+        shielded_csv_wallet::Wallet::from_keyfile_with(bytes, keyfile_prover).map_err(error)?;
     network.check(&wallet).map_err(error)?;
     wallet.renew_instance();
     Ok(wallet.to_keyfile())
@@ -592,7 +596,7 @@ fn with_outcome(value: JsValue, outcome: PaymentOutcome) -> JsValue {
 }
 
 /// A payment's failure in the service, with its outcome.
-fn payment_error(e: glass_wallet::service::Error) -> JsValue {
+fn payment_error(e: shielded_csv_wallet::service::Error) -> JsValue {
     let outcome = e.payment_outcome();
     with_outcome(service_error(e), outcome)
 }
@@ -605,7 +609,7 @@ fn refused<E: std::fmt::Display>(e: E) -> JsValue {
 // Payment refusal codes come from the service error's origin and status,
 // never text supplied by a courier or another network peer. The browser uses
 // this code to pause automatic submission while retaining signed pending state.
-fn service_error(e: glass_wallet::service::Error) -> JsValue {
+fn service_error(e: shielded_csv_wallet::service::Error) -> JsValue {
     let value = js_sys::Error::new(&e.to_string());
     if let Some(code) = errors::publisher_code(&e) {
         let _ = js_sys::Reflect::set(&value, &"publisherCode".into(), &code.into());
@@ -615,19 +619,19 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     // A withdrawal that failed after its coin was made names the payment:
     // how the browser tells it from one that made nothing, whatever other
     // tabs of the wallet did meanwhile.
-    if let glass_wallet::service::Error::WithdrawalAfterSpend { id, .. } = &e {
+    if let shielded_csv_wallet::service::Error::WithdrawalAfterSpend { id, .. } = &e {
         let _ = js_sys::Reflect::set(&value, &"withdrawalId".into(), &(*id as f64).into());
     }
     // A payment that failed with its coins in the wallet names them
     // (`paymentIds`): it must not be made again, and the wallet's own
     // publishing finishes it. One that made nothing carries no ids.
-    if let glass_wallet::service::Error::PaymentAfterSpend { ids, .. } = &e {
+    if let shielded_csv_wallet::service::Error::PaymentAfterSpend { ids, .. } = &e {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
     }
     // Paid earlier under intents this call names: nothing was made now, so
     // no `paymentIds`; the intents settled, and what paid them.
-    if let glass_wallet::service::Error::IntentPaid { intents, ids } = &e {
+    if let shielded_csv_wallet::service::Error::IntentPaid { intents, ids } = &e {
         let intents: js_sys::Array = intents
             .iter()
             .map(|id| JsValue::from(id.as_str()))
@@ -638,8 +642,8 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     }
     if matches!(
         e,
-        glass_wallet::service::Error::PaymentInterrupted { .. }
-            | glass_wallet::service::Error::PaymentOutcomeUncertain
+        shielded_csv_wallet::service::Error::PaymentInterrupted { .. }
+            | shielded_csv_wallet::service::Error::PaymentOutcomeUncertain
     ) {
         let _ = js_sys::Reflect::set(&value, &"reviewPayment".into(), &true.into());
     }
@@ -647,7 +651,7 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     // short after it signed: this attempt made nothing, the earlier
     // payments (`interruptedIds`) stand, and the refusal is not repeated.
     // The browser must not offer the attempt again as a retry.
-    if let glass_wallet::service::Error::PaymentInterrupted { ids } = &e {
+    if let shielded_csv_wallet::service::Error::PaymentInterrupted { ids } = &e {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentInterrupted".into(), &true.into());
         let _ = js_sys::Reflect::set(&value, &"interruptedIds".into(), &ids.into());
@@ -655,23 +659,26 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     // Refused before any coin was made: whom it tells, or whether a card
     // goes, is not what the payer reviewed. The browser asks for another
     // look and slide.
-    if let glass_wallet::service::Error::DisclosureChanged { index } = &e {
+    if let shielded_csv_wallet::service::Error::DisclosureChanged { index } = &e {
         let _ = js_sys::Reflect::set(&value, &"disclosureChanged".into(), &true.into());
         let _ = js_sys::Reflect::set(&value, &"disclosureIndex".into(), &(*index as f64).into());
     }
     // Refused before any coin was made: a request this payment had to find
     // open was paid, dismissed, or repeated in it.
-    if matches!(e, glass_wallet::service::Error::RequestAlreadySettled) {
+    if matches!(
+        e,
+        shielded_csv_wallet::service::Error::RequestAlreadySettled
+    ) {
         let _ = js_sys::Reflect::set(&value, &"requestAlreadySettled".into(), &true.into());
     }
-    if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
+    if matches!(e, shielded_csv_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
     // A script already withdrawn to, refused before any coin was made: the
     // browser warns the user, who may ask for it all the same.
     if matches!(
         e,
-        glass_wallet::service::Error::WithdrawalScriptReused { .. }
+        shielded_csv_wallet::service::Error::WithdrawalScriptReused { .. }
     ) {
         let _ = js_sys::Reflect::set(&value, &"scriptReused".into(), &true.into());
     }
@@ -680,8 +687,8 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if let Some(code) = errors::names_code(&e) {
         let _ = js_sys::Reflect::set(&value, &"namesCode".into(), &code.into());
     }
-    if let glass_wallet::service::Error::TipRouteChanged { handle }
-    | glass_wallet::service::Error::NameKeyChanged { handle } = &e
+    if let shielded_csv_wallet::service::Error::TipRouteChanged { handle }
+    | shielded_csv_wallet::service::Error::NameKeyChanged { handle } = &e
     {
         let _ = js_sys::Reflect::set(&value, &"tipHandle".into(), &handle.as_str().into());
     }
@@ -690,11 +697,11 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
 
 // Terminal gift verdicts come only from service variants, never from text
 // that a courier or another network peer can put in an error message.
-fn gift_error(e: glass_wallet::service::Error) -> JsValue {
+fn gift_error(e: shielded_csv_wallet::service::Error) -> JsValue {
     let code = match &e {
-        glass_wallet::service::Error::AlreadySwept => Some("AlreadySwept"),
-        glass_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
-        glass_wallet::service::Error::GiftSweepUnsigned => Some("SweepUnsigned"),
+        shielded_csv_wallet::service::Error::AlreadySwept => Some("AlreadySwept"),
+        shielded_csv_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
+        shielded_csv_wallet::service::Error::GiftSweepUnsigned => Some("SweepUnsigned"),
         _ => None,
     };
     let value = service_error(e);
@@ -706,14 +713,14 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
 
 /// A gift sweep ready to sign without further network requests.
 #[wasm_bindgen]
-pub struct GlassGiftSweep {
+pub struct ShieldedCsvGiftSweep {
     prepared: Option<PreparedGiftSweep<NetworkProver>>,
     chain: Chain,
     network: NetworkId,
 }
 
 #[wasm_bindgen]
-impl GlassGiftSweep {
+impl ShieldedCsvGiftSweep {
     /// The address of a saved but unsigned payment, when one exists.
     pub fn recipient(&self) -> Option<String> {
         self.prepared
@@ -737,7 +744,7 @@ fn confirmed_tip_route(route: &str, address: Option<String>) -> Result<Confirmed
     Ok(match (route, address) {
         ("escrow", None) => ConfirmedRoute::Escrow,
         ("registered", Some(address)) => ConfirmedRoute::Registered {
-            address: glass_core::resource::id::Address(parse_hash32(&address)?),
+            address: shielded_csv_core::resource::id::Address(parse_hash32(&address)?),
         },
         _ => {
             return Err(error(
@@ -861,11 +868,11 @@ thread_local! {
     static PAGE_PARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The network's MORPS key directory file, as the page fetched it
-    /// ([`GlassWallet::set_morps_keys`]).
+    /// ([`ShieldedCsvWallet::set_morps_keys`]).
     static MORPS_KEYS: RefCell<Option<Rc<[u8]>>> = const { RefCell::new(None) };
     /// The last prover built, with the consensus it was built for: a MORPS
     /// setup is built once a page, not once a call.
-    static PROVER: RefCell<Option<(glass_core::parameters::Consensus, NetworkProver)>> =
+    static PROVER: RefCell<Option<(shielded_csv_core::parameters::Consensus, NetworkProver)>> =
         const { RefCell::new(None) };
 }
 
@@ -889,11 +896,12 @@ fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
 fn keyfile_prover(window: u32) -> NetworkProver {
     match PROVER.with_borrow(Clone::clone) {
         Some((_, prover))
-            if glass_core::relations::AccountProver::uniqueness_window(&prover) == window =>
+            if shielded_csv_core::relations::AccountProver::uniqueness_window(&prover)
+                == window =>
         {
             prover
         }
-        _ => NetworkProver::Mock(glass_core::relations::Mock {
+        _ => NetworkProver::Mock(shielded_csv_core::relations::Mock {
             uniqueness_window: window,
         }),
     }
@@ -1073,7 +1081,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         .map(|hex| {
             hex::decode(hex.trim())
                 .ok()
-                .and_then(|bytes| glass_core::xmss::PublicKey::from_bytes(&bytes).ok())
+                .and_then(|bytes| shielded_csv_core::xmss::PublicKey::from_bytes(&bytes).ok())
                 .ok_or_else(|| {
                     error("validator must be the validator's 49-byte service key in hex")
                 })
@@ -1089,7 +1097,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         .transpose()?;
     let sequencing = match config.sequencing.as_deref() {
         Some(name) => name.parse().map_err(|e: String| error(e))?,
-        None => glass_core::parameters::Sequencing::L1,
+        None => shielded_csv_core::parameters::Sequencing::L1,
     };
     let chain = match config.chain.as_str() {
         "main" => Chain::Main,
@@ -1107,7 +1115,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         validator,
         publisher_key,
         validator_url: config.validator_url,
-        consensus: glass_core::parameters::Consensus::new(
+        consensus: shielded_csv_core::parameters::Consensus::new(
             config.max_anchor_age,
             config.uniqueness_window,
         )
@@ -1121,8 +1129,8 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
                 .unwrap_or_default(),
         )
         .with_proof_system(match config.morps_key.as_deref() {
-            Some(key) => glass_core::parameters::ProofSystem::Morps(parse_hash32(key)?),
-            None => glass_core::parameters::ProofSystem::Mock,
+            Some(key) => shielded_csv_core::parameters::ProofSystem::Morps(parse_hash32(key)?),
+            None => shielded_csv_core::parameters::ProofSystem::Mock,
         }),
         marker: config.marker.unwrap_or_default(),
         unbound_for_testing: false,
@@ -1150,7 +1158,7 @@ struct LightningStatusView {
     service: String,
     id: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    status: Option<glass_wallet::lightning::PayoutStatus>,
+    status: Option<shielded_csv_wallet::lightning::PayoutStatus>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     error: Option<String>,
 }
@@ -1171,9 +1179,9 @@ struct LightningView {
 }
 
 impl LightningView {
-    fn new(payment: &glass_wallet::LightningPayment) -> Self {
+    fn new(payment: &shielded_csv_wallet::LightningPayment) -> Self {
         let (invoice, preimage, fee_msat) = match &payment.state {
-            glass_wallet::LightningState::Paid {
+            shielded_csv_wallet::LightningState::Paid {
                 invoice,
                 preimage,
                 fee_msat,
@@ -1189,8 +1197,8 @@ impl LightningView {
             intent: payment.intent.clone(),
             to: payment.to.text().to_owned(),
             kind: match payment.to {
-                glass_wallet::LightningDestination::Address { .. } => "address",
-                glass_wallet::LightningDestination::Invoice { .. } => "invoice",
+                shielded_csv_wallet::LightningDestination::Address { .. } => "address",
+                shielded_csv_wallet::LightningDestination::Invoice { .. } => "invoice",
             },
             amount: payment.amount.0,
             payment: payment.payment,
@@ -1301,13 +1309,15 @@ struct WithdrawalView {
     state: &'static str,
 }
 
-impl From<&glass_wallet::Withdrawal> for WithdrawalView {
-    fn from(w: &glass_wallet::Withdrawal) -> Self {
+impl From<&shielded_csv_wallet::Withdrawal> for WithdrawalView {
+    fn from(w: &shielded_csv_wallet::Withdrawal) -> Self {
         Self {
             script: hex::encode(w.opening.onchain_script()),
             address: None,
             reason: match &w.outcome {
-                Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => {
+                    Some(reason.clone())
+                }
                 _ => None,
             },
             state: w.state_name(),
@@ -1336,10 +1346,10 @@ impl From<&Transfer> for TransferView {
                 Status::DeliveryFailed => "delivery_failed",
             },
             confirmation: match t.confirmation {
-                glass_wallet::Confirmation::Pending => "pending",
-                glass_wallet::Confirmation::Published => "published",
-                glass_wallet::Confirmation::L2Confirmed => "l2_confirmed",
-                glass_wallet::Confirmation::Confirmed => "confirmed",
+                shielded_csv_wallet::Confirmation::Pending => "pending",
+                shielded_csv_wallet::Confirmation::Published => "published",
+                shielded_csv_wallet::Confirmation::L2Confirmed => "l2_confirmed",
+                shielded_csv_wallet::Confirmation::Confirmed => "confirmed",
             },
             proof_delivered: t.proof_delivered,
             handoff_delivered: t.handoff_delivered,
@@ -1458,7 +1468,7 @@ struct DeliveredView {
 }
 
 impl DeliveredView {
-    fn new(id: u64, delivered: Result<Delivered, glass_wallet::service::Error>) -> Self {
+    fn new(id: u64, delivered: Result<Delivered, shielded_csv_wallet::service::Error>) -> Self {
         let (delivered, proof, error) = match delivered {
             Ok(Delivered::Courier) => (Some("courier"), None, None),
             Ok(Delivered::Download(proof)) => (Some("download"), Some(proof.to_string()), None),
@@ -1556,7 +1566,7 @@ impl From<&Event> for EventView {
 /// (from a timer, or from an event listener) is refused with an error rather
 /// than aborting the module.
 #[wasm_bindgen]
-pub struct GlassWallet {
+pub struct ShieldedCsvWallet {
     /// The JS handle alone owns this token. A detached refresh loses its
     /// permission to write as soon as the handle is freed.
     handle: Rc<()>,
@@ -1566,9 +1576,9 @@ pub struct GlassWallet {
     storage: BrowserStorage,
 }
 
-impl GlassWallet {
+impl ShieldedCsvWallet {
     fn new(service: WalletService<NetworkProver>, storage: BrowserStorage) -> Self {
-        GlassWallet {
+        ShieldedCsvWallet {
             handle: Rc::new(()),
             service: Rc::new(RefCell::new(service)),
             turn: Rc::default(),
@@ -1596,8 +1606,8 @@ impl GlassWallet {
 }
 
 /// The wallet's state as a call that outlives its turns owns it: the
-/// service and its turn, shared with the `GlassWallet` that made it. An
-/// exported `async fn (&self)` keeps its `GlassWallet` borrowed until its
+/// service and its turn, shared with the `ShieldedCsvWallet` that made it. An
+/// exported `async fn (&self)` keeps its `ShieldedCsvWallet` borrowed until its
 /// promise settles, and a borrowed one cannot be freed; a call that waits
 /// on the network outside the wallet's turn by design (a lookup, the
 /// payouts' statuses) instead returns a promise that owns this, so the
@@ -1610,7 +1620,7 @@ struct Shared {
     storage: BrowserStorage,
 }
 
-// As on `GlassWallet`: a call borrows the wallet across its awaits only
+// As on `ShieldedCsvWallet`: a call borrows the wallet across its awaits only
 // in its turn, which keeps other async calls out meanwhile.
 #[allow(clippy::await_holding_refcell_ref)]
 impl Shared {
@@ -1618,7 +1628,7 @@ impl Shared {
     /// payout service: read in the wallet's turn, as `lightning_statuses`
     /// reads its requests, and released before the caller asks the bridge
     /// or the service anything.
-    async fn withdraw_client(&self) -> Result<glass_wallet::bridge::BridgeClient, JsValue> {
+    async fn withdraw_client(&self) -> Result<shielded_csv_wallet::bridge::BridgeClient, JsValue> {
         let _turn = self.turn.lock().await;
         self.service
             .borrow()
@@ -1656,12 +1666,14 @@ impl Shared {
         })
     }
 
-    async fn fetch_lightning_statuses(&self) -> Vec<glass_wallet::service::LightningStatusAnswer> {
+    async fn fetch_lightning_statuses(
+        &self,
+    ) -> Vec<shielded_csv_wallet::service::LightningStatusAnswer> {
         let requests = {
             let _turn = self.turn.lock().await;
             self.service.borrow().lightning_status_requests()
         };
-        glass_wallet::service::fetch_lightning_statuses(requests).await
+        shielded_csv_wallet::service::fetch_lightning_statuses(requests).await
     }
 
     async fn lightning_statuses(&self) -> Result<JsValue, JsValue> {
@@ -1694,14 +1706,15 @@ impl Shared {
             serde_wasm_bindgen::from_value(statuses).map_err(error)?;
         let statuses = views
             .into_iter()
-            .map(|view| glass_wallet::service::LightningStatusAnswer {
+            .map(|view| shielded_csv_wallet::service::LightningStatusAnswer {
                 was_refunding: view.was_refunding,
                 service: view.service,
                 id: view.id,
                 status: match view.error {
-                    Some(message) => {
-                        Err(glass_wallet::lightning::ClientError::Rejected { status: 0, message })
-                    }
+                    Some(message) => Err(shielded_csv_wallet::lightning::ClientError::Rejected {
+                        status: 0,
+                        message,
+                    }),
                     None => Ok(view.status),
                 },
             })
@@ -1764,11 +1777,11 @@ fn may_apply_lightning(
 
 /// Whether `keyfile` parses as a wallet that `network` refuses as made on
 /// another network.
-fn made_on_other_network(network: &glass_wallet::service::Network, keyfile: &[u8]) -> bool {
-    glass_wallet::Wallet::from_keyfile_with(keyfile, keyfile_prover).is_ok_and(|wallet| {
+fn made_on_other_network(network: &shielded_csv_wallet::service::Network, keyfile: &[u8]) -> bool {
+    shielded_csv_wallet::Wallet::from_keyfile_with(keyfile, keyfile_prover).is_ok_and(|wallet| {
         matches!(
             network.check(&wallet),
-            Err(glass_wallet::service::Error::OtherNetwork { .. })
+            Err(shielded_csv_wallet::service::Error::OtherNetwork { .. })
         )
     })
 }
@@ -1790,7 +1803,7 @@ fn stored_gift(network: JsValue, secret: &str) -> Result<(Network, Gift, GiftSto
 // async calls out meanwhile, and plain calls only try to borrow.
 #[allow(clippy::await_holding_refcell_ref)]
 #[wasm_bindgen]
-impl GlassWallet {
+impl ShieldedCsvWallet {
     /// Create a new wallet in the storage in use (the page's `localStorage`,
     /// or the one `use_storage` named), which must hold none
     /// (`clear_keyfile` first to replace one). Returns
@@ -1799,7 +1812,7 @@ impl GlassWallet {
     /// `name` is for a host that keeps several wallets in one storage: 1 to
     /// 64 of the characters `A-Z`, `a-z`, `0-9`, `_` and `-`, which names
     /// this one in `open` and the other calls on a stored keyfile. Its
-    /// keyfile goes under `glass_wallet_keyfile_<name>`; without a name the
+    /// keyfile goes under `shielded_csv_wallet_keyfile_<name>`; without a name the
     /// wallet is the storage's unnamed one, the app's. A storage keeps a
     /// wallet under one key: `open`, `restore` and `import_keyfile` refuse
     /// one it already keeps under another name. That is all that is
@@ -1845,7 +1858,7 @@ impl GlassWallet {
             )
             .await
             .map_err(error)?;
-            let wallet = GlassWallet::new(service, storage);
+            let wallet = ShieldedCsvWallet::new(service, storage);
             let result = js_sys::Object::new();
             js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
             js_sys::Reflect::set(
@@ -1902,13 +1915,13 @@ impl GlassWallet {
             storage
                 .claim(&hex::encode(service.wallet().identity()))
                 .map_err(error)?;
-            Ok(GlassWallet::new(service, storage).into())
+            Ok(ShieldedCsvWallet::new(service, storage).into())
         })
     }
 
     /// Reopen the shared keyfile during an automatic cross-tab reload,
     /// retaining this session's backup state when only lookup metadata changed.
-    pub async fn reopen(&self) -> Result<GlassWallet, JsValue> {
+    pub async fn reopen(&self) -> Result<ShieldedCsvWallet, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
@@ -1917,7 +1930,7 @@ impl GlassWallet {
             .reopen(Box::new(self.storage.clone()))
             .await
             .map_err(error)?;
-        Ok(GlassWallet::new(reopened, self.storage.clone()))
+        Ok(ShieldedCsvWallet::new(reopened, self.storage.clone()))
     }
 
     /// Restore the wallet the 12 backup `words` derive from its encrypted
@@ -1962,7 +1975,7 @@ impl GlassWallet {
     ///
     /// For the app's restore across tabs: the stored wallet looked at is the
     /// storage's unnamed one, whatever wallets a host has named, and no
-    /// record of a name (`glass_wallet_name_<identity>`) is checked.
+    /// record of a name (`shielded_csv_wallet_name_<identity>`) is checked.
     /// A host that names its wallets uses `restore`.
     pub fn restored_keyfile(network: JsValue, words: String, replace: bool) -> js_sys::Promise {
         console_error_panic_hook::set_once();
@@ -2004,9 +2017,9 @@ impl GlassWallet {
     /// stored the value for good, and one that cannot throws, since the
     /// wallet saves a signed state there before it submits it. A call that
     /// returns a promise is refused as a failed one. The wallet's keyfile
-    /// goes under `glass_wallet_keyfile`, a named wallet's under
-    /// `glass_wallet_keyfile_<name>` with `glass_wallet_name_<identity>`
-    /// beside it, and a gift account's under `glass_gift_<address>`. Keys
+    /// goes under `shielded_csv_wallet_keyfile`, a named wallet's under
+    /// `shielded_csv_wallet_keyfile_<name>` with `shielded_csv_wallet_name_<identity>`
+    /// beside it, and a gift account's under `shielded_csv_gift_<address>`. Keys
     /// are compared as written: the storage keeps them case-sensitive, as
     /// `localStorage` does, or wallets named `Alice` and `alice` share one
     /// entry (see `create`). A storage shared by several tabs or processes
@@ -2052,8 +2065,8 @@ impl GlassWallet {
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(None);
         };
-        let wallet =
-            glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).map_err(error)?;
+        let wallet = shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover)
+            .map_err(error)?;
         Ok(wallet.mnemonic().map(|m| m.to_string()))
     }
 
@@ -2118,7 +2131,7 @@ impl GlassWallet {
     /// `keyfile_owner` does.
     pub fn keyfile_identity(stored: String) -> Option<String> {
         let bytes = hex::decode(stored).ok()?;
-        let wallet = glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()?;
+        let wallet = shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()?;
         Some(hex::encode(wallet.identity()))
     }
 
@@ -2135,7 +2148,9 @@ impl GlassWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| hex::encode(wallet.identity())))
     }
@@ -2154,7 +2169,9 @@ impl GlassWallet {
         let network = parse_network(network)?;
         Ok(hex::decode(stored)
             .ok()
-            .and_then(|bytes| glass_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok())
+            .and_then(|bytes| {
+                shielded_csv_wallet::Wallet::from_keyfile_with(&bytes, keyfile_prover).ok()
+            })
             .filter(|wallet| network.check(wallet).is_ok())
             .map(|wallet| {
                 (0..wallet.addresses_issued())
@@ -2300,7 +2317,7 @@ impl GlassWallet {
                     .and_then(|(_, used)| used)
                     .map(|(account, used)| TipViaView {
                         account: account.to_owned(),
-                        claimed: used == glass_wallet::NamedUse::Claim,
+                        claimed: used == shielded_csv_wallet::NamedUse::Claim,
                     })
             } else {
                 None
@@ -2374,7 +2391,7 @@ impl GlassWallet {
 
     /// Payments handed to this wallet that failed because their sigil is not
     /// the first valid entry under its nullifier, oldest first, the last
-    /// [`glass_wallet::INCOMING_KEPT`]: `[{ coin, address, amount }]`, as
+    /// [`shielded_csv_wallet::INCOMING_KEPT`]: `[{ coin, address, amount }]`, as
     /// [`Self::incoming`]. The sender can send each again; one credited later
     /// leaves the list.
     pub fn failed_incoming(&self) -> Result<JsValue, JsValue> {
@@ -3088,7 +3105,7 @@ impl GlassWallet {
     /// before the card is sent; one the courier refuses is sent by a later
     /// `receive`. Returns the contact's id.
     pub async fn accept_introduction(&self, mailbox: String, name: String) -> Result<u32, JsValue> {
-        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
+        let mailbox = shielded_csv_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
@@ -3111,7 +3128,7 @@ impl GlassWallet {
         mailbox: String,
         hashes: Vec<String>,
     ) -> Result<bool, JsValue> {
-        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
+        let mailbox = shielded_csv_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let hashes = hashes
             .iter()
             .map(|hash| parse_hash32(hash))
@@ -3136,7 +3153,7 @@ impl GlassWallet {
         mailbox: String,
         hashes: Vec<String>,
     ) -> Result<bool, JsValue> {
-        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
+        let mailbox = shielded_csv_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
         let hashes = hashes
             .iter()
             .map(|hash| parse_hash32(hash))
@@ -3348,13 +3365,13 @@ impl GlassWallet {
             Ok(match listed {
                 None => None,
                 Some(ListedInput::Received { contact, hash }) => {
-                    Some(Listed::Received(glass_wallet::contacts::RequestId {
+                    Some(Listed::Received(shielded_csv_wallet::contacts::RequestId {
                         hash: parse_hash32(&hash)?,
                         from: contact,
                     }))
                 }
                 Some(ListedInput::Introduced { card, hash }) => Some(Listed::Introduced {
-                    card: glass_core::resource::id::MailboxId(parse_hash32(&card)?),
+                    card: shielded_csv_core::resource::id::MailboxId(parse_hash32(&card)?),
                     hash: parse_hash32(&hash)?,
                 }),
             })
@@ -3395,7 +3412,7 @@ impl GlassWallet {
                     note: None,
                 })
             })
-            .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
+            .collect::<Result<Vec<_>, shielded_csv_wallet::service::Error>>()
             .map_err(refused)?;
         let paid = service
             .borrow_mut()
@@ -3515,7 +3532,7 @@ impl GlassWallet {
     }
 
     /// Finish the sweep of the gift account `secret` names, once it is signed
-    /// (`prepare_gift_sweep`, then `GlassGiftSweep.sign`, which fixes the
+    /// (`prepare_gift_sweep`, then `ShieldedCsvGiftSweep.sign`, which fixes the
     /// wallet it pays): publish it and deliver its proof, as `pay` waits for
     /// `timeout_ms`; the receiving wallet then pulls with `receive`. It
     /// never signs. A sweep that holds no signature, or whose signature the
@@ -3553,8 +3570,8 @@ impl GlassWallet {
                 })
                 .await;
             if let Err(
-                glass_wallet::service::Error::NothingToSweep
-                | glass_wallet::service::Error::AlreadySwept,
+                shielded_csv_wallet::service::Error::NothingToSweep
+                | shielded_csv_wallet::service::Error::AlreadySwept,
             ) = &swept
             {
                 let _ = storage.clear();
@@ -3599,14 +3616,14 @@ impl GlassWallet {
             let prepared = account.prepare_gift_sweep().await;
             if matches!(
                 &prepared,
-                Err(glass_wallet::service::Error::NothingToSweep
-                    | glass_wallet::service::Error::AlreadySwept)
+                Err(shielded_csv_wallet::service::Error::NothingToSweep
+                    | shielded_csv_wallet::service::Error::AlreadySwept)
             ) {
                 let _ = storage.clear();
             }
             let sweep = prepared
                 .map_err(gift_error)?
-                .map(|prepared| GlassGiftSweep {
+                .map(|prepared| ShieldedCsvGiftSweep {
                     prepared: Some(prepared),
                     chain,
                     network: network_id,
@@ -3784,7 +3801,7 @@ impl GlassWallet {
 
     /// Maximum file size of a supported detached handoff in bytes.
     pub fn max_handoff_file_bytes() -> usize {
-        glass_wallet::message::DetachedHandoff::MAX_TEXT_BYTES
+        shielded_csv_wallet::message::DetachedHandoff::MAX_TEXT_BYTES
     }
 
     /// Hand sent payment `payment`'s coin over — pending its sigil while the
@@ -3901,11 +3918,11 @@ impl GlassWallet {
     /// `payment` makes of it, which refuses a status without the bridge's
     /// key, or without a Lightning payout service URL that is a service base
     /// URL, or whose policy does not parse, or one longer than the wallet
-    /// reads (64 KiB, `glass_wallet::bridge::MAX_RESPONSE_BYTES`). Withdraw
+    /// reads (64 KiB, `shielded_csv_wallet::bridge::MAX_RESPONSE_BYTES`). Withdraw
     /// offers both routes or neither, so the browser offers Withdraw only
     /// for a status this accepts. Static.
     pub fn usable_bridge_status(body: String) -> bool {
-        glass_wallet::bridge::parse_status(body.as_bytes()).is_ok()
+        shielded_csv_wallet::bridge::parse_status(body.as_bytes()).is_ok()
     }
 
     /// Whether a Lightning service's standing request is signed for this
@@ -4005,10 +4022,10 @@ impl GlassWallet {
         };
         // Longer, and its instructions would not fit in the note
         // `pay_lightning` sends: refused before the pad opens, as there.
-        if invoice.trim().len() > glass_wallet::lightning::MAX_INVOICE_CHARS {
+        if invoice.trim().len() > shielded_csv_wallet::lightning::MAX_INVOICE_CHARS {
             return Err(error(format!(
                 "a Lightning invoice paid through the payout service is at most {} characters",
-                glass_wallet::lightning::MAX_INVOICE_CHARS
+                shielded_csv_wallet::lightning::MAX_INVOICE_CHARS
             )));
         }
         let now = (js_sys::Date::now() / 1000.0) as u64;
@@ -4312,11 +4329,11 @@ impl GlassWallet {
         let open = service.borrow().withdrawals_to_claim(&unheld);
         // The named withdrawal's claim, if its bridge refuses it for its
         // token, is made once more with the spare one.
-        let token_refused = |result: &Result<_, glass_wallet::service::Error>| {
+        let token_refused = |result: &Result<_, shielded_csv_wallet::service::Error>| {
             matches!(
                 result,
-                Err(glass_wallet::service::Error::Bridge(
-                    glass_wallet::bridge::ClientError::Token(_),
+                Err(shielded_csv_wallet::service::Error::Bridge(
+                    shielded_csv_wallet::bridge::ClientError::Token(_),
                 ))
             )
         };
@@ -4353,7 +4370,9 @@ impl GlassWallet {
             .iter()
             .map(|w| {
                 let reason = match &w.outcome {
-                    Some(glass_wallet::WithdrawalOutcome::Rejected(reason)) => Some(reason.clone()),
+                    Some(shielded_csv_wallet::WithdrawalOutcome::Rejected(reason)) => {
+                        Some(reason.clone())
+                    }
                     _ => None,
                 };
                 View {
@@ -4412,15 +4431,15 @@ impl GlassWallet {
             .map(|w| {
                 matches!(
                     w.outcome,
-                    Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
+                    Some(shielded_csv_wallet::WithdrawalOutcome::Recorded { .. })
                 )
             })
             .ok_or_else(|| error("not a withdrawal of this wallet"))?;
-        let token_refused = |result: &Result<_, glass_wallet::service::Error>| {
+        let token_refused = |result: &Result<_, shielded_csv_wallet::service::Error>| {
             matches!(
                 result,
-                Err(glass_wallet::service::Error::Bridge(
-                    glass_wallet::bridge::ClientError::Token(_),
+                Err(shielded_csv_wallet::service::Error::Bridge(
+                    shielded_csv_wallet::bridge::ClientError::Token(_),
                 ))
             )
         };
@@ -4865,7 +4884,7 @@ impl GlassWallet {
         timeout_ms: u32,
     ) -> Result<JsValue, JsValue> {
         let escrow = escrow
-            .map(|hex| parse_hash32(&hex).map(glass_core::resource::id::Address))
+            .map(|hex| parse_hash32(&hex).map(shielded_csv_core::resource::id::Address))
             .transpose()?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -4918,7 +4937,7 @@ impl GlassWallet {
             /// was escrowed with, to which alone its secret goes.
             escrowed: Option<String>,
         }
-        let view = |r#type, handle, escrow: glass_core::resource::id::Address| View {
+        let view = |r#type, handle, escrow: shielded_csv_core::resource::id::Address| View {
             r#type,
             handle,
             escrow: hex::encode(escrow.to_bytes()),
@@ -5132,7 +5151,7 @@ impl GlassWallet {
             amount: u64,
             tipped_at: u64,
             expires_at: u64,
-            state: glass_wallet::names::TipState,
+            state: shielded_csv_wallet::names::TipState,
             payout: Option<PayoutView>,
         }
         let views: Vec<View> = tips
@@ -5287,7 +5306,7 @@ impl GlassWallet {
 }
 
 /// Collected payouts as the web app reads them.
-fn payouts_js(payouts: Vec<glass_wallet::service::Payout>) -> Result<JsValue, JsValue> {
+fn payouts_js(payouts: Vec<shielded_csv_wallet::service::Payout>) -> Result<JsValue, JsValue> {
     to_js(&payout_views(payouts))
 }
 
@@ -5310,7 +5329,7 @@ struct CollectedPayout {
     names_code: Option<&'static str>,
 }
 
-fn payout_views(payouts: Vec<glass_wallet::service::Payout>) -> Vec<CollectedPayout> {
+fn payout_views(payouts: Vec<shielded_csv_wallet::service::Payout>) -> Vec<CollectedPayout> {
     payouts
         .into_iter()
         .map(|payout| {

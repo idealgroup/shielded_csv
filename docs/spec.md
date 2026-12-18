@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 14 Dec 2026*
+*Last revised: 17 Dec 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -1352,7 +1352,7 @@ The outer envelope does not carry its mode. A wallet first tries base mode, then
 Leaking a sender’s key reveals none of the messages it sent, since the ephemeral key behind each $\mathsf{enc}$ is discarded. A card key is also the key its owner receives under, so its leak reveals what the contact sent to that card, and lets its holder forge messages to that card and move the relationship to a card of its own with a contact update; the owner then has to introduce itself again. Every key derives from the seed, so a leaked seed reveals every message the wallet received.
 
 **Direct handoff files.** A detached handoff is the ASCII prefix
-`glass-handoff-v1:` followed by lowercase hexadecimal for
+`shielded-csv-handoff-v1:` followed by lowercase hexadecimal for
 `salt ‖ selector ‖ enc ‖ ct`. Imports also accept a single trailing LF or
 CRLF, so a redirected CLI export can be passed directly to either wallet.
 The salt is 16 fresh random bytes and the selector is the 32-byte BIP340

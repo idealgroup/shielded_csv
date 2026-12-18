@@ -8,7 +8,7 @@
     <script>
         // The appearance chosen in Settings (theme.js), before the first paint.
         try {
-            var theme = localStorage.getItem("glass_theme");
+            var theme = localStorage.getItem("shielded_csv_theme");
             if (theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.classList.add("dark");
         } catch (e) {}
     </script>
@@ -21,9 +21,9 @@
     <meta name="apple-mobile-web-app-capable" content="no">
     <link rel="manifest" href="/manifest.json">
     <link rel="preload" href="{{wasm}}" as="fetch" type="application/wasm" crossorigin fetchpriority="high">
-    <link rel="preload" href="/fonts/glass-sans-400.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/glass-sans-500.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="preload" href="/fonts/glass-sans-600.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/shielded-sans-400.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/shielded-sans-500.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/shielded-sans-600.woff2" as="font" type="font/woff2" crossorigin>
     <style>{{css}}</style>
     {{modulepreload}}
     <link rel="preconnect" href="https://mempool.space" crossorigin>
@@ -33,14 +33,14 @@
         // first paint. A stored wallet still marked unused (made in the
         // background on a login screen) shows the login again.
         try {
-            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash)) {
+            if ((localStorage.getItem("shielded_csv_wallet_keyfile") !== null && localStorage.getItem("shielded_csv_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash)) {
                 document.documentElement.classList.add("returning");
             }
         } catch (e) {
             document.documentElement.classList.add("wallet-storage-blocked");
         }
         try {
-            if (sessionStorage.getItem("glass_gift_landing") !== null) document.documentElement.classList.add("returning");
+            if (sessionStorage.getItem("shielded_csv_gift_landing") !== null) document.documentElement.classList.add("returning");
         } catch (e) {}
     </script>
     <style>.returning .prerendered { display: none; }</style>

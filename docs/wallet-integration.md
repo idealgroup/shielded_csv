@@ -21,14 +21,14 @@ the wallet and the prover, and the API the wallet calls.
 
 ## 1. What the wallet is
 
-A Rust workspace ("Glass Coins") with a JavaScript front end.
+A Rust workspace ("Shielded CSV") with a JavaScript front end.
 
 | Crate | Role |
 |---|---|
-| `glass-core` | ledger, trees, hashes, the relations |
-| `glass-wallet` | the account state machine, clients for publisher, vRPC, courier, bridge |
-| `glass-wallet-wasm` | wasm-bindgen bindings over the wallet (`create`, `pay`, `publish`, `ratchet`, `receive`, `withdraw`) |
-| `glass-node`, `glass-cli` | data layer, publisher, validator, bridge; the command line |
+| `shielded-csv-core` | ledger, trees, hashes, the relations |
+| `shielded-csv-wallet` | the account state machine, clients for publisher, vRPC, courier, bridge |
+| `shielded-csv-wallet-wasm` | wasm-bindgen bindings over the wallet (`create`, `pay`, `publish`, `ratchet`, `receive`, `withdraw`) |
+| `shielded-csv-node`, `shielded-csv-cli` | data layer, publisher, validator, bridge; the command line |
 
 Wallet logic is already Rust and already builds for `wasm32`, on the
 stable toolchain, single-threaded, size-optimised, with C dependencies
@@ -122,7 +122,7 @@ that accepts everything. `Account { state, proof }` generalises to a
 statement with its proof.
 
 ```rust
-// glass-core
+// shielded-csv-core
 pub trait ProofSystem {
     type Proof: Clone + Serialize + DeserializeOwned;
 
@@ -149,7 +149,7 @@ pub type Coin<P>     = Proven<CoinStatement, P>;
 - **The checkers stay.** The mock is `impl ProofSystem for Mock`, its
   proof the marker, each method a call to the existing checker.
 - **The real prover is a second implementation**, in an adapter crate
-  depending on `glass-core`, `morps-scsv` and `morps`. Each method turns
+  depending on `shielded-csv-core`, `morps-scsv` and `morps`. Each method turns
   the wallet's witness into the matching transition's witness, fills the
   step and proves. Child slots, fillers, the key bundle and the decider
   are private to it.
@@ -172,7 +172,7 @@ executable specification the real prover is held to.
 | `Wallet` and its service gain the type parameter | signatures |
 | Relation calls go through the proof system | 4 `advance` sites, about 30 lines on coin proofs and prepared sigils |
 | Proofs stop being `Copy` | a few clones; the mock's markers may stay `Copy` |
-| One alias in `glass-wallet-wasm` | one line |
+| One alias in `shielded-csv-wallet-wasm` | one line |
 
 Real proofs are bytes in the keyfile and in courier handoffs. A proof
 file is the proof plus its header: `A`'s is 96,226 B (a 95,704 B proof),

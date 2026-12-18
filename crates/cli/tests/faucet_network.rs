@@ -1,9 +1,9 @@
-//! `glass faucet network`, run as a child process. It has a test file of its
+//! `shielded_csv faucet network`, run as a child process. It has a test file of its
 //! own because a process being started briefly holds a copy of every file
 //! its parent has open: beside the faucet tests it kept their `faucet.lock`
 //! held after the faucet had closed it.
 
-/// `glass faucet network` prints the identity of the network the main
+/// `shielded_csv faucet network` prints the identity of the network the main
 /// demo's config names, opening no wallet: the same on every run, and
 /// another under another nonce or marker, as the deploy that compares it
 /// with the host's record needs (deploy/install-node.sh). The config's
@@ -11,29 +11,32 @@
 /// for it, which the L1-sequenced identity does not cover.
 #[test]
 fn faucet_network_prints_the_configs_network_identity() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-network-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-faucet-network-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let config = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins.toml"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/shielded_csv.toml"),
     )
     .unwrap()
-    .replace("/var/lib/glasscoins/", &format!("{}/", dir.display()))
+    .replace("/var/lib/shieldedcsv/", &format!("{}/", dir.display()))
     .replace(
         "\"VALIDATOR_SERVICE_KEY\"",
         &format!(
             "\"{}\"",
             hex::encode(
-                glass_core::testing::test_service_key(5)
+                shielded_csv_core::testing::test_service_key(5)
                     .public_key()
                     .to_bytes()
             )
         ),
     );
     let identity = |config: &str| {
-        let path = dir.join("glass_coins.toml");
+        let path = dir.join("shielded_csv.toml");
         std::fs::write(&path, config).unwrap();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .args(["faucet", "--config"])
             .arg(&path)
             .arg("network")

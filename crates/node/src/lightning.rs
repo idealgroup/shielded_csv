@@ -1,5 +1,5 @@
 //! LND REST payment transport, used by the Lightning payout service
-//! (`glass lightning`). Payment history is part of recovery state: operators must
+//! (`shielded_csv lightning`). Payment history is part of recovery state: operators must
 //! retain it and use a dedicated node for the service's payments.
 
 use std::path::PathBuf;
@@ -115,7 +115,7 @@ impl Lnd {
     /// Connect to LND on `network`, and check it is synced. With `chain`,
     /// LND's tip block is also checked against that backend's block at the
     /// same height, which tells Mutinynet from other custom signets: the
-    /// caller passes it when LND is on the chain the Glass DA layer uses.
+    /// caller passes it when LND is on the chain the Shielded CSV DA layer uses.
     pub async fn connect(
         config: &LndConfig,
         network: Network,
@@ -204,7 +204,7 @@ impl Lnd {
         if let Some(chain) = chain {
             anyhow::ensure!(
                 chain.block_hash(height).await?.to_string() == block_hash,
-                "LND and the Glass DA backend are on different chains"
+                "LND and the Shielded CSV DA backend are on different chains"
             );
         }
         let node_id = info
@@ -548,7 +548,7 @@ impl Lnd {
         }
         // LND refuses an amount alongside an invoice that names its own; the
         // caller checked it names exactly `amount`.
-        let named = glass_core::lightning::parse_lightning_invoice(invoice, None, 0)
+        let named = shielded_csv_core::lightning::parse_lightning_invoice(invoice, None, 0)
             .map_err(|e| anyhow::anyhow!("stored Lightning invoice is invalid: {e}"))?
             .amount_msat;
         match named {
@@ -1199,8 +1199,10 @@ mod tests {
             }))
             .route("/block-height/5", get(move || { let hash = expected_hash.clone(); async move { hash } }))
         ).await;
-        let macaroon_file =
-            std::env::temp_dir().join(format!("glass-lnd-startup-{}.macaroon", std::process::id()));
+        let macaroon_file = std::env::temp_dir().join(format!(
+            "shielded-csv-lnd-startup-{}.macaroon",
+            std::process::id()
+        ));
         std::fs::write(&macaroon_file, b"test macaroon").unwrap();
         let config = LndConfig {
             endpoint: url.clone(),
@@ -1254,7 +1256,7 @@ mod tests {
         ))
         .await;
         let macaroon_file = std::env::temp_dir().join(format!(
-            "glass-lnd-redirect-{}.macaroon",
+            "shielded-csv-lnd-redirect-{}.macaroon",
             std::process::id()
         ));
         std::fs::write(&macaroon_file, b"test macaroon").unwrap();
@@ -1578,8 +1580,8 @@ mod tests {
         .await;
         let lnd = Lnd::test_at(&url, Network::Signet);
         let invoice =
-            glass_core::testing::lightning_invoice(Network::Signet, [7; 32], 1, 3_600, None);
-        let hash = glass_core::lightning::parse_lightning_invoice(&invoice, None, 0)
+            shielded_csv_core::testing::lightning_invoice(Network::Signet, [7; 32], 1, 3_600, None);
+        let hash = shielded_csv_core::lightning::parse_lightning_invoice(&invoice, None, 0)
             .unwrap()
             .payment_hash;
         assert!(
@@ -1794,7 +1796,7 @@ mod tests {
         );
         assert!(lnd.holds(&hash).await.unwrap());
         assert_eq!(lnd.lookup(&hash, 5_000, 10).await.unwrap(), paid);
-        let invoice = glass_core::testing::lightning_invoice(
+        let invoice = shielded_csv_core::testing::lightning_invoice(
             Network::Signet,
             preimage,
             1,

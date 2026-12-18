@@ -38,7 +38,7 @@
 //!   at most one transaction whatever fails in between.
 //!
 //! The paid set is keyed by the withdrawal key, a hash of the coin's whole
-//! leaf ([`glass_core::claim::withdrawal::withdrawal_key`]), so one coin is
+//! leaf ([`shielded_csv_core::claim::withdrawal::withdrawal_key`]), so one coin is
 //! paid once however it is proved, and no other sender's coin can occupy its
 //! key. Every record is appended to `withdrawals.jsonl` under the data dir
 //! before it takes effect, and reloaded on start; a node without a data dir
@@ -108,20 +108,20 @@ use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
-use glass_core::claim::coin::{CoinHandoff, PendingCoin};
-use glass_core::claim::sigil::{ReceiptKey, Signature};
-use glass_core::claim::withdrawal::{
+use shielded_csv_core::claim::coin::{CoinHandoff, PendingCoin};
+use shielded_csv_core::claim::sigil::{ReceiptKey, Signature};
+use shielded_csv_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WindowShut, WithdrawalClaim, WithdrawalPolicy,
     WithdrawalWindow,
 };
-use glass_core::hash::Digest;
-use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
-use glass_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
-use glass_core::relations::coin::SentCoin;
-use glass_core::relations::landing::{Landing, next};
-use glass_core::relations::prepare::PrepareStatement;
-use glass_core::relations::{AccountProver, Mock};
-use glass_core::vrpc::{self, VrpcService};
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::ledger::serving::{WithLedger, consistency_between_roots};
+use shielded_csv_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
+use shielded_csv_core::relations::coin::SentCoin;
+use shielded_csv_core::relations::landing::{Landing, next};
+use shielded_csv_core::relations::prepare::PrepareStatement;
+use shielded_csv_core::relations::{AccountProver, Mock};
+use shielded_csv_core::vrpc::{self, VrpcService};
 use std::collections::{BTreeMap, HashSet};
 
 /// Basename of the JSON-lines log the bridge persists to.
@@ -156,7 +156,12 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// validator's a service signature (idealgroup/shielded_csv#318, "Receipt").
 /// Version 11 holds sigils anchored by their anchor's leaf count.
 /// Version 12 holds sigils with a 16-byte tag.
-const STORE_FORMAT: u32 = 12;
+/// Version 13 holds the post gate's record of issuance under the
+/// `shielded_csv withdrawal gate account` label, with its token key derived
+/// under `shielded_csv withdrawal token key` ([`crate::gate`]): read as this
+/// version, an earlier store's record names no account this gate hashes, so
+/// each could be issued a second batch.
+const STORE_FORMAT: u32 = 13;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -580,7 +585,7 @@ impl<P: AccountProver> Store<P> {
             LogEntry::Closed {
                 closes, ordinal, ..
             } => {
-                if glass_core::date::parse_date(&closes).is_none() {
+                if shielded_csv_core::date::parse_date(&closes).is_none() {
                     return Err(invalid("bad closing day"));
                 }
                 // Resolved once: a second point for a day would move it.
@@ -671,7 +676,9 @@ impl<P: AccountProver> Store<P> {
 
 /// The anchor of the excluded point a pending coin's prepare proof states:
 /// a newer proof for the same sigil excludes through a later one.
-fn anchor_of<P: AccountProver>(pending: &PendingCoin<P>) -> Option<glass_core::ledger::LedgerRef> {
+fn anchor_of<P: AccountProver>(
+    pending: &PendingCoin<P>,
+) -> Option<shielded_csv_core::ledger::LedgerRef> {
     match pending.coin.prepared.statement {
         PrepareStatement::Sigil { excluded, .. } => Some(excluded.anchor),
         PrepareStatement::Finalised(_) => None,
@@ -808,15 +815,15 @@ impl ClosingPoint {
 /// The deadline of a window whose last day is `closes` (`YYYY-MM-DD`):
 /// [`CLAIM_GRACE_SECS`] after that day ends.
 fn deadline_of(closes: &str) -> Option<u64> {
-    let day = glass_core::date::parse_date(closes)?;
-    Some((u64::from(day) + 1) * glass_core::date::DAY_SECS + CLAIM_GRACE_SECS)
+    let day = shielded_csv_core::date::parse_date(closes)?;
+    Some((u64::from(day) + 1) * shielded_csv_core::date::DAY_SECS + CLAIM_GRACE_SECS)
 }
 
 /// The last day, as `YYYY-MM-DD`, of the window whose deadline is
 /// `deadline` ([`deadline_of`]).
 fn closes_of(deadline: u64) -> String {
-    let end = deadline.saturating_sub(CLAIM_GRACE_SECS) / glass_core::date::DAY_SECS;
-    glass_core::date::date_of_day(u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX))
+    let end = deadline.saturating_sub(CLAIM_GRACE_SECS) / shielded_csv_core::date::DAY_SECS;
+    shielded_csv_core::date::date_of_day(u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX))
 }
 
 impl std::fmt::Display for SubmitError {
@@ -1738,7 +1745,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         slot: usize,
         record: &Record<P>,
         outcome: Outcome<P>,
-        scan: &glass_core::ledger::SharedLedger<S>,
+        scan: &shielded_csv_core::ledger::SharedLedger<S>,
         settled: &mut Settled,
     ) -> io::Result<()> {
         // A submit may have replaced this snapshot while settlement awaited
@@ -2794,7 +2801,7 @@ where
     S: SigilStore + Send + 'static,
     P: BridgeProver,
 {
-    let Some(claim) = glass_core::wire::decode_exact::<WithdrawalClaim<P>>(body) else {
+    let Some(claim) = shielded_csv_core::wire::decode_exact::<WithdrawalClaim<P>>(body) else {
         return (StatusCode::BAD_REQUEST, "not a withdrawal claim").into_response();
     };
     match bridge.submit_with(claim, token).await {
@@ -2873,27 +2880,27 @@ where
 mod tests {
     use super::*;
     use crate::publications::{PublishedBlock, PublishedTx};
-    use glass_core::account::ExcludedPoint;
-    use glass_core::claim::coin::Coin;
-    use glass_core::claim::sigil::Nullifier;
-    use glass_core::claim::sigil::{PublisherKey, Receipt, Sigil};
-    use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
-    use glass_core::ledger::LedgerRef;
-    use glass_core::ledger::accumulator::{
+    use secp256k1::SecretKey;
+    use shielded_csv_core::account::ExcludedPoint;
+    use shielded_csv_core::claim::coin::Coin;
+    use shielded_csv_core::claim::sigil::Nullifier;
+    use shielded_csv_core::claim::sigil::{PublisherKey, Receipt, Sigil};
+    use shielded_csv_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
+    use shielded_csv_core::ledger::LedgerRef;
+    use shielded_csv_core::ledger::accumulator::{
         Accumulator, AppendOnlyAccumulator, Finalisations, InclusionAccumulator,
     };
-    use glass_core::relations::prepare::PrepareWitness;
-    use glass_core::relations::{AccountProver, Mock};
-    use glass_core::resource::id::IDSeed;
-    use glass_core::resource::value::Value;
-    use glass_core::testing::{
+    use shielded_csv_core::relations::prepare::PrepareWitness;
+    use shielded_csv_core::relations::{AccountProver, Mock};
+    use shielded_csv_core::resource::id::IDSeed;
+    use shielded_csv_core::resource::value::Value;
+    use shielded_csv_core::testing::{
         SEED, bundle, bundle_on, genesis_account_at, ledger_ref, range_vrpc, refresh_account_stub,
         sigil, sigil_anchored,
     };
-    use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
-    use secp256k1::SecretKey;
+    use shielded_csv_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
-    const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
+    const B: u32 = shielded_csv_core::parameters::UNIQUENESS_WINDOW;
     const MOCK: Mock = Mock {
         uniqueness_window: B,
     };
@@ -3157,7 +3164,7 @@ mod tests {
 
     /// The pending coin for `coins[index]` of the genesis account of
     /// `seed`, proved under `window`, its sigil anchored at `vrpc`'s tip
-    /// ([`glass_core::testing::pending_coins`]). One key and one pending
+    /// ([`shielded_csv_core::testing::pending_coins`]). One key and one pending
     /// tree whatever the tip, so a later call re-signs the same coins.
     fn pending_at<S: SigilStore>(
         vrpc: &VrpcService<S>,
@@ -3170,7 +3177,7 @@ mod tests {
             let ledger = vrpc.ledger().lock().unwrap();
             ledger.ledger_ref_of(&ledger.root()).unwrap()
         };
-        glass_core::testing::pending_coins(seed, coins, window, tip, &publisher())
+        shielded_csv_core::testing::pending_coins(seed, coins, window, tip, &publisher())
             .swap_remove(index)
     }
 
@@ -3181,7 +3188,7 @@ mod tests {
         let root = vrpc.ledger().lock().unwrap().tip();
         let (id, _) = genesis_account_at(IDSeed([5u8; 32]), LedgerRef::genesis());
         let sigil = id.genesis_privkey().sign_account_state(
-            &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+            &shielded_csv_core::claim::sigil::AccountStateCommitment([7; 32]),
             &root,
             [0; 16],
         );
@@ -3409,7 +3416,7 @@ mod tests {
                 unreachable!("a pending coin's statement names its sigil");
             };
             let (q, anchor) = excluded_through;
-            let newer = glass_core::testing::pending_coins_over(
+            let newer = shielded_csv_core::testing::pending_coins_over(
                 IDSeed([5; 32]),
                 &[coin],
                 window,
@@ -3501,7 +3508,8 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("glass-bridge-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("shielded-csv-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -4082,7 +4090,7 @@ mod tests {
 
     #[test]
     fn claim_log_excludes_other_openers_and_reopens_after_release() {
-        const CHILD_DIR: &str = "GLASS_TEST_BRIDGE_LOCK_DIR";
+        const CHILD_DIR: &str = "SHIELDED_CSV_TEST_BRIDGE_LOCK_DIR";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             assert!(
                 matches!(Store::<Mock>::open(Some(Path::new(&dir)), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
@@ -4615,7 +4623,7 @@ mod tests {
     async fn a_pending_claim_settles_by_its_entry_whatever_its_sigils_signature() {
         let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
         let (vrpc, mut pending, sigil_bundle) = sender(&[coin], 0);
-        pending.sigil = glass_core::testing::with_bad_response(pending.sigil);
+        pending.sigil = shielded_csv_core::testing::with_bad_response(pending.sigil);
         pending.receipt = Receipt::L1(publisher().receipt(&pending.sigil));
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
@@ -4808,7 +4816,7 @@ mod tests {
         let root = full.ledger().lock().unwrap().tip();
         let (id, _) = genesis_account_at(IDSeed([5; 32]), LedgerRef::genesis());
         let recurrence = id.genesis_privkey().sign_account_state(
-            &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+            &shielded_csv_core::claim::sigil::AccountStateCommitment([7; 32]),
             &root,
             [0; 16],
         );
@@ -5076,7 +5084,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_log_reopens_only_under_a_prover_that_decides_its_claims() {
-        use glass_core::testing::Shim;
+        use shielded_csv_core::testing::Shim;
         let accepting = Shim {
             mock: MOCK,
             rejects: false,
@@ -5199,7 +5207,7 @@ mod tests {
         // a later valid completed proof replaces it.
         let mut without_evidence = claim.clone();
         if let CoinHandoff::Coin(proof) = &mut without_evidence.handoff {
-            let finalisation = glass_core::account::Finalisation {
+            let finalisation = shielded_csv_core::account::Finalisation {
                 pending: proof.prepared.statement.pending(),
                 published: LedgerRef::genesis(),
             };
@@ -5274,7 +5282,7 @@ mod tests {
         };
         bridge.submit(claim.clone()).await.unwrap();
         // Well past `A` blocks beyond the sigil's anchor.
-        let a = glass_core::parameters::MAX_ANCHOR_AGE;
+        let a = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
         for height in 2..(a + 10) {
             // Anchored at the current root: consensus refuses a sigil whose
             // anchor is more than `A` blocks old.
@@ -5432,7 +5440,7 @@ mod tests {
         let record = get(format!("claims/{}", hex::encode(claim.key()))).await;
         let again: serde_json::Value = reqwest::Client::new()
             .post(format!("{url}/claims"))
-            .body(glass_core::wire::encode(&claim))
+            .body(shielded_csv_core::wire::encode(&claim))
             .send()
             .await
             .unwrap()
@@ -5565,7 +5573,7 @@ mod tests {
         );
         let failed = http
             .post(format!("{url}/claims"))
-            .body(glass_core::wire::encode(&claim))
+            .body(shielded_csv_core::wire::encode(&claim))
             .send()
             .await
             .unwrap();
@@ -5584,7 +5592,7 @@ mod tests {
 
         let response = http
             .post(format!("{url}/claims"))
-            .body(glass_core::wire::encode(&claim))
+            .body(shielded_csv_core::wire::encode(&claim))
             .send()
             .await
             .unwrap();
@@ -5605,7 +5613,7 @@ mod tests {
 
         let response = http
             .post(format!("{url}/claims"))
-            .body(glass_core::wire::encode(&claim))
+            .body(shielded_csv_core::wire::encode(&claim))
             .send()
             .await
             .unwrap();
@@ -5668,7 +5676,7 @@ mod tests {
                 };
                 let dir = temp_dir(&format!("replace-{mode}-{completed}"));
                 let index = PublicationIndex::default();
-                let a = glass_core::parameters::MAX_ANCHOR_AGE;
+                let a = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
                 // The competed case models a competing account copy whose
                 // sigil lands at the last block the old anchor could use:
                 // it supersedes nothing, and the old sigil, never landed,
@@ -5905,7 +5913,7 @@ mod tests {
                 };
                 let dir = temp_dir(&format!("held-policy-{mode}-{completed}"));
                 let index = PublicationIndex::default();
-                let a = glass_core::parameters::MAX_ANCHOR_AGE;
+                let a = shielded_csv_core::parameters::MAX_ANCHOR_AGE;
                 // The competed case models a competing account copy whose
                 // sigil lands at the last block the old anchor could use:
                 // it supersedes nothing, and the old sigil, never landed,
@@ -6073,7 +6081,7 @@ mod tests {
     #[tokio::test]
     async fn new_withdrawals_are_judged_by_the_window_and_the_closing_point() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(Some("2026-12-25"), Some("2026-12-31")).unwrap();
         let coin = |i: u8| withdrawal(p2wpkh(i), i, 5_000, i);
         let claim_of = |opening: &WithdrawalOpening, pending: &PendingCoin| WithdrawalClaim {
@@ -6123,7 +6131,7 @@ mod tests {
         let post = |claim: WithdrawalClaim| {
             let request = http
                 .post(format!("{url}/claims"))
-                .body(glass_core::wire::encode(&claim));
+                .body(shielded_csv_core::wire::encode(&claim));
             async move {
                 let response = request.send().await.unwrap();
                 (response.status().as_u16(), response.text().await.unwrap())
@@ -6312,7 +6320,7 @@ mod tests {
         .unwrap();
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
         let (vrpc, pending, _) = sender(&[coin], 0);
-        let claim = glass_core::wire::encode(&WithdrawalClaim {
+        let claim = shielded_csv_core::wire::encode(&WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
         });
@@ -6362,7 +6370,7 @@ mod tests {
     #[tokio::test]
     async fn the_closing_point_is_pinned_once_and_kept_across_restarts() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
         let mut vrpc = range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
@@ -6439,7 +6447,7 @@ mod tests {
     #[tokio::test]
     async fn the_closing_point_waits_for_a_lagging_scan() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
         let due = day("2027-01-01") + CLAIM_GRACE_SECS;
         let mut vrpc = range_vrpc();
@@ -6491,7 +6499,7 @@ mod tests {
         let url = crate::testing::spawn_router(router(bridge.clone())).await;
         let response = reqwest::Client::new()
             .post(format!("{url}/claims"))
-            .body(glass_core::wire::encode(&pending_claim))
+            .body(shielded_csv_core::wire::encode(&pending_claim))
             .send()
             .await
             .unwrap();
@@ -6614,7 +6622,7 @@ mod tests {
     /// rewind is about to take away.
     #[tokio::test]
     async fn the_closing_point_waits_for_a_rewind_under_way() {
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
         let due = day("2027-01-01") + CLAIM_GRACE_SECS;
         let mut vrpc = range_vrpc();
@@ -6655,7 +6663,7 @@ mod tests {
     #[tokio::test]
     async fn after_the_close_a_pending_coin_needs_its_own_publication() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
         let (expired_opening, expired_coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
         let (held_opening, held_coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
@@ -6754,7 +6762,7 @@ mod tests {
     /// that point is still refused, named by the original closing day.
     #[tokio::test]
     async fn a_held_claim_is_judged_by_its_own_deadline_after_the_window_changes() {
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let (opening, coin) = withdrawal(p2wpkh(4), 4, 5_000, 4);
         let mut vrpc = range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
@@ -6814,7 +6822,7 @@ mod tests {
     /// ledger's retained blocks: it is not judged again. A replacement is.
     #[tokio::test]
     async fn a_repeated_claim_is_answered_after_its_evidence_ages_out() {
-        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let day = |date| u64::from(shielded_csv_core::date::parse_date(date).unwrap()) * 86_400;
         let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
         let (opening, coin) = withdrawal(p2wpkh(3), 3, 5_000, 3);
         let mut vrpc = Vrpc::new(VrpcConfig {

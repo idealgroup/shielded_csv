@@ -2,8 +2,8 @@
 // can infer that its return without a callback interrupted that attempt.
 // Keep its public request record in sessionStorage too, so a callback can
 // still be attached when the shared Activity row was removed elsewhere.
-export const FAUCET_ATTEMPT_KEY = "glass_faucet_attempt";
-export const FAUCET_SUBMISSION_LOCK = "glass-faucet-submit";
+export const FAUCET_ATTEMPT_KEY = "shielded_csv_faucet_attempt";
+export const FAUCET_SUBMISSION_LOCK = "shielded-csv-faucet-submit";
 
 export function faucetCoordinationAvailable(locks) {
   return typeof locks?.request === "function" && typeof locks?.query === "function";

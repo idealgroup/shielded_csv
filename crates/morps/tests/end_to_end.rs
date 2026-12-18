@@ -5,13 +5,13 @@
 
 mod history;
 
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, ProofSystem, UNIQUENESS_WINDOW};
-use glass_morps::network::NetworkProver;
+use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE, ProofSystem, UNIQUENESS_WINDOW};
+use shielded_csv_morps::network::NetworkProver;
 
 #[test]
 fn the_wallet_histories_are_proved_and_decided() {
-    let (bytes, key) = glass_morps::keygen().unwrap();
-    assert_eq!(glass_morps::family_key(&bytes).unwrap(), key);
+    let (bytes, key) = shielded_csv_morps::keygen().unwrap();
+    assert_eq!(shielded_csv_morps::family_key(&bytes).unwrap(), key);
     // The relations pin the same key (`morps_scsv`'s `the_key_is_pinned`).
     assert_eq!(
         key.iter().map(|b| format!("{b:02x}")).collect::<String>(),

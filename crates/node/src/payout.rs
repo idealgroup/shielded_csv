@@ -37,12 +37,12 @@ use ::bitcoin::{
 
 use crate::da::annex::{DaError, KEY_SPEND_WITNESS_WEIGHT, taproot_key_spend_sign};
 use crate::da::network::{BitcoinNetwork, PayoutMempool};
-use glass_core::claim::withdrawal::{ScriptType, WithdrawalPolicy};
-use glass_core::hash::Digest;
+use shielded_csv_core::claim::withdrawal::{ScriptType, WithdrawalPolicy};
+use shielded_csv_core::hash::Digest;
 
 /// The watch-only wallet an RPC backend keeps for the bridge's address,
 /// apart from the publisher's.
-pub const WATCH_WALLET: &str = "glass-coins-bridge";
+pub const WATCH_WALLET: &str = "shielded-csv-bridge";
 
 /// How often, and how many times, a broadcast payout is looked for before
 /// the pass gives up on it: the next payout's inputs are chosen only once
@@ -482,7 +482,7 @@ mod tests {
     /// dust limit and its payout minimum is named as too low.
     #[test]
     fn a_policy_minimum_must_cover_every_script_type_it_pays() {
-        use glass_core::resource::value::Value;
+        use shielded_csv_core::resource::value::Value;
         // Type, dust limit, payout minimum: the figures the example config
         // quotes.
         let all = [

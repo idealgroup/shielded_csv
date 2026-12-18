@@ -1,0 +1,34 @@
+[Unit]
+Description=Shielded CSV wallet app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shieldedcsv
+Group=shieldedcsv
+WorkingDirectory=/opt/shieldedcsv/app
+Environment=PORT=3000
+Environment=HOST=127.0.0.1
+# Caddy supplies the actual client address for lookup rate limiting.
+Environment=TRUST_PROXY=loopback
+# Kept outside the app directory, which every deploy replaces.
+Environment=METRICS_FILE=/var/lib/shieldedcsv/app/metrics.json
+# The faucet's welcome listener ([faucet] welcome_addr), when the faucet runs:
+# each new wallet the captcha lets through is paid a welcome.
+Environment=FAUCET_WELCOME_URL=http://127.0.0.1:8141/welcome
+# Hosting, VPN and Tor addresses, which the captcha never lets in free
+# (shieldedcsv-ip-intel.timer refreshes it daily).
+Environment=IP_INTEL_FILE=/var/lib/shieldedcsv/app/ip-intel.txt
+# Report an issue (web/report-handler.js): a reporter's contact, when given,
+# is kept here, mode 0600, never in the issue.
+Environment=REPORT_CONTACTS_FILE=/var/lib/shieldedcsv/app/report-contacts.jsonl
+# The GitHub App reports are filed with (REPORT_GITHUB_APP_ID,
+# REPORT_GITHUB_INSTALLATION_ID, REPORT_GITHUB_PRIVATE_KEY_B64), which the
+# deploy writes from the repository secrets. Without it reports are off.
+EnvironmentFile=-/etc/shieldedcsv/app.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

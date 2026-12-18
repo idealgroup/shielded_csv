@@ -72,7 +72,7 @@ fn signs_and_verifies_with_the_pinned_layout() {
     assert_eq!(bytes[bytes.len() - 31..], signature.siblings[H - 1]);
     assert_eq!(Signature::from_bytes(&bytes), Ok(signature));
 
-    assert_eq!(ServiceSignature::<GLASS_HEIGHT>::LEN, 1637);
+    assert_eq!(ServiceSignature::<SHIELDED_CSV_HEIGHT>::LEN, 1637);
     assert_eq!(PUBLIC_KEY_LEN, 49);
     assert_eq!(ServicePublicKey::from_bytes(&key.to_bytes()), Ok(key));
 }
@@ -268,14 +268,14 @@ fn verifies_the_upstream_vectors() {
         let case = vectors.pointer(path).unwrap();
         let message = digest(&case["message_digest"]);
         let encoded = bytes(&case["signature"]);
-        let signature = ServiceSignature::<GLASS_HEIGHT>::from_bytes(&encoded).unwrap();
+        let signature = ServiceSignature::<SHIELDED_CSV_HEIGHT>::from_bytes(&encoded).unwrap();
         assert_eq!(signature.leaf(), leaf);
         assert_eq!(signature.to_bytes(), encoded);
         assert!(verify(&key, &message, &signature), "{path}");
         assert!(!verify(&other, &message, &signature), "{path}");
         let mut tampered = encoded.clone();
         *tampered.last_mut().unwrap() ^= 1;
-        let tampered = ServiceSignature::<GLASS_HEIGHT>::from_bytes(&tampered).unwrap();
+        let tampered = ServiceSignature::<SHIELDED_CSV_HEIGHT>::from_bytes(&tampered).unwrap();
         assert!(!verify(&key, &message, &tampered), "{path}");
     }
 }
@@ -340,7 +340,7 @@ fn a_sparse_key_is_the_vector_construction() {
         .try_into()
         .unwrap();
     let expected = hex::decode(case["signature"].as_str().unwrap()).unwrap();
-    let key = ServiceSecretKey::<GLASS_HEIGHT>::sparse_for_testing(0x60, 0..1).unwrap();
+    let key = ServiceSecretKey::<SHIELDED_CSV_HEIGHT>::sparse_for_testing(0x60, 0..1).unwrap();
     let public = key.public_key();
     let mut signer = ServiceSigner::new(key, 0..1, Memory::default()).unwrap();
     let signature = signer.sign(&message, &message).unwrap();

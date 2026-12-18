@@ -35,7 +35,7 @@ pub async fn courier_router(
 ) -> (tokio::net::TcpListener, axum::Router, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let public = glass_core::courier::PublicUrl::parse(&url).unwrap();
+    let public = shielded_csv_core::courier::PublicUrl::parse(&url).unwrap();
     (
         listener,
         crate::courier::router(store, public, "rscsv"),

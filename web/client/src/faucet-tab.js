@@ -1,8 +1,8 @@
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 
-const PROTOCOL = "glass-faucet-page-v1";
-export const CALLBACK_KEY = "glass_faucet_page_callback";
-const LOGIN_KEY = "glass_faucet_page_login";
+const PROTOCOL = "shielded-csv-faucet-page-v1";
+export const CALLBACK_KEY = "shielded_csv_faucet_page_callback";
+const LOGIN_KEY = "shielded_csv_faucet_page_login";
 export const callbackChannel = (id) => `${PROTOCOL}:${id}`;
 const packet = (session, type, body = {}) => ({ protocol: PROTOCOL, session, type, ...body });
 const matches = (data, session) => data?.protocol === PROTOCOL && data.session === session;
@@ -41,7 +41,7 @@ export function faucetPageState({ offers, asks = [], welcomed, busy, coordinatio
 // and the id of the sign-in whose result this session saved (or null), so a
 // lost acknowledgement can be repeated after a reload without saving the
 // result twice.
-export const TAB_KEY = "glass_faucet_tab";
+export const TAB_KEY = "shielded_csv_faucet_tab";
 function readTabRecord(storage, scope) {
   try {
     const saved = JSON.parse(storage.getItem(TAB_KEY));

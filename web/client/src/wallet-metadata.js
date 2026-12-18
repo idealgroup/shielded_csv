@@ -1,20 +1,20 @@
 // These values belong to a wallet, not to the browser origin. Flat keys from
 // older builds have no reliable owner and are never read into a namespace.
-export const FAUCET_WELCOME_KEY = "glass_faucet_welcome";
-export const TIP_BATCH_KEY = "glass_x_tip_batch";
+export const FAUCET_WELCOME_KEY = "shielded_csv_faucet_welcome";
+export const TIP_BATCH_KEY = "shielded_csv_x_tip_batch";
 export const WALLET_METADATA_KEYS = Object.freeze([
-  "glass_lightning_pending", "glass_queued", "glass_requests", "glass_payees", "glass_hidden_requests", "glass_removed_gifts", "glass_shown_request", FAUCET_WELCOME_KEY, "glass_accept_cards",
-  "glass_x_handle", "glass_x_owed", "glass_x_profiles", "glass_x_restore", "glass_x_couriers", "glass_x_contacts", TIP_BATCH_KEY,
+  "shielded_csv_lightning_pending", "shielded_csv_queued", "shielded_csv_requests", "shielded_csv_payees", "shielded_csv_hidden_requests", "shielded_csv_removed_gifts", "shielded_csv_shown_request", FAUCET_WELCOME_KEY, "shielded_csv_accept_cards",
+  "shielded_csv_x_handle", "shielded_csv_x_owed", "shielded_csv_x_profiles", "shielded_csv_x_restore", "shielded_csv_x_couriers", "shielded_csv_x_contacts", TIP_BATCH_KEY,
 ]);
 // Contacts, their requests and this wallet's card now live in the wallet
 // (keyfile and backup). What older builds kept for them here is dropped,
 // flat or in any wallet's namespace, and never read.
 export const RETIRED_METADATA_KEYS = Object.freeze([
-  "glass_requested", "glass_dismissed", "glass_contact_card", "glass_contacts",
+  "shielded_csv_requested", "shielded_csv_dismissed", "shielded_csv_contact_card", "shielded_csv_contacts",
 ]);
 const ALL_METADATA_KEYS = [...WALLET_METADATA_KEYS, ...RETIRED_METADATA_KEYS];
 const owned = new Set(WALLET_METADATA_KEYS);
-const PREFIX = "glass_wallet_metadata:v1:";
+const PREFIX = "shielded_csv_wallet_metadata:v1:";
 
 // Every setting of `network` an earlier build could have kept this network's
 // metadata under: those builds scoped it by the raw network.json fields,

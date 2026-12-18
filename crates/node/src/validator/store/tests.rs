@@ -1,17 +1,20 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use glass_core::ledger::StateRoot;
-use glass_core::parameters::NetworkId;
-use glass_core::testing::{TEST_SERVICE_LEAVES, validator_key, validator_key_with};
-use glass_core::validator::{Duties, RootError, ValidatorKey};
-use glass_core::xmss::SignError;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::parameters::NetworkId;
+use shielded_csv_core::testing::{TEST_SERVICE_LEAVES, validator_key, validator_key_with};
+use shielded_csv_core::validator::{Duties, RootError, ValidatorKey};
+use shielded_csv_core::xmss::SignError;
 
 use super::*;
 
 /// A fresh directory for one test.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("glass-leaf-store-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "shielded-csv-leaf-store-{name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("roots.leaves")
@@ -116,9 +119,10 @@ fn the_root_range_is_exhausted_alone() {
     let duties = Duties::of(TEST_SERVICE_LEAVES).unwrap();
     assert_eq!(duties.roots.end, duties.blocks.start);
     // A root the ledger never had is refused before any leaf is touched.
-    let ledger = glass_core::ledger::Ledger::<glass_core::ledger::Pruned>::new_for_testing(
-        glass_core::ledger::LedgerConfig::new(4),
-    );
+    let ledger =
+        shielded_csv_core::ledger::Ledger::<shielded_csv_core::ledger::Pruned>::new_for_testing(
+            shielded_csv_core::ledger::LedgerConfig::new(4),
+        );
     assert!(matches!(
         key.attest(&ledger, &StateRoot([7; 32])),
         Err(RootError::Unknown)
@@ -141,7 +145,7 @@ fn a_block_is_signed_once_at_its_ordinal_across_a_restart() {
     let key = key_at(&path).unwrap();
     let again = block(&key, 1, 1).unwrap();
     assert_eq!(again.to_bytes(), first.to_bytes());
-    assert!(glass_core::validator::verify_block(
+    assert!(shielded_csv_core::validator::verify_block(
         &key.service_key(),
         &network,
         1,
@@ -193,7 +197,7 @@ fn receipts_survive_a_restart_and_run_out_alone() {
 fn the_key_file_round_trips() {
     let dir = scratch("keyfile").with_file_name("");
     let path = dir.join("service.key");
-    let key = glass_core::xmss::SecretKey::sparse_for_testing(5, 0..4).unwrap();
+    let key = shielded_csv_core::xmss::SecretKey::sparse_for_testing(5, 0..4).unwrap();
     write_key_file(&path, &key).unwrap();
     let read = read_key_file(&path).unwrap();
     assert_eq!(

@@ -67,39 +67,41 @@ use crate::{
     LightningState, SentCoin, Status, Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
 pub use contacts::{IntroducedRequest, Introduction, RemovedContact};
-use glass_core::account::BalanceError;
-use glass_core::account::ExcludedPoint;
-use glass_core::backup::backup_digest;
-use glass_core::claim::coin::{CoinHandoff, PendingCoin};
-use glass_core::claim::deposit::GenesisDeposit;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::claim::sigil::{Nullifier, ReceiptKey, Sigil};
-use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
-use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
-use glass_core::ledger::{
+use proofs::{Onto, Proofs, Sought, WatchList};
+use shielded_csv_core::account::BalanceError;
+use shielded_csv_core::account::ExcludedPoint;
+use shielded_csv_core::backup::backup_digest;
+use shielded_csv_core::claim::coin::{CoinHandoff, PendingCoin};
+use shielded_csv_core::claim::deposit::GenesisDeposit;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::claim::sigil::{Nullifier, ReceiptKey, Sigil};
+use shielded_csv_core::claim::withdrawal::{
+    PolicyError, WithdrawalOpening, verify_acknowledgement,
+};
+use shielded_csv_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
+use shielded_csv_core::ledger::{
     BlockCommitment, LedgerRef, StateRoot,
     accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
-use glass_core::lightning::parse_lightning_invoice;
-use glass_core::parameters::{
+use shielded_csv_core::lightning::parse_lightning_invoice;
+use shielded_csv_core::parameters::{
     Consensus, ConsensusMismatch, EXCLUSION_TILES, InvalidWindowBounds, NetworkId, Sequencing,
     check_da_marker,
 };
-use glass_core::relations::landing::{Landing, next};
-use glass_core::relations::prepare::{PrepareStatement, Prepared};
-use glass_core::relations::state_transition::deposit::DepositCoin;
-use glass_core::relations::{self, AccountProver, Mock};
-use glass_core::resource::{
+use shielded_csv_core::relations::landing::{Landing, next};
+use shielded_csv_core::relations::prepare::{PrepareStatement, Prepared};
+use shielded_csv_core::relations::state_transition::deposit::DepositCoin;
+use shielded_csv_core::relations::{self, AccountProver, Mock};
+use shielded_csv_core::resource::{
     id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
     value::Value,
 };
-use glass_core::transaction::Transaction;
-use glass_core::validator::AttestedRoot;
-use glass_core::vrpc::{
+use shielded_csv_core::transaction::Transaction;
+use shielded_csv_core::validator::AttestedRoot;
+use shielded_csv_core::vrpc::{
     CandidateExpiryResponse, InclusionResponse, InclusionStart, RangeNonInclusionResponse,
 };
-use glass_core::xmss;
-use proofs::{Onto, Proofs, Sought, WatchList};
+use shielded_csv_core::xmss;
 
 /// The entry and the excluded point the pending prepare proof states.
 fn pending_statement<P: AccountProver>(wallet: &Wallet<P>) -> Option<(Entry, ExcludedPoint)> {
@@ -225,7 +227,7 @@ pub struct Network {
     /// validator's key.
     pub validator_url: Option<String>,
     /// The consensus the wallet runs: always this build's
-    /// [`CONSENSUS_VERSION`](glass_core::parameters::CONSENSUS_VERSION), with
+    /// [`CONSENSUS_VERSION`](shielded_csv_core::parameters::CONSENSUS_VERSION), with
     /// the network's maximum anchor age `A` and uniqueness window `B`
     /// ([`Consensus::new`]). The publisher and validator must run the same.
     pub consensus: Consensus,
@@ -256,7 +258,7 @@ pub struct Network {
 
 impl Network {
     /// Refuse a public test service key
-    /// ([`glass_core::xmss::PublicKey::is_public_test_key`]) pinned as the
+    /// ([`shielded_csv_core::xmss::PublicKey::is_public_test_key`]) pinned as the
     /// validator on Bitcoin mainnet, where anyone could sign as it.
     pub fn refuse_test_key(&self) -> Result<(), &'static str> {
         match &self.validator {
@@ -957,7 +959,7 @@ pub enum Error {
     /// New withdrawals are not taken today: the bridge's or the Lightning
     /// payout service's withdrawal window has not opened or has closed.
     /// Raised before any coin is made.
-    WithdrawalsShut(glass_core::claim::withdrawal::WindowShut),
+    WithdrawalsShut(shielded_csv_core::claim::withdrawal::WindowShut),
     /// The bridge answered with another claim's key.
     WrongClaim,
     /// The reported payout does not match the withdrawal's key, script or value.
@@ -1812,7 +1814,7 @@ fn sigil_anchor(statement: &PrepareStatement) -> Option<&LedgerRef> {
 }
 
 pub(crate) fn sigil_id(tx: &Transaction) -> Digest {
-    glass_core::hash::hash(glass_core::hash::Untagged, &[&tx.to_bytes()])
+    shielded_csv_core::hash::hash(shielded_csv_core::hash::Untagged, &[&tx.to_bytes()])
 }
 
 /// A payment handed to this wallet before its sigil landed: a
@@ -1930,7 +1932,7 @@ impl<P: AccountProver> Default for ProofsSeen<P> {
 
 impl<P: AccountProver> ProofsSeen<P> {
     fn sigil(sigil: &Sigil) -> Digest {
-        hash(Untagged, &[&glass_core::wire::encode(sigil)])
+        hash(Untagged, &[&shielded_csv_core::wire::encode(sigil)])
     }
 
     fn verified(&self, sigil: &Sigil) -> Option<&Prepared<P>> {
@@ -3705,13 +3707,12 @@ impl<P: AccountProver> WalletService<P> {
         ))?;
         let network = self.network.id();
         let genesis = LedgerRef::genesis_of(&network);
-        if self
-            .wallet
-            .has_received(&glass_core::claim::coin::Received::Deposit(deposit.coin(&network)).id())
-        {
+        if self.wallet.has_received(
+            &shielded_csv_core::claim::coin::Received::Deposit(deposit.coin(&network)).id(),
+        ) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
-        let nullifier = glass_core::claim::deposit::nullifier(&genesis);
+        let nullifier = shielded_csv_core::claim::deposit::nullifier(&genesis);
         let located = match proofs
             .publication(
                 &nullifier,
@@ -4665,7 +4666,7 @@ impl<P: AccountProver> WalletService<P> {
     /// again: one already made under it is returned, not made again, even
     /// after a restart; one recorded but not made is made under the same
     /// withdrawal. The withdrawal is recorded, and saved, before the payment
-    /// is made, and the Glass payment is made under an intent naming the
+    /// is made, and the Shielded CSV payment is made under an intent naming the
     /// withdrawal, so it is found again from the history: a payment made
     /// whose record could not be saved fails as [`Error::PaymentAfterSpend`],
     /// naming it, and must not be made again.
@@ -4856,7 +4857,7 @@ impl<P: AccountProver> WalletService<P> {
                     };
                     LightningDestination::Address {
                         address,
-                        metadata_hash: glass_core::lightning::lnurl_metadata_hash(&metadata),
+                        metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash(&metadata),
                     }
                 } else {
                     let now = self.now().ok_or(Error::MissingConfig(
@@ -4929,7 +4930,7 @@ impl<P: AccountProver> WalletService<P> {
         };
         let id = record.payout.clone();
         let instructions = record.instructions();
-        let glass_intent = lightning_intent(&id);
+        let shielded_csv_intent = lightning_intent(&id);
         // The record is brought up to date in `pay`'s last save, and saved
         // with it: storage never holds the payment made but its record still
         // unpaid, which a retry could not tell from one never made.
@@ -4941,7 +4942,7 @@ impl<P: AccountProver> WalletService<P> {
                     amount: Some(debit),
                     destination: None,
                     tell_sender: false,
-                    intent: Some(glass_intent.clone()),
+                    intent: Some(shielded_csv_intent.clone()),
                     // The service is no payee who could add this wallet
                     // as a contact.
                     attach_card: Some(false),
@@ -4978,7 +4979,7 @@ impl<P: AccountProver> WalletService<P> {
         }
         // `pay` made nothing to save, or its save did not hold: the record is
         // settled here, from what the wallet holds now.
-        let payment = self.lightning_sent(&glass_intent);
+        let payment = self.lightning_sent(&shielded_csv_intent);
         // Made, but storage could not be shown to hold it: `pay`'s own
         // error says so, and the record follows on the next call.
         let paid = match (paid, payment) {
@@ -6495,7 +6496,7 @@ impl<P: AccountProver> WalletService<P> {
     /// saves, so a step that fails leaves storage at the last step made
     /// ([`Self::persist_catch_up`]).
     ///
-    /// [`BlockCommitment::ledger`]: glass_core::ledger::BlockCommitment::ledger
+    /// [`BlockCommitment::ledger`]: shielded_csv_core::ledger::BlockCommitment::ledger
     async fn catch_up(
         &mut self,
         proofs: &Proofs,
@@ -8422,7 +8423,7 @@ impl<P: AccountProver> WalletService<P> {
         {
             return Ok(());
         }
-        let hash = hash(Untagged, &[&glass_core::wire::encode(&proof)]);
+        let hash = hash(Untagged, &[&shielded_csv_core::wire::encode(&proof)]);
         if self.proofs_seen.failed(&hash) {
             return Ok(());
         }
@@ -8691,7 +8692,7 @@ impl<P: AccountProver> WalletService<P> {
     /// takes it and the note that opens it.
     fn check_payee(
         &self,
-        coin: &glass_core::claim::coin::Coin,
+        coin: &shielded_csv_core::claim::coin::Coin,
         mailbox: Option<At>,
         note: Option<&[u8]>,
     ) -> Result<Option<(u32, Vec<u8>)>, Error> {
@@ -8750,7 +8751,7 @@ impl<P: AccountProver> WalletService<P> {
             }
             return Ok(true);
         }
-        let proof = hash(Untagged, &[&glass_core::wire::encode(prepared)]);
+        let proof = hash(Untagged, &[&shielded_csv_core::wire::encode(prepared)]);
         if self.proofs_seen.failed(&proof) || !opens {
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -9264,7 +9265,7 @@ impl<P: AccountProver> WalletService<P> {
     /// The coin's identifier, if this noted it, for [`Self::unless_refused`].
     fn note_payer(
         &mut self,
-        coin: &glass_core::claim::coin::Coin,
+        coin: &shielded_csv_core::claim::coin::Coin,
         sender: Option<ContactId>,
     ) -> Option<Digest> {
         let from = sender?;
@@ -9350,7 +9351,7 @@ impl<P: AccountProver> WalletService<P> {
         if proof.prepared.uniqueness_window != uniqueness_window {
             return Err(WalletError::CoinProofRejected.into());
         }
-        let hash = hash(Untagged, &[&glass_core::wire::encode(&proof)]);
+        let hash = hash(Untagged, &[&shielded_csv_core::wire::encode(&proof)]);
         if self.proofs_seen.failed(&hash) {
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -10265,7 +10266,7 @@ fn take_over_lightning<P: AccountProver>(
     true
 }
 
-/// The intent a Lightning payment's Glass payment is made under
+/// The intent a Lightning payment's Shielded CSV payment is made under
 /// ([`Recipient::intent`]): it names the withdrawal, so the payment is found again
 /// after a lost answer, and a second `pay` for the same withdrawal pays nothing.
 fn lightning_intent(payout: &str) -> String {
@@ -10346,17 +10347,23 @@ mod tests {
     use crate::request::Chain;
     use crate::storage::MemoryStorage;
     use crate::transport::ReqwestTransport;
-    use glass_core::claim::coin::Coin;
     use rand::rngs::StdRng;
+    use shielded_csv_core::claim::coin::Coin;
 
     /// A payout's status is taken as paid only for an invoice of the
     /// payment's network that names its amount (an address's) or is the very
     /// invoice pasted, with a preimage of its hash.
     #[test]
     fn a_paid_status_is_bound_to_the_payment() {
-        use glass_core::claim::withdrawal::L1Network;
+        use shielded_csv_core::claim::withdrawal::L1Network;
         let invoice = |network, amount| {
-            glass_core::testing::lightning_invoice(network, [7; 32], 1_700_000_000, 3_600, amount)
+            shielded_csv_core::testing::lightning_invoice(
+                network,
+                [7; 32],
+                1_700_000_000,
+                3_600,
+                amount,
+            )
         };
         let payment = |to| LightningPayment {
             fee_cap_sats: 0,
@@ -10391,7 +10398,7 @@ mod tests {
             |invoice: &str, preimage: [u8; 32]| paid_to(Some(to("a@b.c", "[]")), invoice, preimage);
         let address = payment(LightningDestination::Address {
             address: "a@b.c".into(),
-            metadata_hash: glass_core::lightning::lnurl_metadata_hash("[]"),
+            metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash("[]"),
         });
         let named = invoice(L1Network::Signet, Some(5_000));
         assert!(verify_paid(&address, &status(&named, [7; 32])).is_some());
@@ -10457,8 +10464,8 @@ mod tests {
     /// or a preimage that is not its invoice's.
     #[test]
     fn a_backup_gives_a_lightning_payment_only_a_further_verified_state() {
-        use glass_core::claim::withdrawal::L1Network;
-        let invoice = glass_core::testing::lightning_invoice(
+        use shielded_csv_core::claim::withdrawal::L1Network;
+        let invoice = shielded_csv_core::testing::lightning_invoice(
             L1Network::Signet,
             [7; 32],
             1_700_000_000,
@@ -10470,7 +10477,7 @@ mod tests {
             payout: "p".into(),
             to: LightningDestination::Address {
                 address: "a@b.c".into(),
-                metadata_hash: glass_core::lightning::lnurl_metadata_hash("[]"),
+                metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash("[]"),
             },
             amount: Value(5),
             network: "signet".into(),
@@ -10696,7 +10703,7 @@ mod tests {
             payout: "p".into(),
             to: LightningDestination::Address {
                 address: "a@b.c".into(),
-                metadata_hash: glass_core::lightning::lnurl_metadata_hash("[]"),
+                metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash("[]"),
             },
             amount: Value(5),
             network: "signet".into(),
@@ -10844,7 +10851,7 @@ mod tests {
                 payout: payout.into(),
                 to: LightningDestination::Address {
                     address: "a@b.c".into(),
-                    metadata_hash: glass_core::lightning::lnurl_metadata_hash("[]"),
+                    metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash("[]"),
                 },
                 amount: Value(5),
                 network: "signet".into(),
@@ -10920,7 +10927,7 @@ mod tests {
                 payout: payout.into(),
                 to: LightningDestination::Address {
                     address: "a@b.c".into(),
-                    metadata_hash: glass_core::lightning::lnurl_metadata_hash("[]"),
+                    metadata_hash: shielded_csv_core::lightning::lnurl_metadata_hash("[]"),
                 },
                 amount: Value(5),
                 network: "signet".into(),
@@ -11025,7 +11032,7 @@ mod tests {
         service.new_address().await.unwrap();
         let first = service.opening_at(0).unwrap();
         let second = service.opening_at(1).unwrap();
-        let to = |recipient| glass_core::claim::coin::Coin {
+        let to = |recipient| shielded_csv_core::claim::coin::Coin {
             seed: [1; 32],
             recipient,
             amount: Value(1),
@@ -11080,7 +11087,7 @@ mod tests {
         let second = service.opening_at(1).unwrap();
         service.wallet.accept_noted_at(1).unwrap();
         let derived = Address::of_note(&service.wallet.identity(), b"note");
-        let coin = glass_core::claim::coin::Coin {
+        let coin = shielded_csv_core::claim::coin::Coin {
             seed: [1; 32],
             recipient: derived,
             amount: Value(1),
@@ -11147,7 +11154,7 @@ mod tests {
         assert_eq!(
             service
                 .check_payee(
-                    &glass_core::claim::coin::Coin {
+                    &shielded_csv_core::claim::coin::Coin {
                         recipient: second.address(),
                         ..coin
                     },
@@ -11302,7 +11309,7 @@ mod tests {
         network.consensus = Consensus::new(100, 200);
         assert_ne!(
             network.consensus.uniqueness_window,
-            glass_core::parameters::UNIQUENESS_WINDOW
+            shielded_csv_core::parameters::UNIQUENESS_WINDOW
         );
         let mnemonic = bip39::Mnemonic::from_entropy(&[7u8; 16]).unwrap();
         let mut rng = rand::make_rng::<StdRng>();
@@ -11336,12 +11343,18 @@ mod tests {
             amount: Value(1),
             ..Coin::filler()
         });
-        let seed = glass_core::resource::id::IDSeed([seed; 32]);
+        let seed = shielded_csv_core::resource::id::IDSeed([seed; 32]);
         let window = service.network.consensus.uniqueness_window;
-        let publisher = glass_core::testing::test_publisher();
-        glass_core::testing::pending_coins(seed, &coins, window, LedgerRef::genesis(), &publisher)
-            .try_into()
-            .unwrap()
+        let publisher = shielded_csv_core::testing::test_publisher();
+        shielded_csv_core::testing::pending_coins(
+            seed,
+            &coins,
+            window,
+            LedgerRef::genesis(),
+            &publisher,
+        )
+        .try_into()
+        .unwrap()
     }
 
     #[test]
@@ -11349,13 +11362,16 @@ mod tests {
         let mut seen = ProofsSeen::default();
         let [coin, _] = pending(&service(), 0, [1, 2]);
         for i in 0..=PROOFS_REMEMBERED as u128 {
-            seen.verify_succeeded(&glass_core::testing::sigil(i), &coin.coin.prepared);
+            seen.verify_succeeded(&shielded_csv_core::testing::sigil(i), &coin.coin.prepared);
             seen.verify_failed(hash(Untagged, &[&i.to_le_bytes()]));
         }
-        assert_eq!(seen.verified(&glass_core::testing::sigil(0)), None);
+        assert_eq!(seen.verified(&shielded_csv_core::testing::sigil(0)), None);
         assert!(!seen.failed(&hash(Untagged, &[&0u128.to_le_bytes()])));
         let newest = PROOFS_REMEMBERED as u128;
-        assert!(seen.verified(&glass_core::testing::sigil(newest)).is_some());
+        assert!(
+            seen.verified(&shielded_csv_core::testing::sigil(newest))
+                .is_some()
+        );
         assert!(seen.failed(&hash(Untagged, &[&newest.to_le_bytes()])));
         assert_eq!(seen.verified.len(), PROOFS_REMEMBERED);
         assert_eq!(seen.failed.len(), PROOFS_REMEMBERED);
@@ -11391,11 +11407,11 @@ mod tests {
         let mut service = service();
         let [genuine, _] = pending(&service, 2, [3, 4]);
         let mut junk = genuine.clone();
-        junk.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([9; 32]);
+        junk.coin.prepared.proof = shielded_csv_core::relations::prepare::PrepareProof([9; 32]);
         assert!(service.check_prepared(&junk).is_err());
         assert!(service.proofs_seen.failed(&hash(
             Untagged,
-            &[&glass_core::wire::encode(&junk.coin.prepared)]
+            &[&shielded_csv_core::wire::encode(&junk.coin.prepared)]
         )));
         assert!(service.proofs_seen.verified(&junk.sigil).is_none());
         assert!(service.check_prepared(&junk).is_err());
@@ -11407,13 +11423,13 @@ mod tests {
     async fn courier_at(
         name: &str,
     ) -> (
-        Arc<glass_node::courier::CourierStore>,
+        Arc<shielded_csv_node::courier::CourierStore>,
         String,
         std::path::PathBuf,
     ) {
-        use glass_node::courier::{CourierLimits, CourierStore};
+        use shielded_csv_node::courier::{CourierLimits, CourierStore};
         let dir = std::env::temp_dir().join(format!(
-            "glass-{name}-{}-{}",
+            "shielded-csv-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -11421,7 +11437,7 @@ mod tests {
                 .as_nanos()
         ));
         let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
-        let url = glass_node::testing::spawn_courier(store.clone()).await;
+        let url = shielded_csv_node::testing::spawn_courier(store.clone()).await;
         (store, url, dir)
     }
 
@@ -11441,8 +11457,8 @@ mod tests {
         answers: Vec<(String, Digest)>,
     ) -> ContactId {
         use crate::contacts::{PendingReply, ReplyVariant};
-        use glass_core::parameters::NetworkId;
-        use glass_core::resource::id::{IDSeed, MailboxOpening};
+        use shielded_csv_core::parameters::NetworkId;
+        use shielded_csv_core::resource::id::{IDSeed, MailboxOpening};
         let key = IDSeed([7; 32]).mailbox_key(0);
         let opening = MailboxOpening {
             key: key.derive_pubkey(),

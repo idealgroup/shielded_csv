@@ -1,4 +1,4 @@
-//! HTTP client for a vRPC's REST API (served by `glass_node::vrpc`).
+//! HTTP client for a vRPC's REST API (served by `shielded_csv_node::vrpc`).
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the vRPC is untrusted and
 //! unsigned, so a response is a hash-only proof under the root it names —
@@ -12,12 +12,12 @@ use std::num::NonZeroU32;
 
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
-use glass_core::claim::sigil::Nullifier;
-use glass_core::claim::sigil::list::Entry;
-use glass_core::ledger::StateRoot;
-use glass_core::parameters::Consensus;
-use glass_core::validator::AttestedResponse;
-use glass_core::vrpc::{
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::claim::sigil::list::Entry;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::parameters::Consensus;
+use shielded_csv_core::validator::AttestedResponse;
+use shielded_csv_core::vrpc::{
     CandidateExpiryResponse, InclusionResponse, InclusionStart, LandingResponse, ListResponse,
     NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse, SightingResponse,
 };
@@ -167,7 +167,7 @@ impl VrpcClient {
     }
 
     /// Fetch the expiry evidence of a candidate anchored at `anchor`
-    /// ([`glass_core::vrpc::candidate_expiry`],
+    /// ([`shielded_csv_core::vrpc::candidate_expiry`],
     /// `GET /non-inclusion-range/{hex}/{anchor}/deadline`).
     pub async fn candidate_expiry(
         &self,
@@ -272,11 +272,11 @@ impl VrpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::parameters::{ConsensusMismatch, MAX_ANCHOR_AGE};
-    use glass_core::testing::{bundle, sigil};
-    use glass_core::vrpc::{Vrpc, VrpcConfig};
-    use glass_node::testing::spawn_router;
-    use glass_node::vrpc as server;
+    use shielded_csv_core::parameters::{ConsensusMismatch, MAX_ANCHOR_AGE};
+    use shielded_csv_core::testing::{bundle, sigil};
+    use shielded_csv_core::vrpc::{Vrpc, VrpcConfig};
+    use shielded_csv_node::testing::spawn_router;
+    use shielded_csv_node::vrpc as server;
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -285,7 +285,7 @@ mod tests {
     async fn spawn_vrpc() -> String {
         let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -347,9 +347,9 @@ mod tests {
     /// pair that has not landed is `None`.
     #[tokio::test]
     async fn a_pending_coin_completes_from_one_landing_answer() {
-        use glass_core::relations::landing::Landing;
-        use glass_core::relations::prepare::PrepareStatement;
-        use glass_core::testing::{MOCK, payment};
+        use shielded_csv_core::relations::landing::Landing;
+        use shielded_csv_core::relations::prepare::PrepareStatement;
+        use shielded_csv_core::testing::{MOCK, payment};
 
         let pay = payment(&[]);
         let PrepareStatement::Sigil {
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(landing, pay.landing);
         let coin = pending.complete(landing, &MOCK).unwrap();
         assert_eq!(coin.check(&MOCK), Ok(pay.landing.published_at));
-        let stranger = glass_core::claim::sigil::list::Entry {
+        let stranger = shielded_csv_core::claim::sigil::list::Entry {
             t: [9; 16],
             ..entry
         };
@@ -404,7 +404,7 @@ mod tests {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
         let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 64,
         });
         for i in 1..=6u128 {
@@ -442,12 +442,12 @@ mod tests {
 
     #[tokio::test]
     async fn root_consistency_round_trips_and_chains_two_roots() {
-        use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History};
+        use shielded_csv_core::ledger::accumulator::{AppendOnlyAccumulator, History};
 
         // A vRPC at 3 nullifier-bearing blocks.
         let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: shielded_csv_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -517,8 +517,8 @@ mod tests {
     /// under the list's root.
     #[tokio::test]
     async fn list_and_window_sighting_round_trip_over_http() {
-        use glass_core::claim::sigil::list::EMPTY;
-        use glass_core::ledger::accumulator::Sighting;
+        use shielded_csv_core::claim::sigil::list::EMPTY;
+        use shielded_csv_core::ledger::accumulator::Sighting;
 
         let base = spawn_vrpc().await;
         let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 4));

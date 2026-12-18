@@ -3,7 +3,7 @@
     check-faucet-records.py CONFIG RECORDS MARKER NETWORK_RECORD [UTC_TIMESTAMP]
 
 Run as root: by the installer before it changes anything, and by
-glass-mainnet-faucet.service before every start (`ExecStartPre=+`), a plain
+shielded-csv-mainnet-faucet.service before every start (`ExecStartPre=+`), a plain
 restart included. Until the installed campaign ends (UTC; a repeating one
 never does), the faucet's window records in RECORDS must be ones it could
 have left:

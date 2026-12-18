@@ -162,7 +162,7 @@ impl Book {
     /// Replay `path`, or start one there; `None` keeps the book in memory. A
     /// torn last line, from a crash in the middle of an append, was never
     /// in effect: it is cut off, so the next append starts a line of its own.
-    /// A log on disk must be of LND node `node` and of the Glass wallet
+    /// A log on disk must be of LND node `node` and of the Shielded CSV wallet
     /// whose account identity is `wallet`, as its first line names them,
     /// and reach `expected`, the checkpoint that wallet was last saved at,
     /// if any.
@@ -251,7 +251,7 @@ impl Book {
                         // lost and strand their refunds.
                         let paid_from = paid_from.with_context(|| {
                             format!(
-                                "{} names no Glass wallet whose coins it records: a log of an \
+                                "{} names no Shielded CSV wallet whose coins it records: a log of an \
                                  earlier build, which records payouts, so it is neither \
                                  replayed nor set aside; settle it, then move it away",
                                 path.display()
@@ -259,7 +259,7 @@ impl Book {
                         })?;
                         anyhow::ensure!(
                             paid_from == wallet,
-                            "{} records the coins of Glass wallet {paid_from}, not {wallet}: \
+                            "{} records the coins of Shielded CSV wallet {paid_from}, not {wallet}: \
                              only that wallet holds them, to pay out or return, so the log is \
                              not continued with another; bring that wallet back, or settle \
                              the log's coins with it by hand",

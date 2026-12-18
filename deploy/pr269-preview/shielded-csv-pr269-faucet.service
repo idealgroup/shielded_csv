@@ -1,0 +1,18 @@
+[Unit]
+Description=Shielded CSV PR 269 test preview (faucet)
+After=network-online.target
+[Service]
+DynamicUser=yes
+StateDirectory=shielded-csv-pr269-faucet
+WorkingDirectory=@RELEASE@
+ExecStart=@RELEASE@/shielded_csv faucet --config @RELEASE@/node.toml
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+MemoryMax=800M
+
+[Install]
+WantedBy=multi-user.target

@@ -17,13 +17,13 @@ FIXTURES = ROOT / "crates/wallet/tests/fixtures"
 WALLET = ROOT / "crates/wallet/src/wallet.rs"
 
 SOURCE = r'''
-use glass_core::{
+use shielded_csv_core::{
     ledger::LedgerRef,
     parameters::{CONSENSUS_VERSION, Consensus, NetworkId, Sequencing},
     resource::value::Value,
 };
-use glass_morps::network::NetworkProver;
-use glass_wallet::Wallet;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_wallet::Wallet;
 use rand::SeedableRng;
 
 fn main() {
@@ -37,7 +37,7 @@ fn main() {
     // imports this keyfile: validator sequencing, A = 100, B = 200, an
     // empty DA marker and the test's validator service key, which is also
     // the publisher under validator sequencing.
-    let validator = glass_core::xmss::PublicKey::from_bytes(&[0xb0; 49]).unwrap();
+    let validator = shielded_csv_core::xmss::PublicKey::from_bytes(&[0xb0; 49]).unwrap();
     let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
     let network = NetworkId::derive(&consensus, "", None, Some(&validator));
     // Saved as the browser wallet saves it: under the network's prover.
@@ -80,7 +80,7 @@ def main():
         raise SystemExit("Cannot identify the wallet fixture API on this branch")
     version = int(format_match[1])
     example_name = f"regenerate_pending_fixture_{os.getpid()}"
-    # In glass-cli, which builds wallets with the network's prover.
+    # In shielded-csv-cli, which builds wallets with the network's prover.
     example = ROOT / "crates/cli/examples" / f"{example_name}.rs"
     example.parent.mkdir(parents=True, exist_ok=True)
     output = FIXTURES / f"pending-format{version}-no-sent.bin"
@@ -91,7 +91,7 @@ def main():
             created = True
             source.write(SOURCE)
         subprocess.run(
-            ["cargo", "run", "--locked", "-p", "glass-cli", "--example", example_name,
+            ["cargo", "run", "--locked", "-p", "shielded-csv-cli", "--example", example_name,
              "--", str(output), str(manifest)],
             cwd=ROOT,
             check=True,

@@ -9,7 +9,7 @@
 //! - `GET /health`      — liveness probe.
 //! - `GET /status`      — the validator's service key (JSON).
 //! - `GET /root/{root}` — a [`RootAttestation`]: the
-//!   [`SignedRoot`](glass_core::validator::SignedRoot) over the root given as
+//!   [`SignedRoot`](shielded_csv_core::validator::SignedRoot) over the root given as
 //!   64 hex chars, with this ledger's consensus and DA marker (bincode); 404
 //!   if this ledger has not had it, 503 if the root signer cannot sign.
 //!
@@ -35,13 +35,13 @@ use serde::Serialize;
 
 use crate::archive::SharedArchive;
 use crate::rpc::{OCTET_STREAM, parse_root, reading};
-use glass_core::hash::Digest;
-use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
-use glass_core::parameters::{Consensus, NetworkId};
-use glass_core::validator::{
+use shielded_csv_core::hash::Digest;
+use shielded_csv_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
+use shielded_csv_core::parameters::{Consensus, NetworkId};
+use shielded_csv_core::validator::{
     AttestedResponse, RootAttestation, RootError, SignedRoot, ValidatorKey,
 };
-use glass_core::xmss;
+use shielded_csv_core::xmss;
 
 mod store;
 pub use store::{
@@ -169,7 +169,7 @@ impl Attestations {
             consensus,
             attestation: self.attest(root).await,
         };
-        ([OCTET_STREAM], glass_core::wire::encode(&attested)).into_response()
+        ([OCTET_STREAM], shielded_csv_core::wire::encode(&attested)).into_response()
     }
 }
 
@@ -257,7 +257,7 @@ impl RemoteValidator {
             return Err(format!("HTTP {}", response.status()));
         }
         let body = response.bytes().await.map_err(|e| e.to_string())?;
-        let attestation: RootAttestation = glass_core::wire::decode_exact(&body)
+        let attestation: RootAttestation = shielded_csv_core::wire::decode_exact(&body)
             .ok_or("the response is not a root attestation")?;
         if attestation.consensus != self.consensus || attestation.marker != self.marker {
             return Err(format!(
@@ -332,7 +332,11 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
         Err(response) => return response,
     };
     match shared.1.attest(&shared.0, &root).await {
-        Ok(attestation) => ([OCTET_STREAM], glass_core::wire::encode(&attestation)).into_response(),
+        Ok(attestation) => (
+            [OCTET_STREAM],
+            shielded_csv_core::wire::encode(&attestation),
+        )
+            .into_response(),
         Err(RootError::Unknown) => (
             StatusCode::NOT_FOUND,
             "the root is not in this validator's history; it may not have reached it yet",
@@ -347,10 +351,10 @@ mod tests {
     use super::*;
     use crate::testing::spawn_router;
     use axum::{extract::Request, middleware::Next};
-    use glass_core::ledger::{LedgerConfig, share};
-    use glass_core::testing::{bundle, sigil, validator_key};
-    use glass_core::validator::AttestedResponse;
-    use glass_core::vrpc::{NonInclusionResponse, Vrpc, VrpcConfig};
+    use shielded_csv_core::ledger::{LedgerConfig, share};
+    use shielded_csv_core::testing::{bundle, sigil, validator_key};
+    use shielded_csv_core::validator::AttestedResponse;
+    use shielded_csv_core::vrpc::{NonInclusionResponse, Vrpc, VrpcConfig};
     use std::sync::atomic::AtomicUsize;
 
     const CONFIG: VrpcConfig = VrpcConfig {
@@ -367,7 +371,7 @@ mod tests {
         );
         let response = reqwest::get(url).await.unwrap();
         assert_eq!(response.status().as_u16(), 200);
-        glass_core::wire::decode_exact(&response.bytes().await.unwrap())
+        shielded_csv_core::wire::decode_exact(&response.bytes().await.unwrap())
             .expect("an attested response")
     }
 
@@ -418,7 +422,7 @@ mod tests {
         };
         let (first, again) = (get(tip).await, get(tip).await);
         assert_eq!(first, again);
-        let attestation: RootAttestation = glass_core::wire::decode_exact(&first).unwrap();
+        let attestation: RootAttestation = shielded_csv_core::wire::decode_exact(&first).unwrap();
         assert_eq!(attestation.signed.signature.leaf(), 0);
         let network = ledger.lock().unwrap().network();
         assert!(
@@ -427,7 +431,8 @@ mod tests {
                 .attested(&key.service_key(), &network)
                 .is_some()
         );
-        let earlier: RootAttestation = glass_core::wire::decode_exact(&get(genesis).await).unwrap();
+        let earlier: RootAttestation =
+            shielded_csv_core::wire::decode_exact(&get(genesis).await).unwrap();
         assert_eq!(earlier.signed.signature.leaf(), 1);
         let status: serde_json::Value = reqwest::get(format!("{base}/status"))
             .await

@@ -1,4 +1,4 @@
-//! The wallet a service runs as its own (`glass faucet`, `glass lightning`):
+//! The wallet a service runs as its own (`shielded_csv faucet`, `shielded_csv lightning`):
 //! a keyfile in `<data_dir>/wallet/`, beside whatever the service keeps
 //! with it there, opened under a lock on `<data_dir>/<service>.lock`.
 //!
@@ -13,11 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::io::Write;
 
 use anyhow::Context;
-use glass_core::resource::id::Address;
-use glass_morps::network::NetworkProver;
-use glass_wallet::storage::FileStorage;
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, Wallet, WalletError, WalletService, service::Error};
+use shielded_csv_core::resource::id::Address;
+use shielded_csv_morps::network::NetworkProver;
+use shielded_csv_wallet::storage::FileStorage;
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{Network, Wallet, WalletError, WalletService, service::Error};
 
 /// A service's wallet, opened or made by [`open`].
 pub struct OwnWallet {
@@ -105,7 +105,7 @@ pub async fn open_faucet(
             if let Some(recipient) = recipient {
                 anyhow::ensure!(
                     wallet.wallet().index_of_address(recipient).is_some(),
-                    "[genesis_deposit] recipient is not this faucet's address: `glass faucet \
+                    "[genesis_deposit] recipient is not this faucet's address: `shielded_csv faucet \
                      address` prints it"
                 );
             }

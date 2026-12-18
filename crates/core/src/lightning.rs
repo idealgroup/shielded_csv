@@ -2,7 +2,7 @@
 //! that pay through it.
 //!
 //! Invoice parsing only: nothing here is a protocol commitment, a hash
-//! preimage or a wire format. A Lightning payment is an ordinary Glass
+//! preimage or a wire format. A Lightning payment is an ordinary Shielded CSV
 //! payment to the Lightning payout service's wallet; the service pays the invoice
 //! itself. Callers check an invoice's remaining lifetime against their own
 //! needs from [`LightningInvoiceInfo::expires_at`].
@@ -206,7 +206,7 @@ mod tests {
 
     fn invoice(currency: Currency, amount: Option<u64>, expiry: u64) -> String {
         let mut builder = lightning_invoice::InvoiceBuilder::new(currency)
-            .description("Glass Coins invoice fixture".to_owned())
+            .description("Shielded CSV invoice fixture".to_owned())
             .payment_hash(bitcoin::hashes::sha256::Hash::hash(&[7u8; 32]))
             .payment_secret(lightning_invoice::PaymentSecret([8u8; 32]))
             .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))

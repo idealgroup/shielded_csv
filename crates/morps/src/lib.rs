@@ -1,11 +1,11 @@
-//! **The MORPS prover behind glass-core's [`AccountProver`]**
+//! **The MORPS prover behind shielded-csv-core's [`AccountProver`]**
 //! (`docs/morps.md` §8): [`MorpsProver`] proves each transition as a step of
 //! MORPS's family `{A, P}` (`morps_scsv`) and decides its proofs with the
 //! family's verifier. Each witness becomes a step in [`step`]; this module
 //! decides the predecessors, proves the step and wraps the proof file.
 //!
 //! A transition's output is opened by its input's blind, as with
-//! [`glass_core::relations::Mock`]: the prover draws no blind of its own.
+//! [`shielded_csv_core::relations::Mock`]: the prover draws no blind of its own.
 //! Every prove method refuses a witness its step refuses, and Mint always.
 
 pub mod network;
@@ -15,7 +15,13 @@ pub use morps::KeyDir;
 
 use std::{fmt, sync::Arc};
 
-use glass_core::{
+use morps::{
+    Clear, Error, Pads, Prover, ProverSeed, Setup, Verifier,
+    app::{Filled, Step},
+};
+use morps_scsv::{A, LABEL, Network, P, Params};
+use serde::{Deserialize, Serialize};
+use shielded_csv_core::{
     account::AccountRecord,
     claim::coin::Coin,
     hash::Digest,
@@ -32,12 +38,6 @@ use glass_core::{
         },
     },
 };
-use morps::{
-    Clear, Error, Pads, Prover, ProverSeed, Setup, Verifier,
-    app::{Filled, Step},
-};
-use morps_scsv::{A, LABEL, Network, P, Params};
-use serde::{Deserialize, Serialize};
 
 /// A MORPS proof file, an `A` or a `P`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

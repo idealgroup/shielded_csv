@@ -2,7 +2,7 @@
 
     check-validator-key.py CONFIG USER [AWAY_DIR ...]
 
-The validator's secret key file is made offline by `glass node keygen` and
+The validator's secret key file is made offline by `shielded_csv node keygen` and
 installed on its host once; a deploy never makes it, carries it or copies it (docs/consensus.md, The
 validator key). This runs before a deploy installs a node: it reads
 `[validator] service_key`, `service_key_file`, `service_leaves` and
@@ -24,7 +24,7 @@ naming what is wrong and never printing a key's bytes, unless:
 - neither is inside an AWAY_DIR, a directory a reset or a new network moves
   aside.
 
-The bottom-subtree caches `glass node keygen --data-dir` leaves in
+The bottom-subtree caches `shielded_csv node keygen --data-dir` leaves in
 `data_dir` (`subtree-*`) are public and rebuilt when missing: none there is
 a warning (the first signatures after a start take about a minute), never a
 refusal. Unlike the key file and the leaf stores they may be deleted.
@@ -42,7 +42,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import node_config  # noqa: E402
 
-# The key file `glass node keygen` writes (crates/node/src/validator/store.rs,
+# The key file `shielded_csv node keygen` writes (crates/node/src/validator/store.rs,
 # write_key_file; crates/core/src/xmss.rs, SecretKey::to_bytes):
 # magic ‖ 0x00 ‖ prf key[32] ‖ parameter[18] ‖ start_le64 ‖ end_le64 ‖
 # one 31-byte root per bottom subtree of 2^16 leaves.
@@ -56,7 +56,7 @@ SUBTREE = 1 << 16
 PUBLIC_KEY = NODE + PARAMETER
 LEAF_FILES = ("roots.leaves", "blocks.leaves", "receipts.leaves")
 LEAVES = re.compile(r"\[[ \t]*(0|[1-9][0-9]*)[ \t]*,[ \t]*(0|[1-9][0-9]*)[ \t]*\]")
-HOW = ("it is made offline with `glass node keygen` and installed on this host once "
+HOW = ("it is made offline with `shielded_csv node keygen` and installed on this host once "
        "(docs/consensus.md, The validator key); a deploy never makes or copies it")
 
 

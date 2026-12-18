@@ -1,10 +1,10 @@
-//! Tipping X handles end to end: the names service inside `glass faucet`,
+//! Tipping X handles end to end: the names service inside `shielded_csv faucet`,
 //! an X sign-in at a mock OAuth provider, and wallets tipping, claiming and
 //! taking tips back over a publisher, a vRPC, a validator and a courier on
 //! local ports sharing one in-memory DA. The test drives the scan loop and
 //! the service's background poll by hand.
 
-use glass_morps::network::NetworkProver;
+use shielded_csv_morps::network::NetworkProver;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,42 +21,42 @@ use secp256k1::SecretKey;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use glass_core::claim::sigil::PublisherKey;
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-use glass_core::resource::value::Value;
-use glass_core::vrpc::{FullVrpc, VrpcConfig};
-use glass_node::config::{FaucetSection, NamesSection, ProviderSection};
-use glass_node::courier::{CourierLimits, CourierStore};
-use glass_node::da::memory::MemoryDa;
-use glass_node::da::{NullifierDa, NullifierScanner};
-use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_node::testing::spawn_router;
-use glass_node::validator::{self as validator_server, ValidatorLedger};
-use glass_wallet::names::{Lookup, NamesClient, Registration, Signed, TipState};
-use glass_wallet::request::Chain;
-use glass_wallet::service::{
+use shielded_csv_core::claim::sigil::PublisherKey;
+use shielded_csv_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use shielded_csv_core::resource::value::Value;
+use shielded_csv_core::vrpc::{FullVrpc, VrpcConfig};
+use shielded_csv_node::config::{FaucetSection, NamesSection, ProviderSection};
+use shielded_csv_node::courier::{CourierLimits, CourierStore};
+use shielded_csv_node::da::memory::MemoryDa;
+use shielded_csv_node::da::{NullifierDa, NullifierScanner};
+use shielded_csv_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use shielded_csv_node::testing::spawn_router;
+use shielded_csv_node::validator::{self as validator_server, ValidatorLedger};
+use shielded_csv_wallet::names::{Lookup, NamesClient, Registration, Signed, TipState};
+use shielded_csv_wallet::request::Chain;
+use shielded_csv_wallet::service::{
     ConfirmedRoute, Error, Origin, Payout, PayoutState, Resolved, TipChange, TipRoute, TipStatus,
 };
-use glass_wallet::storage::{FileStorage, MemoryStorage};
-use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{EscrowState, Network, WalletService};
+use shielded_csv_wallet::storage::{FileStorage, MemoryStorage};
+use shielded_csv_wallet::transport::ReqwestTransport;
+use shielded_csv_wallet::{EscrowState, Network, WalletService};
 
-use glass_cli::faucet::Faucet;
-use glass_cli::names::Names;
+use shielded_csv_cli::faucet::Faucet;
+use shielded_csv_cli::names::Names;
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
-const PROVER: NetworkProver = NetworkProver::Mock(glass_core::relations::Mock {
+const PROVER: NetworkProver = NetworkProver::Mock(shielded_csv_core::relations::Mock {
     uniqueness_window: WINDOW,
 });
 
-/// The network the nodes run, which the `glass wallet` binary derives from
+/// The network the nodes run, which the `shielded_csv wallet` binary derives from
 /// its flags too: these windows, an empty DA marker and the publisher key
 /// below. Its identity is bound ([`Network::id`]), so that the wallets made
 /// in process and the binary's are on the nodes' network.
 fn on_the_nodes_network(
-    config: glass_core::ledger::LedgerConfig,
-) -> glass_core::ledger::LedgerConfig {
-    glass_core::ledger::LedgerConfig {
+    config: shielded_csv_core::ledger::LedgerConfig,
+) -> shielded_csv_core::ledger::LedgerConfig {
+    shielded_csv_core::ledger::LedgerConfig {
         consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
         unbound_for_testing: false,
         publisher: Some(PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public()),
@@ -82,7 +82,7 @@ impl Nodes {
     /// The nodes, with a courier keeping entries `ttl_secs`.
     async fn spawn(dir: &std::path::Path, ttl_secs: u64) -> Self {
         let da = MemoryDa::default();
-        let validator = glass_core::testing::validator_key(5);
+        let validator = shielded_csv_core::testing::validator_key(5);
         let vrpc = Arc::new(Mutex::new({
             let config = VrpcConfig {
                 uniqueness_window: WINDOW,
@@ -91,9 +91,9 @@ impl Nodes {
             };
             FullVrpc::with_ledger(
                 config,
-                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_nodes_network(
-                    FullVrpc::ledger_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_nodes_network(FullVrpc::ledger_config(config)),
+                )),
             )
         }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
@@ -111,9 +111,13 @@ impl Nodes {
                 da.clone(),
                 config,
                 publisher_key.clone(),
-                glass_core::ledger::share(glass_core::ledger::Ledger::new(on_the_nodes_network(
-                    Publisher::<MemoryDa, glass_core::ledger::Pruned>::validator_config(config),
-                ))),
+                shielded_csv_core::ledger::share(shielded_csv_core::ledger::Ledger::new(
+                    on_the_nodes_network(
+                        Publisher::<MemoryDa, shielded_csv_core::ledger::Pruned>::validator_config(
+                            config,
+                        ),
+                    ),
+                )),
             )
         }));
         let backups_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -130,7 +134,7 @@ impl Nodes {
         let network = Network {
             publisher: spawn_router(publisher_server::router(publisher.clone())).await,
             vrpc: Some(
-                spawn_router(glass_node::vrpc::router(
+                spawn_router(shielded_csv_node::vrpc::router(
                     vrpc.clone(),
                     Default::default(),
                     Default::default(),
@@ -140,7 +144,7 @@ impl Nodes {
             archive: None,
             backup: None,
             courier: Some(
-                glass_node::testing::spawn_courier_with(courier, {
+                shielded_csv_node::testing::spawn_courier_with(courier, {
                     let down = backups_down.clone();
                     move |router| {
                         router.layer(axum::middleware::from_fn(
@@ -381,14 +385,14 @@ impl Browser {
             .unwrap();
         let issuer = status["issuer"].as_str().unwrap().to_owned();
         let today = status["today"].as_u64().unwrap() as u32;
-        let days: Vec<glass_wallet::faucet_tokens::DayKey> =
+        let days: Vec<shielded_csv_wallet::faucet_tokens::DayKey> =
             serde_json::from_value(status["token_keys"].clone()).unwrap();
         let days: Vec<_> = days
             .into_iter()
             .filter(|key| key.day == 0 || key.day > today)
             .collect();
         let tokens = hex::encode(
-            glass_wallet::faucet_tokens::requests(
+            shielded_csv_wallet::faucet_tokens::requests(
                 &wallet.wallet().faucet_token_key(),
                 &issuer,
                 "x",
@@ -473,12 +477,12 @@ fn id_of(back: &str) -> String {
 }
 
 /// The command a names sign-in's result page shows, the one the CLI's
-/// `name login-url` started (`glass wallet name register --code=C --id=I
-/// --service="S"`): its arguments after `glass wallet`, unescaped from the
+/// `name login-url` started (`shielded_csv wallet name register --code=C --id=I
+/// --service="S"`): its arguments after `shielded_csv wallet`, unescaped from the
 /// page's markup.
 fn register_command(page: &str) -> Vec<String> {
     let start = page
-        .find("glass wallet name register")
+        .find("shielded_csv wallet name register")
         .unwrap_or_else(|| panic!("no command on the page: {page}"));
     let line = &page[start..];
     let line = &line[..line.find('<').unwrap()];
@@ -505,7 +509,7 @@ fn flag_value<'a>(command: &'a [String], flag: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {flag} in {command:?}"))
 }
 
-/// The `glass wallet` flags for the nodes of `network`, with the names
+/// The `shielded_csv wallet` flags for the nodes of `network`, with the names
 /// service at `names`.
 fn cli_flags(network: &Network, names: &str) -> Vec<String> {
     vec![
@@ -527,9 +531,9 @@ fn cli_flags(network: &Network, names: &str) -> Vec<String> {
     ]
 }
 
-/// `glass wallet --keyfile <keyfile> <flags> <args>` run in `dir`: whether
+/// `shielded_csv wallet --keyfile <keyfile> <flags> <args>` run in `dir`: whether
 /// it succeeded, and what it printed on stdout and stderr.
-async fn run_glass(
+async fn run_shielded_csv(
     dir: &std::path::Path,
     keyfile: &std::path::Path,
     flags: &[String],
@@ -539,7 +543,7 @@ async fn run_glass(
     let flags = flags.to_vec();
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .current_dir(&dir)
             .arg("wallet")
             .arg("--keyfile")
@@ -547,7 +551,7 @@ async fn run_glass(
             .args(&flags)
             .args(&args)
             .output()
-            .expect("the glass binary runs");
+            .expect("the shielded_csv binary runs");
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -663,7 +667,8 @@ fn faucet_section(url: &str, dir: &std::path::Path, x: &str, campaign: bool) -> 
 
 /// [`setup_with`], with a faucet campaign under way when `campaign`.
 async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool) -> Setup {
-    let dir = std::env::temp_dir().join(format!("glass-names-{name}-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-names-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, ttl_secs).await;
     let x = spawn_router(x_router(X::default())).await;
@@ -693,7 +698,7 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
     let names = faucet.names().unwrap().clone();
     let clock = Clock::new();
     names.set_clock(clock.boxed());
-    let router = glass_cli::faucet::router(faucet);
+    let router = shielded_csv_cli::faucet::router(faucet);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let network = Network {
         names: Some(format!("{url}/names")),
@@ -722,7 +727,8 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
 /// faucet sets aside with its whole `wallet/` directory, moves it first.
 #[tokio::test]
 async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() {
-    let dir = std::env::temp_dir().join(format!("glass-names-overlap-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("shielded-csv-names-overlap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let wallet_dir = dir.join("faucet/wallet");
     let names_dir = wallet_dir.join("names");
@@ -792,7 +798,7 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
 /// service each tip now final.
 /// Where the names service under `dir` keeps `network`'s registry.
 fn registry(dir: &std::path::Path, network: &Network) -> PathBuf {
-    glass_cli::names::registry_dir(&dir.join("names"), &network.id())
+    shielded_csv_cli::names::registry_dir(&dir.join("names"), &network.id())
 }
 
 async fn land(nodes: &mut Nodes, sender: &mut WalletService<NetworkProver>) -> Vec<TipChange> {
@@ -811,7 +817,7 @@ fn uploaded(changes: &[TipChange], handle: &str) -> usize {
 }
 
 /// The amounts of a listing's tips in `state`, smallest first.
-fn listed(tips: &[glass_wallet::names::WaitingTip], state: TipState) -> Vec<u64> {
+fn listed(tips: &[shielded_csv_wallet::names::WaitingTip], state: TipState) -> Vec<u64> {
     let mut amounts: Vec<u64> = tips
         .iter()
         .filter(|t| t.state == state)
@@ -900,7 +906,7 @@ async fn a_faucet_sign_in_a_wallet_launched_also_gets_a_names_code() {
     // names service before it sends the code there.
     assert_eq!(
         offered.get("service"),
-        glass_wallet::names::service_origin(network.names.as_deref().unwrap()).as_ref()
+        shielded_csv_wallet::names::service_origin(network.names.as_deref().unwrap()).as_ref()
     );
     // Nothing is linked until the wallet registers it, with its own key.
     assert!(names.key("fay").await.is_err());
@@ -950,7 +956,7 @@ async fn a_faucet_sign_in_a_wallet_launched_also_gets_a_names_code() {
         .await
         .unwrap(),
     );
-    let router = glass_cli::faucet::router(faucet);
+    let router = shielded_csv_cli::faucet::router(faucet);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let browser = Browser {
         faucet: url,
@@ -1033,10 +1039,9 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
     let refused = |result: Result<_, Error>| {
         matches!(
             result,
-            Err(Error::Names(glass_wallet::names::ClientError::Refused {
-                status: 403,
-                ..
-            }))
+            Err(Error::Names(
+                shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+            ))
         )
     };
     assert!(refused(
@@ -1048,7 +1053,7 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
     let ben = both.top_up_bundles("ben", "62", 2).await.unwrap();
     assert_eq!((ada.user_id.as_str(), ben.user_id.as_str()), ("61", "62"));
     // Each account's claim sweeps its own tip only.
-    let swept = |claims: &glass_wallet::service::Claims| -> Vec<u64> {
+    let swept = |claims: &shielded_csv_wallet::service::Claims| -> Vec<u64> {
         claims
             .attempts
             .iter()
@@ -1146,7 +1151,7 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
     let received: Vec<_> = both
         .history()
         .iter()
-        .filter(|t| t.direction == glass_wallet::Direction::Received)
+        .filter(|t| t.direction == shielded_csv_wallet::Direction::Received)
         .cloned()
         .collect();
     let addresses: Vec<_> = received.iter().map(|t| t.counterparty).collect();
@@ -1156,7 +1161,7 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
         .map(|(t, label)| (t.amount.0, label.map(|(a, u)| (a.to_owned(), u))))
         .collect();
     labels.sort_by_key(|(amount, _)| *amount);
-    use glass_wallet::NamedUse::{Bundle, Claim};
+    use shielded_csv_wallet::NamedUse::{Bundle, Claim};
     assert_eq!(
         labels,
         [
@@ -1286,10 +1291,9 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
     let stranger = wallet(&network, &clock).await;
     assert!(matches!(
         stranger.waiting_tips("newuser", "7").await,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     let claims = recipient.claim_tips("newuser", "7").await.unwrap();
     assert!(claims.payouts.is_empty());
@@ -1402,7 +1406,7 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
     assert_eq!(claims.attempts.len(), 1);
     assert!(matches!(
         &claims.attempts[0].result,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused { status: 410, error })) if error == "taken_back"
+        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused { status: 410, error })) if error == "taken_back"
     ));
     let waiting = late.waiting_tips("other", "8").await.unwrap();
     assert_eq!(waiting.len(), 1);
@@ -1435,7 +1439,7 @@ async fn an_escrowed_tip_is_claimed_by_the_handles_new_wallet_or_taken_back() {
     );
     assert!(matches!(
         client.claim(&signed, &waiting[0].escrow, &request, "00000000").await,
-        Err(glass_wallet::names::ClientError::Refused { status: 410, error }) if error == "taken_back"
+        Err(shielded_csv_wallet::names::ClientError::Refused { status: 410, error }) if error == "taken_back"
     ));
     // A take-back of a claimed tip is refused: nothing waits.
     assert!(matches!(
@@ -1459,12 +1463,14 @@ async fn copy_on(
     network: &Network,
     clock: &Clock,
 ) -> WalletService<NetworkProver> {
-    use glass_wallet::storage::Storage;
-    let keyfile =
-        glass_wallet::Wallet::from_keyfile_with_prover(&wallet.wallet().to_keyfile(), PROVER)
-            .unwrap()
-            .on_network(network.id())
-            .to_keyfile();
+    use shielded_csv_wallet::storage::Storage;
+    let keyfile = shielded_csv_wallet::Wallet::from_keyfile_with_prover(
+        &wallet.wallet().to_keyfile(),
+        PROVER,
+    )
+    .unwrap()
+    .on_network(network.id())
+    .to_keyfile();
     let storage = MemoryStorage::new();
     storage.save(&keyfile).await.unwrap();
     let mut copy = WalletService::open_with_prover(
@@ -1485,7 +1491,7 @@ fn of_another_network<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
     matches!(
         result,
         Err(Error::Names(
-            glass_wallet::names::ClientError::OtherNetwork { .. }
+            shielded_csv_wallet::names::ClientError::OtherNetwork { .. }
         ))
     )
 }
@@ -1590,7 +1596,7 @@ async fn a_wallet_of_another_network_cannot_bind_upload_or_claim() {
     );
     assert!(matches!(
         client.claim(&signed, &escrow, &request, "00000000").await,
-        Err(glass_wallet::names::ClientError::OtherNetwork { .. })
+        Err(shielded_csv_wallet::names::ClientError::OtherNetwork { .. })
     ));
     let relabelled = Signed {
         network: network.id().to_string(),
@@ -1598,13 +1604,13 @@ async fn a_wallet_of_another_network_cannot_bind_upload_or_claim() {
     };
     assert!(matches!(
         client.claim(&relabelled, &escrow, &request, "00000000").await,
-        Err(glass_wallet::names::ClientError::Refused { status: 401, error }) if error == "signature"
+        Err(shielded_csv_wallet::names::ClientError::Refused { status: 401, error }) if error == "signature"
     ));
     // The status names the service's network, which the other network's
     // client refuses.
     assert!(matches!(
         client.status().await,
-        Err(glass_wallet::names::ClientError::OtherNetwork { service: Some(service) })
+        Err(shielded_csv_wallet::names::ClientError::OtherNetwork { service: Some(service) })
             if service == network.id().to_string()
     ));
     assert_eq!(
@@ -1699,7 +1705,7 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     let back = browser.sign_in(9, "Carol").await;
     assert!(matches!(
         bob.register_name(&code_of(&back), &id_of(&back), false).await,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused { status: 409, error })) if error == "bound"
+        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused { status: 409, error })) if error == "bound"
     ));
     carol.top_up_bundles("carol", "9", 2).await.unwrap();
 
@@ -1750,7 +1756,9 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
         new_sender
             .tip("carol", Value(10), None, Duration::ZERO, tokio::time::sleep)
             .await,
-        Err(Error::Names(glass_wallet::names::ClientError::Exhausted))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Exhausted
+        ))
     ));
     assert_eq!(new_sender.balance(), Value(1_000));
     assert!(new_sender.wallet().escrows().is_empty());
@@ -1813,7 +1821,7 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     );
     assert!(matches!(
         client.claim(&signed, &waiting[0].escrow, &request, "00000000").await,
-        Err(glass_wallet::names::ClientError::Refused { status: 410, error }) if error == "expired"
+        Err(shielded_csv_wallet::names::ClientError::Refused { status: 410, error }) if error == "expired"
     ));
     // ...and Alice's next sync takes it back, from the proof her wallet
     // kept: the courier has dropped the coin by now.
@@ -2014,7 +2022,7 @@ fn assert_result_page(response: &reqwest::Response) {
         headers[header::SET_COOKIE]
             .to_str()
             .unwrap()
-            .starts_with("glass_faucet_state=; Path=/; Max-Age=0;"),
+            .starts_with("shielded_csv_faucet_state=; Path=/; Max-Age=0;"),
         "{headers:?}"
     );
 }
@@ -2100,7 +2108,10 @@ async fn a_cli_sign_in_ends_at_a_page_showing_the_register_command() {
     let response = browser
         .http
         .get(callback.replace(&state, &unmarked))
-        .header(header::COOKIE, format!("glass_faucet_state={unmarked}"))
+        .header(
+            header::COOKIE,
+            format!("shielded_csv_faucet_state={unmarked}"),
+        )
         .send()
         .await
         .unwrap();
@@ -2112,7 +2123,10 @@ async fn a_cli_sign_in_ends_at_a_page_showing_the_register_command() {
     let response = browser
         .http
         .get(callback.replace(&state, &marked))
-        .header(header::COOKIE, format!("glass_faucet_state={marked}"))
+        .header(
+            header::COOKIE,
+            format!("shielded_csv_faucet_state={marked}"),
+        )
         .send()
         .await
         .unwrap();
@@ -2197,7 +2211,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
     assert_eq!(carol.balance(), Value(30));
     // The kept bundle is in the keyfile.
     let reopened =
-        glass_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
+        shielded_csv_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
             .unwrap();
     assert_eq!(reopened.payee("carol"), Some(&payee));
     // A handle with no wallet resolves to escrow, keeping nothing.
@@ -2219,7 +2233,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
     let fresh = wallet(&network, &clock).await;
     assert_eq!(
         fresh.lookup_handle("carol").await.unwrap(),
-        glass_wallet::names::Lookup::NotRegistered
+        shielded_csv_wallet::names::Lookup::NotRegistered
     );
     assert!(matches!(
         alice.resolve_handle("carol").await,
@@ -2279,7 +2293,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         .tip("carol", Value(5), None, Duration::ZERO, tokio::time::sleep)
         .await
         .unwrap();
-    let tips = |wallet: &glass_wallet::Wallet<NetworkProver>| {
+    let tips = |wallet: &shielded_csv_wallet::Wallet<NetworkProver>| {
         wallet
             .history()
             .iter()
@@ -2294,7 +2308,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
     ];
     assert_eq!(tips(alice.wallet()), tipped);
     let reopened =
-        glass_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
+        shielded_csv_wallet::Wallet::from_keyfile_with_prover(&alice.wallet().to_keyfile(), PROVER)
             .unwrap();
     assert_eq!(tips(&reopened), tipped);
     let _ = std::fs::remove_dir_all(dir);
@@ -2390,7 +2404,7 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `glass wallet` against the names service: tip a handle with no wallet,
+/// `shielded_csv wallet` against the names service: tip a handle with no wallet,
 /// list the tip, take it back and receive it, and print the sign-in address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_tips_lists_and_takes_back() {
@@ -2419,14 +2433,14 @@ async fn the_cli_tips_lists_and_takes_back() {
         format!("--courier={}", network.courier.clone().unwrap()),
         format!("--names={url}/names"),
     ];
-    // `glass wallet <flags> <args>`: whether it succeeded, and what it
+    // `shielded_csv wallet <flags> <args>`: whether it succeeded, and what it
     // printed.
     let run_with = |flags: Vec<String>, args: Vec<String>| {
         let dir = dir.clone();
         let keyfile = keyfile.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+                let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
                     .current_dir(&dir)
                     .arg("wallet")
                     .arg("--keyfile")
@@ -2434,7 +2448,7 @@ async fn the_cli_tips_lists_and_takes_back() {
                     .args(&flags)
                     .args(&args)
                     .output()
-                    .expect("the glass binary runs");
+                    .expect("the shielded_csv binary runs");
                 let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 (output.status.success(), stdout, stderr)
@@ -2444,7 +2458,7 @@ async fn the_cli_tips_lists_and_takes_back() {
         }
     };
     let run = |args: Vec<String>| run_with(flags.clone(), args);
-    let glass = |args: Vec<String>| async move {
+    let shielded_csv = |args: Vec<String>| async move {
         let (success, stdout, stderr) = run(args.clone()).await;
         assert!(success, "{args:?}: {stdout}\n{stderr}");
         stdout
@@ -2464,19 +2478,19 @@ async fn the_cli_tips_lists_and_takes_back() {
     };
     let unreachable = names_at(format!("{url}/missing/names"));
     let elsewhere = names_at("http://127.0.0.1:9/names".to_owned());
-    glass(args(&["init"])).await;
-    glass(args(&["mint", "--amount", "100"])).await;
-    let out = glass(args(&["tip", "@Erin", "25", "--timeout", "0"])).await;
+    shielded_csv(args(&["init"])).await;
+    shielded_csv(args(&["mint", "--amount", "100"])).await;
+    let out = shielded_csv(args(&["tip", "@Erin", "25", "--timeout", "0"])).await;
     assert!(out.contains("tipped @erin 25 into escrow"), "{out}");
     nodes.flush_and_scan().await;
-    glass(args(&["ratchet"])).await;
-    let out = glass(args(&["tip", "@Erin", "15", "--timeout", "0"])).await;
+    shielded_csv(args(&["ratchet"])).await;
+    let out = shielded_csv(args(&["tip", "@Erin", "15", "--timeout", "0"])).await;
     assert!(out.contains("tipped @erin 15 into escrow"), "{out}");
     // Not final yet: not with the names service.
-    let out = glass(args(&["tips", "--timeout", "0"])).await;
+    let out = shielded_csv(args(&["tips", "--timeout", "0"])).await;
     assert!(out.contains("@erin") && out.contains("landing"), "{out}");
     nodes.flush_and_scan().await;
-    glass(args(&["ratchet"])).await;
+    shielded_csv(args(&["ratchet"])).await;
     // With a names service of another origin, the escrows are sent nothing:
     // said so, listed as escrowed elsewhere, and nothing to retry.
     let (success, stdout, stderr) = run_with(elsewhere, args(&["tips", "--timeout", "0"])).await;
@@ -2495,7 +2509,7 @@ async fn the_cli_tips_lists_and_takes_back() {
     assert!(stderr.contains("tried again next time"), "{stderr}");
     assert!(stderr.contains("run `tips` again"), "{stderr}");
     assert!(stdout.contains("landing"), "{stdout}");
-    let out = glass(args(&["tips", "--timeout", "0"])).await;
+    let out = shielded_csv(args(&["tips", "--timeout", "0"])).await;
     assert!(
         out.contains("handed the names service the escrow for @erin"),
         "{out}"
@@ -2511,7 +2525,7 @@ async fn the_cli_tips_lists_and_takes_back() {
             .unwrap_or_else(|| panic!("no {amount} tip listed: {out}"))
     };
     let escrow = escrow_of(&out, "25");
-    let out = glass(args(&[
+    let out = shielded_csv(args(&[
         "tip-take-back",
         "erin",
         "--escrow",
@@ -2523,7 +2537,7 @@ async fn the_cli_tips_lists_and_takes_back() {
     assert!(out.contains("took back 25 from @erin"), "{out}");
     assert!(!out.contains("took back 15"), "{out}");
     nodes.flush_and_scan().await;
-    let out = glass(args(&["tips", "--timeout", "0"])).await;
+    let out = shielded_csv(args(&["tips", "--timeout", "0"])).await;
     assert!(out.contains("taken back"), "{out}");
     assert!(
         out.lines()
@@ -2531,20 +2545,20 @@ async fn the_cli_tips_lists_and_takes_back() {
         "{out}"
     );
     // Without --escrow, every tip to the handle still in escrow.
-    let out = glass(args(&["tip-take-back", "erin", "--timeout", "0"])).await;
+    let out = shielded_csv(args(&["tip-take-back", "erin", "--timeout", "0"])).await;
     assert!(out.contains("took back 15 from @erin"), "{out}");
     nodes.flush_and_scan().await;
-    glass(args(&["receive"])).await;
-    glass(args(&["tips", "--timeout", "0"])).await;
-    assert_eq!(glass(args(&["balance"])).await.trim(), "100");
-    let out = glass(args(&["tips", "--timeout", "0"])).await;
+    shielded_csv(args(&["receive"])).await;
+    shielded_csv(args(&["tips", "--timeout", "0"])).await;
+    assert_eq!(shielded_csv(args(&["balance"])).await.trim(), "100");
+    let out = shielded_csv(args(&["tips", "--timeout", "0"])).await;
     assert!(!out.contains("waiting"), "{out}");
-    let out = glass(args(&["name", "login-url"])).await;
+    let out = shielded_csv(args(&["name", "login-url"])).await;
     assert!(out.contains(&format!("{url}/names/login/x")), "{out}");
     assert!(!out.contains("key="), "{out}");
     // A handle is read once: one `@` and the space around it come off, and
     // anything else in it is refused, never read as a shorter handle.
-    let out = glass(args(&["tip-forget", " @Erin "])).await;
+    let out = shielded_csv(args(&["tip-forget", " @Erin "])).await;
     assert_eq!(out.trim(), "no address was kept for @erin");
     for handle in ["@@erin", "@ erin", "er in", "@erin@"] {
         let (success, stdout, stderr) = run(args(&["tip", handle, "1", "--timeout", "0"])).await;
@@ -2574,19 +2588,19 @@ async fn the_cli_registers_a_name_from_its_sign_in_page() {
     } = setup_with("cli-register", COURIER_TTL, Some("https://wallet.test/")).await;
     let keyfile = dir.join("cli.bin");
     let flags = cli_flags(&network, &format!("{url}/names"));
-    let glass = |flags: Vec<String>, args: &'static [&'static str]| {
+    let shielded_csv = |flags: Vec<String>, args: &'static [&'static str]| {
         let (dir, keyfile) = (dir.clone(), keyfile.clone());
         async move {
-            let (success, stdout, stderr) = run_glass(&dir, &keyfile, &flags, args).await;
+            let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &flags, args).await;
             assert!(success, "{args:?}: {stdout}\n{stderr}");
             stdout
         }
     };
-    glass(flags.clone(), &["init"]).await;
-    let out = glass(flags.clone(), &["name", "login-url"]).await;
+    shielded_csv(flags.clone(), &["init"]).await;
+    let out = shielded_csv(flags.clone(), &["name", "login-url"]).await;
     let start = out.lines().next().unwrap().to_owned();
     assert_eq!(start, format!("{url}/names/login/x?cli=1"), "{out}");
-    assert!(out.contains("glass wallet name register"), "{out}");
+    assert!(out.contains("shielded_csv wallet name register"), "{out}");
     let response = browser.finish_from(&start, "none", 12, "Frank").await;
     assert_result_page(&response);
     let command = register_command(&response.text().await.unwrap());
@@ -2597,7 +2611,7 @@ async fn the_cli_registers_a_name_from_its_sign_in_page() {
     // sent to the service configured now, nor anything else.
     let (recorder, requests) = recording_service().await;
     let switched = cli_flags(&network, &format!("{recorder}/names"));
-    let (success, stdout, stderr) = run_glass(&dir, &keyfile, &switched, &args).await;
+    let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &switched, &args).await;
     assert!(!success, "{stdout}\n{stderr}");
     assert!(
         stderr.contains(&format!(
@@ -2614,13 +2628,13 @@ async fn the_cli_registers_a_name_from_its_sign_in_page() {
         .position(|arg| arg.starts_with("--service="))
         .unwrap();
     other[at] = "--service=http://other.test:8080/names";
-    let (success, stdout, stderr) = run_glass(&dir, &keyfile, &switched, &other).await;
+    let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &switched, &other).await;
     assert!(!success, "{stdout}\n{stderr}");
     assert!(stderr.contains("nothing was sent"), "{stderr}");
     // `--service` is required.
     let mut without = args.clone();
     without.remove(at);
-    let (success, stdout, stderr) = run_glass(&dir, &keyfile, &switched, &without).await;
+    let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &switched, &without).await;
     assert!(!success, "{stdout}\n{stderr}");
     assert!(stderr.contains("--service"), "{stderr}");
     assert!(requests.lock().unwrap().is_empty());
@@ -2634,16 +2648,16 @@ async fn the_cli_registers_a_name_from_its_sign_in_page() {
         .position(|arg| arg.starts_with("--code="))
         .unwrap();
     hyphen[code] = "--code=-not-a-code-of-this-service";
-    let (success, stdout, stderr) = run_glass(&dir, &keyfile, &flags, &hyphen).await;
+    let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &flags, &hyphen).await;
     assert!(!success, "{stdout}\n{stderr}");
     assert!(!stderr.contains("unexpected argument"), "{stderr}");
     assert!(!stderr.contains("Usage:"), "{stderr}");
 
     // As the page shows it, with the configuration that started it.
-    let (success, stdout, stderr) = run_glass(&dir, &keyfile, &flags, &args).await;
+    let (success, stdout, stderr) = run_shielded_csv(&dir, &keyfile, &flags, &args).await;
     assert!(success, "{stdout}\n{stderr}");
     assert!(stdout.contains("@frank"), "{stdout}");
-    let out = glass(flags.clone(), &["name", "status", "@frank"]).await;
+    let out = shielded_csv(flags.clone(), &["name", "status", "@frank"]).await;
     assert!(out.contains("@frank"), "{out}");
     drop(nodes);
     let _ = std::fs::remove_dir_all(dir);
@@ -2652,7 +2666,7 @@ async fn the_cli_registers_a_name_from_its_sign_in_page() {
 /// A transport that can cut the next publisher submission short, as a
 /// crash between signing and submitting would, and records each one.
 struct Flaky {
-    inner: glass_wallet::transport::SharedTransport,
+    inner: shielded_csv_wallet::transport::SharedTransport,
     publisher: String,
     fail_next: std::sync::atomic::AtomicBool,
     submitted: StdMutex<Vec<Vec<u8>>>,
@@ -2696,9 +2710,12 @@ impl Flaky {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.fail_inclusion.load(Ordering::SeqCst)
             && url.starts_with(&format!("{}/inclusion/", self.vrpc))
@@ -2739,9 +2756,12 @@ impl Flaky {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if unforwarded {
             self.inner
@@ -2752,7 +2772,7 @@ impl Flaky {
     }
 }
 
-impl glass_wallet::transport::Transport for Flaky {
+impl shielded_csv_wallet::transport::Transport for Flaky {
     fn request<'a>(
         &'a self,
         method: &'static str,
@@ -2760,9 +2780,12 @@ impl glass_wallet::transport::Transport for Flaky {
         authorization: Option<String>,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.inner
             .request(method, url, authorization, body, max_body)
@@ -2772,9 +2795,12 @@ impl glass_wallet::transport::Transport for Flaky {
         &'a self,
         url: &'a str,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.fail_inclusion.load(Ordering::SeqCst)
             && url.starts_with(&format!("{}/inclusion/", self.vrpc))
@@ -2790,9 +2816,12 @@ impl glass_wallet::transport::Transport for Flaky {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.sent(false, url, content_type, body, max_body)
     }
@@ -2803,9 +2832,12 @@ impl glass_wallet::transport::Transport for Flaky {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.sent(true, url, content_type, body, max_body)
     }
@@ -2816,9 +2848,12 @@ impl glass_wallet::transport::Transport for Flaky {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.inner.put(url, content_type, body, max_body)
     }
@@ -2829,12 +2864,12 @@ impl glass_wallet::transport::Transport for Flaky {
 #[derive(Clone, Default)]
 struct Durable(Arc<StdMutex<Option<Vec<u8>>>>);
 
-impl glass_wallet::storage::Storage for Durable {
+impl shielded_csv_wallet::storage::Storage for Durable {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         let bytes = self.0.lock().unwrap().clone();
         Box::pin(async move { Ok(bytes) })
@@ -2843,8 +2878,10 @@ impl glass_wallet::storage::Storage for Durable {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         *self.0.lock().unwrap() = Some(bytes.to_vec());
         Box::pin(async { Ok(()) })
     }
@@ -3169,7 +3206,7 @@ async fn age_past_every_anchor(nodes: &mut Nodes) {
             .publisher
             .lock()
             .await
-            .submit(glass_core::testing::sigil_anchored(
+            .submit(shielded_csv_core::testing::sigil_anchored(
                 91_000 + u128::from(height),
                 root,
             ))
@@ -3179,7 +3216,9 @@ async fn age_past_every_anchor(nodes: &mut Nodes) {
 }
 
 /// The sweep the sender's first escrow record holds signed, if any.
-fn signed_sweep(sender: &WalletService<NetworkProver>) -> Option<glass_core::claim::sigil::Sigil> {
+fn signed_sweep(
+    sender: &WalletService<NetworkProver>,
+) -> Option<shielded_csv_core::claim::sigil::Sigil> {
     let account = sender
         .wallet()
         .escrow_account(&sender.wallet().escrows()[0])
@@ -3397,11 +3436,12 @@ async fn an_escrow_goes_only_to_the_names_service_it_was_escrowed_with() {
     } = setup("moved", CourierLimits::default().ttl_secs).await;
     let (other, seen) = recording_service().await;
     let keyfile = dir.join("sender.bin");
-    let escrowed_with = glass_wallet::names::service_origin(network.names.as_deref().unwrap());
+    let escrowed_with =
+        shielded_csv_wallet::names::service_origin(network.names.as_deref().unwrap());
     let mut sender = WalletService::create_with_prover(
         network.clone(),
         ReqwestTransport::shared(),
-        Box::new(glass_wallet::storage::FileStorage::open(&keyfile).unwrap()),
+        Box::new(shielded_csv_wallet::storage::FileStorage::open(&keyfile).unwrap()),
         PROVER,
     )
     .await
@@ -3444,7 +3484,7 @@ async fn an_escrow_goes_only_to_the_names_service_it_was_escrowed_with() {
             let mut wallet = WalletService::open_with_prover(
                 network,
                 ReqwestTransport::shared(),
-                Box::new(glass_wallet::storage::FileStorage::open(&keyfile).unwrap()),
+                Box::new(shielded_csv_wallet::storage::FileStorage::open(&keyfile).unwrap()),
                 PROVER,
             )
             .await
@@ -3620,11 +3660,12 @@ async fn an_escrow_is_acknowledged_only_once_the_service_credited_its_coin() {
             .upload_escrow("jo", &secret, &proof)
             .await
             .unwrap_err(),
-        glass_cli::names::Refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "retry")
+        shielded_csv_cli::names::Refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "retry")
     );
     assert_eq!(
         std::fs::read_dir(
-            glass_cli::names::registry_dir(&dir.join("lagging"), &network.id()).join("escrow")
+            shielded_csv_cli::names::registry_dir(&dir.join("lagging"), &network.id())
+                .join("escrow")
         )
         .unwrap()
         .count(),
@@ -3694,7 +3735,7 @@ async fn a_tip_is_paid_only_by_the_route_the_user_confirmed() {
         alice
             .history()
             .iter()
-            .all(|t| t.direction != glass_wallet::Direction::Sent),
+            .all(|t| t.direction != shielded_csv_wallet::Direction::Sent),
         "nothing was paid"
     );
     assert!(alice.wallet().escrows().is_empty());
@@ -3933,7 +3974,7 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
         sender
             .deliver(
                 id,
-                glass_wallet::service::Destination::Courier(
+                shielded_csv_wallet::service::Destination::Courier(
                     sender.history()[id as usize].courier.clone().unwrap(),
                 ),
             )
@@ -4011,12 +4052,12 @@ async fn every_tip_opens_an_escrow_of_its_own() {
 #[derive(Clone, Default)]
 struct Recorded(Arc<StdMutex<Vec<Vec<u8>>>>);
 
-impl glass_wallet::storage::Storage for Recorded {
+impl shielded_csv_wallet::storage::Storage for Recorded {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         let bytes = self.0.lock().unwrap().last().cloned();
         Box::pin(async move { Ok(bytes) })
@@ -4025,8 +4066,10 @@ impl glass_wallet::storage::Storage for Recorded {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         self.0.lock().unwrap().push(bytes.to_vec());
         Box::pin(async { Ok(()) })
     }
@@ -4080,13 +4123,14 @@ async fn a_take_back_delivered_before_its_record_cleared_completes_on_refresh() 
     assert!(sender.wallet().escrows()[0].sweep.is_none());
     // The last save with the sweep delivered and its record not yet cleared.
     let delivered = |keyfile: &Vec<u8>| {
-        let wallet = glass_wallet::Wallet::from_keyfile_with_prover(keyfile, PROVER).unwrap();
+        let wallet =
+            shielded_csv_wallet::Wallet::from_keyfile_with_prover(keyfile, PROVER).unwrap();
         wallet.escrows()[0].sweep.as_ref().is_some_and(|_| {
             let escrow = wallet.escrow_account(&wallet.escrows()[0]).unwrap();
             let sent: Vec<_> = escrow
                 .history()
                 .iter()
-                .filter(|t| t.direction == glass_wallet::Direction::Sent)
+                .filter(|t| t.direction == shielded_csv_wallet::Direction::Sent)
                 .collect();
             !escrow.ratchet_pending() && !sent.is_empty() && sent.iter().all(|t| t.proof_delivered)
         })
@@ -4134,7 +4178,7 @@ type Rule = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// A transport that fails every request its rule names, as a host out of
 /// reach would, while the rule is set.
 struct Gate {
-    inner: glass_wallet::transport::SharedTransport,
+    inner: shielded_csv_wallet::transport::SharedTransport,
     rule: StdMutex<Option<Rule>>,
     /// Requests sent and answered whose answer is then lost, as a
     /// connection dropped after the server acted would.
@@ -4195,9 +4239,12 @@ impl Gate {
     }
 }
 
-type Answered = glass_wallet::transport::BoxFuture<
+type Answered = shielded_csv_wallet::transport::BoxFuture<
     'static,
-    Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+    Result<
+        shielded_csv_wallet::transport::Response,
+        shielded_csv_wallet::transport::TransportError,
+    >,
 >;
 
 fn out_of_reach() -> Answered {
@@ -4210,13 +4257,19 @@ impl Gate {
     fn gated<'a>(
         &self,
         url: &str,
-        sent: glass_wallet::transport::BoxFuture<
+        sent: shielded_csv_wallet::transport::BoxFuture<
             'a,
-            Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+            Result<
+                shielded_csv_wallet::transport::Response,
+                shielded_csv_wallet::transport::TransportError,
+            >,
         >,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("POST", url) {
             return out_of_reach();
@@ -4231,7 +4284,7 @@ impl Gate {
     }
 }
 
-impl glass_wallet::transport::Transport for Gate {
+impl shielded_csv_wallet::transport::Transport for Gate {
     /// A courier's signed request, under the same rules as the plain calls.
     fn request<'a>(
         &'a self,
@@ -4240,16 +4293,19 @@ impl glass_wallet::transport::Transport for Gate {
         authorization: Option<String>,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked(method, url) {
             return out_of_reach();
         }
         if let Some(status) = self.refused(method, url) {
             return Box::pin(async move {
-                Ok(glass_wallet::transport::Response {
+                Ok(shielded_csv_wallet::transport::Response {
                     status,
                     body: b"refused".to_vec(),
                     date: None,
@@ -4272,9 +4328,12 @@ impl glass_wallet::transport::Transport for Gate {
         &'a self,
         url: &'a str,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("GET", url) {
             return out_of_reach();
@@ -4288,9 +4347,12 @@ impl glass_wallet::transport::Transport for Gate {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.gated(url, self.inner.post(url, content_type, body, max_body))
     }
@@ -4301,9 +4363,12 @@ impl glass_wallet::transport::Transport for Gate {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         self.gated(
             url,
@@ -4318,16 +4383,19 @@ impl glass_wallet::transport::Transport for Gate {
         content_type: &'static str,
         body: Vec<u8>,
         max_body: usize,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         'a,
-        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+        Result<
+            shielded_csv_wallet::transport::Response,
+            shielded_csv_wallet::transport::TransportError,
+        >,
     > {
         if self.blocked("PUT", url) {
             return out_of_reach();
         }
         if let Some(status) = self.refused("PUT", url) {
             return Box::pin(async move {
-                Ok(glass_wallet::transport::Response {
+                Ok(shielded_csv_wallet::transport::Response {
                     status,
                     body: b"refused".to_vec(),
                     date: None,
@@ -4655,7 +4723,7 @@ async fn a_payout_is_fetched_from_the_service_whatever_the_courier_kept() {
         dir,
         ..
     } = setup("payout", COURIER_TTL).await;
-    let other = glass_node::testing::spawn_courier(Arc::new(
+    let other = shielded_csv_node::testing::spawn_courier(Arc::new(
         CourierStore::open(dir.join("other-courier"), CourierLimits::default()).unwrap(),
     ))
     .await;
@@ -5038,7 +5106,7 @@ async fn claims_lost_against_a_removed_escrow_never_block_a_later_claim() {
     assert_eq!(claims.attempts.len(), 1);
     assert!(matches!(
         &claims.attempts[0].result,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused { status: 410, error })) if error == "taken_back"
+        Err(Error::Names(shielded_csv_wallet::names::ClientError::Refused { status: 410, error })) if error == "taken_back"
     ));
     let waiting = ugo.waiting_tips("ugo", "16").await.unwrap();
     assert_eq!(waiting[0].state, TipState::TakenBack);
@@ -5099,12 +5167,12 @@ struct Failing {
     fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl glass_wallet::storage::Storage for Failing {
+impl shielded_csv_wallet::storage::Storage for Failing {
     fn load(
         &self,
-    ) -> glass_wallet::transport::BoxFuture<
+    ) -> shielded_csv_wallet::transport::BoxFuture<
         '_,
-        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        Result<Option<Vec<u8>>, shielded_csv_wallet::storage::StorageError>,
     > {
         self.saved.load()
     }
@@ -5112,8 +5180,10 @@ impl glass_wallet::storage::Storage for Failing {
     fn save<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
-    {
+    ) -> shielded_csv_wallet::transport::BoxFuture<
+        'a,
+        Result<(), shielded_csv_wallet::storage::StorageError>,
+    > {
         if self.fail.load(Ordering::SeqCst) {
             return Box::pin(async { Err("the disk is full".into()) });
         }
@@ -5140,7 +5210,7 @@ async fn a_claim_is_sent_only_once_its_address_is_saved() {
         dir,
         ..
     } = setup("unsaved", CourierLimits::default().ttl_secs).await;
-    let other = glass_node::testing::spawn_courier(Arc::new(
+    let other = shielded_csv_node::testing::spawn_courier(Arc::new(
         CourierStore::open(dir.join("other-courier"), CourierLimits::default()).unwrap(),
     ))
     .await;
@@ -5632,10 +5702,9 @@ async fn a_payout_is_collected_after_the_handle_moves_to_another_wallet() {
         .unwrap();
     assert!(matches!(
         first.top_up_bundles("max", "31", 1).await,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     assert!(second.waiting_tips("max", "31").await.unwrap().is_empty());
     nodes.flush_and_scan().await;
@@ -5647,10 +5716,9 @@ async fn a_payout_is_collected_after_the_handle_moves_to_another_wallet() {
     // the service says so.
     assert!(matches!(
         first.collect_payouts("max", "31").await,
-        Err(Error::Names(glass_wallet::names::ClientError::Refused {
-            status: 403,
-            ..
-        }))
+        Err(Error::Names(
+            shielded_csv_wallet::names::ClientError::Refused { status: 403, .. }
+        ))
     ));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -5876,7 +5944,7 @@ async fn a_restored_wallet_finds_tips_at_the_courier_its_bundles_named() {
         dir,
         ..
     } = setup("restored-courier", CourierLimits::default().ttl_secs).await;
-    let own = glass_node::testing::spawn_courier(Arc::new(
+    let own = shielded_csv_node::testing::spawn_courier(Arc::new(
         CourierStore::open(dir.join("own-courier"), CourierLimits::default()).unwrap(),
     ))
     .await;
@@ -5932,7 +6000,7 @@ async fn a_restored_wallet_finds_tips_at_the_courier_its_bundles_named() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `glass wallet name recover` on a keyfile saved before its uploads, whose
+/// `shielded_csv wallet name recover` on a keyfile saved before its uploads, whose
 /// bundles named the very courier its configuration names: it takes the
 /// uploaded range up, pulls from every courier its bundles named, its own
 /// included, and the balance it prints counts the direct tip paid there.
@@ -5989,7 +6057,7 @@ async fn the_cli_recovery_pulls_from_the_courier_it_names_too() {
         format!("--names={url}/names"),
     ];
     let out = tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
             .current_dir(&dir)
             .arg("wallet")
             .arg("--keyfile")
@@ -5997,7 +6065,7 @@ async fn the_cli_recovery_pulls_from_the_courier_it_names_too() {
             .args(&flags)
             .args(["name", "recover", "carol"])
             .output()
-            .expect("the glass binary runs");
+            .expect("the shielded_csv binary runs");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "{stdout}\n{stderr}");
@@ -6017,7 +6085,7 @@ async fn the_cli_recovery_pulls_from_the_courier_it_names_too() {
     );
 }
 
-/// `glass wallet name recover` that cannot read a courier its bundles named
+/// `shielded_csv wallet name recover` that cannot read a courier its bundles named
 /// fails, so a tip delivered there is never left uncredited behind a
 /// successful exit: the other couriers are still pulled and the payouts
 /// still collected, and the command run again once the courier answers
@@ -6034,7 +6102,7 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
         ..
     } = setup("cli-recover-fail", CourierLimits::default().ttl_secs).await;
     let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let own = glass_node::testing::spawn_courier_with(
+    let own = shielded_csv_node::testing::spawn_courier_with(
         Arc::new(CourierStore::open(dir.join("own-courier"), CourierLimits::default()).unwrap()),
         |router| {
             router.layer(axum::middleware::from_fn({
@@ -6100,7 +6168,7 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
     let recover = || {
         let (dir, keyfile, flags) = (dir.clone(), keyfile.clone(), flags.clone());
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
                 .current_dir(&dir)
                 .arg("wallet")
                 .arg("--keyfile")
@@ -6108,7 +6176,7 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
                 .args(&flags)
                 .args(["name", "recover", "carol"])
                 .output()
-                .expect("the glass binary runs");
+                .expect("the shielded_csv binary runs");
             (
                 output.status.success(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -6132,7 +6200,7 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `glass wallet name recover` fails when a payout ready to collect cannot
+/// `shielded_csv wallet name recover` fails when a payout ready to collect cannot
 /// be credited, here because the keyfile cannot be written, and `name
 /// claim` when a tip cannot be claimed, here because the names service
 /// does not answer the claim: everything is still tried and printed, the
@@ -6249,7 +6317,7 @@ async fn the_cli_fails_when_a_payout_or_a_claim_does_not_go_through() {
     let name = |command: &'static str| {
         let (dir, keyfile, flags) = (dir.clone(), keyfile.clone(), flags.clone());
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
                 .current_dir(&dir)
                 .arg("wallet")
                 .arg("--keyfile")
@@ -6257,7 +6325,7 @@ async fn the_cli_fails_when_a_payout_or_a_claim_does_not_go_through() {
                 .args(&flags)
                 .args(["name", command, "vic"])
                 .output()
-                .expect("the glass binary runs");
+                .expect("the shielded_csv binary runs");
             (
                 output.status.success(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -6294,7 +6362,7 @@ async fn the_cli_fails_when_a_payout_or_a_claim_does_not_go_through() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `glass wallet name recover` credits a payout while its courier refuses
+/// `shielded_csv wallet name recover` credits a payout while its courier refuses
 /// the backup upload, says the names service is not told until the backup
 /// holds it, and succeeds: nothing failed, and the service still lists the
 /// payout. Run again once the upload goes through, it tells the service,
@@ -6362,7 +6430,7 @@ async fn the_cli_tells_the_service_of_a_payout_once_its_backup_is_uploaded() {
     let recover = || {
         let (dir, keyfile, flags) = (dir.clone(), keyfile.clone(), flags.clone());
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
                 .current_dir(&dir)
                 .arg("wallet")
                 .arg("--keyfile")
@@ -6370,7 +6438,7 @@ async fn the_cli_tells_the_service_of_a_payout_once_its_backup_is_uploaded() {
                 .args(&flags)
                 .args(["name", "recover"])
                 .output()
-                .expect("the glass binary runs");
+                .expect("the shielded_csv binary runs");
             (
                 output.status.success(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -6615,7 +6683,7 @@ async fn a_wallet_still_receives_tips_paid_before_another_account_took_its_handl
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `glass wallet restore` recovers by the X accounts its backup saved, not
+/// `shielded_csv wallet restore` recovers by the X accounts its backup saved, not
 /// by the handles it holds now: a wallet whose uploads named a courier of
 /// its own, its account since registered by another wallet, restored from
 /// its words and latest backup where its configuration names another
@@ -6633,7 +6701,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
         url,
         ..
     } = setup("restore-saved", CourierLimits::default().ttl_secs).await;
-    let own = glass_node::testing::spawn_courier(Arc::new(
+    let own = shielded_csv_node::testing::spawn_courier(Arc::new(
         CourierStore::open(dir.join("own-courier"), CourierLimits::default()).unwrap(),
     ))
     .await;
@@ -6696,7 +6764,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
         let words = words.clone();
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_glass"))
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_shielded_csv"))
                 .current_dir(&dir)
                 .arg("wallet")
                 .arg("--keyfile")
@@ -6707,7 +6775,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
-                .expect("the glass binary runs");
+                .expect("the shielded_csv binary runs");
             writeln!(child.stdin.take().unwrap(), "{words}").unwrap();
             let output = child.wait_with_output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -6829,7 +6897,7 @@ async fn a_take_back_beaten_by_a_claim_names_the_sweep_it_lost() {
 /// claim's hint, credits the payout and acknowledges it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_wallet_collects_its_payouts_by_key_alone() {
-    use glass_wallet::storage::Storage;
+    use shielded_csv_wallet::storage::Storage;
     let Setup {
         mut nodes,
         network,

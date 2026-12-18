@@ -4,9 +4,9 @@
 
 use std::time::Instant;
 
-use glass_core::hash::{Untagged, hash};
-use glass_core::ledger::accumulator::Window;
-use glass_core::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
+use shielded_csv_core::hash::{Untagged, hash};
+use shielded_csv_core::ledger::accumulator::Window;
+use shielded_csv_core::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
 
 fn main() {
     // Raw hash throughput, the primitive everything else is built from.

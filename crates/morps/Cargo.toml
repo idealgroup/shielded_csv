@@ -1,23 +1,23 @@
 [package]
-name = "glass-morps"
-description = "The MORPS prover behind glass-core's AccountProver"
+name = "shielded-csv-morps"
+description = "The MORPS prover behind shielded-csv-core's AccountProver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-glass-core.workspace = true
+shielded-csv-core.workspace = true
 serde.workspace = true
 # MORPS, and Shielded CSV's family over it.
 morps.workspace = true
 morps-scsv.workspace = true
 
 [dev-dependencies]
-glass-core = { workspace = true, features = ["testing"] }
+shielded-csv-core = { workspace = true, features = ["testing"] }
 morps-scsv = { workspace = true, features = ["testing"] }
 
 # The wallet histories proved and decided over a generated key: the slow
-# tier, run by name (`cargo test -p glass-morps --test end_to_end`).
+# tier, run by name (`cargo test -p shielded-csv-morps --test end_to_end`).
 [[test]]
 name = "end_to_end"
 path = "tests/end_to_end.rs"

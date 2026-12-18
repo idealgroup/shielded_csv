@@ -3,9 +3,9 @@
 //! acceptance path for both a mismatching body and the valid signed block,
 //! entered as the publisher's log recovery enters it, which the batch path
 //! shares once a batch's aggregate has verified.
-use glass_core::ledger::{BlockViolation, Ledger, LedgerConfig, Pruned};
-use glass_core::parameters::{Consensus, Sequencing};
-use glass_core::testing::{rebodied, sigil, sigil_anchored, test_validator};
+use shielded_csv_core::ledger::{BlockViolation, Ledger, LedgerConfig, Pruned};
+use shielded_csv_core::parameters::{Consensus, Sequencing};
+use shielded_csv_core::testing::{rebodied, sigil, sigil_anchored, test_validator};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

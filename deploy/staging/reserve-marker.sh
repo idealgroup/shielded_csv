@@ -23,7 +23,7 @@
 # no service may write the record.
 set -euo pipefail
 config=$1
-dir=${2:-/var/lib/glass-faucet-test-deploy}
+dir=${2:-/var/lib/shielded-csv-faucet-test-deploy}
 markers=$dir/network-markers
 # The marker is set before the first table.
 marker=$(sed -n '/^\[/q;s/^marker = "\(.*\)"$/\1/p' "$config")

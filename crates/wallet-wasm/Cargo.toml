@@ -1,6 +1,6 @@
 [package]
-name = "glass-wallet-wasm"
-description = "Glass Coins wallet for the browser: wasm-bindgen bindings over glass-wallet"
+name = "shielded-csv-wallet-wasm"
+description = "Shielded CSV wallet for the browser: wasm-bindgen bindings over shielded-csv-wallet"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,9 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-glass-core.workspace = true
-glass-wallet.workspace = true
-glass-morps.workspace = true
+shielded-csv-core.workspace = true
+shielded-csv-wallet.workspace = true
+shielded-csv-morps.workspace = true
 secp256k1.workspace = true
 hex.workspace = true
 serde.workspace = true

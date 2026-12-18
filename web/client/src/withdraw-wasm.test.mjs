@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import test from "node:test";
-import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import init, { ShieldedCsvWallet } from "../pkg/shielded_csv_wallet.js";
 import { MAX_BRIDGE_STATUS_BYTES, createWithdrawRails } from "./withdraw.js";
 
 // Withdraw is offered by the compiled wallet's own reading of the bridge's
 // status, as client-wallet.js wires it: a Lightning URL the wallet refuses
 // for both routes stops Withdraw, where a non-empty string would not.
 test("WASM: Withdraw is offered only for a status the wallet accepts", async () => {
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   const full = {
     bridge: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
     lightning: "https://pay.test/payout",
@@ -19,7 +19,7 @@ test("WASM: Withdraw is offered only for a status the wallet accepts", async () 
   const railsFor = (status) => createWithdrawRails({
     url: "https://bridge.test",
     fetch: async () => new Response(JSON.stringify(status)),
-    usable: async (body) => GlassWallet.usable_bridge_status(body),
+    usable: async (body) => ShieldedCsvWallet.usable_bridge_status(body),
   });
   for (const [name, status, available] of [
     ["a usable status", full, true],
@@ -41,7 +41,7 @@ test("WASM: Withdraw is offered only for a status the wallet accepts", async () 
 // compiled wallet takes a status of exactly that many bytes and refuses one
 // byte more, so the two bounds agree.
 test("WASM: the wallet reads a status as far as the browser does", async () => {
-  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/shielded_csv_wallet_bg.wasm", import.meta.url)) });
   const full = JSON.stringify({
     bridge: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
     lightning: "https://pay.test/payout",
@@ -50,6 +50,6 @@ test("WASM: the wallet reads a status as far as the browser does", async () => {
     min_value: 800,
   });
   const padded = (length) => `${full.slice(0, -1)}${" ".repeat(length - full.length)}}`;
-  assert.equal(GlassWallet.usable_bridge_status(padded(MAX_BRIDGE_STATUS_BYTES)), true);
-  assert.equal(GlassWallet.usable_bridge_status(padded(MAX_BRIDGE_STATUS_BYTES + 1)), false);
+  assert.equal(ShieldedCsvWallet.usable_bridge_status(padded(MAX_BRIDGE_STATUS_BYTES)), true);
+  assert.equal(ShieldedCsvWallet.usable_bridge_status(padded(MAX_BRIDGE_STATUS_BYTES + 1)), false);
 });

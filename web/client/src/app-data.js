@@ -8,15 +8,15 @@ import { keepRequestHistory } from "./request-history.js";
 export const APP_DATA_VERSION = 1;
 // The wallet refuses more (`MAX_APP_DATA_BYTES`); leave room for the envelope.
 export const APP_DATA_BUDGET = 60 * 1024;
-export const REQUESTS = "glass_requests";
-export const PAYEES = "glass_payees";
-export const HIDDEN = "glass_hidden_requests";
-export const COURIERS = "glass_couriers";
-export const GIFTS = "glass_given_gifts";
+export const REQUESTS = "shielded_csv_requests";
+export const PAYEES = "shielded_csv_payees";
+export const HIDDEN = "shielded_csv_hidden_requests";
+export const COURIERS = "shielded_csv_couriers";
+export const GIFTS = "shielded_csv_given_gifts";
 // The addresses of gifts marked removed, so a blob that still holds one does
 // not bring it back. The app writes none; the list travels and merges as it
 // is.
-export const REMOVED_GIFTS = "glass_removed_gifts";
+export const REMOVED_GIFTS = "shielded_csv_removed_gifts";
 // Wallet-scoped metadata among them; the rest live in plain `localStorage`.
 export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, HIDDEN, REMOVED_GIFTS]);
 const PAYEES_KEPT = 200;

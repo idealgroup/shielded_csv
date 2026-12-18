@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
 use crate::contacts::{Card, ContactId};
-use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::StateRoot;
-use glass_core::resource::{
+use shielded_csv_core::claim::sigil::Nullifier;
+use shielded_csv_core::ledger::StateRoot;
+use shielded_csv_core::resource::{
     id::{Address, MailboxOpening},
     value::Value,
 };
@@ -79,7 +79,7 @@ pub struct Transfer {
     /// payment, the verified publication root once the wallet ratchets.
     /// The wallet uses this root when locating the block's DA transaction.
     ///
-    /// [`Coin::anchor`]: glass_core::claim::coin::Coin::anchor
+    /// [`Coin::anchor`]: shielded_csv_core::claim::coin::Coin::anchor
     pub anchor: Option<StateRoot>,
     pub status: Status,
     pub confirmation: Confirmation,
@@ -174,8 +174,8 @@ impl Transfer {
     }
 
     /// The ID of the transfer's coin, what a receiver credits it under
-    /// ([`glass_core::claim::coin::Coin::id`]).
-    pub(crate) fn coin_id(&self) -> glass_core::claim::coin::CoinId {
+    /// ([`shielded_csv_core::claim::coin::Coin::id`]).
+    pub(crate) fn coin_id(&self) -> shielded_csv_core::claim::coin::CoinId {
         self.coin_code().coin().id()
     }
 }
@@ -186,13 +186,19 @@ mod tests {
 
     #[test]
     fn existing_status_encodings_are_unchanged() {
-        assert_eq!(glass_core::wire::encode(&Status::Pending), vec![0]);
-        assert_eq!(glass_core::wire::encode(&Status::Published), vec![1]);
-        assert_eq!(glass_core::wire::encode(&Status::Confirmed), vec![2]);
-        assert_eq!(glass_core::wire::encode(&Status::DeliveryFailed), vec![4]);
-        assert_eq!(glass_core::wire::encode(&Status::L2Confirmed), vec![5]);
+        assert_eq!(shielded_csv_core::wire::encode(&Status::Pending), vec![0]);
+        assert_eq!(shielded_csv_core::wire::encode(&Status::Published), vec![1]);
+        assert_eq!(shielded_csv_core::wire::encode(&Status::Confirmed), vec![2]);
         assert_eq!(
-            glass_core::wire::decode_exact::<Status>(&[2]),
+            shielded_csv_core::wire::encode(&Status::DeliveryFailed),
+            vec![4]
+        );
+        assert_eq!(
+            shielded_csv_core::wire::encode(&Status::L2Confirmed),
+            vec![5]
+        );
+        assert_eq!(
+            shielded_csv_core::wire::decode_exact::<Status>(&[2]),
             Some(Status::Confirmed)
         );
     }

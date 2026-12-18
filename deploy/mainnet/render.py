@@ -28,7 +28,7 @@ def render(out, network, build):
     clients = {name: required(name, r"[A-Za-z0-9._~-]{1,256}") for name in
                ("GITHUB_CLIENT_ID", "X_CLIENT_ID")}
     # A copy of a staging credential or a staging origin is a configuration error.
-    staging = node_config.read_file(DEPLOY / "staging/glass_coins.toml")
+    staging = node_config.read_file(DEPLOY / "staging/shielded_csv.toml")
     if (host == faucet or {host, faucet} & {"dev-wallet.shieldedcsv.com", "dev-faucet.shieldedcsv.com"}
             or any(len(name) > 253 for name in (host, faucet))):
         raise SystemExit("use two separate mainnet domains")
@@ -38,7 +38,7 @@ def render(out, network, build):
                    for provider in ("github", "x"))):
         raise SystemExit("mainnet must use its own validator and OAuth apps")
 
-    config = out / "glass_coins_mainnet.toml"
+    config = out / "shielded_csv_mainnet.toml"
     subprocess.run(["bash", DEPLOY / "render-l2-node-config.sh", DEPLOY / config.name, config],
                    check=True, env=dict(os.environ, DEPLOY_HOST=host,
                                         L2_SCAN_START_HEIGHT=height,

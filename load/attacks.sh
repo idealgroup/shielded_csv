@@ -11,7 +11,7 @@
 #
 # Environment: DURATION (seconds per attack, default 30; the connection
 # attacks run 45 to outlast the header timeout), SOURCE_IPS, and those of
-# load/profile.sh. Needs the release `glass` and the flood example built
+# load/profile.sh. Needs the release `shielded_csv` and the flood example built
 # (load/README.md) and the dev shell (caddy).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

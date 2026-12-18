@@ -1,4 +1,4 @@
-//! The wallet's side of the bridge's post gate (`glass_node::gate`).
+//! The wallet's side of the bridge's post gate (`shielded_csv_node::gate`).
 //!
 //! A gated bridge admits a coin it holds no claim for only with a
 //! **withdrawal token**, and issues a batch of tokens for a public post on
@@ -25,7 +25,7 @@ use privacypass::private_tokens::{
 use privacypass::{Deserialize as _, Serialize as _, TokenType};
 use serde::{Deserialize, Serialize};
 
-use glass_core::hash::{Digest, Untagged, hash};
+use shielded_csv_core::hash::{Digest, Untagged, hash};
 
 type Suite = NistP384;
 
@@ -116,13 +116,13 @@ fn derive(
 /// The secret this wallet's post for `gate` is claimed with. It is revealed
 /// to the bridge with the post, and to nobody before.
 pub fn post_secret(key: &Digest, gate: &Gate) -> Digest {
-    derive(b"glass withdrawal post secret", key, gate, &[], 0, 0)
+    derive(b"shielded_csv withdrawal post secret", key, gate, &[], 0, 0)
 }
 
 /// The word a post must carry to be claimed with `secret`: `shielded-` and the
-/// first twelve hex digits of `H("glass withdrawal post" ‖ secret)`.
+/// first twelve hex digits of `H("shielded_csv withdrawal post" ‖ secret)`.
 pub fn post_code(secret: &Digest) -> String {
-    let mut preimage = b"glass withdrawal post".to_vec();
+    let mut preimage = b"shielded_csv withdrawal post".to_vec();
     preimage.extend_from_slice(secret);
     format!(
         "shielded-{}",
@@ -137,13 +137,13 @@ fn request(
 ) -> Result<(TokenRequest<Suite>, TokenState<Suite>), Error> {
     let gate_key = hex::decode(&gate.key).map_err(|_| Error::Key)?;
     let public_key = deserialize_public_key::<Suite>(&gate_key).map_err(|_| Error::Key)?;
-    let label = b"glass withdrawal token";
+    let label = b"shielded_csv withdrawal token";
     let nonce = derive(label, key, gate, &gate_key, index, 0);
     // Hashed to a scalar as the VOPRF itself hashes: uniform over the
     // group's order, from a secret only this wallet's seed gives.
     let blind = <Suite as CipherSuite>::Group::hash_to_scalar::<<Suite as CipherSuite>::Hash>(
         &[&derive(label, key, gate, &gate_key, index, 1)],
-        &[b"glass withdrawal token blind"],
+        &[b"shielded_csv withdrawal token blind"],
     )
     .map_err(|_| Error::Key)?;
     TokenRequest::issue_token_request_with_params(
