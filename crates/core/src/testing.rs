@@ -503,7 +503,7 @@ impl crate::xmss::LeafStore for MemoryLeafStore {
 /// against it — what a client holds after asking the validator it pins.
 pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
     let network = crate::parameters::NetworkId::unbound();
-    key.sign(&network, root)
+    key.attest_for_testing(&network, root)
         .expect("a test key's root leaves")
         .attested(&key.service_key(), &network)
         .expect("the key's own signature")

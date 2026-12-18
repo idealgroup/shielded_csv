@@ -63,7 +63,7 @@ impl Validator {
     /// are used up: this wiring is a prototype, not a service.
     pub fn attest(&self) -> SignedRoot {
         self.key
-            .sign(&self.ledger.network(), self.ledger.root())
+            .attest(&self.ledger, &self.ledger.root())
             .expect("root leaves left")
     }
 }

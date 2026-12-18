@@ -527,7 +527,7 @@ mod tests {
         let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
         assert!(coin.anchor_is_attested(&attested(&key, at_time), &itself));
         assert!(
-            key.sign(&crate::parameters::NetworkId::unbound(), at_time)
+            key.attest_for_testing(&crate::parameters::NetworkId::unbound(), at_time)
                 .unwrap()
                 .attested(
                     &validator_key(6).service_key(),

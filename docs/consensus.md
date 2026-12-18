@@ -648,9 +648,13 @@ from a seed and the leaf range, which prints the public key for
 **Leaf budget.** A leaf signs one message, once: a store reserves a leaf,
 durably, before its signature leaves the signer, and never reserves a leaf
 twice, a restart included (a torn record burns its leaf). Each store keys a
-leaf by a slot that holds one message: a root's slot is its message, a
-block's is its ordinal under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`),
-a receipt's is its message. The same message at its slot is answered with
+leaf by a slot that holds one message: a root's is its leaf count under the
+network (`H(ROOT_MESSAGE ‖ network ‖ count_le)`), a block's is its ordinal
+under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`), a receipt's
+is its message. So the validator attests one root at each count: a ledger
+rebuilt after a reorganisation deeper than its scan trail parts from the
+history it signed, and its roots past the parting are refused, not signed
+as a second history. The same message at its slot is answered with
 its signature again and takes no leaf; another message at a taken slot is
 refused (`SignError::Taken`). Running out is `SignError::Exhausted` for that
 duty alone.

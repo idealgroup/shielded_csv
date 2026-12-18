@@ -100,6 +100,14 @@ fn block_slot(network: &NetworkId, ordinal: u64) -> Digest {
     hash(tag::BLOCK_MESSAGE, &[&network.0, &ordinal.to_le_bytes()])
 }
 
+/// The root duty's signing slot for the root at leaf count `n` on
+/// `network`: one root a count, so the key never attests two histories
+/// that part at `n` ([`ValidatorKey::attest`]). Signer state, not a protocol
+/// format; its preimage is shorter than any [`root_digest`]'s.
+fn root_slot(network: &NetworkId, n: u64) -> Digest {
+    hash(tag::ROOT_MESSAGE, &[&network.0, &n.to_le_bytes()])
+}
+
 /// Whether `signature` is `validator`'s over the block at `ordinal` holding
 /// `sigils` and reaching `root`, on the network `network`
 /// ([`ValidatorKey::sign_block`]).
@@ -240,16 +248,21 @@ impl ValidatorKey {
     /// earlier one in its history ([`RootError::Unknown`] otherwise), so a
     /// signature states that the validator's own ledger passed through
     /// `root`, not that `root` is its tip. The signature is made under the
-    /// ledger's own network identity ([`Ledger::network`]).
+    /// ledger's own network identity ([`Ledger::network`]), in the slot of
+    /// the root's leaf count: another root at that count, as of a ledger
+    /// rebuilt after a reorganisation deeper than its scan trail, is
+    /// [`SignError::Taken`] and the key signs no conflicting history.
     pub fn attest<S: SigilStore>(
         &self,
         ledger: &Ledger<S>,
         root: &StateRoot,
     ) -> Result<SignedRoot, RootError> {
-        ledger
+        let n = ledger
             .history_leaf_count_of(&root.digest())
             .ok_or(RootError::Unknown)?;
-        self.sign(&ledger.network(), *root).map_err(RootError::Sign)
+        let network = ledger.network();
+        self.sign_in(&root_slot(&network, n), &network, *root)
+            .map_err(RootError::Sign)
     }
 
     /// The inclusion receipt for the pair `(d, t)` under validator
@@ -295,18 +308,20 @@ impl ValidatorKey {
             .is_some()
     }
 
-    /// Sign `root` as a root of `network`'s ledger, producing a
-    /// [`SignedRoot`] a client can trust out-of-band: at the leaf the root
-    /// duty's store holds for it, or the next one ([`xmss::ServiceSigner::sign`]).
-    /// Not public: outside this crate a root is signed only through
-    /// [`Self::attest`], against a ledger that has had it.
-    pub(crate) fn sign(
+    /// Sign `root` as a root of `network`'s ledger in the root duty's
+    /// `slot`, producing a [`SignedRoot`] a client can trust out-of-band: at
+    /// the leaf the store holds for the slot, or the next one
+    /// ([`xmss::ServiceSigner::sign`]). Not public: outside this crate a
+    /// root is signed only through [`Self::attest`], against a ledger that
+    /// has had it.
+    fn sign_in(
         &self,
+        slot: &Digest,
         network: &NetworkId,
         root: StateRoot,
     ) -> Result<SignedRoot, DutyError> {
         let message = root_digest(network, &root);
-        let signature = lock(&self.roots).sign(&message, &message)?;
+        let signature = lock(&self.roots).sign(slot, &message)?;
         Ok(SignedRoot {
             root,
             validator: self.service,
@@ -314,14 +329,15 @@ impl ValidatorKey {
         })
     }
 
-    /// [`Self::sign`] for tests outside this crate: a root no ledger had.
+    /// `root` signed for tests: a root no ledger had, so with no leaf count,
+    /// in the slot of its own message.
     #[cfg(any(test, feature = "testing"))]
     pub fn attest_for_testing(
         &self,
         network: &NetworkId,
         root: StateRoot,
     ) -> Result<SignedRoot, DutyError> {
-        self.sign(network, root)
+        self.sign_in(&root_digest(network, &root), network, root)
     }
 
     /// [`Self::sign_block`] for tests outside this crate: a block no ledger
@@ -517,7 +533,7 @@ mod tests {
             .unwrap();
         assert_eq!(u64::from(block.leaf()), duties.blocks.start);
         assert_eq!(
-            key.sign(&network, StateRoot([1; 32]))
+            key.attest_for_testing(&network, StateRoot([1; 32]))
                 .unwrap()
                 .signature
                 .leaf(),
@@ -575,20 +591,32 @@ mod tests {
             (duties.roots.end, duties.blocks.end, duties.receipts),
             (128, 256, 256..512)
         );
-        let first = key.sign(&network, StateRoot([1; 32])).unwrap();
-        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
+        let first = key
+            .attest_for_testing(&network, StateRoot([1; 32]))
+            .unwrap();
+        assert_eq!(
+            key.attest_for_testing(&network, StateRoot([1; 32]))
+                .unwrap(),
+            first
+        );
         assert_eq!(first.signature.leaf(), 0);
         for (leaf, byte) in (1..128).zip(2..) {
-            let signed = key.sign(&network, StateRoot([byte; 32])).unwrap();
+            let signed = key
+                .attest_for_testing(&network, StateRoot([byte; 32]))
+                .unwrap();
             assert_eq!(signed.signature.leaf(), leaf);
             assert!(signed.verify(&network));
         }
         assert!(matches!(
-            key.sign(&network, StateRoot([200; 32])),
+            key.attest_for_testing(&network, StateRoot([200; 32])),
             Err(SignError::Exhausted)
         ));
         // A root signed before is still served from its leaf.
-        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
+        assert_eq!(
+            key.attest_for_testing(&network, StateRoot([1; 32]))
+                .unwrap(),
+            first
+        );
         assert_eq!(Duties::of(0..3), Err(KeyError::Range));
     }
 
@@ -745,7 +773,7 @@ mod tests {
         let message = block_digest(&network, 7, &body, &root);
         assert_eq!(message, hash(crate::hash::Untagged, &[&preimage]));
         // A root signature over the same key is not a block signature.
-        let as_root = key.sign(&network, root).unwrap().signature;
+        let as_root = key.attest_for_testing(&network, root).unwrap().signature;
         assert!(!verify_block(
             &key.service_key(),
             &network,
@@ -815,6 +843,54 @@ mod tests {
         );
     }
 
+    /// Two histories of one network that part at a leaf count: the key
+    /// attests the first's root there, again with the same bytes, and
+    /// refuses the second's, while each history's earlier roots and the
+    /// next count stay signable.
+    #[test]
+    fn a_root_signs_once_at_its_count() {
+        use crate::testing::sigil_anchored;
+        let key = validator_key(5);
+        let config = LedgerConfig {
+            marker: "5c05",
+            unbound_for_testing: false,
+            ..LedgerConfig::new(4)
+        };
+        let mut first = Ledger::<Pruned>::new_for_testing(config);
+        let mut second = Ledger::<Pruned>::new_for_testing(config);
+        assert_eq!(first.network(), second.network());
+        let genesis = first.root();
+        assert_eq!(
+            first
+                .ingest_block(1, [bundle(&[sigil_anchored(1, first.tip())])])
+                .accepted,
+            1
+        );
+        assert_eq!(
+            second
+                .ingest_block(1, [bundle(&[sigil_anchored(2, second.tip())])])
+                .accepted,
+            1
+        );
+        assert_ne!(first.root(), second.root());
+        assert_eq!(first.history_leaf_count(), second.history_leaf_count());
+
+        let signed = key.attest(&first, &first.root()).unwrap();
+        assert_eq!(key.attest(&first, &first.root()).unwrap(), signed);
+        assert!(matches!(
+            key.attest(&second, &second.root()),
+            Err(RootError::Sign(SignError::Taken))
+        ));
+        assert!(key.attest(&second, &genesis).is_ok());
+        assert_eq!(
+            first
+                .ingest_block(2, [bundle(&[sigil_anchored(3, first.tip())])])
+                .accepted,
+            1
+        );
+        assert!(key.attest(&first, &first.root()).is_ok());
+    }
+
     /// The same validator key signs on two networks that differ by DA
     /// marker. Their roots and root signatures are bound to each identity.
     #[test]
@@ -861,7 +937,7 @@ mod tests {
         // The signature binds the identity itself: were one root in both
         // histories, its signature for one would still not serve the other.
         let shared = StateRoot([7; 32]);
-        let signed = key.sign(&dead.network(), shared).unwrap();
+        let signed = key.attest_for_testing(&dead.network(), shared).unwrap();
         assert!(signed.verify(&dead.network()));
         assert!(!signed.verify(&live.network()));
         assert!(!signed.verify(&NetworkId::unbound()));
