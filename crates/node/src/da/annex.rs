@@ -40,7 +40,7 @@ use super::fees::{self, FeePolicy, FeeRate, MempoolFees, Package};
 use super::network::{BitcoinNetwork, Spend};
 use super::{FeeScope, NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
-    Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
+    Address, Amount, BlockHash, OutPoint, Script, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
     Transaction, TxIn, TxOut, Txid, Weight, Witness,
     absolute::LockTime,
     hashes::{Hash, sha256},
@@ -3012,10 +3012,19 @@ fn txid_matches_marker(txid: &Txid, marker: &[u8]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carried {
     pub carrier: Carrier,
+    /// Present only when a Bitcoin transaction supplied these bytes.
+    pub witness: Option<WitnessElement>,
     pub framing: Vec<FramingPart>,
     pub payload: Vec<u8>,
     /// The carrying element's length: the annex, or the envelope leaf script.
     pub bytes: usize,
+}
+
+/// The carrying element of input 0's witness, exactly as read from Bitcoin.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct WitnessElement {
+    pub witness_index: usize,
+    pub witness_hex: String,
 }
 
 /// One element of what surrounds a payload on-chain, in transaction order.
@@ -3026,7 +3035,7 @@ pub enum FramingPart {
     AnnexPrefix { hex: String },
     /// The annex data tag; the payload follows it.
     AnnexTag { hex: String },
-    /// The script-path signature, the witness's first element.
+    /// The script's signature operand, directly before the leaf script.
     Signature { hex: String },
     /// The envelope leaf script's key.
     Key { hex: String },
@@ -3034,10 +3043,23 @@ pub enum FramingPart {
     Op { name: &'static str },
     /// The envelope's protocol tag push.
     EnvelopeTag { hex: String },
-    /// One data push: `bytes` of the payload, whose bytes are not repeated.
-    Data { bytes: usize },
-    /// The control block, the witness's last element.
+    /// The contents of a push, measured in bytes from the start of the script.
+    Data { bytes: usize, offset: usize },
+    /// The control block, directly after the leaf script.
     ControlBlock { hex: String },
+}
+
+fn data_annex(witness: &Witness) -> Option<&[u8]> {
+    witness
+        .taproot_annex()
+        .filter(|annex| annex.starts_with(&[ANNEX_PREFIX, ANNEX_DATA_TAG]))
+}
+
+fn leaf_script(witness: &Witness) -> Option<&Script> {
+    witness
+        .taproot_leaf_script()
+        .filter(|leaf| leaf.version == LeafVersion::TapScript)
+        .map(|leaf| leaf.script)
 }
 
 /// Read our publication from a transaction's input 0: its annex, if it
@@ -3047,64 +3069,73 @@ pub enum FramingPart {
 /// scanner); neither carrier is versioned itself.
 fn carried(tx: &Transaction) -> Option<Carried> {
     let witness = &tx.input.first()?.witness;
-    let annex = witness.taproot_annex().and_then(|annex| {
-        let (header, payload) = annex.split_at_checked(2)?;
-        (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| Carried {
+    if let Some(annex) = data_annex(witness) {
+        return Some(Carried {
             carrier: Carrier::Annex,
+            witness: Some(WitnessElement {
+                witness_index: witness.len() - 1,
+                witness_hex: hex::encode(annex),
+            }),
             framing: vec![
                 FramingPart::AnnexPrefix {
-                    hex: hex::encode([header[0]]),
+                    hex: hex::encode([annex[0]]),
                 },
                 FramingPart::AnnexTag {
-                    hex: hex::encode([header[1]]),
+                    hex: hex::encode([annex[1]]),
                 },
             ],
-            payload: payload.to_vec(),
+            payload: annex[2..].to_vec(),
             bytes: annex.len(),
-        })
-    });
-    annex.or_else(|| {
-        let leaf = witness
-            .taproot_leaf_script()
-            .filter(|leaf| leaf.version == LeafVersion::TapScript)?;
-        let envelope = envelope::parse(leaf.script)?;
-        let op = |name| FramingPart::Op { name };
-        let mut framing = vec![
-            FramingPart::Signature {
-                hex: hex::encode(witness.nth(0)?),
-            },
-            FramingPart::Key {
-                hex: hex::encode(envelope.key),
-            },
-            op("OP_CHECKSIG"),
-            op("OP_FALSE"),
-            op("OP_IF"),
-            FramingPart::EnvelopeTag {
-                hex: hex::encode(envelope::TAG),
-            },
-        ];
-        framing.extend(
-            envelope
-                .pushes
-                .iter()
-                .map(|push| FramingPart::Data { bytes: push.len() }),
-        );
-        framing.push(op("OP_ENDIF"));
-        framing.push(FramingPart::ControlBlock {
-            hex: hex::encode(witness.last()?),
         });
-        Some(Carried {
-            carrier: Carrier::Witness,
-            framing,
-            payload: envelope.pushes.concat(),
-            bytes: leaf.script.len(),
-        })
+    }
+    let script = leaf_script(witness)?;
+    let envelope = envelope::parse(script)?;
+    let witness_index = witness.len() - 2 - usize::from(witness.taproot_annex().is_some());
+    let op = |name| FramingPart::Op { name };
+    let mut framing = Vec::new();
+    if let Some(signature_index) = witness_index.checked_sub(1) {
+        framing.push(FramingPart::Signature {
+            hex: hex::encode(witness.nth(signature_index)?),
+        });
+    }
+    framing.extend([
+        FramingPart::Key {
+            hex: hex::encode(envelope.key),
+        },
+        op("OP_CHECKSIG"),
+        op("OP_FALSE"),
+        op("OP_IF"),
+        FramingPart::EnvelopeTag {
+            hex: hex::encode(envelope::TAG),
+        },
+    ]);
+    framing.extend(envelope.pushes.iter().map(|push| FramingPart::Data {
+        bytes: push.len(),
+        offset: push.start,
+    }));
+    framing.push(op("OP_ENDIF"));
+    framing.push(FramingPart::ControlBlock {
+        hex: hex::encode(witness.taproot_control_block()?),
+    });
+    Some(Carried {
+        carrier: Carrier::Witness,
+        witness: Some(WitnessElement {
+            witness_index,
+            witness_hex: hex::encode(script.as_bytes()),
+        }),
+        framing,
+        payload: envelope.payload(),
+        bytes: script.len(),
     })
 }
 
 /// Recover our payload from a transaction, from either carrier.
 fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
-    carried(tx).map(|carried| carried.payload)
+    let witness = &tx.input.first()?.witness;
+    if let Some(annex) = data_annex(witness) {
+        return Some(annex[2..].to_vec());
+    }
+    envelope::parse(leaf_script(witness)?).map(|envelope| envelope.payload())
 }
 
 /// Sign every input of `tx` as a Taproot key-path spend. Input 0 carries the
@@ -6360,6 +6391,13 @@ mod tests {
             ]
         );
         assert_eq!((annex.payload.len(), annex.bytes), (1100, 1102));
+        assert_eq!(
+            annex.witness.unwrap(),
+            WitnessElement {
+                witness_index: 1,
+                witness_hex: format!("5000{}", hex::encode(payload)),
+            }
+        );
 
         let (_, reveal) = da
             .builder()
@@ -6397,15 +6435,76 @@ mod tests {
                 "control"
             ]
         );
-        let sizes: Vec<usize> = witness
+        let script = reveal.input[0].witness.nth(1).unwrap();
+        assert_eq!(
+            witness.witness.unwrap(),
+            WitnessElement {
+                witness_index: 1,
+                witness_hex: hex::encode(script),
+            }
+        );
+        let pushes: Vec<_> = witness
             .framing
             .iter()
             .filter_map(|part| match part {
-                FramingPart::Data { bytes } => Some(*bytes),
+                FramingPart::Data { bytes, offset } => Some(&script[*offset..*offset + *bytes]),
                 _ => None,
             })
             .collect();
-        assert_eq!(sizes, [520, 520, 60]);
+        assert_eq!(pushes, payload.chunks(520).collect::<Vec<_>>());
+
+        // A non-minimal push in a script, an extra stack item and an unrelated
+        // annex must preserve both the original bytes and their locations.
+        let mut modified = reveal.clone();
+        let mut changed_script = script.to_vec();
+        let push = pushes.last().unwrap();
+        let start = script.len() - 1 - push.len();
+        changed_script.splice(start - 1..start, [0x4c, push.len() as u8]); // OP_PUSHDATA1
+        let stack = &reveal.input[0].witness;
+        modified.input[0].witness = Witness::from_slice(&[
+            &[][..],
+            stack.nth(0).unwrap(),
+            &changed_script,
+            stack.nth(2).unwrap(),
+            &[ANNEX_PREFIX, 0xff],
+        ]);
+        let modified = carried(&modified).unwrap();
+        assert_eq!(modified.payload, payload);
+        assert_eq!(
+            modified.framing[0],
+            FramingPart::Signature {
+                hex: hex::encode(stack.nth(0).unwrap())
+            }
+        );
+        assert_eq!(
+            modified.framing.last(),
+            Some(&FramingPart::ControlBlock {
+                hex: hex::encode(stack.nth(2).unwrap())
+            })
+        );
+        assert_eq!(
+            modified.witness.unwrap(),
+            WitnessElement {
+                witness_index: 2,
+                witness_hex: hex::encode(&changed_script),
+            }
+        );
+        assert!(modified.framing.contains(&FramingPart::Data {
+            bytes: 60,
+            offset: start + 1,
+        }));
+
+        let mut unsigned = reveal.clone();
+        unsigned.input[0].witness = Witness::from_slice(&[script, stack.nth(2).unwrap()]);
+        let view = carried(&unsigned).unwrap();
+        assert_eq!(view.witness.unwrap().witness_index, 0);
+        assert!(
+            !view
+                .framing
+                .iter()
+                .any(|part| matches!(part, FramingPart::Signature { .. }))
+        );
+        assert_eq!(extract_payload(&unsigned), Some(view.payload));
     }
 
     /// Full round-trip against Mutinynet: publish a payload, wait for it to be

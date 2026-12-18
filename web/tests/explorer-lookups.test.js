@@ -64,6 +64,7 @@ test("a wallet link names no nullifier before /pending answers, nor after it tur
       if (name === "react") return React;
       if (name === "react-dom/client") return reactDom;
       if (name === "./explorer-data.js") return require("../client/src/explorer-data.js");
+      if (name === "./explorer-witness.js") return require("../client/src/explorer-witness.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, useReducedMotion: () => true,
         motion: new Proxy({}, { get: (_, tag) => element(tag) }) };
       if (name === "./shell.jsx") return { TEXT_ACTION: "", formatDigits: String };

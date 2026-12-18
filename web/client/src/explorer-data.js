@@ -204,18 +204,33 @@ export function publicationNotice(payload) {
     : null;
 }
 
-// A matching local nullifier identifies a wallet key, not the accompanying
-// server-supplied commitment, signature, or anchor. This explorer has no local
-// publication verifier; even a server's `verification` label is only a claim.
+// The wallet caches the nullifier digest. The distinct public key it is
+// derived from occupies the first 32 bytes of the on-chain entry.
+export const compactEntryBytes = 112;
+export function compactEntryHex(sigil) {
+  if (!sigil) return null;
+  const fields = [sigil.pubkey, sigil.commitment, sigil.nonce];
+  if (!fields.every((hex) => typeof hex === "string" && /^[0-9a-f]{64}$/.test(hex))) return null;
+  if (typeof sigil.tag !== "string" || !/^[0-9a-f]{32}$/.test(sigil.tag)) return null;
+  return sigil.pubkey + sigil.commitment + sigil.nonce + sigil.tag;
+}
+
+function groupBytes(groups) {
+  return groups.reduce((n, group) => n + 9 + compactEntryBytes * group.count, 0);
+}
+
 export function sigilTokens(sigil, mine, anchored) {
   if (!mine.has(sigil.nullifier)) {
-    const whole = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + (sigil.nonce ?? sigil.signature);
-    return [{ key: `o-${sigil.nullifier}`, hex: whole, head: 6, tail: 0, title: "Encoded sigil", meaning: "The submitted key, state commitment and authorization bytes." }];
+    const wire = !anchored && compactEntryHex(sigil);
+    const reported = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + (sigil.nonce ?? sigil.signature);
+    return [{ key: `o-${sigil.nullifier}`, hex: wire || reported, head: 6, tail: 0,
+      title: wire ? "Encoded sigil" : "Reported sigil fields",
+      meaning: wire ? "The encoded public key, commitment, signature nonce and tag." : "The reported nullifier, commitment and authorization fields. The nullifier is a digest of the signing public key." }];
   }
   return [
-    { key: `n-${sigil.nullifier}`, hex: sigil.nullifier,
-      title: "Matching wallet key (unverified)",
-      meaning: "The encoded key matches a key in this browser's wallet history. This does not authenticate the other fields." },
+    { key: `n-${sigil.nullifier}`, hex: sigil.pubkey ?? sigil.nullifier,
+      title: sigil.pubkey ? "Reported signing public key" : "Matching wallet nullifier",
+      meaning: "The reported nullifier matches this browser's wallet history. This does not authenticate the other fields." },
     { key: `c-${sigil.nullifier}`, hex: sigil.commitment,
       title: "Claimed state commitment",
       meaning: "Unverified commitment bytes from the payload; not evidence of this wallet's state." },
@@ -223,6 +238,7 @@ export function sigilTokens(sigil, mine, anchored) {
     { key: `s-${sigil.nullifier}`, hex: sigil.nonce ?? sigil.signature,
       title: sigil.nonce ? "Claimed signature nonce (R)" : "Claimed sigil signature",
       meaning: "Unverified signature bytes; a matching key does not establish that this wallet signed them." },
+    ...(sigil.tag ? [{ key: `t-${sigil.nullifier}`, hex: sigil.tag, title: "Sigil tag", meaning: "The 16-byte tag encoded in this entry." }] : []),
   ];
 }
 
@@ -234,12 +250,13 @@ export function payloadSigils(payload) {
 }
 
 export function sigilParts(nullifier, payload) {
-  const key = { key: "key", hex: nullifier, title: "Wallet signing key", meaning: "A key recorded in this browser's wallet history." };
+  const key = { key: "key", hex: nullifier, title: "Wallet nullifier", meaning: "The public-key digest recorded in this browser's wallet history." };
   const sigil = payloadSigils(payload).find((s) => s.nullifier === nullifier);
   if (!sigil) return [key];
   return [
     { key: "anchor", hex: sigil.anchor, title: "Encoded anchor", meaning: "The leaf count of the ledger the sigil was made against, 8 bytes little-endian." },
     key,
+    ...(sigil.pubkey ? [{ key: "pubkey", hex: sigil.pubkey, title: "Reported signing public key", meaning: "The public key encoded in the entry the node associated with this nullifier." }] : []),
     { key: "commitment", hex: sigil.commitment,
       title: "Claimed state commitment",
       meaning: "Unverified commitment bytes; a matching key does not establish this wallet's state." },
@@ -249,6 +266,7 @@ export function sigilParts(nullifier, payload) {
     ...(sigil.signature ? [{ key: "s", hex: sigil.signature.slice(64),
       title: "Claimed signature (s)",
       meaning: "Unverified bytes; not evidence that this wallet signed the commitment." }] : []),
+    ...(sigil.tag ? [{ key: "tag", hex: sigil.tag, title: "Sigil tag", meaning: "The 16-byte tag encoded in this entry." }] : []),
   ];
 }
 
@@ -292,7 +310,11 @@ function groupParts(groups, mine, prefix) {
   groups.forEach((group, g) => {
     parts.push({ key: `${prefix}anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The leaf count of the ledger these sigils were made against, 8 bytes little-endian." });
     parts.push({ key: `${prefix}count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
-    group.sigils.forEach((sigil) => parts.push(...sigilTokens(sigil, mine, false)));
+    group.sigils.forEach((sigil, i) => {
+      for (const token of sigilTokens(sigil, mine, false)) {
+        parts.push({ ...token, key: `${token.key}-${prefix}${g}-${i}` });
+      }
+    });
   });
   return parts;
 }
@@ -304,9 +326,8 @@ function groupParts(groups, mine, prefix) {
 // the validator is the publisher, so that signature is the only one.
 function carriedBlockParts(block, mine, formatDigits) {
   const o = block.ordinal;
-  const sigils = block.groups.reduce((n, group) => n + group.count, 0);
   return [
-    { key: `len-${o}`, text: le(33 * block.groups.length + 96 * sigils, 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's body. Raw DA decoding alone does not establish acceptance." },
+    { key: `len-${o}`, text: le(groupBytes(block.groups), 4), title: `Block ${formatDigits(o)}`, meaning: "The length of the block's body. Raw DA decoding alone does not establish acceptance." },
     ...groupParts(block.groups, mine, `${o}-`),
     { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. This browser has not verified its signature or acceptance." },
     { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature over this block, the only signature over it: its network, its ordinal, its body and its root. This browser has not verified it." },
