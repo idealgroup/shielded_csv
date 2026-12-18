@@ -100,14 +100,6 @@ fn block_slot(network: &NetworkId, ordinal: u64) -> Digest {
     hash(tag::BLOCK_MESSAGE, &[&network.0, &ordinal.to_le_bytes()])
 }
 
-/// The root duty's signing slot for the root at leaf count `n` on
-/// `network`: one root a count, so the key never attests two histories
-/// that part at `n` ([`ValidatorKey::attest`]). Signer state, not a protocol
-/// format; its preimage is shorter than any [`root_digest`]'s.
-fn root_slot(network: &NetworkId, n: u64) -> Digest {
-    hash(tag::ROOT_MESSAGE, &[&network.0, &n.to_le_bytes()])
-}
-
 /// Whether `signature` is `validator`'s over the block at `ordinal` holding
 /// `sigils` and reaching `root`, on the network `network`
 /// ([`ValidatorKey::sign_block`]).
@@ -175,29 +167,11 @@ impl Duties {
 /// (`glass_node::validator::FileLeafStore`), or memory in tests.
 pub type DutyStore = Box<dyn LeafStore<Error = std::io::Error> + Send>;
 
-/// One store a duty, each opened at that duty's [`Duties`] range, and the
-/// root duty's [`Checkpoints`].
+/// One store a duty, each opened at that duty's [`Duties`] range.
 pub struct DutyStores {
     pub roots: DutyStore,
     pub blocks: DutyStore,
     pub receipts: DutyStore,
-    pub checkpoints: Box<dyn Checkpoints>,
-}
-
-/// The root of the highest leaf count the root duty has allowed on one
-/// network: the count and the root's [`root_digest`]. Every root the key
-/// signs there lies on the history through it ([`ValidatorKey::attest`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Checkpoint {
-    pub n: u64,
-    pub message: Digest,
-}
-
-/// The root duty's [`Checkpoint`], one a network, durable once `set`
-/// returns (`glass_node::validator::FileCheckpoints`), or memory in tests.
-pub trait Checkpoints: Send {
-    fn get(&self, network: &NetworkId) -> Option<Checkpoint>;
-    fn set(&mut self, network: &NetworkId, checkpoint: Checkpoint) -> std::io::Result<()>;
 }
 
 /// Why a duty did not sign: its range is used up, its store failed, or
@@ -209,13 +183,7 @@ pub type DutyError = SignError<std::io::Error>;
 pub enum RootError {
     /// The ledger has not had the root.
     Unknown,
-    /// The ledger's root at the network's [`Checkpoint`] count is another
-    /// root: it is another history than the one the key has signed.
-    Forked,
-    /// The ledger has not reached the network's [`Checkpoint`] count, so
-    /// whether it is the history the key has signed is not yet known.
-    Behind,
-    /// The root signer did not sign, or the checkpoint could not be stored.
+    /// The root signer did not sign.
     Sign(DutyError),
 }
 
@@ -223,8 +191,6 @@ impl std::fmt::Display for RootError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown => f.write_str("the ledger has not had the root"),
-            Self::Forked => f.write_str("the ledger is not the history this key has signed"),
-            Self::Behind => f.write_str("the ledger has not reached the root this key last signed"),
             Self::Sign(e) => write!(f, "the root signer did not sign: {e}"),
         }
     }
@@ -244,8 +210,6 @@ pub struct ValidatorKey {
     roots: Signer,
     blocks: Signer,
     receipts: Signer,
-    /// Taken before `roots`, held across the check and the signature.
-    checkpoints: Mutex<Box<dyn Checkpoints>>,
 }
 
 impl ValidatorKey {
@@ -262,7 +226,6 @@ impl ValidatorKey {
             blocks: signer(service.share(), duties.blocks, stores.blocks)?,
             receipts: signer(service.share(), duties.receipts, stores.receipts)?,
             roots: signer(service, duties.roots, stores.roots)?,
-            checkpoints: Mutex::new(stores.checkpoints),
         })
     }
 
@@ -277,51 +240,16 @@ impl ValidatorKey {
     /// earlier one in its history ([`RootError::Unknown`] otherwise), so a
     /// signature states that the validator's own ledger passed through
     /// `root`, not that `root` is its tip. The signature is made under the
-    /// ledger's own network identity ([`Ledger::network`]), in the slot of
-    /// the root's leaf count.
-    ///
-    /// One history a network: `ledger` must have the network's
-    /// [`Checkpoint`] root at its count ([`RootError::Forked`] for another
-    /// root there, [`RootError::Behind`] before the count). The leaf is
-    /// reserved next, which refuses an exhausted or taken slot, then the
-    /// checkpoint moves to `root` when it is later, durably, and only then
-    /// is the signature made. A ledger rebuilt after a reorganisation
-    /// deeper than its scan trail then gets no signature at any count, and
-    /// every root signed lies on the history through the checkpoint
-    /// (docs/consensus.md, "The validator key").
+    /// ledger's own network identity ([`Ledger::network`]).
     pub fn attest<S: SigilStore>(
         &self,
         ledger: &Ledger<S>,
         root: &StateRoot,
     ) -> Result<SignedRoot, RootError> {
-        let n = ledger
+        ledger
             .history_leaf_count_of(&root.digest())
             .ok_or(RootError::Unknown)?;
-        let network = ledger.network();
-        let mut checkpoints = self
-            .checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = checkpoints.get(&network);
-        if let Some(held) = held {
-            let passed = ledger.ledger_ref_at(held.n).ok_or(RootError::Behind)?;
-            if root_digest(&network, &StateRoot::of(&passed)) != held.message {
-                return Err(RootError::Forked);
-            }
-        }
-        let message = root_digest(&network, root);
-        let mut roots = lock(&self.roots);
-        let leaf = (roots.reserve(&root_slot(&network, n), &message)).map_err(RootError::Sign)?;
-        if held.is_none_or(|held| held.n < n) {
-            (checkpoints.set(&network, Checkpoint { n, message }))
-                .map_err(|e| RootError::Sign(SignError::Store(e)))?;
-        }
-        let signature = roots.resume(leaf, &message).map_err(RootError::Sign)?;
-        Ok(SignedRoot {
-            root: *root,
-            validator: self.service,
-            signature,
-        })
+        self.sign(&ledger.network(), *root).map_err(RootError::Sign)
     }
 
     /// The inclusion receipt for the pair `(d, t)` under validator
@@ -367,10 +295,12 @@ impl ValidatorKey {
             .is_some()
     }
 
-    /// `root` signed for tests: a root no ledger had, so with no leaf count,
-    /// in the slot of its own message.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn attest_for_testing(
+    /// Sign `root` as a root of `network`'s ledger, producing a
+    /// [`SignedRoot`] a client can trust out-of-band: at the leaf the root
+    /// duty's store holds for it, or the next one ([`xmss::ServiceSigner::sign`]).
+    /// Not public: outside this crate a root is signed only through
+    /// [`Self::attest`], against a ledger that has had it.
+    pub(crate) fn sign(
         &self,
         network: &NetworkId,
         root: StateRoot,
@@ -382,6 +312,16 @@ impl ValidatorKey {
             validator: self.service,
             signature,
         })
+    }
+
+    /// [`Self::sign`] for tests outside this crate: a root no ledger had.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn attest_for_testing(
+        &self,
+        network: &NetworkId,
+        root: StateRoot,
+    ) -> Result<SignedRoot, DutyError> {
+        self.sign(network, root)
     }
 
     /// [`Self::sign_block`] for tests outside this crate: a block no ledger
@@ -577,7 +517,7 @@ mod tests {
             .unwrap();
         assert_eq!(u64::from(block.leaf()), duties.blocks.start);
         assert_eq!(
-            key.attest_for_testing(&network, StateRoot([1; 32]))
+            key.sign(&network, StateRoot([1; 32]))
                 .unwrap()
                 .signature
                 .leaf(),
@@ -635,32 +575,20 @@ mod tests {
             (duties.roots.end, duties.blocks.end, duties.receipts),
             (128, 256, 256..512)
         );
-        let first = key
-            .attest_for_testing(&network, StateRoot([1; 32]))
-            .unwrap();
-        assert_eq!(
-            key.attest_for_testing(&network, StateRoot([1; 32]))
-                .unwrap(),
-            first
-        );
+        let first = key.sign(&network, StateRoot([1; 32])).unwrap();
+        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
         assert_eq!(first.signature.leaf(), 0);
         for (leaf, byte) in (1..128).zip(2..) {
-            let signed = key
-                .attest_for_testing(&network, StateRoot([byte; 32]))
-                .unwrap();
+            let signed = key.sign(&network, StateRoot([byte; 32])).unwrap();
             assert_eq!(signed.signature.leaf(), leaf);
             assert!(signed.verify(&network));
         }
         assert!(matches!(
-            key.attest_for_testing(&network, StateRoot([200; 32])),
+            key.sign(&network, StateRoot([200; 32])),
             Err(SignError::Exhausted)
         ));
         // A root signed before is still served from its leaf.
-        assert_eq!(
-            key.attest_for_testing(&network, StateRoot([1; 32]))
-                .unwrap(),
-            first
-        );
+        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
         assert_eq!(Duties::of(0..3), Err(KeyError::Range));
     }
 
@@ -817,7 +745,7 @@ mod tests {
         let message = block_digest(&network, 7, &body, &root);
         assert_eq!(message, hash(crate::hash::Untagged, &[&preimage]));
         // A root signature over the same key is not a block signature.
-        let as_root = key.attest_for_testing(&network, root).unwrap().signature;
+        let as_root = key.sign(&network, root).unwrap().signature;
         assert!(!verify_block(
             &key.service_key(),
             &network,
@@ -887,151 +815,6 @@ mod tests {
         );
     }
 
-    /// Two histories of one network that part at a leaf count: the key
-    /// attests the first's root there, again with the same bytes, and
-    /// refuses the second at every count, while the first's next root
-    /// stays signable.
-    #[test]
-    fn a_root_signs_once_at_its_count() {
-        use crate::testing::sigil_anchored;
-        let key = validator_key(5);
-        let config = LedgerConfig {
-            marker: "5c05",
-            unbound_for_testing: false,
-            ..LedgerConfig::new(4)
-        };
-        let mut first = Ledger::<Pruned>::new_for_testing(config);
-        let mut second = Ledger::<Pruned>::new_for_testing(config);
-        assert_eq!(first.network(), second.network());
-        let genesis = first.root();
-        assert_eq!(
-            first
-                .ingest_block(1, [bundle(&[sigil_anchored(1, first.tip())])])
-                .accepted,
-            1
-        );
-        assert_eq!(
-            second
-                .ingest_block(1, [bundle(&[sigil_anchored(2, second.tip())])])
-                .accepted,
-            1
-        );
-        assert_ne!(first.root(), second.root());
-        assert_eq!(first.history_leaf_count(), second.history_leaf_count());
-
-        let signed = key.attest(&first, &first.root()).unwrap();
-        assert_eq!(key.attest(&first, &first.root()).unwrap(), signed);
-        assert!(matches!(
-            key.attest(&second, &second.root()),
-            Err(RootError::Forked)
-        ));
-        assert!(matches!(
-            key.attest(&second, &genesis),
-            Err(RootError::Forked)
-        ));
-        assert!(key.attest(&first, &genesis).is_ok());
-        assert_eq!(
-            first
-                .ingest_block(2, [bundle(&[sigil_anchored(3, first.tip())])])
-                .accepted,
-            1
-        );
-        assert!(key.attest(&first, &first.root()).is_ok());
-    }
-
-    /// A key that signed a root at one count refuses a history that parts
-    /// before it at every count, the later counts it never signed
-    /// included, and still after a restart over the same stores. On its own
-    /// history it signs earlier roots and later ones, and a later one moves
-    /// the checkpoint.
-    #[test]
-    fn a_forked_ledger_gets_no_root_at_any_count() {
-        use crate::testing::{
-            MemoryCheckpoints, MemoryLeafStore, sigil_anchored, validator_key_with,
-        };
-        let config = LedgerConfig {
-            marker: "5c05",
-            unbound_for_testing: false,
-            ..LedgerConfig::new(4)
-        };
-        let grow = |ledger: &mut Ledger<Pruned>, from: u32, to: u32, seed: u8| {
-            for h in from..to {
-                let sigil = sigil_anchored(u128::from(seed) + u128::from(h), ledger.tip());
-                assert_eq!(ledger.ingest_block(h, [bundle(&[sigil])]).accepted, 1);
-            }
-        };
-        let mut first = Ledger::<Pruned>::new_for_testing(config);
-        let mut second = Ledger::<Pruned>::new_for_testing(config);
-        grow(&mut first, 1, 3, 10);
-        grow(&mut second, 1, 3, 10);
-        assert_eq!(first.root(), second.root());
-        let common = first.root();
-        grow(&mut first, 3, 5, 40);
-        grow(&mut second, 3, 8, 80);
-
-        let duties = Duties::of(crate::testing::TEST_SERVICE_LEAVES).unwrap();
-        let checkpoints = MemoryCheckpoints::default();
-        let key = |roots| {
-            validator_key_with(
-                7,
-                DutyStores {
-                    roots,
-                    blocks: Box::new(MemoryLeafStore::at(duties.blocks.start)),
-                    receipts: Box::new(MemoryLeafStore::at(duties.receipts.start)),
-                    checkpoints: Box::new(checkpoints.clone()),
-                },
-            )
-        };
-        let signer = key(Box::new(MemoryLeafStore::at(duties.roots.start)));
-        signer.attest(&first, &first.root()).unwrap();
-        let held = checkpoints.get(&first.network()).unwrap();
-        assert_eq!(held.n, first.history_leaf_count());
-
-        for n in 1..=second.history_leaf_count() {
-            let root = StateRoot::of(&second.ledger_ref_at(n).unwrap());
-            assert!(
-                matches!(signer.attest(&second, &root), Err(RootError::Forked)),
-                "count {n}"
-            );
-        }
-        signer.attest(&first, &common).unwrap();
-        assert_eq!(checkpoints.get(&first.network()), Some(held));
-
-        drop(signer);
-        let restarted = key(Box::new(MemoryLeafStore::at(duties.roots.start + 8)));
-        assert!(matches!(
-            restarted.attest(&second, &second.root()),
-            Err(RootError::Forked)
-        ));
-        grow(&mut first, 5, 6, 60);
-        restarted.attest(&first, &first.root()).unwrap();
-        let held = checkpoints.get(&first.network()).unwrap();
-        assert_eq!(held.n, first.history_leaf_count());
-
-        // A ledger short of the checkpoint is behind, not forked, and is
-        // signed for once it reaches the checkpoint on the same history.
-        let mut third = Ledger::<Pruned>::new_for_testing(config);
-        grow(&mut third, 1, 3, 10);
-        assert!(matches!(
-            restarted.attest(&third, &common),
-            Err(RootError::Behind)
-        ));
-        grow(&mut third, 3, 5, 40);
-        grow(&mut third, 5, 6, 60);
-        assert_eq!(third.root(), first.root());
-        restarted.attest(&third, &common).unwrap();
-
-        // An exhausted signer refuses before the checkpoint moves.
-        drop(restarted);
-        let exhausted = key(Box::new(MemoryLeafStore::at(duties.roots.end)));
-        grow(&mut first, 6, 7, 70);
-        assert!(matches!(
-            exhausted.attest(&first, &first.root()),
-            Err(RootError::Sign(SignError::Exhausted))
-        ));
-        assert_eq!(checkpoints.get(&first.network()), Some(held));
-    }
-
     /// The same validator key signs on two networks that differ by DA
     /// marker. Their roots and root signatures are bound to each identity.
     #[test]
@@ -1078,7 +861,7 @@ mod tests {
         // The signature binds the identity itself: were one root in both
         // histories, its signature for one would still not serve the other.
         let shared = StateRoot([7; 32]);
-        let signed = key.attest_for_testing(&dead.network(), shared).unwrap();
+        let signed = key.sign(&dead.network(), shared).unwrap();
         assert!(signed.verify(&dead.network()));
         assert!(!signed.verify(&live.network()));
         assert!(!signed.verify(&NetworkId::unbound()));

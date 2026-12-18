@@ -648,32 +648,12 @@ from a seed and the leaf range, which prints the public key for
 **Leaf budget.** A leaf signs one message, once: a store reserves a leaf,
 durably, before its signature leaves the signer, and never reserves a leaf
 twice, a restart included (a torn record burns its leaf). Each store keys a
-leaf by a slot that holds one message: a root's is its leaf count under the
-network (`H(ROOT_MESSAGE ‖ network ‖ count_le)`), a block's is its ordinal
-under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`), a receipt's
-is its message. The same message at its slot is answered with its
-signature again and takes no leaf; another message at a taken slot is
+leaf by a slot that holds one message: a root's slot is its message, a
+block's is its ordinal under the network (`H(BLOCK_MESSAGE ‖ network ‖ ordinal_le)`),
+a receipt's is its message. The same message at its slot is answered with
+its signature again and takes no leaf; another message at a taken slot is
 refused (`SignError::Taken`). Running out is `SignError::Exhausted` for that
 duty alone.
-
-**One history a network.** Beside `roots.leaves`, `roots.checkpoints`
-(`GLXCKPT1`) holds the root duty's checkpoint on each network: the leaf
-count and root digest of the latest root it has allowed. A root is attested
-only by a ledger that has the checkpoint's root at its count. The root's
-leaf is reserved next, which refuses an exhausted range or a taken slot;
-then a later root moves the checkpoint, synced, and only then is the
-signature made (`ValidatorKey::attest`). So every root the key signs on a
-network lies on one history. The checkpoint is a root that history had,
-with its leaf reserved: should the signature then fail, the checkpoint has
-already moved, and a retry signs that same leaf. A ledger rebuilt after a
-reorganisation deeper than its scan trail, which parts from that history,
-gets no signature at any count (`RootError::Forked`, HTTP 409, and one line
-in the node's log, at the first refusal) until the node follows the signed
-history again. A ledger that has not yet reached the checkpoint's count is
-`RootError::Behind` (HTTP 503), which clears as it catches up. A checkpoint
-write that fails leaves the file's tail uncertain, so no later root moves
-the checkpoint until the node restarts: each is HTTP 503, and the node logs
-the failure once.
 
 **Bottom subtrees.** Signing at a leaf needs its bottom subtree's 2^16
 one-time leaves, about a minute to build. The three duties' signers are
@@ -734,15 +714,12 @@ hours at `T_L2` = 2 s), 16,384 attested roots and 32,768 receipts, and a key
 over `n` subtrees `n` times that, at about a minute of keygen each.
 
 **The used marker.** Before the node first opens a key's leaf stores it
-writes `<service_key_file>.used` (`GLXUSED2`, synced with its directory)
+writes `<service_key_file>.used` (`GLXUSED1`, synced with its directory)
 beside the key file, in a directory other than `[validator] data_dir`
 (`glass_node::validator::key_file_stores`). Once it exists, a missing
-`roots.leaves`, `blocks.leaves`, `receipts.leaves` or `roots.checkpoints`
-refuses the start, naming the file, and is never created: the key has
-signed, and a fresh store would sign its used leaves again, or a fresh
-checkpoint file a second history. A marker of `GLXUSED1`, written before
-checkpoints, has `roots.checkpoints` created once and is then rewritten as
-`GLXUSED2`. A marker the node cannot write
+`roots.leaves`, `blocks.leaves` or `receipts.leaves` refuses the start,
+naming the file, and is never created: the key has signed, and a fresh
+store would sign its used leaves again. A marker the node cannot write
 refuses the start too. The marker holds nothing secret and travels with the
 key file, not the stores. A refusal means the stores must be put back as
 they were; deleting the marker to get past it is only for a key being

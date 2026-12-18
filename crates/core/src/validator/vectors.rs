@@ -64,7 +64,6 @@ fn vector_validator() -> ValidatorKey {
             roots: Box::new(MemoryLeafStore::at(duties.roots.start)),
             blocks: Box::new(MemoryLeafStore::at(duties.blocks.start)),
             receipts: Box::new(MemoryLeafStore::at(duties.receipts.start)),
-            checkpoints: Box::<crate::testing::MemoryCheckpoints>::default(),
         },
     )
     .unwrap()

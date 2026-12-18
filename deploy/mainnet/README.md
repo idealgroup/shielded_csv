@@ -311,10 +311,8 @@ blocks, roots or receipts).
 
 **The used marker.** Before it first opens the leaf stores the node writes
 `validator.key.used` beside the key file; from then on it refuses to start
-if any of `roots.leaves`, `blocks.leaves`, `receipts.leaves` and
-`roots.checkpoints` is missing, rather than create a store that would sign
-used leaves again or a checkpoint file that would let the key sign a second
-history. The marker
+if any of `roots.leaves`, `blocks.leaves` and `receipts.leaves` is missing,
+rather than create a store that would sign used leaves again. The marker
 holds nothing secret and belongs with the key file: never move one without
 the other. A refusal means the stores must be put back as they were (a
 directory moved back, a disk remounted); never delete the marker to get
