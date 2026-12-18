@@ -377,7 +377,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return pending;
     } } : undefined,
     require(name) {
-      if (name === "../pkg/glass_wallet.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
+      if (name === "./wallet-proxy.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");

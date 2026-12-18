@@ -68,12 +68,15 @@ async-trait = "0.1"
 privacypass = { version = "=0.2.0-pre.4", features = ["deterministic-issuance"] }
 p384 = { version = "0.14.0", default-features = false, features = ["oprf"] }
 
-# The browser wallet (scripts/build-wasm.sh): built for size, since the page
-# downloads it. wasm32-unknown-unknown has no unwinding, so abort changes
-# nothing but the code size.
+# The browser wallet (scripts/build-wasm.sh), at opt-level 3 throughout: the
+# MORPS prover's generic code is compiled in the wallet's crates and fat LTO
+# optimises the module at the top-level opt-level, so a per-crate opt-level
+# does not reach the prover.
+# wasm32-unknown-unknown has no unwinding, so abort changes nothing but the
+# code size.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
@@ -112,33 +115,4 @@ opt-level = 3
 [profile.dev.package.morps-snark]
 opt-level = 3
 [profile.dev.package.morps-sumcheck]
-opt-level = 3
-
-# The MORPS prover at full speed in the browser wallet, the rest of the wasm
-# kept small.
-[profile.wasm-release.package.morps]
-opt-level = 3
-[profile.wasm-release.package.morps-artifact]
-opt-level = 3
-[profile.wasm-release.package.morps-cart]
-opt-level = 3
-[profile.wasm-release.package.morps-core]
-opt-level = 3
-[profile.wasm-release.package.morps-decider]
-opt-level = 3
-[profile.wasm-release.package.morps-field]
-opt-level = 3
-[profile.wasm-release.package.morps-hash]
-opt-level = 3
-[profile.wasm-release.package.morps-iop]
-opt-level = 3
-[profile.wasm-release.package.morps-ntt]
-opt-level = 3
-[profile.wasm-release.package.morps-pcs]
-opt-level = 3
-[profile.wasm-release.package.morps-scsv]
-opt-level = 3
-[profile.wasm-release.package.morps-snark]
-opt-level = 3
-[profile.wasm-release.package.morps-sumcheck]
 opt-level = 3

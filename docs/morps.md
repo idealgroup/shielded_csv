@@ -211,8 +211,10 @@ over MORPS's public API alone. It:
   fills to this one. Two provers are equal when their family keys and
   windows are;
 - carries each proof as its proof file's bytes (`glass_morps::Proof`);
-- decides each predecessor itself, as the trait requires (MORPS's prove
-  decides no child), checks the step and proves it, and refuses Mint;
+- decides each incoming coin's `P` itself (MORPS's prove decides no
+  child); the account predecessor, the wallet's own, it only opens, since
+  `Wallet::build` decided the stored one and each later one is its own
+  proof. It checks the step and proves it, and refuses Mint;
 - opens each output by its input's blind, as `Mock` does;
 - supplies Genesis with the claimed state's ledger, first key slot
   `(nf, C)` and next slot's digest, from which MORPS computes `H_ID`

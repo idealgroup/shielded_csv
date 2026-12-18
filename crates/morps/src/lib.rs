@@ -149,11 +149,15 @@ impl MorpsProver {
         ))
     }
 
-    /// `account` opens and its proof is decided.
-    fn decided(&self, account: &Account<Self>) -> Result<(), RelationError> {
+    /// `account` opens its proof's commitment. Its proof, the step's child,
+    /// is not decided: it is the wallet's own, and over a child no verifier
+    /// accepts the step's proof is one no verifier accepts
+    /// (`morps::Prover::prove`). An incoming coin's prepare proof is
+    /// someone else's, and is decided.
+    fn opened(&self, account: &Account<Self>) -> Result<(), RelationError> {
         ensure(
-            account.verify(self),
-            "account validity proof does not verify",
+            account.proof.commitment == account.state.commit(account.blind()),
+            "account does not open its proof's commitment",
         )
     }
 }
@@ -235,7 +239,7 @@ impl AccountProver for MorpsProver {
         coins: &[Coin; SEND_SLOTS],
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.decided(&state)?;
+        self.opened(&state)?;
         let filled = step::send(&self.0.rules, &state, &claimed, coins)?;
         let child = state.proof.relation();
         self.output(claimed, state.blind(), [Some(child), None], &filled, seed)
@@ -248,7 +252,7 @@ impl AccountProver for MorpsProver {
         step: &Exclusion,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.decided(&state)?;
+        self.opened(&state)?;
         let filled = step::exclude(&self.0.rules, &state, &claimed, step)?;
         let child = state.proof.relation();
         self.output(claimed, state.blind(), [Some(child), None], &filled, seed)
@@ -261,7 +265,7 @@ impl AccountProver for MorpsProver {
         step: &Disproof,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.decided(&state)?;
+        self.opened(&state)?;
         let filled = step::disprove(&self.0.rules, &state, &claimed, step)?;
         let child = state.proof.relation();
         self.output(claimed, state.blind(), [Some(child), None], &filled, seed)
@@ -307,7 +311,7 @@ impl AccountProver for MorpsProver {
         chain: &Chain,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.decided(&state)?;
+        self.opened(&state)?;
         ensure(
             self.verify_prepared(&coin.prepared),
             "coin's prepare proof does not verify",
@@ -335,7 +339,7 @@ impl AccountProver for MorpsProver {
         chain: &Chain,
         seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.decided(&state)?;
+        self.opened(&state)?;
         let filled = step::receive_deposit(
             &self.0.rules,
             &state,
@@ -355,7 +359,7 @@ impl AccountProver for MorpsProver {
         witness: &PrepareWitness,
         seed: [u8; 32],
     ) -> Result<Prepared<Self>, RelationError> {
-        self.decided(account)?;
+        self.opened(account)?;
         let (statement, filled) = step::prepare(&self.0.rules, account, witness)?;
         let child = [Some(account.proof.relation().0.as_slice())];
         let p = &self.0.prepare;

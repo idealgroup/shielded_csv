@@ -40,6 +40,9 @@ async function buildWorker(entry, banner) {
   return "/" + path.relative(DIST, Object.keys(worker.metafile.outputs)[0]).split(path.sep).join("/");
 }
 const QR_WORKER_URL = await buildWorker("client/src/qr-worker.js");
+// The wallet's (wallet-worker-main.js): the wasm it loads is the page's,
+// whose URL the page hands it.
+const WALLET_WORKER_URL = await buildWorker("client/src/wallet-worker-main.js");
 const notice = (name, file) => `/*! ${name}\n${fs.readFileSync(file, "utf8")}*/`;
 const CAPTCHA_WORKER_URL = await buildWorker(
   "client/src/captcha-worker.js",
@@ -65,6 +68,7 @@ const { metafile } = await esbuild.build({
     "process.env.NODE_ENV": '"production"',
     QR_WORKER_URL: JSON.stringify(QR_WORKER_URL),
     CAPTCHA_WORKER_URL: JSON.stringify(CAPTCHA_WORKER_URL),
+    WALLET_WORKER_URL: JSON.stringify(WALLET_WORKER_URL),
   },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
