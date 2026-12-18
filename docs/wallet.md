@@ -5310,11 +5310,13 @@ of all waiting claims and skips their mailboxes when selecting welcomes.
 Each recipient gets its own coin and proof. With no claim waiting, the
 background worker pays a standalone welcome batch when the wallet is free.
 A confirmed payout wakes waiting claims immediately; polling remains the
-fallback. If claims leave too little for even one welcome, the queue is dropped
-unpaid. A standalone welcome batch that fails before making a coin is dropped.
+fallback. With a local courier, settlement checks once a second for 15 seconds
+after the last welcome arrives so the trailing batches can land and deliver
+without another arrival. It then resumes its five-second poll. If claims leave
+too little for even one welcome, the queue is dropped unpaid. A standalone welcome batch that fails before making a coin is dropped.
 If a mixed batch fails before making a coin, the faucet retries the claim
-alone and leaves the welcomes queued. A restart clears the in-memory queue. Each welcome grows
-the faucet's keyfile as a claim does (a coin and a history row, and a
+alone and leaves the welcomes queued. A restart clears the in-memory queue.
+Each welcome grows the faucet's keyfile as a claim does (a coin and a history row, and a
 ratchet per sigil), so a courier backup of it, which the faucet does not
 keep, would pass the courier's 1 MiB within some 4,000 payouts, welcomes
 and claims alike. A faucet with welcomes needs no login provider.

@@ -1214,15 +1214,29 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     }
     let settling = faucet.clone();
     tokio::spawn(async move {
-        let mut poll = tokio::time::interval(POLL);
+        let mut next_poll = tokio::time::Instant::now();
+        let mut drain_until = next_poll;
         loop {
             tokio::select! {
-                _ = poll.tick() => {},
-                () = settling.welcomed.notified() => {}
+                _ = tokio::time::sleep_until(next_poll) => {},
+                () = settling.welcomed.notified() => {
+                    if local.is_some() {
+                        // Arrivals normally wake each other's payout. Keep checking
+                        // for confirmations briefly while the last few batches drain.
+                        drain_until = tokio::time::Instant::now() + 3 * POLL;
+                    }
+                }
             }
             settling.live(settling.clock.today()).await;
             settling.settle_account().await;
             settling.pay_welcomes().await;
+            let now = tokio::time::Instant::now();
+            next_poll = now
+                + if now < drain_until {
+                    Duration::from_secs(1)
+                } else {
+                    POLL
+                };
         }
     });
     let delivering = faucet.clone();
