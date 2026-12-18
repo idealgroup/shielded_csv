@@ -16,6 +16,9 @@ from deploy_test_support import ROOT, workflow_step
 from test_main_faucet import copy_main_fixture
 
 STAGING_DIR = ROOT / 'deploy/staging'
+# A validator service key (49 bytes of hex) the tests put in place of a
+# shipped config's placeholder: no key exists for any network yet.
+SERVICE_KEY = 'b0' * 49
 
 
 def block(source, key, indent=0):
@@ -152,7 +155,7 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(value(main_lock, 'cancel-in-progress', 2), 'false')
         self.assertEqual(value(dev_lock, 'cancel-in-progress', 2), 'false')
 
-    def build_main(self, enabled, edit_config=None, fails=False):
+    def build_main(self, enabled, edit_config=None, fails=False, service_key=SERVICE_KEY):
         step = workflow_step('Build the web app')
         network_sed = re.search(r"(?ms)^sed -i .*?client/network.json$", step).group()
         configure = re.search(r'(?m)^python3 ../deploy/configure-main-faucet\.py .*$', step).group()
@@ -169,8 +172,11 @@ class DeployAutomation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             copy_main_fixture(root)
+            config = root / 'deploy/glass_coins.toml'
+            if service_key is not None:
+                config.write_text(config.read_text().replace(
+                    'service_key = "VALIDATOR_SERVICE_KEY"', f'service_key = "{service_key}"'))
             if edit_config:
-                config = root / 'deploy/glass_coins.toml'
                 config.write_text(edit_config(config.read_text()))
             result = subprocess.run(['bash', '-ec', script], cwd=root / 'web', env=env,
                                     capture_output=True, text=True)
@@ -222,8 +228,7 @@ class DeployAutomation(unittest.TestCase):
                 self.assertNotEqual(demo, custom)
                 self.assertEqual(network['publisher_key'], custom)
         # The validator section's key is not the publisher's.
-        network, _, _ = self.build_main('false', lambda config: config.replace(
-            '4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', 'dd' * 32))
+        network, _, _ = self.build_main('false', service_key='dd' * 49)
         self.assertEqual(network['publisher_key'], demo)
         # A key the build cannot determine fails it instead of keeping the
         # checked-in one: unset (the node derives it from a secret the build
@@ -237,17 +242,17 @@ class DeployAutomation(unittest.TestCase):
                 self.assertIn('pubkey', stderr)
 
     def test_main_build_takes_the_validator_key_windows_and_sequencing_from_the_node_config(self):
-        # A custom validator key (GLASS_VALIDATOR_SECRET) and other consensus
+        # The validator's service key (`glass node keygen`) and other consensus
         # windows in deploy/glass_coins.toml are the node's network: the app
         # must pin that key and derive its identity under those windows, not
         # keep the checked-in local ones.
         local = json.loads((ROOT / 'web/client/network.json').read_text())
-        custom = 'dd' * 32
+        custom = 'DD' * 49
         def edit(config):
-            config = config.replace('4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', custom)
             config = re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 90', config)
             return re.sub(r'(?m)^uniqueness_window = 200$', 'uniqueness_window = 300  # B', config)
-        network, _, _ = self.build_main('false', edit)
+        network, _, _ = self.build_main('false', edit, service_key=custom)
+        custom = custom.lower()
         self.assertNotEqual(local['validator'], custom)
         self.assertEqual(network['validator'], custom)
         self.assertEqual((network['uniqueness_window'], network['max_anchor_age']), (300, 90))
@@ -268,13 +273,41 @@ class DeployAutomation(unittest.TestCase):
             'marker = "5c07"', 'marker = "5c07"\nsequencing = "validator"'), fails=True)
         self.assertIn('[publisher] pubkey', stderr)
         # So is a validator key or a window the build cannot read: it fails.
-        for broken in [lambda c: c.replace('4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa', '4f35'),
-                       lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 1_00', c),
+        # A wrong-length key (a BIP340 key's 32 bytes among them) names the
+        # setting and what to put there.
+        for broken in ['b0' * 48, 'b0' * 32, 'zz' * 49, 'b0' * 50]:
+            with self.subTest(service_key=broken):
+                stderr = self.build_main('false', service_key=broken, fails=True)
+                self.assertIn('[validator] service_key', stderr)
+                self.assertIn('98 hex digits', stderr)
+        for broken in [lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 1_00', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', 'max_anchor_age = 201', c),
                        lambda c: re.sub(r'(?m)^max_anchor_age = 100$', '"max_anchor_age" = 90', c),
                        lambda c: re.sub(r'(?m)^marker = "5c07"$', r'"\\u006darker" = "5c07"', c)]:
             with self.subTest(broken=broken):
                 self.build_main('false', broken, fails=True)
+
+    def test_a_placeholder_service_key_stops_the_build(self):
+        # No service key exists for main yet: the shipped config's placeholder
+        # stops the app build, naming the setting and `glass node keygen`,
+        # instead of building an app that pins no key its node signs with.
+        stderr = self.build_main('false', service_key=None, fails=True)
+        self.assertIn('[validator] service_key', stderr)
+        self.assertIn('glass node keygen', stderr)
+        self.assertNotIn('Traceback', stderr)
+
+    def test_no_workflow_carries_a_validator_secret_or_seed(self):
+        # The validator signs with a key file made offline and kept on its
+        # host: no env file a workflow writes names a validator secret or
+        # the service seed.
+        for name in ['deploy.yml', 'deploy-staging.yml', 'deploy-mainnet.yml']:
+            text = (ROOT / '.github/workflows' / name).read_text().split('\njobs:', 1)[1]
+            for secret in ['VALIDATOR_SECRET', 'GLASS_SERVICE_SEED', 'service_key_file']:
+                with self.subTest(workflow=name, secret=secret):
+                    self.assertNotIn(secret, text)
+        copy = workflow_step('Copy binary, config, units, app and DA key')
+        node_env = copy.split(') > node.env', 1)[0].rsplit('(', 1)[1]
+        self.assertEqual(re.findall(r"printf '([A-Z_]+)=", node_env), ['GLASS_DA_SECRET', 'GLASS_PUBLISHER_SECRET'])
 
     def test_each_workflow_names_its_faucet_host_once(self):
         main_host = re.compile(r'(?<![\w-])faucet\.shieldedcsv\.com')
@@ -371,6 +404,9 @@ class DeployAutomation(unittest.TestCase):
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
             (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
+            config = root / 'deploy/staging/glass_coins.toml'
+            config.write_text(config.read_text().replace(
+                'service_key = "STAGING_VALIDATOR_SERVICE_KEY"', f'service_key = "{SERVICE_KEY}"'))
             script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
             result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

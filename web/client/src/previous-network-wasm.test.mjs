@@ -44,20 +44,19 @@ test("a wallet of the network before a reset is told apart, saved, and replaced 
     const after = { ...before, marker: "5c06" };
     // The network identity the app keeps browser metadata under: one value
     // for every spelling of a network, another for another network.
-    const validator = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    const validator = "b0".repeat(49); // a service key's 49 bytes
+    const rotated = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
     const id = GlassWallet.network_id(before);
     assert.match(id, /^[0-9a-f]{64}$/);
     assert.notEqual(GlassWallet.network_id(after), id);
     assert.equal(GlassWallet.network_id({ ...before, validator }), id, "a rotated L1 validator keeps the network");
     assert.equal(GlassWallet.network_id({ ...before, sequencing: "l1" }), id);
-    assert.notEqual(GlassWallet.network_id({ ...before, publisher_key: validator }), id);
+    assert.notEqual(GlassWallet.network_id({ ...before, publisher_key: rotated }), id);
     // Under validator sequencing the validator is part of the identity and
-    // is the publisher: leaving `publisher_key` out and naming the validator
-    // spell one network, and any other publisher key is refused.
+    // is the publisher: `publisher_key` names no key there and is refused.
     const sequenced = { ...before, publisher_key: undefined, validator, sequencing: "validator" };
     assert.notEqual(GlassWallet.network_id(sequenced), id);
-    assert.equal(GlassWallet.network_id({ ...sequenced, publisher_key: validator }), GlassWallet.network_id(sequenced));
-    assert.notEqual(GlassWallet.network_id({ ...sequenced, validator: before.publisher_key }), GlassWallet.network_id(sequenced));
+    assert.notEqual(GlassWallet.network_id({ ...sequenced, validator: "b1".repeat(49) }), GlassWallet.network_id(sequenced));
     assert.throws(() => GlassWallet.network_id({ ...sequenced, publisher_key: before.publisher_key }));
     assert.throws(() => GlassWallet.network_id({ ...before, publisher_key: undefined }));
 

@@ -217,6 +217,10 @@ fn a_withdrawal_is_paid_by_a_bitcoin_transaction_on_regtest() {
     // ---- the node: publisher, vRPC, validator and the paying bridge.
     let [publisher, vrpc, validator, bridge] = [(); 4].map(|()| free_port());
     let bridge_url = format!("http://127.0.0.1:{bridge}");
+    // A sparse test service key (public test data, readable only by a build
+    // with `glass-core/testing`): sixteen leaves for the roots it signs.
+    let service_key = glass_core::xmss::SecretKey::sparse_for_testing(5, 0..64).unwrap();
+    glass_node::validator::write_key_file(&dir.join("service.key"), &service_key).unwrap();
     std::fs::write(
         dir.join("glass_coins.toml"),
         format!(
@@ -241,7 +245,10 @@ addr = "127.0.0.1:{vrpc}"
 [validator]
 enable = true
 addr = "127.0.0.1:{validator}"
-pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+service_key = "{service_key}"
+service_key_file = "service.key"
+service_leaves = [0, 64]
+data_dir = "validator"
 
 [bridge]
 enable = true
@@ -253,6 +260,7 @@ payout_secret = "{payout_secret}"
 "#,
             da_secret = hex::encode(DA_SECRET),
             payout_secret = hex::encode(PAYOUT_SECRET),
+            service_key = hex::encode(service_key.public_key().to_bytes()),
             cookie = cookie.display(),
         ),
     )

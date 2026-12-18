@@ -573,7 +573,7 @@ mod tests {
             SigilRecord::of(&sigil(1), LedgerRef::genesis(), publisher_key(9).public()),
             first
         );
-        // A publisher is any 32 bytes.
+        // A publisher is any 32 bytes: an L1 key or a service ID.
         assert_eq!(
             SigilRecord::from_bytes(&[0xffu8; RECORD_LEN]).and_then(|record| record.publisher),
             Some(PublisherId([0xff; 32]))

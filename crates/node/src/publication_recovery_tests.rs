@@ -5,7 +5,7 @@ fn settings(dir: PathBuf) -> Settings {
     Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8),
-        publisher_key: test_publisher().public(),
+        publisher_key: Some(test_publisher().public()),
         validator_pubkey: None,
         secret: None,
         unbound_for_testing: true,
@@ -160,8 +160,8 @@ async fn recovery_reindexes_a_batch_larger_than_retention() {
     use glass_core::testing::{sigil_anchored, test_validator};
     let mut settings = settings(test_dir("pruned-batch"));
     settings.consensus = Consensus::new(2, 2).with_sequencing(Sequencing::Validator);
-    settings.publisher_key = glass_core::resource::id::PublicKey(test_validator().public());
-    settings.validator_pubkey = Some(test_validator().public());
+    settings.publisher_key = None;
+    settings.validator_pubkey = Some(test_validator().service_key());
     settings.vrpc.as_mut().unwrap().retention = 2;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: settings.consensus,
@@ -171,7 +171,9 @@ async fn recovery_reindexes_a_batch_larger_than_retention() {
     let blocks: Vec<_> = (1..=5)
         .map(|i| {
             let sigil = sigil_anchored(i, source.tip());
-            (source.sequence_block(&[sigil], &test_validator())).unwrap()
+            (source.sequence_block(&[sigil], &test_validator()))
+                .unwrap()
+                .unwrap()
         })
         .collect();
     let da = MemoryDa::default();

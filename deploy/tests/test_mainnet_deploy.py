@@ -1,5 +1,6 @@
 """The Bitcoin mainnet network's deploy: manual only, its own identity, and a
-rendered config with the validator key and the required scan start height."""
+rendered config with the validator's service key and the required scan start
+height."""
 import os
 import re
 import subprocess
@@ -11,7 +12,7 @@ from deploy_test_support import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/deploy-mainnet.yml'
 TEMPLATE = ROOT / 'deploy/glass_coins_mainnet.toml'
-PUBKEY = 'ab' * 32
+SERVICE_KEY = 'ab' * 49
 
 
 def top_level(text, key):
@@ -24,7 +25,7 @@ def top_level(text, key):
 def render(height, template=TEMPLATE):
     with tempfile.TemporaryDirectory() as d:
         output = Path(d) / 'out.toml'
-        env = dict(os.environ, L2_VALIDATOR_PUBKEY=PUBKEY, L2_SCAN_START_HEIGHT=height,
+        env = dict(os.environ, L2_VALIDATOR_SERVICE_KEY=SERVICE_KEY, L2_SCAN_START_HEIGHT=height,
                    DEPLOY_HOST='node.example')
         result = subprocess.run(['bash', str(ROOT / 'deploy/render-l2-node-config.sh'),
                                  str(template), str(output)],
@@ -73,9 +74,32 @@ class MainnetDeploy(unittest.TestCase):
         result, rendered = render('880000')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('scan_start_height = 880000\n', rendered)
-        self.assertIn(f'pubkey = "{PUBKEY}"', rendered)
-        self.assertNotIn('L2_VALIDATOR_PUBKEY', rendered)
+        self.assertIn(f'service_key = "{SERVICE_KEY}"', rendered)
+        self.assertNotIn('L2_VALIDATOR_SERVICE_KEY', rendered)
         self.assertEqual(top_level(rendered, 'nonce'), top_level(TEMPLATE.read_text(), 'nonce'))
+
+    def test_the_validator_key_stays_on_the_host(self):
+        # The workflow carries the DA key alone; the installer checks the
+        # validator's key file and leaf stores, outside the node's
+        # directory, which the node's unit may write.
+        source = WORKFLOW.read_text()
+        node_env = re.search(r"printf '([^']*)' [^\n]*node-mainnet\.env", source)[1]
+        self.assertEqual(re.findall(r'([A-Z_]+)=', node_env), ['GLASS_DA_SECRET'])
+        self.assertIn('check-validator-key.py', source)
+        install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
+        self.assertLess(install.index('check-validator-key.py'), install.index('systemctl stop'))
+        mainnet = TEMPLATE.read_text()
+        data_dir = re.search(r'(?m)^\[validator\]\n(?:.*\n)*?data_dir = "([^"]+)"', mainnet)[1]
+        self.assertFalse(data_dir.startswith('/var/lib/glasscoins/node-mainnet/'))
+        key_file = re.search(r'(?m)^service_key_file = "([^"]+)"', mainnet)[1]
+        unit = (ROOT / 'deploy/glasscoins-node-mainnet.service').read_text()
+        writable = re.search(r'(?m)^ReadWritePaths=(.*)$', unit)[1].split()
+        self.assertIn(data_dir, writable)
+        self.assertIn(str(Path(key_file).parent), writable)
+        # The check runs before every start of the node, a restart included.
+        self.assertRegex(unit, r'(?m)^ExecStartPre=\+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/'
+                               r'check-validator-key\.py /etc/glasscoins/glass_coins_mainnet\.toml '
+                               r'glass-mainnet-node ')
 
     def test_rendering_refuses_a_missing_height(self):
         for height in ['', 'tip', '-1']:

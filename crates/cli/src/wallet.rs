@@ -111,7 +111,9 @@ pub struct NetworkArgs {
     /// root a proof verifies under is attested at `--validator-url`.
     #[arg(long)]
     vrpc: Option<String>,
-    /// The validator's x-only pubkey (hex, 32 bytes) to pin signed roots to.
+    /// The validator's service key (hex, 49 bytes): signed roots are taken
+    /// only under it, and under validator sequencing blocks and receipts
+    /// verify under it. Defaults to `[validator] service_key`.
     #[arg(long)]
     validator: Option<String>,
     /// Validator REST endpoint: where the roots proofs verify under are
@@ -121,8 +123,7 @@ pub struct NetworkArgs {
     /// The publisher's x-only pubkey (hex, 32 bytes): `publish` checks the
     /// publisher's receipt against it. Defaults to `[publisher] pubkey`.
     /// Required under L1 sequencing; under validator sequencing the
-    /// validator is the publisher, so leave it unset or give `--validator`'s
-    /// key.
+    /// validator is the publisher, so leave it unset.
     #[arg(long)]
     publisher_key: Option<String>,
     /// The uniqueness window `B`, overriding `uniqueness_window` in the config
@@ -175,7 +176,7 @@ impl NetworkArgs {
     /// default.
     pub fn network(self, file: &Config) -> anyhow::Result<Network> {
         let courier = self.courier.or(file.wallet_courier());
-        Ok(Network {
+        let network = Network {
             publisher: self
                 .publisher
                 .or(file.wallet_publisher())
@@ -191,7 +192,7 @@ impl NetworkArgs {
             },
             validator: self
                 .validator
-                .or(file.validator.pubkey.clone())
+                .or(file.validator.service_key.clone())
                 .map(|key| parse_validator(&key))
                 .transpose()?,
             publisher_key: self
@@ -219,7 +220,9 @@ impl NetworkArgs {
             explorer: self.explorer.or(file.wallet.explorer.clone()),
             withdraw: self.withdraw.or(file.wallet_withdraw()),
             names: self.names.or(file.wallet_names()),
-        })
+        };
+        network.refuse_test_key().map_err(anyhow::Error::msg)?;
+        Ok(network)
     }
 }
 
@@ -3043,8 +3046,11 @@ fn print_incoming(
     Ok(())
 }
 
-fn parse_validator(s: &str) -> anyhow::Result<XOnlyPublicKey> {
-    parse_key("--validator", s)
+fn parse_validator(s: &str) -> anyhow::Result<glass_core::xmss::PublicKey> {
+    const WHAT: &str = "the validator's service key (--validator, else [validator] service_key) \
+                        must be its 49-byte public key in hex";
+    let bytes = hex::decode(s.trim()).context(WHAT)?;
+    glass_core::xmss::PublicKey::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{WHAT}: {e}"))
 }
 
 fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
@@ -3213,6 +3219,21 @@ mod tests {
         };
         let network = args.network.network(&file).unwrap();
         assert_eq!(network.chain, Chain::Main);
+        // A public test service key is no mainnet validator; off mainnet it is.
+        let pinned = |da: &str| {
+            let mut file = Config {
+                da: Some(da.into()),
+                ..Config::default()
+            };
+            file.validator.service_key = Some("b0".repeat(49));
+            <Args as clap::Parser>::try_parse_from(["wallet"])
+                .unwrap()
+                .network
+                .network(&file)
+        };
+        assert!(pinned("regtest").is_ok());
+        let refused = pinned("bitcoin").unwrap_err().to_string();
+        assert!(refused.contains("public test key"), "{refused}");
         let seed = glass_core::resource::id::IDSeed([0x11; 32]);
         let opening = glass_core::resource::id::MailboxOpening {
             key: seed.mailbox_key(0).derive_pubkey(),

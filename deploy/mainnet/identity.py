@@ -49,7 +49,8 @@ def check(stage, etc, first):
     installed = node_config.read(old)
     for section, key in settings.keys() | installed.keys():
         schedule = section == "faucet" and key in CAMPAIGN
-        if (section == "" or key in ("pubkey", "data_dir", "url", "issuer", "courier", "app")
+        if (section == "" or key in ("pubkey", "service_key", "service_key_file", "data_dir", "url", "issuer",
+                                     "courier", "app")
                 or (section, key) == ("genesis_deposit", "amount") or schedule):
             if settings.get((section, key), (0, None))[1] != installed.get((section, key), (0, None))[1]:
                 if schedule:

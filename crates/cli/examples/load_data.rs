@@ -371,12 +371,29 @@ fn signed_reads(
 mod tests {
     use super::*;
 
+    /// `load/node.toml` with a test key in place of its validator key
+    /// placeholder; the L1-sequenced identity the data is made under does
+    /// not cover it.
+    fn node_toml() -> String {
+        include_str!("../../../load/node.toml").replace(
+            "\"VALIDATOR_SERVICE_KEY\"",
+            &format!(
+                "\"{}\"",
+                hex::encode(
+                    glass_core::testing::test_service_key(5)
+                        .public_key()
+                        .to_bytes()
+                )
+            ),
+        )
+    }
+
     #[test]
     fn reuse_requires_the_same_counts_and_seed() {
         let out = std::env::temp_dir().join(format!("glass-load-{}", rand::random::<u64>()));
         fs::create_dir(&out).unwrap();
         let config = out.join("node.toml");
-        fs::write(&config, include_str!("../../../load/node.toml")).unwrap();
+        fs::write(&config, node_toml()).unwrap();
         let run = |sigils, cas_keys, cas_steps, fill_keys, seed| {
             generate(Args {
                 out: out.clone(),
@@ -435,7 +452,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("glass-load-{}", rand::random::<u64>()));
         fs::create_dir(&out).unwrap();
         let config = out.join("node.toml");
-        let template = include_str!("../../../load/node.toml");
+        let template = node_toml();
         let generate_one = |marker: &str| {
             fs::write(&config, template.replace("5c07", marker)).unwrap();
             generate(Args {

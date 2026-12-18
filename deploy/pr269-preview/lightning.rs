@@ -205,8 +205,14 @@ async fn local_fee_preview() {
         backup: None,
         courier: Some(cfg["courier"].as_str().unwrap().into()),
         chain: Chain::Local,
-        validator: Some(cfg["validator"].as_str().unwrap().parse().unwrap()),
-        publisher_key: Some(cfg["publisher_key"].as_str().unwrap().parse().unwrap()),
+        validator: Some(
+            glass_core::xmss::PublicKey::from_bytes(
+                &hex::decode(cfg["validator"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap(),
+        ),
+        // Validator sequencing: the validator is the publisher.
+        publisher_key: None,
         validator_url: Some("http://127.0.0.1:17683".into()),
         // The preview network's identity, as its node and wallet take it
         // from the same file: the nonce is part of it.

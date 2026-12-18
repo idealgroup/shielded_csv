@@ -24,7 +24,6 @@ use tokio::sync::Mutex;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
 use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_node::config::{FaucetSection, NamesSection, ProviderSection};
 use glass_node::courier::{CourierLimits, CourierStore};
@@ -83,7 +82,7 @@ impl Nodes {
     /// The nodes, with a courier keeping entries `ttl_secs`.
     async fn spawn(dir: &std::path::Path, ttl_secs: u64) -> Self {
         let da = MemoryDa::default();
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let validator = glass_core::testing::validator_key(5);
         let vrpc = Arc::new(Mutex::new({
             let config = VrpcConfig {
                 uniqueness_window: WINDOW,
@@ -98,7 +97,7 @@ impl Nodes {
             )
         }));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
-        let pinned = validator.public();
+        let pinned = validator.service_key();
         let validator_url = spawn_router(validator_server::router(validator, ledger)).await;
         let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
         let publisher = Arc::new(Mutex::new({
@@ -514,7 +513,7 @@ fn cli_flags(network: &Network, names: &str) -> Vec<String> {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -2408,7 +2407,7 @@ async fn the_cli_tips_lists_and_takes_back() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -5977,7 +5976,7 @@ async fn the_cli_recovery_pulls_from_the_courier_it_names_too() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -6086,7 +6085,7 @@ async fn the_cli_recovery_fails_when_a_courier_cannot_be_read() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -6235,7 +6234,7 @@ async fn the_cli_fails_when_a_payout_or_a_claim_does_not_go_through() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -6348,7 +6347,7 @@ async fn the_cli_tells_the_service_of_a_payout_once_its_backup_is_uploaded() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(
@@ -6678,7 +6677,7 @@ async fn a_restore_recovers_its_saved_accounts_whoever_holds_the_handle() {
         format!("--vrpc={}", network.vrpc.clone().unwrap()),
         format!(
             "--validator={}",
-            hex::encode(network.validator.unwrap().serialize())
+            hex::encode(network.validator.unwrap().to_bytes())
         ),
         format!("--validator-url={}", network.validator_url.clone().unwrap()),
         format!(

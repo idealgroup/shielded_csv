@@ -238,18 +238,27 @@ pub struct ValidatorSection {
     pub enable: Option<bool>,
     /// Address the validator binds its REST API on.
     pub addr: Option<String>,
-    /// The validator's x-only *public* key (hex) — what the wallet pins
-    /// signed roots to.
-    pub pubkey: Option<String>,
-    /// The validator's *signing* key (hex) — what the service attests roots
-    /// with. Unset reads the environment variable `GLASS_VALIDATOR_SECRET`
-    /// (the `--validator-secret` flag wins over both), then uses the fixed
-    /// demo key.
-    pub secret: Option<String>,
+    /// The validator's service key (hex, 49 bytes): what wallets and
+    /// relaying nodes pin signed roots to, and under validator sequencing
+    /// what blocks and receipts verify under and the network identity
+    /// names. Checked against `service_key_file` on a node that runs the validator.
+    pub service_key: Option<String>,
+    /// The service key's secret key file, written by `glass node keygen`.
+    /// Required to run the validator.
+    pub service_key_file: Option<PathBuf>,
+    /// The service key's active leaves `[start, end]`, which the key file
+    /// must hold: roots sign in its first quarter, blocks in its second,
+    /// receipts in its second half (`glass_core::validator::Duties`).
+    /// Required to run the validator.
+    pub service_leaves: Option<[u64; 2]>,
+    /// Directory the duties' leaf stores are kept in. Required to run the
+    /// validator.
+    pub data_dir: Option<PathBuf>,
     /// A validator elsewhere (e.g. `http://127.0.0.1:8120`) whose signatures
     /// this node's vRPC and archive fetch and serve beside their proofs.
     /// Only for a node that does not run the validator: one that does signs
-    /// in-process. Needs `pubkey`: only that key's signatures are relayed.
+    /// in-process. Needs `service_key`: only that key's signatures are
+    /// relayed.
     pub url: Option<String>,
     /// Under validator sequencing, the minimum time between ledger blocks
     /// `T_L2`, in milliseconds; default 2000. Local to the validator: no
@@ -782,7 +791,7 @@ mod tests {
         // Shared.
         assert_eq!(config.da.as_deref(), Some("mutinynet"));
         assert!(config.secret.is_some());
-        assert!(config.validator.pubkey.is_some());
+        assert!(config.validator.service_key.is_some());
         assert_eq!(
             config.wallet_validator().as_deref(),
             Some("http://127.0.0.1:8120")
@@ -850,12 +859,24 @@ mod tests {
         assert_eq!(config.publisher.fee_cap, Some(20.0));
         assert_eq!(config.publisher.fee_target_blocks, Some(3));
         assert_eq!(config.publisher.fee_bump_blocks, Some(3));
-        assert!(config.secret.is_none() && config.validator.secret.is_none());
+        assert!(config.secret.is_none());
         assert!(config.publisher.secret.is_none() && config.publisher.pubkey.is_none());
         assert_eq!(
-            config.validator.pubkey.as_deref(),
-            Some("L2_VALIDATOR_PUBKEY")
+            config.validator.service_key.as_deref(),
+            Some("L2_VALIDATOR_SERVICE_KEY")
         );
+        // The key file and its leaf stores are the host's, outside the
+        // node's directory.
+        for path in [
+            config.validator.service_key_file.as_deref(),
+            config.validator.data_dir.as_deref(),
+        ] {
+            assert!(
+                !path
+                    .unwrap()
+                    .starts_with("/var/lib/glasscoins/node-mainnet")
+            );
+        }
         for addr in [
             config.publisher.addr.as_deref(),
             config.vrpc.addr.as_deref(),
@@ -945,11 +966,11 @@ mod tests {
 
         assert!(config.secret.is_none(), "the DA key comes from node.env");
         assert!(config.publisher.secret.is_none());
-        assert!(config.validator.secret.is_none());
         assert!(config.bridge.secret.is_none());
         assert!(config.bridge.payout_secret.is_none());
     }
 
+    /// The shipped example carries reasonable defaults *active*, with only
     /// situational options commented (`#option = ...`; prose comments use
     /// `# `). Two guarantees: as shipped it parses to a sensible offline
     /// setup, and with every commented option uncommented it parses with the
@@ -991,7 +1012,7 @@ mod tests {
             shipped.wallet_courier().as_deref(),
             Some("http://127.0.0.1:8110")
         );
-        assert!(shipped.validator.pubkey.is_some());
+        assert!(shipped.validator.service_key.is_some());
         assert_eq!(shipped.validator.enable, Some(true));
         assert_eq!(shipped.validator.addr.as_deref(), Some("127.0.0.1:8120"));
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
@@ -1063,8 +1084,8 @@ mod tests {
         assert!(full.bitcoind.password.is_some());
         assert!(full.bitcoind.rescan_since.is_some());
         assert!(full.bridge.payout_secret.is_some());
-        assert!(full.validator.pubkey.is_some());
-        assert!(full.validator.secret.is_some());
+        assert!(full.validator.service_key.is_some());
+        assert!(full.validator.service_key_file.is_some());
         assert!(full.publisher.enable.is_some());
         assert!(full.vrpc.enable.is_some());
         assert!(full.archive.enable.is_some());

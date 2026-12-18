@@ -11,6 +11,9 @@ Group=glass-mainnet-node
 SupplementaryGroups=bitcoin
 WorkingDirectory=/var/lib/glasscoins/node-mainnet
 EnvironmentFile=/etc/glasscoins/node-mainnet.env
+# As root (+): refuse a start, a plain restart included, without the
+# validator's key file and leaf stores in place (deploy/check-validator-key.py).
+ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/glass-mainnet/check-validator-key.py /etc/glasscoins/glass_coins_mainnet.toml glass-mainnet-node /var/lib/glasscoins/node-mainnet /var/lib/glass-mainnet-faucet /opt/glass-mainnet
 ExecStart=/usr/local/bin/glass-mainnet node --config /etc/glasscoins/glass_coins_mainnet.toml
 # Every connection is a descriptor; systemd's default limit of 1024 runs
 # out under a burst of new wallets.
@@ -28,7 +31,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/glasscoins/node-mainnet
+# The validator's key file's directory, where the node writes its used
+# marker, and its leaf stores ([validator] data_dir), outside the node's
+# directory.
+ReadWritePaths=/var/lib/glasscoins/node-mainnet /var/lib/glasscoins/mainnet-validator-key /var/lib/glasscoins/validator-mainnet
 
 [Install]
 WantedBy=multi-user.target

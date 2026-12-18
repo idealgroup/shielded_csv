@@ -97,7 +97,7 @@ fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
 }
 
 fn validator_key() -> ValidatorKey {
-    ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap())
+    glass_core::testing::validator_key(5)
 }
 
 /// `root` as the validator attests it.
@@ -115,7 +115,7 @@ async fn serve(router: axum::Router) -> String {
 /// A vRPC over an empty ledger and a validator attesting that ledger's
 /// roots, each served on an ephemeral port; the handle keeps ingesting
 /// blocks while the servers run. Returns the vRPC, its index and URL, the
-/// validator's key, and the validator's URL.
+/// validator's service key, and the validator's URL.
 async fn spawn_vrpc() -> (
     Arc<Mutex<FullVrpc>>,
     PublicationIndex,
@@ -124,7 +124,7 @@ async fn spawn_vrpc() -> (
     String,
 ) {
     let validator = validator_key();
-    let validator_hex = hex::encode(validator.public().serialize());
+    let validator_hex = hex::encode(validator.service_key().to_bytes());
     let vrpc = Arc::new(Mutex::new({
         let config = VrpcConfig {
             uniqueness_window: WINDOW,

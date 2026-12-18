@@ -21,7 +21,7 @@ use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
 use glass_core::ledger::{LedgerRef, StateRoot};
 use glass_core::resource::value::Value;
 use glass_core::testing::Ranges;
-use glass_core::validator::{AttestedRoot, ValidatorKey};
+use glass_core::validator::AttestedRoot;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_node::da::memory::{MemoryDa, MemoryScanner};
 use glass_node::da::{NullifierDa, NullifierScanner};
@@ -59,7 +59,7 @@ fn pay(
 
 /// `root` as the validator a wallet pins attests it.
 fn attest(root: StateRoot) -> AttestedRoot {
-    let key = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let key = glass_core::testing::validator_key(5);
     glass_core::testing::attested(&key, root)
 }
 
@@ -466,7 +466,8 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         },
         publisher_key,
     );
-    assert_eq!(publisher.publisher_pubkey(), identity);
+    let attributed = glass_core::claim::sigil::PublisherId::from(identity);
+    assert_eq!(publisher.publisher_pubkey(), attributed);
 
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let mut alice = Wallet::generate_at_with_window(&mut rng, LedgerRef::genesis(), WINDOW);
@@ -497,13 +498,13 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         .commit_block(block.height, [0u8; 32], block.payloads.clone())
         .unwrap();
     assert_eq!(outcome.accepted, 1);
-    assert_eq!(outcome.publishers, vec![identity]);
+    assert_eq!(outcome.publishers, vec![attributed]);
 
     // ...and an inclusion proof carries that attribution to the client, bound
     // into the history leaf: re-labelling it breaks verification.
     let response = archive.inclusion(nullifier).unwrap();
     assert!(response.verify(&nullifier));
-    assert_eq!(response.inclusion.record.publisher, Some(identity.into()));
+    assert_eq!(response.inclusion.record.publisher, Some(attributed));
     let mut relabelled = response.clone();
     relabelled.inclusion.record.publisher = Some(
         PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap())

@@ -6,7 +6,7 @@
   "validator_url": "http://127.0.0.1:8120",
   "explorer_api": "http://127.0.0.1:8130",
   "chain": "local",
-  "validator": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+  "validator": "VALIDATOR_SERVICE_KEY",
   "publisher_key": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
   "uniqueness_window": 200,
   "max_anchor_age": 100,

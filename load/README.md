@@ -82,8 +82,10 @@ ports never share a node's config, courier files or snapshots.
 
 `SEQUENCING=validator` runs `load/node-validator.toml` in place of
 `load/node.toml`: validator sequencing as the L2 launch runs it, a ledger
-block every `block_time_ms` (2 s), batches to the memory DA, 64-byte
-receipts, under the public demo validator key. `PORT_OFFSET` (default 0)
+block every `block_time_ms` (2 s), batches to the memory DA, 1,637-byte
+receipts, under the validator's service key, which its `[validator]` section
+names by a placeholder until one is made with `glass node keygen`, as in
+`load/node.toml`. `PORT_OFFSET` (default 0)
 moves every port, Caddy's `18400` too, and the URLs the runners give k6 and
 `flood`, so a run can sit beside a node that holds `18080`-`18130`
 (`PORT_OFFSET=1000`: `19080`-`19130`). On moved ports the default datasets

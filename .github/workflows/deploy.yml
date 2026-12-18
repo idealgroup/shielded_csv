@@ -55,15 +55,17 @@
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
-# Optional: the GLASS_PUBLISHER_SECRET and GLASS_VALIDATOR_SECRET secrets (hex
-# keys for the publisher identity and the root-signing validator), written to
-# /etc/glasscoins/node.env when set. Without them the node signs with the public
-# demo keys; with them, `pubkey` in deploy/glass_coins.toml must be changed to
-# the matching public keys, or the node refuses to start. The app pins the
-# publisher and the validator by those same `[publisher]` and `[validator]
-# pubkey` settings (network-identity.py copies them into network.json, with
-# the consensus windows, sequencing mode, and DA marker), and the
-# build fails if the config does not set both keys. The
+# Optional: the GLASS_PUBLISHER_SECRET secret (the publisher identity's hex
+# key), written to /etc/glasscoins/node.env when set. Without it the node
+# signs with the public demo key; with it, `[publisher] pubkey` in
+# deploy/glass_coins.toml must be changed to the matching public key, or the
+# node refuses to start. The validator's key is no secret of this workflow:
+# its key file is made offline by `glass node keygen` and kept on the host
+# (docs/consensus.md, The validator key), and `[validator] service_key` names
+# it. The app pins the publisher and the validator by those same settings
+# (network-identity.py copies them into network.json, with the consensus
+# windows, sequencing mode, and DA marker), and the build fails if the
+# config does not set both keys; a placeholder service key stops it. The
 # DEPLOY_FORMER_HOST variable, when set, is an address the site was served at
 # before DEPLOY_HOST (its bare IP address, before it had a name): the job adds
 # a site for it to the Caddyfile that sends every request on to DEPLOY_HOST.
@@ -273,7 +275,6 @@ jobs:
         env:
           GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
           GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
-          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
           FAUCET_GITHUB_SECRET: ${{ secrets.FAUCET_GITHUB_SECRET }}
           FAUCET_X_SECRET: ${{ secrets.FAUCET_X_SECRET }}
           REPORT_GITHUB_APP_ID: ${{ secrets.REPORT_GITHUB_APP_ID }}
@@ -288,7 +289,6 @@ jobs:
           (
             printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
             [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
-            [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
           ) > node.env
           # The OAuth client secrets the faucet reads from its environment.
           # Empty when none is set: the host then keeps the file it has.

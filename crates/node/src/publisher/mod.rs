@@ -51,8 +51,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::da::{FeeScope, NullifierDa};
 use glass_core::claim::sigil::{
-    AnchorRoots, Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle,
-    encode_bundle,
+    AnchorRoots, Bundle, Nullifier, PublishedSigil, PublisherId, PublisherKey, Receipt, Sigil,
+    decode_bundle, encode_bundle,
 };
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
@@ -62,7 +62,6 @@ use glass_core::ledger::{
 };
 use glass_core::parameters::Consensus;
 use glass_core::parameters::Sequencing;
-use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 
 mod index;
@@ -138,6 +137,11 @@ pub enum SubmitError {
     /// Ephemeral signed history is full. Operator action is required; retrying
     /// later cannot free this capacity and restarting would lose local state.
     PersistenceRequired,
+    /// Under validator sequencing, the validator signs no more receipts:
+    /// its receipt leaves are used up or their store failed
+    /// ([`ValidatorKey::receipt`]). Nothing was queued; blocks and roots
+    /// still sign.
+    NoReceipt,
 }
 
 /// The sigils a publisher accepted that no ingested block holds yet, by
@@ -288,7 +292,7 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     /// and the publisher's identity: absent until
     /// [`Self::sequencing_with`], and nothing is admitted or persisted
     /// without it.
-    validator_key: Option<ValidatorKey>,
+    validator_key: Option<std::sync::Arc<ValidatorKey>>,
     /// The consensus version of the ledger, which the log is written under.
     consensus_version: u32,
     /// The data directory, once [`Self::persist`] has loaded it.
@@ -405,7 +409,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     ///
     /// # Panics
     /// Under L1 sequencing, or if `key` is not the ledger's pinned validator.
-    pub fn sequencing_with(mut self, key: ValidatorKey) -> Self {
+    pub fn sequencing_with(mut self, key: impl Into<std::sync::Arc<ValidatorKey>>) -> Self {
+        let key = key.into();
         assert_eq!(
             self.sequencing(),
             Sequencing::Validator,
@@ -413,7 +418,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         );
         assert_eq!(
             self.validator.lock().unwrap().config().validator,
-            Some(key.public()),
+            Some(key.service_key()),
             "the validator key is the ledger's pinned validator"
         );
         self.validator_key = Some(key);
@@ -632,7 +637,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     // A bundle anchored past a ledger still catching up is
                     // checked once the ledger has its roots, by ingest.
                     .filter(|bundle| {
-                        bundle.publisher == self.publisher_pubkey()
+                        bundle.publisher == self.l1_key().public()
                             && ((bundle.sigils.iter())
                                 .any(|sigil| ledger.root_at(sigil.anchor).is_none())
                                 || bundle.verify(&*ledger))
@@ -728,7 +733,31 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
     }
 
-    fn validator_key(&self) -> &ValidatorKey {
+    /// Under validator sequencing, refuse before the first block is signed
+    /// if the ledger's last block, one this validator signed, has no record
+    /// in the block duty's store: the store is behind the history (lost, or
+    /// restored from an older copy), and signing from it would sign used
+    /// leaves again. The last block alone, since nothing is signed before
+    /// this check. Without the key (L1 sequencing), or before the first
+    /// signed block, there is nothing to hold.
+    pub fn check_block_store(&self) -> Result<(), String> {
+        let Some(key) = &self.validator_key else {
+            return Ok(());
+        };
+        let ledger = self.validator.lock().unwrap();
+        let count = ledger.history_leaf_count();
+        if count <= ledger.first_signed_ordinal() || key.holds_block(&ledger.network(), count - 1) {
+            return Ok(());
+        }
+        Err(format!(
+            "the validator's block leaf store has no record of block {}, the last the ledger \
+             holds and one this validator signed: the store is behind the ledger, lost or \
+             restored from an older copy, and signing from it would sign used leaves again",
+            count - 1
+        ))
+    }
+
+    fn validator_key(&self) -> &std::sync::Arc<ValidatorKey> {
         self.validator_key
             .as_ref()
             .expect("validator sequencing needs the validator key")
@@ -800,17 +829,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
     }
 
-    /// This publisher's identity — what ingest attributes its sigils to and
-    /// what its receipts verify under: its own key under L1 sequencing, which
-    /// also signs its bundles, and the validator's under validator
-    /// sequencing, where the validator is the publisher.
+    /// This publisher's identity — what ingest attributes its sigils to:
+    /// its own key under L1 sequencing, which also signs its bundles and
+    /// receipts, and the validator's service ID under validator sequencing,
+    /// where the validator is the publisher.
     ///
     /// # Panics
     /// Under validator sequencing before [`Self::sequencing_with`].
-    pub fn publisher_pubkey(&self) -> PublicKey {
+    pub fn publisher_pubkey(&self) -> PublisherId {
         match &self.key {
-            Some(key) => key.public(),
-            None => PublicKey(self.validator_key().public()),
+            Some(key) => key.public().into(),
+            None => PublisherId::from(&self.validator_key().service_key()),
         }
     }
 
@@ -952,7 +981,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// # Panics
     /// Under validator sequencing until [`Self::sequencing_with`] completes
     /// the signing-mode configuration. No sigil is queued before that check.
-    pub fn submit(&mut self, sigil: Sigil) -> Result<Signature, SubmitError> {
+    pub fn submit(&mut self, sigil: Sigil) -> Result<Receipt, SubmitError> {
         self.require_configured()
             .expect("configure the validator signing key before admission");
         let published = sigil.published();
@@ -988,7 +1017,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 ..held
             } == published;
             if repeat && !self.is_dead(&validator, held.anchor) {
-                return Ok(self.receipt(&sigil));
+                return self.receipt(&validator, &sigil);
             }
         }
         // The pair landed, under another publisher's carrier or in a block
@@ -1017,6 +1046,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if !self.lands_in_time(&validator, ahead, anchor.n) || ahead >= self.config.max_queue {
             return Err(SubmitError::Backlogged);
         }
+        // Signed before the sigil is queued: a refusal queues nothing.
+        let receipt = self.receipt(&validator, &sigil)?;
         drop(validator);
         // In the same write as the sigil: every dead queued sigil.
         if ahead < self.queue.len() {
@@ -1024,7 +1055,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
         self.queue.push(sigil);
         self.save_queue();
-        Ok(self.receipt(&sigil))
+        Ok(receipt)
     }
 
     /// Whether a block of the current uniqueness window accepted exactly
@@ -1277,13 +1308,24 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .count()
     }
 
-    /// The receipt for an admitted `sigil`: signed by the publisher under L1
-    /// sequencing, by the validator under validator sequencing.
-    fn receipt(&self, sigil: &Sigil) -> Signature {
-        match &self.key {
-            Some(key) => key.receipt(sigil),
-            None => self.validator_key().receipt(sigil),
+    /// The receipt for an admitted `sigil`, whose anchor `ledger` has had:
+    /// the L1 publisher's BIP340 receipt under L1 sequencing
+    /// ([`PublisherKey::receipt`]), the validator's service signature over
+    /// the sigil's pair `(d, t)` under validator sequencing
+    /// ([`ValidatorKey::receipt`]): the one place the two modes' receipts
+    /// part. The same pair again is the same receipt and takes no leaf.
+    fn receipt(&self, ledger: &Ledger<S>, sigil: &Sigil) -> Result<Receipt, SubmitError> {
+        if let Some(key) = &self.key {
+            return Ok(Receipt::L1(key.receipt(sigil)));
         }
+        let anchor = ledger
+            .ledger_ref_at(sigil.anchor)
+            .ok_or(SubmitError::UnknownAnchor)?;
+        let record = SigilRecord::of(sigil, anchor, self.publisher_pubkey());
+        self.validator_key()
+            .receipt(&record.digest(), &sigil.t)
+            .map(Receipt::Validator)
+            .map_err(|_| SubmitError::NoReceipt)
     }
 
     /// Under validator sequencing, order the front of the queue, up to
@@ -1298,7 +1340,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// # Panics
     /// Without the validator key ([`Self::sequencing_with`]).
     pub fn sequence(&mut self) -> Option<L2Block> {
-        let key = self.validator_key().clone();
+        let key = std::sync::Arc::clone(self.validator_key());
         if self.drop_dead_queued() {
             self.save_queue();
         }
@@ -1308,7 +1350,15 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let take = self.queue.len().min(self.config.max_bundle_size);
         let shared = self.validator.clone();
         let mut ledger = shared.lock().unwrap();
-        let block = ledger.sequence_block(&self.queue[..take], &key);
+        // A refusal leaves the ledger and the queue as they were: no block
+        // is sequenced until the block signer signs again.
+        let block = match ledger.sequence_block(&self.queue[..take], &key) {
+            Ok(block) => block,
+            Err(e) => {
+                eprintln!("warning: the validator did not sign the next block: {e}");
+                return None;
+            }
+        };
         if let Some(block) = &block {
             self.record(Event::Sequenced {
                 block: hex::encode(block.encode()),
@@ -1902,7 +1952,7 @@ struct Noted {
 fn published_records<S: SigilStore>(
     ledger: &Ledger<S>,
     sigils: &[PublishedSigil],
-    publisher: PublicKey,
+    publisher: PublisherId,
 ) -> Vec<SigilRecord> {
     sigils
         .iter()
@@ -1916,7 +1966,7 @@ fn published_records<S: SigilStore>(
 /// The ledger records a bundle's sigils make once accepted
 /// ([`published_records`]).
 fn bundle_records<S: SigilStore>(ledger: &Ledger<S>, bundle: &Bundle) -> Vec<SigilRecord> {
-    published_records(ledger, &bundle.sigils, bundle.publisher)
+    published_records(ledger, &bundle.sigils, bundle.publisher.into())
 }
 
 /// From which history ordinal on a sigil under each of `expired` (as
@@ -2176,6 +2226,34 @@ mod tests {
         }
     }
 
+    /// Whether `receipt` is `publisher`'s receipt for `sigil`, checked as a
+    /// payee checks it, at the sigil's anchor.
+    fn receipt_verifies<D: NullifierDa>(
+        publisher: &Publisher<D>,
+        sigil: &Sigil,
+        receipt: &Receipt,
+    ) -> bool {
+        let key = match &publisher.key {
+            Some(key) => glass_core::claim::sigil::ReceiptKey::L1(key.public()),
+            None => glass_core::claim::sigil::ReceiptKey::Validator(
+                publisher.validator_key().service_key(),
+            ),
+        };
+        let at = publisher
+            .validator
+            .lock()
+            .unwrap()
+            .ledger_ref_at(sigil.anchor);
+        at.is_some_and(|at| key.verify(sigil, &at, receipt))
+    }
+
+    /// The receipt `publisher` answers for `sigil` against its ledger.
+    fn receipt_of<D: NullifierDa>(publisher: &Publisher<D>, sigil: &Sigil) -> Receipt {
+        publisher
+            .receipt(&publisher.validator.lock().unwrap(), sigil)
+            .unwrap()
+    }
+
     fn publisher(max_bundle_size: usize) -> Publisher<MemoryDa> {
         Publisher::new(
             MemoryDa::default(),
@@ -2274,12 +2352,8 @@ mod tests {
     async fn submit_admits_each_pair_under_a_key_once() {
         let mut publisher = publisher(8);
         let receipt = publisher.submit(sigil(1)).unwrap();
-        assert!(glass_core::claim::sigil::verify_receipt(
-            &publisher.publisher_pubkey(),
-            &sigil(1),
-            &receipt
-        ));
-        assert_eq!(publisher.submit(sigil(1)), Ok(receipt));
+        assert!(receipt_verifies(&publisher, &sigil(1), &receipt));
+        assert_eq!(publisher.submit(sigil(1)), Ok(receipt.clone()));
         assert_eq!(publisher.pending(), 1);
         let other = publisher.submit(other_sigil(1)).unwrap();
         assert_eq!(publisher.pending(), 2);
@@ -2410,13 +2484,9 @@ mod tests {
         assert_eq!(publisher.queue, vec![sigil(1)]);
         publisher.config.max_queue = 1;
         let receipt = publisher.submit(replacement).unwrap();
-        assert!(glass_core::claim::sigil::verify_receipt(
-            &publisher.publisher_pubkey(),
-            &replacement,
-            &receipt
-        ));
+        assert!(receipt_verifies(&publisher, &replacement, &receipt));
         assert_eq!(publisher.queue, vec![replacement]);
-        assert_eq!(publisher.submit(replacement), Ok(receipt));
+        assert_eq!(publisher.submit(replacement), Ok(receipt.clone()));
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
 
         let sent = publisher.flush().await.unwrap();
@@ -2472,7 +2542,7 @@ mod tests {
         // dead sigil under its nullifier.
         let mut publisher = Publisher::open(da.clone(), short(8), key(), dir.clone()).unwrap();
         assert_eq!(publisher.queue, vec![replacement]);
-        assert_eq!(publisher.submit(replacement), Ok(receipt));
+        assert_eq!(publisher.submit(replacement), Ok(receipt.clone()));
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
 
         // The dead bundle is still watched, unchanged, and does not hold the
@@ -2550,7 +2620,7 @@ mod tests {
         use glass_core::testing::test_validator;
         let ledger = Ledger::new(LedgerConfig {
             consensus: Consensus::new(4, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         });
         let mut publisher =
@@ -2978,7 +3048,7 @@ mod tests {
         use glass_core::testing::test_validator;
         let ledger = Ledger::new(LedgerConfig {
             consensus: Consensus::new(4, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         });
         let mut publisher =
@@ -3003,11 +3073,7 @@ mod tests {
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
         let replacement = glass_core::testing::sigil_anchored(1, tip(&publisher));
         let receipt = publisher.submit(replacement).unwrap();
-        assert!(glass_core::claim::sigil::verify_receipt(
-            &publisher.publisher_pubkey(),
-            &replacement,
-            &receipt
-        ));
+        assert!(receipt_verifies(&publisher, &replacement, &receipt));
         assert_eq!(publisher.queue, vec![replacement]);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::StaleAnchor));
         assert_eq!(publisher.sequence().unwrap().sigils, vec![replacement]);
@@ -3710,6 +3776,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Before it signs a block, a validator checks that its block store
+    /// holds the ledger's last block: an empty ledger passes, a restart over
+    /// the store that signed passes, as does a store ahead of the ledger (a
+    /// block signed and never applied); a store copied before the last
+    /// blocks were signed is refused, and the check reserves no leaf.
+    #[test]
+    fn a_block_store_behind_the_ledger_refuses_to_sequence() {
+        use glass_core::testing::{TEST_SERVICE_LEAVES, validator_key, validator_key_with};
+        use glass_core::validator::Duties;
+        let base = std::env::temp_dir().join(format!("glass-block-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (leaves, copy) = (base.join("leaves"), base.join("copy"));
+        std::fs::create_dir_all(&leaves).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let key = |dir: &Path| {
+            let duties = Duties::of(TEST_SERVICE_LEAVES).unwrap();
+            let stores =
+                crate::validator::duty_stores(dir, &validator_key(5).service_key(), &duties)
+                    .unwrap();
+            validator_key_with(5, stores)
+        };
+        let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(4, 8).with_sequencing(Sequencing::Validator),
+            validator: Some(validator_key(5).service_key()),
+            ..LedgerConfig::new(8)
+        }));
+        let publisher = |dir: &Path| {
+            Publisher::with_ledger(MemoryDa::default(), short(1), None, ledger.clone())
+                .sequencing_with(key(dir))
+        };
+        let mut running = publisher(&leaves);
+        assert_eq!(running.check_block_store(), Ok(()), "an empty ledger");
+        running.submit(sigil(10)).unwrap();
+        running.sequence().unwrap();
+        for name in ["roots.leaves", "blocks.leaves", "receipts.leaves"] {
+            std::fs::copy(leaves.join(name), copy.join(name)).unwrap();
+        }
+        for i in 11..13 {
+            running.submit(sigil(i)).unwrap();
+            running.sequence().unwrap();
+        }
+        drop(running);
+
+        let restarted = publisher(&leaves);
+        assert_eq!(restarted.check_block_store(), Ok(()));
+        let (network, root) = {
+            let ledger = ledger.lock().unwrap();
+            assert_eq!(ledger.history_leaf_count(), 4);
+            (ledger.network(), ledger.root())
+        };
+        restarted
+            .validator_key()
+            .sign_block_for_testing(&network, 4, &[], &root)
+            .unwrap();
+        assert_eq!(restarted.check_block_store(), Ok(()), "the store ahead");
+        drop(restarted);
+
+        let before = std::fs::read(copy.join("blocks.leaves")).unwrap();
+        let rolled_back = publisher(&copy);
+        let refused = rolled_back.check_block_store().unwrap_err();
+        assert!(refused.contains("no record of block 3"), "{refused}");
+        drop(rolled_back);
+        assert_eq!(std::fs::read(copy.join("blocks.leaves")).unwrap(), before);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     /// A validator-sequencing publisher over a ledger in `ledger_dir` and
     /// its log in `log_dir`.
     fn sequencing_publisher(
@@ -3724,7 +3856,7 @@ mod tests {
             LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(test_validator().public()),
+                validator: Some(test_validator().service_key()),
                 ..LedgerConfig::new(200)
             },
             ledger_dir.to_path_buf(),
@@ -3784,7 +3916,7 @@ mod tests {
             LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(test_validator().public()),
+                validator: Some(test_validator().service_key()),
                 genesis_deposit: Some(GenesisDeposit {
                     recipient: glass_core::resource::id::Address([7; 32]),
                     amount: glass_core::resource::value::Value(70),
@@ -4494,7 +4626,7 @@ mod tests {
             share(Ledger::<Pruned>::new(LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(glass_core::testing::test_validator().public()),
+                validator: Some(glass_core::testing::test_validator().service_key()),
                 ..LedgerConfig::new(200)
             })),
         )
@@ -4578,7 +4710,7 @@ mod tests {
             share(Ledger::<Pruned>::new(LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(glass_core::testing::test_validator().public()),
+                validator: Some(glass_core::testing::test_validator().service_key()),
                 ..LedgerConfig::new(200)
             })),
         )
@@ -4635,7 +4767,7 @@ mod tests {
             share(Ledger::<Pruned>::new(LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(glass_core::testing::test_validator().public()),
+                validator: Some(glass_core::testing::test_validator().service_key()),
                 ..LedgerConfig::new(200)
             })),
         )
@@ -4814,7 +4946,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         }));
         let mut publisher = Publisher::with_ledger(MemoryDa::default(), config(2), None, ledger);
@@ -4836,20 +4968,20 @@ mod tests {
             "invalid configuration must not touch durable signed state"
         );
         let mut publisher = publisher.sequencing_with(test_validator());
-        let receipt = publisher.receipt(&sigil(1));
+        let receipt = receipt_of(&publisher, &sigil(1));
         assert_eq!(
             publisher.publisher_pubkey(),
-            PublicKey(test_validator().public())
+            glass_core::claim::sigil::PublisherId::from(&test_validator().service_key())
         );
         publisher.persist(&dir).unwrap();
         assert!(publisher.directory.is_some());
-        assert_eq!(publisher.receipt(&sigil(1)), receipt);
+        assert_eq!(receipt_of(&publisher, &sigil(1)), receipt);
         let publisher = publisher.sequencing_with(test_validator());
         assert!(
             publisher.directory.is_some(),
             "revalidating the key preserves its active store"
         );
-        assert_eq!(publisher.receipt(&sigil(1)), receipt);
+        assert_eq!(receipt_of(&publisher, &sigil(1)), receipt);
         drop(publisher);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4857,10 +4989,11 @@ mod tests {
     #[tokio::test]
     async fn memory_and_disk_modes_produce_identical_roots_receipts_and_signed_bytes() {
         use glass_core::testing::{sigil_anchored, test_validator};
-        fn configured(da: MemoryDa) -> Publisher<MemoryDa> {
+        // The key and its leaf stores outlive a restart, as its files do.
+        fn configured(da: MemoryDa, key: &std::sync::Arc<ValidatorKey>) -> Publisher<MemoryDa> {
             let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
                 consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-                validator: Some(test_validator().public()),
+                validator: Some(test_validator().service_key()),
                 ..LedgerConfig::new(8)
             }));
             Publisher::with_ledger(
@@ -4874,15 +5007,19 @@ mod tests {
                 None,
                 ledger,
             )
-            .sequencing_with(test_validator())
+            .sequencing_with(std::sync::Arc::clone(key))
         }
         let dir =
             std::env::temp_dir().join(format!("glass-mode-equivalence-{}", std::process::id()));
+        let (memory_key, disk_key) = (
+            std::sync::Arc::new(test_validator()),
+            std::sync::Arc::new(test_validator()),
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let memory_da = MemoryDa::default();
         let disk_da = MemoryDa::default();
-        let mut memory = configured(memory_da.clone());
-        let mut disk = configured(disk_da.clone());
+        let mut memory = configured(memory_da.clone(), &memory_key);
+        let mut disk = configured(disk_da.clone(), &disk_key);
         disk.persist(&dir).unwrap();
         for i in 1..=3 {
             assert_eq!(memory.submit(sigil(i)), disk.submit(sigil(i)));
@@ -4912,7 +5049,7 @@ mod tests {
         let expected = memory.sequenced_blocks(None, 10);
         let expected_queue = memory.queue.clone();
         drop(disk);
-        let mut reopened = configured(disk_da);
+        let mut reopened = configured(disk_da, &disk_key);
         reopened.persist(&dir).unwrap();
         assert_eq!(reopened.queue, expected_queue);
         assert_eq!(reopened.sequenced_blocks(None, 10), expected);
@@ -4931,7 +5068,7 @@ mod tests {
         let da = MemoryDa::default();
         let ledger = share(Ledger::<Pruned>::new(LedgerConfig {
             consensus: Consensus::new(MAX_ANCHOR_AGE, 200).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(200)
         }));
         let mut publisher = Publisher::with_ledger(da.clone(), config(2), None, ledger)
@@ -5002,6 +5139,7 @@ mod tests {
         source.apply_block(&first).unwrap();
         let second = source
             .sequence_block(&[sigil_anchored(2, source.tip())], &test_validator())
+            .unwrap()
             .unwrap();
         let path = base.join("log").join(LOG_FILE);
         let event: Event<crate::da::memory::MemoryHandle> = Event::Sequenced {
@@ -5356,7 +5494,7 @@ mod tests {
             LedgerConfig {
                 consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
                     .with_sequencing(Sequencing::Validator),
-                validator: Some(test_validator().public()),
+                validator: Some(test_validator().service_key()),
                 ..LedgerConfig::new(200)
             },
             base.join("rebuilt"),

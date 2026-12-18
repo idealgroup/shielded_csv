@@ -115,10 +115,11 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin txs — pure plumbing), the publisher identity
-  (`[publisher] secret`), and the validator's root-signing key
-  (`[validator] secret`). The DA key is the `--secret` flag, `secret`, or `GLASS_DA_SECRET` in the environment; the other two
-  may come from `GLASS_PUBLISHER_SECRET` and `GLASS_VALIDATOR_SECRET` instead of the file
-  (the file wins), so a deployment can keep them in a root-owned environment file.
+  (`[publisher] secret`), and the validator's service key, a key file made by `glass node
+  keygen` (`[validator] service_key_file`; [consensus](consensus.md#the-validator-key)). The DA
+  key is the `--secret` flag, `secret`, or `GLASS_DA_SECRET` in the environment; the publisher's
+  may come from `GLASS_PUBLISHER_SECRET` instead of the file (the file wins), so a deployment
+  can keep them in a root-owned environment file.
   The DA key spends every confirmed output of its address and the unconfirmed ones of the
   transactions this process broadcast, never an unconfirmed payment from anyone else
   (which its sender could replace, taking a publication with it).
@@ -141,7 +142,7 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   the node runs the validator, else fetched from `[validator] url` and cached per root — and the
   wallet takes a relayed signature only if it is the pinned key's over exactly that root, asking the
   validator otherwise. A relaying node holds what the URL answers to the validator key it pins itself
-  (`[validator] pubkey`, without which a node with `[validator] url` refuses to start): a signature
+  (`[validator] service_key`, without which a node with `[validator] url` refuses to start): a signature
   by any other key is logged with both public keys, not cached and not served, under either
   sequencing mode. Under L1 sequencing that pin is the only thing naming the validator to the node,
   since the network identity does not commit its key. A relayed signature is a convenience, not a
@@ -230,10 +231,10 @@ backend. This is unaudited software: on the mainnet DA node only the DA funding 
 holds real bitcoin, which pays the fees of the publisher's transactions, and the coins the network
 carries are still demo issuance backed by nothing. Before it reaches the chain the node
 refuses what would publish nothing or put that bitcoin at risk: `da_publish = "annex"`
-(Bitcoin Core does not relay it), any public demo or test key in any role (the DA key, the
-validator's, the publisher's and the bridge's, including their demo defaults, and a
-validator or publisher a non-signing node pins by `[validator] pubkey` or
-`[publisher] pubkey`),
+(Bitcoin Core does not relay it), any public demo or test key in a Schnorr role (the DA
+key, the publisher's and the bridge's, including their demo defaults, and a publisher a
+non-signing node pins by `[publisher] pubkey`; the validator's service key has no demo
+default, and a release build reads no test key file),
 `[bridge] payout_secret` (it would pay real bitcoin for unbacked coins), and a
 `[bitcoind] url` off the loopback interface (JSON-RPC is plain HTTP; reach a remote node
 through an SSH tunnel). At startup it then refuses a `bitcoind` whose

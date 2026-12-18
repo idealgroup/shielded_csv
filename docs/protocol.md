@@ -444,7 +444,7 @@ each body in its unique form, nothing trailing.
 
 The ledger leaves, the stored sigil records and the inclusion proofs of a
 validator-sequenced network keep their formats: their publisher field holds
-the validator's x-only key, which the ledger attributes every sigil to.
+the validator's service ID, which the ledger attributes every sigil to.
 
 `response` is the one BIP 458 aggregate of every sigil's signature in the
 batch, taken over the blocks in order and each block's sigils in publication

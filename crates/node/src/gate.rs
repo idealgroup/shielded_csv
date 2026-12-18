@@ -1083,7 +1083,9 @@ mod tests {
         let bridge = Bridge::open(
             BridgeConfig {
                 key: BridgeKey::new(key(3)),
-                receipt_key: PublisherKey::new(key(9)).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(key(9)).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),
@@ -1245,7 +1247,9 @@ mod tests {
         let bridge = Bridge::open(
             BridgeConfig {
                 key: BridgeKey::new(key(3)),
-                receipt_key: PublisherKey::new(key(9)).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(key(9)).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
                 lightning: "http://127.0.0.1:8160".into(),

@@ -142,7 +142,9 @@ use glass_core::account::{
 use glass_core::claim::coin::{Coin, Received};
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::list::{Entry, ListBlock, segment, tag};
-use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature, sigil_digest};
+use glass_core::claim::sigil::{
+    AccountStateCommitment, Nullifier, Receipt, Sigil, Signature, sigil_digest,
+};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
 use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
@@ -340,6 +342,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // in place of its 32-byte root (consensus version 28).
 // Format 53 keeps the coins of failed incoming payments
 // (`Wallet::failed_incoming`), without their proofs or sigils.
+// Format 52 keeps a pending sigil's receipt in its sequencing mode's form
+// (`Receipt`: the L1 publisher's BIP340 signature or the validator's service
+// signature).
 // Format 51 holds the MAC-authenticated account (`docs/shielded-csv-sigil-mac.md`
 // §3): the record's core, excluded point `(q, anchor, x)`, mode and key
 // slots `(nf_cur, c_cur, next_slot)`; a pending sigil with its tag `t` and a
@@ -476,7 +481,7 @@ pub struct Pending<P: AccountProver = Mock> {
     /// L1 sequencing, the validator's under validator sequencing): its
     /// promise that the sigil will be ingested. Handed to each payee with
     /// its pending coin.
-    pub receipt: Option<Signature>,
+    pub receipt: Option<Receipt>,
 }
 
 /// The next step the pending sigil's watcher takes
@@ -3342,13 +3347,13 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// The receipt for the pending sigil, if it was admitted.
-    pub fn pending_receipt(&self) -> Option<&Signature> {
+    pub fn pending_receipt(&self) -> Option<&Receipt> {
         self.pending.as_ref()?.receipt.as_ref()
     }
 
     /// Keep the receipt for the pending sigil; the caller has
     /// verified it.
-    pub fn set_receipt(&mut self, receipt: Signature) {
+    pub fn set_receipt(&mut self, receipt: Receipt) {
         if let Some(pending) = &mut self.pending {
             pending.receipt = Some(receipt);
         }
@@ -4433,7 +4438,7 @@ impl<P: AccountProver> Wallet<P> {
         else {
             return Ok(None);
         };
-        let receipt = pending.receipt.ok_or(WalletError::NoReceipt)?;
+        let receipt = pending.receipt.clone().ok_or(WalletError::NoReceipt)?;
         Ok(Some(PendingCoin {
             coin: self.sent_coin(pending.prepared.clone(), start + index),
             sigil: pending.sigil,
@@ -5620,7 +5625,8 @@ mod tests {
         replacement.sigil = w
             .ephemeral_privkey()
             .sign_account_state(&core, &sigil_anchor, entry.t);
-        replacement.receipt = glass_core::testing::test_publisher().receipt(&replacement.sigil);
+        replacement.receipt =
+            Receipt::L1(glass_core::testing::test_publisher().receipt(&replacement.sigil));
         replacement
     }
 
@@ -7461,7 +7467,9 @@ mod tests {
         let (mut alice, bob) = (wallet_with_window(1, 2), wallet_with_window(2, 2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let mut archive = test_archive();
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -8081,8 +8089,8 @@ mod tests {
         // comes first.
         assert_eq!(alice.pending_coin(&code), Err(WalletError::NoReceipt));
         assert_eq!(alice.handoff(&code, B), Err(WalletError::NoReceipt));
-        let receipt = glass_core::testing::test_publisher().receipt(&tx.sigil);
-        alice.set_receipt(receipt);
+        let receipt = Receipt::L1(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(receipt.clone());
         let pending = alice
             .pending_coin(&code)
             .unwrap()
@@ -8159,7 +8167,9 @@ mod tests {
         let (mut alice, mut bob, carol) = (wallet(1), wallet(2), wallet(3));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
 
         // Someone else's coin, a tampered coin, a coin already received.
@@ -8278,7 +8288,9 @@ mod tests {
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let old = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         // Candidate isolation is independent of the recursive stub: two
         // sigils under one key may hand over the same immutable coin.
@@ -8332,7 +8344,9 @@ mod tests {
         assert!(bob.index_of_address(derived).is_none());
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, derived, Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
         // No mailbox takes it before one is opted in.
@@ -8424,7 +8438,9 @@ mod tests {
             .unwrap();
         let plain = alice.send(bob.address(), Value(2)).unwrap();
         let tx = alice.sign().unwrap();
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = |coin| alice.pending_coin(&CoinCode::new(coin)).unwrap().unwrap();
         // A coin to issued address 0, under a note at opted-in mailbox 1, or
         // at its own.
@@ -8508,7 +8524,9 @@ mod tests {
             Address::of_note(&bob.identity(), &note),
             Value(3),
         );
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         let mut archive = test_archive();
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
@@ -8603,7 +8621,9 @@ mod tests {
             .collect();
         coins.push(alice.send(bob.address(), Value(5)).unwrap());
         let tx = alice.sign().unwrap();
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice
             .pending_coin(&CoinCode::new(coins.last().unwrap()))
             .unwrap()
@@ -8699,7 +8719,9 @@ mod tests {
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         land(&mut alice, &mut archive, 1, &tx);
         // The coin's finalisation holds the pending tree its sigil states.
@@ -8753,7 +8775,9 @@ mod tests {
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         assert!(bob.receive_pending(pending.clone(), Some(7)).unwrap());
         assert!(!bob.receive_pending(pending.clone(), None).unwrap());
@@ -8780,7 +8804,9 @@ mod tests {
             .map(|_| alice.send(bob.address(), Value(1)).unwrap())
             .collect();
         let tx = alice.sign().unwrap();
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         for coin in &coins[..INCOMING_KEPT] {
             bob.receive_pending(
                 alice.pending_coin(&CoinCode::new(coin)).unwrap().unwrap(),
@@ -8825,7 +8851,9 @@ mod tests {
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
-        alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&tx.sigil),
+        ));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         for index in 0..=INCOMING_PER_COIN {
             let candidate = replaced(&alice, &pending, index as u128);
@@ -8920,7 +8948,9 @@ mod tests {
         assert!(metadata.same_backup_state(&original));
         assert!(original.same_backup_state(&metadata));
         let mut receipt = metadata.clone();
-        receipt.set_receipt(glass_core::testing::test_validator().receipt(&signed.sigil));
+        receipt.set_receipt(Receipt::L1(
+            glass_core::testing::test_publisher().receipt(&signed.sigil),
+        ));
         assert!(!receipt.same_backup_state(&original));
         let mut linked = metadata.clone();
         linked.link_publication(&signed.sigil.nullifier(), &"ab".repeat(32));
@@ -8937,7 +8967,16 @@ mod tests {
             .send(super::tests::wallet(2).address(), Value(2))
             .unwrap();
         let signed = wallet.sign().unwrap();
-        wallet.set_receipt(glass_core::testing::test_validator().receipt(&signed.sigil));
+        let d = sigil_digest(
+            &signed.sigil.nullifier().0,
+            &signed.sigil.msg,
+            &LedgerRef::genesis(),
+        );
+        wallet.set_receipt(Receipt::Validator(
+            glass_core::testing::validator_key(4)
+                .receipt(&d, &signed.sigil.t)
+                .unwrap(),
+        ));
         let pending = wallet.pending.clone();
         wallet.set_publication_cursor(5);
         let key = PublicationKey::Sent(signed.sigil.nullifier());
@@ -9816,7 +9855,7 @@ mod contest_tests {
         alice.mint(Value(10)).unwrap();
         let coin = alice.send(bob.address(), Value(3)).unwrap();
         let tx = alice.finalise().unwrap();
-        alice.set_receipt(test_publisher().receipt(&tx.sigil));
+        alice.set_receipt(Receipt::L1(test_publisher().receipt(&tx.sigil)));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         assert!(bob.receive_pending(pending.clone(), None).unwrap());
         (alice, bob, tx.sigil, pending)

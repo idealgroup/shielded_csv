@@ -69,7 +69,10 @@
 #   `ledger_start_permit` to <permit>; every `data_dir` of `[publisher]`,
 #   `[vrpc]` and `[archive]` it sets is inside the node's directory and not
 #   the courier's, so that a new network sets the ledger aside wherever the
-#   node keeps it.
+#   node keeps it. `[validator] service_key_file` and `data_dir` (the key's
+#   leaf stores) are outside the node's, the faucet's and the permit's
+#   directories: a new network keeps them, since a key file beside fresh
+#   leaf stores would sign its used leaves again.
 # - The staged network's identity (the staged binary's `glass faucet
 #   network` over the staged config) is on the retired list: refused.
 # - It is the record's (the recorded network): the amount must be the
@@ -303,6 +306,20 @@ for section in publisher vrpc archive; do
   esac
   [ -n "$ok" ] \
     || fail "[$section] data_dir is not a directory inside $node_dir other than its courier's, which a new network sets aside. Nothing was changed."
+done
+# The validator's key file and leaf stores stay where they are whatever a new
+# network moves (docs/consensus.md, The validator key).
+for key in service_key_file data_dir; do
+  dir=$(setting "$staged" validator "$key")
+  case "$dir" in
+    \"/*\") ;;
+    *) fail "[validator] $key is not an absolute path. Nothing was changed." ;;
+  esac
+  for away in "$node_dir" "$faucet_dir" "$permit_dir"; do
+    case "${dir%\"}/" in
+      "\"$away"/*) fail "[validator] $key is inside $away, which a new network moves aside or rewrites; the key's leaf stores must outlive every network. Nothing was changed." ;;
+    esac
+  done
 done
 # The identity the staged binary gives the staged config, the one its
 # wallets will check. Run as root, who alone can read the stage; it opens no

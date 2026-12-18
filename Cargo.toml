@@ -28,6 +28,9 @@ esplora-client = { version = "0.12", default-features = false, features = ["asyn
 hex = "0.4"
 tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "net", "sync"] }
 keccak = "0.1"
+# Stock FIPS 202 SHA3-256 for the service signatures (glass_core::xmss),
+# whose hashes are leanSig's, not the framed protocol hash.
+sha3 = "0.10"
 bitcoincore-rpc = "0.19.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -74,6 +77,13 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# SHA3 optimised in debug builds: test validators build sparse service keys
+# (`glass_core::testing::validator_key`) of 64 one-time leaves each.
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
 
 # The MORPS prover (crates/morps) optimised in debug builds, so its tests
 # prove at a tolerable speed.

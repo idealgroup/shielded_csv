@@ -1033,11 +1033,14 @@ struct NetworkConfig {
     /// The courier the account's encrypted backup is kept at.
     backup: Option<String>,
     chain: String,
+    /// The validator's service key (hex, 49 bytes): the only key a signed
+    /// root is accepted under, and under validator sequencing what blocks
+    /// and receipts verify under.
     validator: Option<String>,
     validator_url: Option<String>,
     /// The publisher's x-only key, whose receipts `publish` checks. Required
     /// under L1 sequencing; under validator sequencing the validator is the
-    /// publisher, so it is left out or equals `validator`.
+    /// publisher, so it is left out.
     publisher_key: Option<String>,
     uniqueness_window: u32,
     max_anchor_age: u32,
@@ -1068,8 +1071,12 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         .validator
         .as_deref()
         .map(|hex| {
-            secp256k1::XOnlyPublicKey::from_slice(&parse_hash32(hex)?)
-                .map_err(|_| error("validator is not a valid x-only public key"))
+            hex::decode(hex.trim())
+                .ok()
+                .and_then(|bytes| glass_core::xmss::PublicKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| {
+                    error("validator must be the validator's 49-byte service key in hex")
+                })
         })
         .transpose()?;
     let publisher_key = config
@@ -1090,7 +1097,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         "local" => Chain::Local,
         _ => return Err(error("chain must be \"main\", \"test\" or \"local\"")),
     };
-    Ok(Network {
+    let network = Network {
         publisher: config.publisher,
         vrpc: config.vrpc,
         archive: config.archive,
@@ -1122,7 +1129,9 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         explorer: config.explorer,
         withdraw: config.withdraw,
         names: config.names,
-    })
+    };
+    network.refuse_test_key().map_err(error)?;
+    Ok(network)
 }
 
 /// Least lifetime a pasted invoice must have left to be paid through the
@@ -2052,8 +2061,7 @@ impl GlassWallet {
     /// and wallets derive from the consensus, the DA marker and the pinned
     /// keys. Two settings that spell one network give the same value (a
     /// rotated validator key under L1 sequencing, which the identity does
-    /// not cover; a `publisher_key` left out or naming the validator under
-    /// validator sequencing, where the validator is the publisher), and two
+    /// not cover), and two
     /// networks never do. The app keeps its per-network browser data under it. An
     /// unparseable or incomplete `network` is an error.
     pub fn network_id(network: JsValue) -> Result<String, JsValue> {

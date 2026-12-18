@@ -11,7 +11,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
     Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8),
-        publisher_key: test_publisher().public(),
+        publisher_key: Some(test_publisher().public()),
         validator_pubkey: None,
         secret: None,
         unbound_for_testing: true,
@@ -30,7 +30,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         courier: None,
         validator: Some(ValidatorSettings {
             addr: String::new(),
-            key: validator_key(5),
+            key: std::sync::Arc::new(validator_key(5)),
         }),
         validator_relay: None,
         explorer: None,
@@ -251,7 +251,7 @@ async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
     let state = state.lock().unwrap();
     let signed = validator_key(5).attest(&state, &expected).unwrap();
     assert_eq!(
-        signed.checked_root(&validator_key(5).public(), &state.network()),
+        signed.checked_root(&validator_key(5).service_key(), &state.network()),
         Some(expected)
     );
     drop(state);
@@ -290,7 +290,7 @@ async fn a_configured_network_height_skips_earlier_publications() {
 
     let mut expected = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
-        publisher: Some(cfg.publisher_key),
+        publisher: cfg.publisher_key,
         scan_start_height: Some(2),
         ..LedgerConfig::new(8)
     });
@@ -351,7 +351,7 @@ async fn restart_replays_publications_mined_during_downtime() {
 
     let mut expected = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
-        publisher: Some(cfg.publisher_key),
+        publisher: cfg.publisher_key,
         ..LedgerConfig::new(8)
     });
     expected.ingest_block(0, [first]);
@@ -696,19 +696,22 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
     use glass_core::ledger::batch::Batch;
     let dir = std::env::temp_dir().join(format!("glass-l2-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let key = validator_key(5);
+    let key = std::sync::Arc::new(validator_key(5));
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(key.public());
-    cfg.publisher_key = PublicKey(key.public());
+    cfg.validator_pubkey = Some(key.service_key());
+    cfg.publisher_key = None;
     cfg.scan_start_height = Some(0);
     let mut sequencer = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         publisher: Some(test_publisher().public()),
-        validator: Some(key.public()),
+        validator: Some(key.service_key()),
         ..LedgerConfig::new(8)
     });
-    let first = sequencer.sequence_block(&[sigil(600)], &key).unwrap();
+    let first = sequencer
+        .sequence_block(&[sigil(600)], &key)
+        .unwrap()
+        .unwrap();
     let da = MemoryDa::default();
     da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
     let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
@@ -721,6 +724,7 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
     std::fs::remove_dir_all(&dir).unwrap();
     let second = sequencer
         .sequence_block(&[sigil_anchored(601, sequencer.tip())], &key)
+        .unwrap()
         .unwrap();
     da.mine(vec![Batch::encode_blocks(&[second], &genesis_roots)]);
     let rebuilt = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
@@ -746,11 +750,11 @@ async fn an_origin_at_genesis_rebuilds_batches_after_a_data_reset() {
 async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() {
     let dir = std::env::temp_dir().join(format!("glass-l2-no-origin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let key = validator_key(5);
+    let key = std::sync::Arc::new(validator_key(5));
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(key.public());
-    cfg.publisher_key = PublicKey(key.public());
+    cfg.validator_pubkey = Some(key.service_key());
+    cfg.publisher_key = None;
     cfg.scan_start_height = None;
     cfg.publisher = Some(PublisherSettings {
         addr: String::new(),
@@ -835,8 +839,8 @@ async fn a_fresh_validator_follower_requires_a_replay_origin() {
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     cfg.scan_start_height = None;
     let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     let error = start_scan(&services, &da).await.unwrap_err();
@@ -856,8 +860,8 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -865,9 +869,11 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
     });
     let first = source
         .sequence_block(&[sigil(700)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let second = source
         .sequence_block(&[sigil(701)], &validator_key(5))
+        .unwrap()
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
@@ -1083,8 +1089,8 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
     let da = MemoryDa::default();
     let mut cfg = settings(1, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -1093,6 +1099,7 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
     for i in 1..=2 {
         let block = source
             .sequence_block(&[sigil(i)], &validator_key(5))
+            .unwrap()
             .unwrap();
         da.mine(vec![Batch::encode_blocks(&[block], &genesis_roots)]);
     }
@@ -1114,8 +1121,8 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -1123,6 +1130,7 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
     });
     let first = source
         .sequence_block(&[sigil(901)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let copied = glass_core::ledger::batch::L2Block {
         ordinal: 99,
@@ -1167,8 +1175,8 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         };
         let mut cfg = settings(0, Some(dir.clone()));
         cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-        cfg.validator_pubkey = Some(validator_key(5).public());
-        cfg.publisher_key = PublicKey(validator_key(5).public());
+        cfg.validator_pubkey = Some(validator_key(5).service_key());
+        cfg.publisher_key = None;
         let mut source = Ledger::<Pruned>::new(LedgerConfig {
             consensus: cfg.consensus,
             validator: cfg.validator_pubkey,
@@ -1176,9 +1184,11 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         });
         let first = source
             .sequence_block(&[sigil(1901)], &validator_key(5))
+            .unwrap()
             .unwrap();
         let second = source
             .sequence_block(&[sigil(1902)], &validator_key(5))
+            .unwrap()
             .unwrap();
         for _ in 0..10 {
             memory.mine(vec![]);
@@ -1372,8 +1382,8 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -1381,9 +1391,11 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
     });
     source
         .sequence_block(&[sigil(1991)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let future = source
         .sequence_block(&[sigil(1992)], &validator_key(5))
+        .unwrap()
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
@@ -1491,8 +1503,8 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     }
     let mut cfg = settings(100, dir.clone());
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -1500,9 +1512,11 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     });
     let first = source
         .sequence_block(&[sigil(81001)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let second = source
         .sequence_block(&[sigil(81002)], &validator_key(5))
+        .unwrap()
         .unwrap();
     for _ in 0..100 {
         da.mine(vec![]);
@@ -1622,7 +1636,7 @@ fn version_six_replay_state_is_refused_without_changing_files() {
     let config = LedgerConfig {
         consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
         scan_start_height: Some(100),
-        validator: Some(validator_key(5).public()),
+        validator: Some(validator_key(5).service_key()),
         ..LedgerConfig::new(8)
     };
     let mut old_config = config;
@@ -1668,8 +1682,8 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     let da = MemoryDa::default();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let window = cfg.consensus.uniqueness_window;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
@@ -1699,12 +1713,15 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     .swap_remove(0);
     let first = source
         .sequence_block(&[sigil(2001)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let second = source
         .sequence_block(&[sigil(2002)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let third = source
         .sequence_block(&[pending.sigil], &validator_key(5))
+        .unwrap()
         .unwrap();
     // The third block reaches DA before its predecessor.
     da.mine(vec![Batch::encode_blocks(&[first], &genesis_roots)]);
@@ -1728,7 +1745,7 @@ async fn a_deferred_validator_block_holds_the_closing_point_back() {
     let bridge = Bridge::open(
         BridgeConfig {
             key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
-            receipt_key: receipts.public(),
+            receipt_key: glass_core::claim::sigil::ReceiptKey::L1(receipts.public()),
             depth: 1,
             policy: WithdrawalPolicy::default(),
             lightning: "http://127.0.0.1:8160".into(),
@@ -1789,7 +1806,7 @@ async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge
     Bridge::open(
         BridgeConfig {
             key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
-            receipt_key: receipts.public(),
+            receipt_key: glass_core::claim::sigil::ReceiptKey::L1(receipts.public()),
             depth: 1,
             policy: WithdrawalPolicy::default(),
             lightning: "http://127.0.0.1:8160".into(),
@@ -2040,8 +2057,8 @@ async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
     let da = MemoryDa::dated();
     let mut cfg = settings(0, None);
     cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
-    cfg.validator_pubkey = Some(validator_key(5).public());
-    cfg.publisher_key = PublicKey(validator_key(5).public());
+    cfg.validator_pubkey = Some(validator_key(5).service_key());
+    cfg.publisher_key = None;
     let mut source = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         validator: cfg.validator_pubkey,
@@ -2049,12 +2066,15 @@ async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
     });
     let first = source
         .sequence_block(&[sigil(3501)], &validator_key(5))
+        .unwrap()
         .unwrap();
     let second = source
         .sequence_block(&[late_sigil], &validator_key(5))
+        .unwrap()
         .unwrap();
     let third = source
         .sequence_block(&[early_sigil], &validator_key(5))
+        .unwrap()
         .unwrap();
     assert!(second.ordinal < third.ordinal);
     da.mine_at(

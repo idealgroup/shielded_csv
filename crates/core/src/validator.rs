@@ -1,6 +1,7 @@
 //! Root attestation: the permissioned iteration's stand-in for consensus.
 //!
-//! A [`ValidatorKey`] signs [`StateRoot`]s and a client pins its public key.
+//! A [`ValidatorKey`] signs [`StateRoot`]s with its service key
+//! ([`crate::xmss`]) and a client pins that key's 49-byte public key.
 //! A signature is over the root together with the identity of the network
 //! whose root it is ([`NetworkId`]), so it says "this network's ledger has
 //! had this root" and verifies for no other network. One key may sign for
@@ -17,33 +18,43 @@
 //! only because roots are signed lives here, so the permissionless direction
 //! replaces this module with a chain-state proof and leaves the proof
 //! services' messages unchanged.
+//!
+//! The validator signs with one service key ([`crate::xmss`]): roots in
+//! every mode, and under validator sequencing blocks and inclusion receipts
+//! too (idealgroup/shielded_csv#318, "leanXMSS signatures"). The key's
+//! leaves are split by duty ([`Duties`]), each duty signing through its own
+//! signer and durable store, so no duty's use reaches another's leaves.
 
-use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
+use std::ops::Range;
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
-use crate::claim::sigil::{PublishedSigil, Sigil, Signature, block_body_digest, receipt_message};
-use crate::hash::hash;
+use crate::claim::sigil::{PublishedSigil, Tag, block_body_digest};
+use crate::hash::{Digest, hash};
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::{Consensus, NetworkId};
-use crate::resource::id::{PublicKey, tag};
+use crate::resource::id::tag;
+use crate::xmss::{self, KeyError, LeafStore, SignError};
 
-/// The BIP340 message a validator signs to attest `root` as a root of
-/// `network`'s ledger: the tagged hash
+/// The message a validator's service key signs to attest `root` as a root
+/// of `network`'s ledger: the tagged hash
 ///
 /// ```text
 /// H(0x2d ‖ network ‖ root)   // 1 + 32 + 32 = 65 bytes
 /// ```
 ///
-/// under [`tag::ROOT_MESSAGE`]. The identity inside the preimage is what
-/// keeps a signature from being carried to another network, and the tag
-/// keeps the message apart from every other one the key signs.
-/// **Protocol format.**
-fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
-    Message::from_digest(hash(tag::ROOT_MESSAGE, &[&network.0, &root.digest()]))
+/// under [`tag::ROOT_MESSAGE`], signed as it is
+/// (idealgroup/shielded_csv#318, "leanXMSS signatures"). The identity inside
+/// the preimage is what keeps a signature from being carried to another
+/// network, and the tag keeps the message apart from every other one the
+/// key signs. **Protocol format.**
+pub fn root_digest(network: &NetworkId, root: &StateRoot) -> Digest {
+    hash(tag::ROOT_MESSAGE, &[&network.0, &root.digest()])
 }
 
-/// The BIP340 message a validator signs for a block it sequenced, under
-/// validator sequencing: the tagged hash
+/// The message a validator's service key signs for a block it sequenced,
+/// under validator sequencing: the tagged hash
 ///
 /// ```text
 /// H(0x13 ‖ network ‖ ordinal_le64 ‖ body_digest ‖ root)   // 1 + 32 + 8 + 32 + 32 = 105 bytes
@@ -51,36 +62,27 @@ fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
 ///
 /// under [`tag::BLOCK_MESSAGE`], where `network` is the identity of the
 /// validator's network ([`NetworkId`]), `body_digest` is the digest of the
-/// block's sigils as their anchor groups
-/// ([`block_body_digest`]: no account aggregate, which only the batch
-/// carrying the block holds) and `root` is the ledger root right after the
-/// block. **Protocol format.**
+/// block's sigils as their anchor groups ([`block_body_digest`]: no account
+/// aggregate, which only the batch carrying the block holds) and `root` is
+/// the ledger root right after the block (#318, "Sigil bundle").
+/// **Protocol format.**
 ///
 /// It is the validator's whole statement about the block, and the only
 /// signature over it: its network, its place in the history, its sigils,
 /// and the root they lead to. Under validator sequencing the validator is
-/// also the block's publisher, the key the ledger leaves attribute its
-/// sigils to; the network identity binds that key
-/// ([`NetworkId::derive`]), so the message needs no publisher field of its
-/// own. A validator may reuse its signing key across networks. Its block
-/// signatures verify only under the network identity it signed, which
-/// includes the consensus version.
-/// Everything in it travels with the block in a batch, so a node checks the
-/// signature as it reads the block, before it has the blocks ahead of it.
-/// The ordinal a batch states is then the validator's word, not the
-/// poster's: a copy of a block under another ordinal fails here.
-///
-/// The same key signs roots and receipts. A root signature is over the hash
-/// of a 65-byte string ([`signing_message`]), and a receipt over that of a
-/// 193-byte one; this message hashes 105. Each opens with a tag of its own,
-/// so none passes for another short of a hash collision.
-fn block_message(
+/// also the block's publisher, the service the ledger leaves attribute its
+/// sigils to; the network identity binds that key ([`NetworkId::derive`]),
+/// so the message needs no publisher field of its own. Everything in it
+/// travels with the block in a batch, so a node checks the signature as it
+/// reads the block, before it has the blocks ahead of it. The ordinal a
+/// batch states is then the validator's word, not the poster's.
+pub fn block_digest(
     network: &NetworkId,
     ordinal: u64,
     sigils: &[PublishedSigil],
     root: &StateRoot,
-) -> Message {
-    Message::from_digest(hash(
+) -> Digest {
+    hash(
         tag::BLOCK_MESSAGE,
         &[
             &network.0,
@@ -88,114 +90,291 @@ fn block_message(
             &block_body_digest(sigils),
             &root.digest(),
         ],
-    ))
+    )
+}
+
+/// The block duty's signing slot for `ordinal` on `network`: one block a
+/// slot ([`LeafStore`]). Signer state, not a protocol format; its preimage
+/// is shorter than any [`block_digest`]'s.
+fn block_slot(network: &NetworkId, ordinal: u64) -> Digest {
+    hash(tag::BLOCK_MESSAGE, &[&network.0, &ordinal.to_le_bytes()])
 }
 
 /// Whether `signature` is `validator`'s over the block at `ordinal` holding
 /// `sigils` and reaching `root`, on the network `network`
 /// ([`ValidatorKey::sign_block`]).
 pub fn verify_block(
-    validator: &XOnlyPublicKey,
+    validator: &xmss::PublicKey,
     network: &NetworkId,
     ordinal: u64,
     sigils: &[PublishedSigil],
     root: &StateRoot,
-    signature: &schnorr::Signature,
+    signature: &xmss::Signature,
 ) -> bool {
-    SECP256K1
-        .verify_schnorr(
-            signature,
-            &block_message(network, ordinal, sigils, root),
-            validator,
-        )
-        .is_ok()
+    xmss::verify(
+        validator,
+        &block_digest(network, ordinal, sigils, root),
+        signature,
+    )
 }
 
-/// A validator's key for attesting [`StateRoot`]s (the permissioned iteration:
-/// the validator signs each root it publishes; the permissionless direction
-/// replaces the signature with a chain-state proof).
-#[derive(Clone)]
-pub struct ValidatorKey(Keypair);
+/// Whether `receipt` is `validator`'s inclusion receipt for the pair
+/// `(d, t)`: its service signature over
+/// [`xmss::receipt_digest`]`(service_id, d, t)` (#318, "Receipt"). Under
+/// validator sequencing only; an L1 publisher's receipts are its BIP340
+/// ones ([`crate::claim::sigil::verify_receipt`]).
+pub fn verify_receipt(
+    validator: &xmss::PublicKey,
+    d: &Digest,
+    t: &Tag,
+    receipt: &xmss::Signature,
+) -> bool {
+    xmss::verify(
+        validator,
+        &xmss::receipt_digest(&validator.service_id(), d, t),
+        receipt,
+    )
+}
+
+/// The validator service key's leaves by duty, fixed by the key's active
+/// range alone: its first quarter signs roots, its second blocks, and its
+/// second half receipts. Disjoint, so no duty's use exhausts another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duties {
+    pub roots: Range<u64>,
+    pub blocks: Range<u64>,
+    pub receipts: Range<u64>,
+}
+
+impl Duties {
+    /// The split of `active`; [`KeyError::Range`] when a quarter of it is
+    /// no leaf.
+    pub fn of(active: Range<u64>) -> Result<Self, KeyError> {
+        let quarter = (active.end.saturating_sub(active.start)) / 4;
+        if quarter == 0 {
+            return Err(KeyError::Range);
+        }
+        let (blocks, receipts) = (active.start + quarter, active.start + 2 * quarter);
+        Ok(Self {
+            roots: active.start..blocks,
+            blocks: blocks..receipts,
+            receipts: receipts..active.end,
+        })
+    }
+}
+
+/// The durable record of one duty's leaves: the node's file
+/// (`glass_node::validator::FileLeafStore`), or memory in tests.
+pub type DutyStore = Box<dyn LeafStore<Error = std::io::Error> + Send>;
+
+/// One store a duty, each opened at that duty's [`Duties`] range.
+pub struct DutyStores {
+    pub roots: DutyStore,
+    pub blocks: DutyStore,
+    pub receipts: DutyStore,
+}
+
+/// Why a duty did not sign: its range is used up, its store failed, or
+/// (blocks) its slot holds another block ([`SignError`]).
+pub type DutyError = SignError<std::io::Error>;
+
+/// Why a root was not attested.
+#[derive(Debug)]
+pub enum RootError {
+    /// The ledger has not had the root.
+    Unknown,
+    /// The root signer did not sign.
+    Sign(DutyError),
+}
+
+impl std::fmt::Display for RootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("the ledger has not had the root"),
+            Self::Sign(e) => write!(f, "the root signer did not sign: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RootError {}
+
+type Signer = Mutex<xmss::Signer<DutyStore>>;
+
+/// A validator's key (the permissioned iteration: the validator signs each
+/// root it publishes; the permissionless direction replaces the signature
+/// with a chain-state proof): one service key, signing each duty through
+/// its own signer over its [`Duties`] range. One a process: each signer
+/// owns its leaf store, so it is shared, never cloned.
+pub struct ValidatorKey {
+    service: xmss::PublicKey,
+    roots: Signer,
+    blocks: Signer,
+    receipts: Signer,
+}
 
 impl ValidatorKey {
-    pub fn new(secret: SecretKey) -> Self {
-        Self(Keypair::from_secret_key(SECP256K1, &secret))
+    /// The validator with service key `service`, each duty signing through
+    /// its store in `stores`, opened at that duty's range of
+    /// [`Duties::of`] the key's active range. The duties share the key's
+    /// upper tree and its bottom subtrees ([`xmss::ServiceSecretKey::share`]),
+    /// so duties signing in one subtree build it once.
+    pub fn new(service: xmss::SecretKey, stores: DutyStores) -> Result<Self, KeyError> {
+        let duties = Duties::of(service.active())?;
+        let signer = |key, range, store| xmss::Signer::new(key, range, store).map(Mutex::new);
+        Ok(Self {
+            service: service.public_key(),
+            blocks: signer(service.share(), duties.blocks, stores.blocks)?,
+            receipts: signer(service.share(), duties.receipts, stores.receipts)?,
+            roots: signer(service, duties.roots, stores.roots)?,
+        })
     }
 
-    /// The validator's x-only public key — the identity a client pins a
-    /// [`SignedRoot`] against.
-    pub fn public(&self) -> XOnlyPublicKey {
-        XOnlyPublicKey::from_keypair(&self.0).0
+    /// The validator's service key: the identity a client pins a
+    /// [`SignedRoot`] against, and under validator sequencing the key its
+    /// blocks and receipts verify under.
+    pub fn service_key(&self) -> xmss::PublicKey {
+        self.service
     }
 
     /// Sign `root` only if `ledger` has had it: the current root or an
-    /// earlier one in its history. `None` for any other root, so a signature
-    /// states that the validator's own ledger passed through `root`, not
-    /// that `root` is its tip. The signature is made under the ledger's own
-    /// network identity ([`Ledger::network`]).
+    /// earlier one in its history ([`RootError::Unknown`] otherwise), so a
+    /// signature states that the validator's own ledger passed through
+    /// `root`, not that `root` is its tip. The signature is made under the
+    /// ledger's own network identity ([`Ledger::network`]).
     pub fn attest<S: SigilStore>(
         &self,
         ledger: &Ledger<S>,
         root: &StateRoot,
-    ) -> Option<SignedRoot> {
+    ) -> Result<SignedRoot, RootError> {
         ledger
             .history_leaf_count_of(&root.digest())
-            .map(|_| self.sign(&ledger.network(), *root))
+            .ok_or(RootError::Unknown)?;
+        self.sign(&ledger.network(), *root).map_err(RootError::Sign)
     }
 
-    /// Sign the receipt that preconfirms `sigil` under validator sequencing:
-    /// the promise that consensus will accept it. The caller signs only a
-    /// sigil it has admitted, one it checked would be accepted in the next
-    /// block. Verified with [`verify_receipt`](crate::claim::sigil::verify_receipt)
-    /// against this key.
-    ///
-    /// The same key signs roots, so a receipt must never pass for a signed
-    /// root. The two messages open with different tags
-    /// ([`tag::ROOT_MESSAGE`], [`tag::RECEIPT_MESSAGE`]), so they can only
-    /// coincide through a hash collision.
-    pub fn receipt(&self, sigil: &Sigil) -> Signature {
-        let validator = PublicKey(self.public());
-        Signature(SECP256K1.sign_schnorr_no_aux_rand(&receipt_message(&validator, sigil), &self.0))
+    /// The inclusion receipt for the pair `(d, t)` under validator
+    /// sequencing: the promise that consensus will accept it, over
+    /// [`xmss::receipt_digest`] (#318, "Receipt"), verified with
+    /// [`verify_receipt`]. The caller signs only a pair it has admitted.
+    /// Each distinct pair takes a leaf of the receipt duty, however many
+    /// share a nullifier; the same pair again is the same bytes and no
+    /// leaf. Refused once the receipt duty is used up, which leaves roots
+    /// and blocks signing.
+    pub fn receipt(&self, d: &Digest, t: &Tag) -> Result<xmss::Signature, DutyError> {
+        let message = xmss::receipt_digest(&self.service.service_id(), d, t);
+        lock(&self.receipts).sign(&message, &message)
     }
 
     /// Sign the block at `ordinal`, holding `sigils` (in publication order)
-    /// and reaching `root`, on the network `network`.
-    /// The caller is the ledger that just sequenced it
-    /// ([`Ledger::sequence_block`]); tests sign blocks no ledger made.
+    /// and reaching `root`, on the network `network` ([`block_digest`]).
+    /// One block an ordinal (#318, "Signing state"): the block signed there
+    /// before is signed again at its leaf with the same bytes, and any other
+    /// is [`SignError::Taken`], after a restart too.
+    /// The caller is the ledger sequencing it ([`Ledger::sequence_block`]);
+    /// tests sign blocks no ledger made.
     pub(crate) fn sign_block(
         &self,
         network: &NetworkId,
         ordinal: u64,
         sigils: &[PublishedSigil],
         root: &StateRoot,
-    ) -> schnorr::Signature {
-        SECP256K1.sign_schnorr_no_aux_rand(&block_message(network, ordinal, sigils, root), &self.0)
+    ) -> Result<xmss::Signature, DutyError> {
+        lock(&self.blocks).sign(
+            &block_slot(network, ordinal),
+            &block_digest(network, ordinal, sigils, root),
+        )
+    }
+
+    /// Whether the block duty's store holds the block at `ordinal` on
+    /// `network`: its record, read without reserving a leaf. A ledger
+    /// holding a block this key signed that its store does not is a store
+    /// behind its key's history (docs/consensus.md, "The validator key").
+    pub fn holds_block(&self, network: &NetworkId, ordinal: u64) -> bool {
+        (lock(&self.blocks).store())
+            .leaf_in(&block_slot(network, ordinal))
+            .is_some()
     }
 
     /// Sign `root` as a root of `network`'s ledger, producing a
-    /// [`SignedRoot`] a client can trust out-of-band. Not public: outside
-    /// this crate a root is signed only through [`Self::attest`], against a
-    /// ledger that has had it.
-    pub(crate) fn sign(&self, network: &NetworkId, root: StateRoot) -> SignedRoot {
-        SignedRoot {
+    /// [`SignedRoot`] a client can trust out-of-band: at the leaf the root
+    /// duty's store holds for it, or the next one ([`xmss::ServiceSigner::sign`]).
+    /// Not public: outside this crate a root is signed only through
+    /// [`Self::attest`], against a ledger that has had it.
+    pub(crate) fn sign(
+        &self,
+        network: &NetworkId,
+        root: StateRoot,
+    ) -> Result<SignedRoot, DutyError> {
+        let message = root_digest(network, &root);
+        let signature = lock(&self.roots).sign(&message, &message)?;
+        Ok(SignedRoot {
             root,
-            validator: self.public(),
-            signature: SECP256K1
-                .sign_schnorr_no_aux_rand(&signing_message(network, &root), &self.0),
+            validator: self.service,
+            signature,
+        })
+    }
+
+    /// [`Self::sign`] for tests outside this crate: a root no ledger had.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn attest_for_testing(
+        &self,
+        network: &NetworkId,
+        root: StateRoot,
+    ) -> Result<SignedRoot, DutyError> {
+        self.sign(network, root)
+    }
+
+    /// [`Self::sign_block`] for tests outside this crate: a block no ledger
+    /// sequenced.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn sign_block_for_testing(
+        &self,
+        network: &NetworkId,
+        ordinal: u64,
+        sigils: &[PublishedSigil],
+        root: &StateRoot,
+    ) -> Result<xmss::Signature, DutyError> {
+        self.sign_block(network, ordinal, sigils, root)
+    }
+
+    /// The bottom subtrees the duties sign in next, each once
+    /// ([`xmss::ServiceSigner::subtrees`]): what a node keeps built ahead.
+    pub fn subtrees(&self) -> Vec<u64> {
+        let mut subtrees: Vec<u64> = [&self.roots, &self.blocks, &self.receipts]
+            .into_iter()
+            .flat_map(|signer| lock(signer).subtrees())
+            .collect();
+        subtrees.sort_unstable();
+        subtrees.dedup();
+        subtrees
+    }
+
+    /// The leaves each duty signs with.
+    pub fn duties(&self) -> Duties {
+        Duties {
+            roots: lock(&self.roots).range(),
+            blocks: lock(&self.blocks).range(),
+            receipts: lock(&self.receipts).range(),
         }
     }
 }
 
-/// A [`StateRoot`] with the validator's BIP340 Schnorr signature over it and
+fn lock(signer: &Signer) -> std::sync::MutexGuard<'_, xmss::Signer<DutyStore>> {
+    signer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A [`StateRoot`] with the validator's service signature over it and
 /// the network it is a root of, so a client can trust a root fetched from an
 /// untrusted RPC by checking the signature against the validator's known
 /// public key and its own network identity. The identity is not carried: a
 /// client supplies the one it is configured with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedRoot {
     pub root: StateRoot,
-    pub validator: XOnlyPublicKey,
-    pub signature: schnorr::Signature,
+    pub validator: xmss::PublicKey,
+    pub signature: xmss::Signature,
 }
 
 impl SignedRoot {
@@ -204,13 +383,11 @@ impl SignedRoot {
     /// `validator` is the validator it expects — a valid signature by an
     /// unknown key proves nothing.
     pub fn verify(&self, network: &NetworkId) -> bool {
-        SECP256K1
-            .verify_schnorr(
-                &self.signature,
-                &signing_message(network, &self.root),
-                &self.validator,
-            )
-            .is_ok()
+        xmss::verify(
+            &self.validator,
+            &root_digest(network, &self.root),
+            &self.signature,
+        )
     }
 
     /// The attested [`StateRoot`], but only if this root is signed by *exactly*
@@ -219,7 +396,7 @@ impl SignedRoot {
     /// any other network, proves nothing). `None` otherwise.
     pub fn checked_root(
         &self,
-        expected_validator: &XOnlyPublicKey,
+        expected_validator: &xmss::PublicKey,
         network: &NetworkId,
     ) -> Option<StateRoot> {
         (self.validator == *expected_validator && self.verify(network)).then_some(self.root)
@@ -229,7 +406,7 @@ impl SignedRoot {
     /// `None` unless [`Self::checked_root`] passes.
     pub fn attested(
         &self,
-        expected_validator: &XOnlyPublicKey,
+        expected_validator: &xmss::PublicKey,
         network: &NetworkId,
     ) -> Option<AttestedRoot> {
         self.checked_root(expected_validator, network)
@@ -291,44 +468,214 @@ impl AttestedRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim::sigil::Sigil;
     use crate::ledger::{LedgerConfig, Pruned};
     use crate::testing::{bundle, sigil, validator_key};
 
-    /// A validator attests any root its ledger has had, the tip or an
-    /// earlier one, and no other; the attestation is of that root alone and
-    /// by that key alone.
-    /// A validator signs roots and receipts with one key: a receipt does not
-    /// verify as a signature over the root its sigil is anchored at, nor
-    /// that root's signature as a receipt, and only this key's receipt
-    /// verifies.
+    /// A receipt verifies under the validator's service key for its own
+    /// pair alone. Two pairs under one nullifier each take a leaf and both
+    /// verify; a pair signed again is the same bytes at the same leaf.
+    /// Once the receipt duty runs out, receipts are refused and blocks and
+    /// roots still sign.
     #[test]
-    fn a_receipt_is_not_a_signed_root_nor_the_reverse() {
-        use crate::claim::sigil::verify_receipt;
+    fn receipts_take_a_leaf_a_pair_and_run_out_alone() {
         let key = validator_key(1);
-        let validator = PublicKey(key.public());
-        let receipt = key.receipt(&sigil(1));
-        assert!(verify_receipt(&validator, &sigil(1), &receipt));
-        assert!(!verify_receipt(&validator, &sigil(2), &receipt));
+        let duties = key.duties();
+        let service = key.service_key();
+        let (d, t, t2) = ([1; 32], [2; 16], [3; 16]);
+        let receipt = key.receipt(&d, &t).unwrap();
+        assert_eq!(u64::from(receipt.leaf()), duties.receipts.start);
+        assert!(verify_receipt(&service, &d, &t, &receipt));
+        assert!(!verify_receipt(&service, &d, &t2, &receipt));
         assert!(!verify_receipt(
-            &PublicKey(validator_key(2).public()),
-            &sigil(1),
+            &validator_key(2).service_key(),
+            &d,
+            &t,
             &receipt
         ));
-        let network = NetworkId::unbound();
-        let root = StateRoot::genesis();
-        let signed = key.sign(&network, root);
-        assert!(signed.verify(&network));
-        let posing = SignedRoot {
-            root,
-            validator: key.public(),
-            signature: receipt.0,
-        };
-        assert!(!posing.verify(&network));
-        assert!(!verify_receipt(
-            &validator,
-            &sigil(1),
-            &Signature(signed.signature)
+        // Under one nullifier `d` is fixed by the account: another MAC.
+        let second = key.receipt(&d, &t2).unwrap();
+        assert_eq!(second.leaf(), receipt.leaf() + 1);
+        assert!(verify_receipt(&service, &d, &t2, &second));
+        assert_eq!(key.receipt(&d, &t).unwrap(), receipt);
+        for i in 2..duties.receipts.end - duties.receipts.start {
+            let mut t = [0xaa; 16];
+            t[..8].copy_from_slice(&i.to_le_bytes());
+            assert!(key.receipt(&d, &t).is_ok());
+        }
+        assert!(matches!(
+            key.receipt(&d, &[99; 16]),
+            Err(SignError::Exhausted)
         ));
+        assert_eq!(key.receipt(&d, &t).unwrap(), receipt);
+        let network = NetworkId::unbound();
+        let block = key
+            .sign_block(&network, 1, &[], &StateRoot([1; 32]))
+            .unwrap();
+        assert_eq!(u64::from(block.leaf()), duties.blocks.start);
+        assert_eq!(
+            key.sign(&network, StateRoot([1; 32]))
+                .unwrap()
+                .signature
+                .leaf(),
+            0
+        );
+    }
+
+    /// A block signs once at its ordinal: the same block again is the same
+    /// bytes at the same leaf, and another block at that ordinal is refused,
+    /// while the next ordinal takes the next leaf.
+    #[test]
+    fn a_block_signs_once_at_its_ordinal() {
+        let key = validator_key(5);
+        let network = NetworkId([1; 32]);
+        let body = [sigil(1).published()];
+        let first = key
+            .sign_block(&network, 3, &body, &StateRoot([2; 32]))
+            .unwrap();
+        assert_eq!(
+            key.sign_block(&network, 3, &body, &StateRoot([2; 32]))
+                .unwrap(),
+            first
+        );
+        assert!(matches!(
+            key.sign_block(&network, 3, &body, &StateRoot([3; 32])),
+            Err(SignError::Taken)
+        ));
+        assert!(matches!(
+            key.sign_block(&network, 3, &[sigil(2).published()], &StateRoot([2; 32])),
+            Err(SignError::Taken)
+        ));
+        let next = key
+            .sign_block(&network, 4, &body, &StateRoot([3; 32]))
+            .unwrap();
+        assert_eq!(u64::from(first.leaf()), key.duties().blocks.start);
+        assert_eq!(next.leaf(), first.leaf() + 1);
+        // The same ordinal on another network is another slot.
+        assert!(
+            key.sign_block(&NetworkId([2; 32]), 3, &body, &StateRoot([3; 32]))
+                .is_ok()
+        );
+    }
+
+    /// #318's validator-sequencing block and receipt vectors: the block's
+    /// signing digest rebuilt from its network, ordinal 1, body digest and
+    /// the root after it (the root-attestation case's root at leaf count 2),
+    /// verifying as a block signature and refused under the bridge key or
+    /// at another ordinal. The body digest is the vector's: its anchor
+    /// groups are #318's 41-byte headers, which this implementation's body
+    /// does not encode yet. #318's receipt vector is over a 32-byte MAC,
+    /// which a receipt here, over a 16-byte tag, cannot be.
+    #[test]
+    fn the_upstream_block_vector_verifies() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/spec/validator-vectors.json"))
+                .unwrap();
+        let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+        let digest = |value: &serde_json::Value| -> Digest { bytes(value).try_into().unwrap() };
+        let key = |role: &str| {
+            xmss::PublicKey::from_bytes(&bytes(&vectors["service_keys"][role]["public_key"]))
+                .unwrap()
+        };
+        let sequencing = &vectors["validator_sequencing"];
+        let network = NetworkId(digest(&vectors["network_id"]));
+        let root = digest(&sequencing["root_attestation"]["bound_root"]);
+        let case = &sequencing["carried_block"];
+        let at = |ordinal: u64| {
+            hash(
+                tag::BLOCK_MESSAGE,
+                &[
+                    &network.0,
+                    &ordinal.to_le_bytes(),
+                    &digest(&case["body_digest"]),
+                    &root,
+                ],
+            )
+        };
+        assert_eq!(at(1), digest(&case["message_digest"]));
+        let signature = xmss::Signature::from_bytes(&bytes(&case["signature"])).unwrap();
+        assert_eq!(signature.leaf(), 1 << 31);
+        assert!(xmss::verify(&key("validator"), &at(1), &signature));
+        assert!(!xmss::verify(&key("bridge_ack"), &at(1), &signature));
+        assert!(!xmss::verify(&key("validator"), &at(2), &signature));
+    }
+
+    /// A root signs at one leaf however often it is served, with the same
+    /// bytes; a new root takes the next leaf. Once the root duty's leaves
+    /// are used up the refusal is typed, and the leaves stayed inside the
+    /// root duty's range, apart from the blocks' and receipts'.
+    #[test]
+    fn a_root_uses_one_leaf_and_the_root_range_runs_out_alone() {
+        let key = validator_key(5);
+        let network = NetworkId::unbound();
+        let duties = Duties::of(crate::testing::TEST_SERVICE_LEAVES).unwrap();
+        assert_eq!(key.duties(), duties);
+        assert_eq!(
+            (duties.roots.end, duties.blocks.end, duties.receipts),
+            (128, 256, 256..512)
+        );
+        let first = key.sign(&network, StateRoot([1; 32])).unwrap();
+        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
+        assert_eq!(first.signature.leaf(), 0);
+        for (leaf, byte) in (1..128).zip(2..) {
+            let signed = key.sign(&network, StateRoot([byte; 32])).unwrap();
+            assert_eq!(signed.signature.leaf(), leaf);
+            assert!(signed.verify(&network));
+        }
+        assert!(matches!(
+            key.sign(&network, StateRoot([200; 32])),
+            Err(SignError::Exhausted)
+        ));
+        // A root signed before is still served from its leaf.
+        assert_eq!(key.sign(&network, StateRoot([1; 32])).unwrap(), first);
+        assert_eq!(Duties::of(0..3), Err(KeyError::Range));
+    }
+
+    /// #318's root attestation: its digest is this root's under the
+    /// vector's network, and the vector's signature is a [`SignedRoot`]
+    /// under the vector's validator key, refused under another key or
+    /// tampered.
+    #[test]
+    fn the_upstream_root_attestation_verifies_as_a_signed_root() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/spec/validator-vectors.json"))
+                .unwrap();
+        let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+        let digest = |value: &serde_json::Value| -> Digest { bytes(value).try_into().unwrap() };
+        let key = |role: &str| {
+            xmss::PublicKey::from_bytes(&bytes(&vectors["service_keys"][role]["public_key"]))
+                .unwrap()
+        };
+        let case = &vectors["validator_sequencing"]["root_attestation"];
+        let network = NetworkId(digest(&vectors["network_id"]));
+        let root = StateRoot(crate::ledger::tree::bound_root(
+            &digest(&case["raw_history_root"]),
+            case["leaf_count"].as_u64().unwrap(),
+        ));
+        assert_eq!(root.digest(), digest(&case["bound_root"]));
+        assert_eq!(
+            root_digest(&network, &root),
+            digest(&case["message_digest"])
+        );
+        let signed = SignedRoot {
+            root,
+            validator: key("validator"),
+            signature: xmss::Signature::from_bytes(&bytes(&case["signature"])).unwrap(),
+        };
+        assert_eq!(signed.checked_root(&key("validator"), &network), Some(root));
+        assert_eq!(signed.checked_root(&key("bridge_ack"), &network), None);
+        let other = SignedRoot {
+            validator: key("bridge_ack"),
+            ..signed.clone()
+        };
+        assert!(!other.verify(&network));
+        let mut tampered = bytes(&case["signature"]);
+        tampered[30] ^= 1;
+        let tampered = SignedRoot {
+            signature: xmss::Signature::from_bytes(&tampered).unwrap(),
+            ..signed
+        };
+        assert!(!tampered.verify(&network));
     }
 
     /// The block message is protocol format, so it is pinned. A block
@@ -345,9 +692,16 @@ mod tests {
         let body = published(&[sigil(1), sigil(2)]);
         let root = StateRoot([2; 32]);
         let network = NetworkId([1; 32]);
-        let signature = key.sign_block(&network, 7, &body, &root);
+        let signature = key.sign_block(&network, 7, &body, &root).unwrap();
         let verifies = |ordinal, body: &[PublishedSigil], root: &StateRoot| {
-            verify_block(&key.public(), &network, ordinal, body, root, &signature)
+            verify_block(
+                &key.service_key(),
+                &network,
+                ordinal,
+                body,
+                root,
+                &signature,
+            )
         };
         assert!(verifies(7, &body, &root));
         // Another network's block: the same one under another identity,
@@ -358,15 +712,29 @@ mod tests {
             ..consensus
         };
         let ours = NetworkId::derive(&consensus, "5c06", None, None);
-        let own = key.sign_block(&ours, 7, &body, &root);
-        assert!(verify_block(&key.public(), &ours, 7, &body, &root, &own));
+        let own = key.sign_block(&ours, 7, &body, &root).unwrap();
+        assert!(verify_block(
+            &key.service_key(),
+            &ours,
+            7,
+            &body,
+            &root,
+            &own
+        ));
         for other in [
             NetworkId::derive(&newer, "5c06", None, None),
             NetworkId::derive(&consensus, "5c07", None, None),
             NetworkId::unbound(),
             network,
         ] {
-            assert!(!verify_block(&key.public(), &other, 7, &body, &root, &own));
+            assert!(!verify_block(
+                &key.service_key(),
+                &other,
+                7,
+                &body,
+                &root,
+                &own
+            ));
         }
         assert!(!verifies(8, &body, &root));
         assert!(!verifies(u64::from(u32::MAX) - 1, &body, &root));
@@ -378,19 +746,13 @@ mod tests {
         reordered.reverse();
         assert!(!verifies(7, &reordered, &root));
         assert!(!verify_block(
-            &validator_key(6).public(),
+            &validator_key(6).service_key(),
             &network,
             7,
             &body,
             &root,
             &signature
         ));
-        let as_root = SignedRoot {
-            root,
-            validator: key.public(),
-            signature,
-        };
-        assert!(!as_root.verify(&network));
 
         // The block body's digest, rebuilt byte by byte: its tag and the
         // sigils' anchor groups (both test sigils share the genesis anchor,
@@ -418,10 +780,20 @@ mod tests {
         preimage.extend_from_slice(&body_digest);
         preimage.extend_from_slice(&[2; 32]);
         assert_eq!(preimage.len(), 105);
-        let message = block_message(&network, 7, &body, &root);
-        assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
+        let message = block_digest(&network, 7, &body, &root);
+        assert_eq!(message, hash(crate::hash::Untagged, &[&preimage]));
+        // A root signature over the same key is not a block signature.
+        let as_root = key.sign(&network, root).unwrap().signature;
+        assert!(!verify_block(
+            &key.service_key(),
+            &network,
+            7,
+            &body,
+            &root,
+            &as_root
+        ));
         assert_eq!(
-            hex::encode(message.as_ref()),
+            hex::encode(message),
             "2ce1a1328dfc6e88eff00582744cd03c5b191c2186e78c40537475d998f1f761"
         );
     }
@@ -439,23 +811,28 @@ mod tests {
         for root in [StateRoot::genesis(), earlier, tip] {
             let signed = key.attest(&ledger, &root).expect("a root in the history");
             assert_eq!(
-                signed.attested(&key.public(), &network).map(|a| a.root()),
+                signed
+                    .attested(&key.service_key(), &network)
+                    .map(|a| a.root()),
                 Some(root)
             );
         }
-        assert!(key.attest(&ledger, &StateRoot([0xab; 32])).is_none());
+        assert!(matches!(
+            key.attest(&ledger, &StateRoot([0xab; 32])),
+            Err(RootError::Unknown)
+        ));
 
         let signed = key.attest(&ledger, &earlier).unwrap();
         assert!(
             signed
-                .attested(&validator_key(6).public(), &network)
+                .attested(&validator_key(6).service_key(), &network)
                 .is_none()
         );
         let forged = SignedRoot {
             root: tip,
             ..signed
         };
-        assert!(forged.attested(&key.public(), &network).is_none());
+        assert!(forged.attested(&key.service_key(), &network).is_none());
     }
 
     /// The root message is protocol format, so it is pinned, and it is the
@@ -464,14 +841,14 @@ mod tests {
     fn the_root_message_is_tagged_binds_the_network_and_is_pinned() {
         let network = NetworkId([1; 32]);
         let root = StateRoot([2; 32]);
-        let message = signing_message(&network, &root);
+        let message = root_digest(&network, &root);
         let mut preimage = vec![tag::ROOT_MESSAGE.0];
         preimage.extend_from_slice(&[1; 32]);
         preimage.extend_from_slice(&[2; 32]);
-        assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
-        assert_ne!(message.as_ref(), &root.digest());
+        assert_eq!(message, hash(crate::hash::Untagged, &[&preimage]));
+        assert_ne!(message, root.digest());
         assert_eq!(
-            hex::encode(message.as_ref()),
+            hex::encode(message),
             "cc02a34e93458b8ae7d50d4a9087e15648e39deb061a269e4096126fbb8bfeec"
         );
     }
@@ -506,17 +883,23 @@ mod tests {
             let signed = key
                 .attest(&dead, &root)
                 .expect("a root of the dead history");
-            assert!(signed.attested(&key.public(), &dead.network()).is_some());
             assert!(
-                signed.attested(&key.public(), &live.network()).is_none(),
+                signed
+                    .attested(&key.service_key(), &dead.network())
+                    .is_some()
+            );
+            assert!(
+                signed
+                    .attested(&key.service_key(), &live.network())
+                    .is_none(),
                 "the dead history's signature verifies on the live network"
             );
-            assert!(key.attest(&live, &root).is_none());
+            assert!(key.attest(&live, &root).is_err());
         }
         // The signature binds the identity itself: were one root in both
         // histories, its signature for one would still not serve the other.
         let shared = StateRoot([7; 32]);
-        let signed = key.sign(&dead.network(), shared);
+        let signed = key.sign(&dead.network(), shared).unwrap();
         assert!(signed.verify(&dead.network()));
         assert!(!signed.verify(&live.network()));
         assert!(!signed.verify(&NetworkId::unbound()));
@@ -542,11 +925,11 @@ mod tests {
             consensus: base
                 .consensus
                 .with_sequencing(crate::parameters::Sequencing::Validator),
-            validator: Some(validator_key(5).public()),
+            validator: Some(validator_key(5).service_key()),
             ..base
         };
         let second = LedgerConfig {
-            validator: Some(validator_key(6).public()),
+            validator: Some(validator_key(6).service_key()),
             ..first
         };
         let variants = [
@@ -587,16 +970,28 @@ mod tests {
         assert_eq!(unbound.network(), NetworkId::unbound());
         // Under L1 sequencing the validator pinned is not part of it.
         let l1_pinned = LedgerConfig {
-            validator: Some(validator_key(5).public()),
+            validator: Some(validator_key(5).service_key()),
             ..base
         };
         assert_eq!(l1_pinned.network(), base.network());
         let key = validator_key(5);
         let ledger = Ledger::<Pruned>::new_for_testing(first);
         let signed = key.attest(&ledger, &ledger.root()).unwrap();
-        assert!(signed.attested(&key.public(), &first.network()).is_some());
-        assert!(signed.attested(&key.public(), &second.network()).is_none());
-        assert!(signed.attested(&key.public(), &base.network()).is_none());
+        assert!(
+            signed
+                .attested(&key.service_key(), &first.network())
+                .is_some()
+        );
+        assert!(
+            signed
+                .attested(&key.service_key(), &second.network())
+                .is_none()
+        );
+        assert!(
+            signed
+                .attested(&key.service_key(), &base.network())
+                .is_none()
+        );
         assert_eq!(genesis(unbound), StateRoot::genesis());
         // Unbound fixtures share a genesis root across consensus settings.
         assert_eq!(genesis(LedgerConfig::new(9)), StateRoot::genesis());
@@ -619,7 +1014,7 @@ mod tests {
             marker: "5c07",
             unbound_for_testing: false,
             publisher: Some(crate::testing::test_publisher().public()),
-            validator: Some(key.public()),
+            validator: Some(key.service_key()),
             ..LedgerConfig::new(4)
         };
         assert_eq!(l1(&old).network(), l1(&new).network());
@@ -628,13 +1023,13 @@ mod tests {
         assert_eq!(before.root(), after.root(), "the genesis root is kept");
         let network = after.network();
         let by_new = new.attest(&after, &after.root()).unwrap();
-        assert!(by_new.attested(&new.public(), &network).is_some());
+        assert!(by_new.attested(&new.service_key(), &network).is_some());
         assert!(
-            by_new.attested(&old.public(), &network).is_none(),
+            by_new.attested(&old.service_key(), &network).is_none(),
             "a verifier pinned to the old key took the new key's root"
         );
         let by_old = old.attest(&before, &before.root()).unwrap();
-        assert!(by_old.attested(&new.public(), &network).is_none());
+        assert!(by_old.attested(&new.service_key(), &network).is_none());
 
         let l2 = |key: &ValidatorKey| LedgerConfig {
             consensus: l1(key).consensus.with_sequencing(Sequencing::Validator),
@@ -646,7 +1041,11 @@ mod tests {
         let after = Ledger::<Pruned>::new_for_testing(l2(&new));
         assert_ne!(before.root(), after.root(), "a new genesis root");
         let by_old = old.attest(&before, &before.root()).unwrap();
-        assert!(by_old.attested(&old.public(), &after.network()).is_none());
+        assert!(
+            by_old
+                .attested(&old.service_key(), &after.network())
+                .is_none()
+        );
         // The validator is the publisher there: the configured L1
         // publisher key plays no part.
         assert_eq!(
@@ -657,6 +1056,11 @@ mod tests {
             .network(),
             l2(&old).network()
         );
-        assert_eq!(l2(&old).pinned_publisher(), Some(PublicKey(old.public())));
+        assert_eq!(
+            l2(&old).pinned_publisher(),
+            Some(crate::claim::sigil::PublisherId(
+                old.service_key().service_id()
+            ))
+        );
     }
 }

@@ -47,6 +47,7 @@ impl Nodes {
         let dir = std::env::temp_dir().join(format!("glass-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let courier = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let key = Arc::new(validator_key(5));
         let network = Network {
             publisher: spawn_router(glass_node::publisher::server::router(Arc::new(
                 tokio::sync::Mutex::new(publisher),
@@ -56,7 +57,7 @@ impl Nodes {
                 spawn_router(glass_node::vrpc::router(
                     vrpc.clone(),
                     Default::default(),
-                    Attestations::local(validator_key(5), ledger.clone()),
+                    Attestations::local(key.clone(), ledger.clone()),
                 ))
                 .await,
             ),
@@ -64,11 +65,9 @@ impl Nodes {
             courier: Some(spawn_courier(courier.clone()).await),
             backup: None,
             chain: Chain::Local,
-            validator: Some(validator_key(5).public()),
+            validator: Some(key.service_key()),
             publisher_key: Some(test_publisher().public().0),
-            validator_url: Some(
-                spawn_router(glass_node::validator::router(validator_key(5), ledger)).await,
-            ),
+            validator_url: Some(spawn_router(glass_node::validator::router(key, ledger)).await),
             consensus,
             marker: String::new(),
             unbound_for_testing: true,

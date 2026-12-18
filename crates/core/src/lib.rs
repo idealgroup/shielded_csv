@@ -62,5 +62,7 @@ pub mod vrpc;
 
 pub mod wire;
 
+pub mod xmss;
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

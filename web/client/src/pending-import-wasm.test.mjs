@@ -33,7 +33,7 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
   const network = {
     publisher: "http://publisher.invalid", vrpc: "http://vrpc.invalid", validator_url: "http://validator.invalid",
     // Under validator sequencing the validator is the publisher.
-    validator: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    validator: "b0".repeat(49), // a service key's 49 bytes
     chain: "local", sequencing: "validator", uniqueness_window: 200, max_anchor_age: 100,
   };
   const fixtures = new URL("../../../crates/wallet/tests/fixtures/", import.meta.url);

@@ -16,7 +16,6 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, encode_bundle};
 use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
@@ -106,8 +105,8 @@ struct Nodes {
 impl Nodes {
     async fn spawn() -> Self {
         let da = MemoryDa::default();
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
-        let validator_hex = hex::encode(validator.public().serialize());
+        let validator = glass_core::testing::validator_key(5);
+        let validator_hex = hex::encode(validator.service_key().to_bytes());
         let vrpc = Arc::new(Mutex::new({
             let config = VrpcConfig {
                 uniqueness_window: WINDOW,
@@ -646,7 +645,9 @@ async fn a_withdrawal_goes_through_the_binary() {
             BridgeConfig {
                 lightning: "http://127.0.0.1:8160".into(),
                 key: bridge_key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },

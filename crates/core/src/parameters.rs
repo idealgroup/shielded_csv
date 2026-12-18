@@ -6,7 +6,6 @@
 //! under those rules is named by its [`NetworkId`], which adds the DA marker
 //! and the pinned publishing and sequencing keys.
 
-use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::hash::{Digest, hash};
@@ -276,13 +275,14 @@ impl std::fmt::Display for ProofSystem {
 ///
 /// with `sequencing` one byte, `0` for L1 and `1` for validator, the DA
 /// marker as its configured UTF-8 string, and `publisher` the pinned
-/// publisher: `0x01` and its 32-byte key, or the
-/// single byte `0x00` for a ledger that pins none. Under L1 sequencing the
-/// publisher is the configured publisher key; under validator sequencing
-/// the publisher *is* the validator, so the slot holds the pinned
-/// validator's key. `sequencer` is encoded the same way: under validator
-/// sequencing the pinned validator, which orders the blocks, and under L1
-/// sequencing always `0x00`. `nonce` is the consensus's 32-byte network
+/// publisher: `0x01` and its 32 bytes, or the single byte `0x00` for a
+/// ledger that pins none. Under L1 sequencing the publisher is the
+/// configured publisher's x-only key; under validator sequencing the
+/// publisher *is* the validator, so the slot holds the pinned validator's
+/// service ID, `H(0x3b ‖ service_key[49])` (idealgroup/shielded_csv#318,
+/// "Parameters"). `sequencer` is encoded the same way: under validator
+/// sequencing the validator's service ID, and under L1 sequencing always
+/// `0x00`. `nonce` is the consensus's 32-byte network
 /// nonce ([`Consensus::nonce`]). `proof_system` is `0x00` for Mock, or
 /// `0x01` and MORPS's 32-byte family key ([`ProofSystem`]). **Protocol
 /// format.**
@@ -370,11 +370,12 @@ impl NetworkId {
         consensus: &Consensus,
         marker: &str,
         publisher: Option<&PublicKey>,
-        validator: Option<&XOnlyPublicKey>,
+        validator: Option<&crate::xmss::PublicKey>,
     ) -> Self {
+        let validator = validator.map(crate::xmss::PublicKey::service_id);
         let (publisher, sequencer) = match consensus.sequencing {
-            Sequencing::L1 => (publisher.copied(), None),
-            Sequencing::Validator => (validator.map(|key| PublicKey(*key)), validator),
+            Sequencing::L1 => (publisher.map(|key| key.to_bytes()), None),
+            Sequencing::Validator => (validator, validator),
         };
         let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66 + 32 + 33);
         preimage.extend_from_slice(&consensus.version.to_le_bytes());
@@ -387,19 +388,14 @@ impl NetworkId {
         let length = u32::try_from(marker.len()).expect("a configured marker fits a u32");
         preimage.extend_from_slice(&length.to_le_bytes());
         preimage.extend_from_slice(marker.as_bytes());
-        match publisher {
-            Some(key) => {
-                preimage.push(1);
-                preimage.extend_from_slice(&key.to_bytes());
+        for slot in [publisher, sequencer] {
+            match slot {
+                Some(id) => {
+                    preimage.push(1);
+                    preimage.extend_from_slice(&id);
+                }
+                None => preimage.push(0),
             }
-            None => preimage.push(0),
-        }
-        match sequencer {
-            Some(key) => {
-                preimage.push(1);
-                preimage.extend_from_slice(&key.serialize());
-            }
-            None => preimage.push(0),
         }
         preimage.extend_from_slice(&consensus.nonce);
         match consensus.proof_system {
@@ -576,8 +572,8 @@ mod tests {
         // The nonce, then Mock's one zero byte.
         let with_nonce = |preimage: &[u8]| [preimage, &[3; 32], &[0]].concat();
         assert_eq!(id.0, hash(crate::hash::Untagged, &[&with_nonce(&preimage)]));
-        let validator = crate::testing::validator_key(5).public();
-        let other_validator = crate::testing::validator_key(6).public();
+        let validator = crate::testing::validator_key(5).service_key();
+        let other_validator = crate::testing::validator_key(6).service_key();
         assert_eq!(
             NetworkId::derive(&consensus, "5c05", Some(&publisher), Some(&validator)),
             id
@@ -590,9 +586,9 @@ mod tests {
         let mut l2_preimage = preimage[..preimage.len() - 34].to_vec();
         l2_preimage[13] = 1;
         l2_preimage.push(1);
-        l2_preimage.extend_from_slice(&validator.serialize());
+        l2_preimage.extend_from_slice(&validator.service_id());
         l2_preimage.push(1);
-        l2_preimage.extend_from_slice(&validator.serialize());
+        l2_preimage.extend_from_slice(&validator.service_id());
         assert_eq!(
             l2(Some(&validator)).0,
             hash(crate::hash::Untagged, &[&with_nonce(&l2_preimage)])

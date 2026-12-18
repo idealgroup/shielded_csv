@@ -10,7 +10,7 @@ fn open(da: &MemoryDa, dir: &Path) -> Publisher<MemoryDa> {
         Ledger::<Pruned>::open(
             LedgerConfig {
                 consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-                validator: Some(test_validator().public()),
+                validator: Some(test_validator().service_key()),
                 scan_start_height: Some(0),
                 ..LedgerConfig::new(8)
             },

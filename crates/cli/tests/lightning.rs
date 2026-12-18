@@ -30,7 +30,6 @@ use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
 use glass_core::relations::Mock;
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_morps::network::NetworkProver;
 use glass_node::courier::{CourierLimits, CourierStore};
@@ -69,14 +68,14 @@ struct Nodes {
 impl Nodes {
     async fn spawn(dir: &std::path::Path) -> Self {
         let da = MemoryDa::default();
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let validator = glass_core::testing::validator_key(5);
         let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
             uniqueness_window: WINDOW,
             max_anchor_age: MAX_ANCHOR_AGE,
             retention: 2 * WINDOW,
         })));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
-        let pinned = validator.public();
+        let pinned = validator.service_key();
         let validator_url = spawn_router(validator_server::router(validator, ledger)).await;
         let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
         let publisher = Arc::new(Mutex::new(Publisher::new(

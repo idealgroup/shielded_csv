@@ -103,7 +103,7 @@ fn offline_network() -> Network {
         backup: None,
         courier: None,
         chain: Chain::Local,
-        validator: Some(validator_key().public()),
+        validator: Some(validator_key().service_key()),
         publisher_key: Some(publisher_key().public().0),
         validator_url: None,
         consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
@@ -116,7 +116,7 @@ fn offline_network() -> Network {
 }
 
 fn validator_key() -> ValidatorKey {
-    ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap())
+    glass_core::testing::validator_key(5)
 }
 
 fn publisher_key() -> PublisherKey {
@@ -164,7 +164,7 @@ impl Nodes {
             share(Ledger::new(deposited(FullVrpc::ledger_config(vrpc_config)))),
         )));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
-        let pinned = validator.public();
+        let pinned = validator.service_key();
         let validator_url = spawn_router(validator_server::router(validator, ledger)).await;
         let publisher_key = publisher_key();
         let publisher_config = PublisherConfig {

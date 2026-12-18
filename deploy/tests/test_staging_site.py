@@ -14,6 +14,14 @@ from l2_deploy_test_support import Host
 
 STAGING = ROOT / 'deploy/staging'
 WORKFLOW = 'deploy-staging.yml'
+# A validator service key (49 bytes of hex) in place of the staging config's
+# placeholder: no key exists for staging yet, and the placeholder stops the
+# app build (test_a_placeholder_service_key_stops_the_build).
+SERVICE_KEY = 'c3' * 49
+PLACEHOLDER = 'service_key = "STAGING_VALIDATOR_SERVICE_KEY"'
+SHIPPED = (STAGING / 'glass_coins.toml').read_text()
+assert PLACEHOLDER in SHIPPED
+CONFIG = SHIPPED.replace(PLACEHOLDER, f'service_key = "{SERVICE_KEY}"')
 
 
 # A names directory holding an earlier network's registry: what the
@@ -22,20 +30,29 @@ NAMES_KEPT = [f'names/{"ab" * 32}/{name}' for name in ['names.json', 'used.bin',
 
 
 class StagingSite(unittest.TestCase):
-    def build(self, host='staging.example.org', faucet_host='faucet.staging.example.org'):
+    def build(self, host='staging.example.org', faucet_host='faucet.staging.example.org', config=CONFIG):
         with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'glass_coins.toml'
+            path.write_text(config)
             network = Path(temporary) / 'network.json'
             shutil.copy2(ROOT / 'web/client/network.json', network)
             result = subprocess.run(
                 [sys.executable, str(STAGING / 'network-json.py'), host, faucet_host,
-                 str(STAGING / 'glass_coins.toml'), str(network)],
+                 str(path), str(network)],
                 capture_output=True, text=True)
             return result, json.loads(network.read_text())
+
+    def test_a_placeholder_service_key_stops_the_build(self):
+        result, network = self.build(config=SHIPPED)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('[validator] service_key', result.stderr)
+        self.assertIn('glass node keygen', result.stderr)
+        self.assertEqual(network['chain'], 'local')
 
     def test_network_json_names_the_staging_origin_and_pins_the_config_keys(self):
         result, network = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         for key, path in [('publisher', 'publisher'), ('vrpc', 'vrpc'), ('archive', 'archive'),
                           ('courier', 'courier'), ('validator_url', 'validator'),
                           ('explorer_api', 'explorer-api'),
@@ -58,7 +75,7 @@ class StagingSite(unittest.TestCase):
         # no publisher key of its own.
         for key, section in [('validator', 'validator')]:
             body = config.split(f'\n[{section}]\n', 1)[1].split('\n[', 1)[0]
-            self.assertIn(f'pubkey = "{network[key]}"', body)
+            self.assertIn(f'service_key = "{network[key]}"', body)
         self.assertNotIn('publisher_key', network)
         # The app names the bridge alone: the bridge's status names its key
         # and the Lightning payout service, which the config gives it.
@@ -83,10 +100,10 @@ class StagingSite(unittest.TestCase):
 
     def test_settings_with_inline_comments_are_read_and_unreadable_ones_fail(self):
         # A new marker reaches the app, including when it has a trailing comment.
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         marker = "d3b7"
         commented = re.sub(r'(?m)^marker = .*$', f'marker = "{marker}"  # new prefix', config, count=1)
-        for key in ['sequencing', 'pubkey', 'url']:
+        for key in ['sequencing', 'service_key', 'url']:
             commented = re.sub(rf'(?m)^({key} = "[^"]*")$', r'\1  # comment', commented)
         result, network = self.build_with(commented)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -101,7 +118,7 @@ class StagingSite(unittest.TestCase):
             (r'(?m)^marker = .*$', 'marker = d3b6'),
             (r'(?m)^marker = .*$', 'marker = "d3b6"\nmarker = "d3b7"'),
             (r'(?m)^sequencing = .*$', 'sequencing = "validator" trailing'),
-            (r'(?m)^pubkey = .*$', "pubkey = '466d'"),
+            (r'(?m)^service_key = .*$', f"service_key = '{SERVICE_KEY}'"),
         ]:
             with self.subTest(broken=broken):
                 result, _ = self.build_with(re.sub(pattern, lambda _: broken, config, count=1))
@@ -109,11 +126,11 @@ class StagingSite(unittest.TestCase):
                 self.assertIn('cannot read', result.stderr)
 
     def test_network_json_takes_the_validator_key_and_windows_from_the_config(self):
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         validator = config.split('\n[validator]\n', 1)[1].split('\n[', 1)[0]
-        old = re.search(r'(?m)^pubkey = "([0-9a-f]{64})"$', validator).group(1)
-        custom = 'dd' * 32
-        edited = config.replace(f'pubkey = "{old}"', f'pubkey = "{custom}"')
+        old = re.search(r'(?m)^service_key = "([0-9a-f]{98})"$', validator).group(1)
+        custom = 'dd' * 49
+        edited = config.replace(f'service_key = "{old}"', f'service_key = "{custom}"')
         edited = re.sub(r'(?m)^max_anchor_age = .*$', 'max_anchor_age = 90', edited, count=1)
         edited = re.sub(r'(?m)^uniqueness_window = .*$', 'uniqueness_window = 300', edited, count=1)
         result, network = self.build_with(edited)
@@ -135,7 +152,7 @@ class StagingSite(unittest.TestCase):
     def test_dev_faucet_page_and_api_keep_the_staging_wallet_and_courier(self):
         result, network = self.build('dev-wallet.shieldedcsv.com', 'dev-faucet.shieldedcsv.com')
         self.assertEqual(result.returncode, 0, result.stderr)
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
         self.assertIn('url = "https://FAUCET_HOST/faucet"', faucet)
         self.assertIn('app = "https://FAUCET_HOST/"', faucet)
@@ -171,7 +188,7 @@ class StagingSite(unittest.TestCase):
             self.assertNotIn('handle_path /' + service + '/', body)
 
     def test_network_json_names_no_names_service_unless_the_config_enables_it(self):
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         with tempfile.TemporaryDirectory() as temporary:
             # Read as node_config.py reads every setting: a comment after the
             # value, or after the table's header, changes nothing.
@@ -203,7 +220,7 @@ class StagingSite(unittest.TestCase):
         # Not a bare boolean, or a quoted name a TOML parser would take but
         # this reader does not: the build stops rather than guess, and leaves
         # network.json as it was.
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         with tempfile.TemporaryDirectory() as temporary:
             for header, body in [
                 ('[names]', 'enable = "true"'), ('[names]', 'enable = 1'), ('[names]', 'enable = yes'),
@@ -238,16 +255,18 @@ class StagingSite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             network = Path(temporary) / 'network.json'
             shutil.copy2(ROOT / 'web/client/network.json', network)
+            config = Path(temporary) / 'glass_coins.toml'
+            config.write_text(CONFIG)
             result = subprocess.run(
                 [sys.executable, '-c', blocked, str(STAGING / 'network-json.py'),
                  'staging.example.org', 'faucet.staging.example.org',
-                 str(STAGING / 'glass_coins.toml'), str(network)],
+                 str(config), str(network)],
                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(network.read_text())['names'], 'https://faucet.staging.example.org/faucet/names')
 
     def test_the_names_service_keeps_its_tips_across_deploys_and_is_proxied(self):
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
         self.assertIn('enable = true', names)
         self.assertIn('app = "https://DEPLOY_HOST/"', names, 'the sign-in comes back to the wallet')
@@ -275,7 +294,7 @@ class StagingSite(unittest.TestCase):
                 self.assertEqual(network['chain'], 'local', 'the file is left as it was')
 
     def test_every_route_of_the_site_reaches_a_port_the_config_or_a_unit_binds(self):
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         units = ''.join(path.read_text() for path in STAGING.glob('*.service'))
         bound = set(re.findall(r'addr = "127\.0\.0\.1:(\d+)"', config)) | set(re.findall(r'PORT=(\d+)', units))
         proxied = set(re.findall(r'reverse_proxy 127\.0\.0\.1:(\d+)', (STAGING / 'site.caddy').read_text()))
@@ -307,7 +326,7 @@ class StagingSite(unittest.TestCase):
         # The bridge refuses a store of another format even when it holds no
         # claims, and the restart job rebuilds only the ledger, so a store
         # format change needs a fresh directory.
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         bridge = re.search(r'(?ms)^\[bridge\]\n.*?^data_dir = "([^"]+)"', config).group(1)
         source = (ROOT / 'crates/node/src/bridge.rs').read_text()
         store_format = re.search(r'const STORE_FORMAT: u32 = (\d+);', source).group(1)
@@ -338,10 +357,18 @@ class StagingSite(unittest.TestCase):
         'faucet/wallet/wallet.bin': 'old faucet wallet',
         'faucet/faucet.lock': '',
     }
-    # What the reset leaves where it is.
+    # What the reset leaves where it is: the validator's leaf stores among
+    # them, which the key's next network signs on from. The key file and the
+    # *.leaves files are never removed, rewound or restored from a backup;
+    # the subtree-* cache may be deleted safely (the node rebuilds it), and
+    # the reset leaves it too.
     KEPT = {
+        'validator/subtree-0': 'bottom subtree cache',
         'lightning/lightning.lock': '',
         'bridge-v7/withdrawals.jsonl': 'an earlier store',
+        'validator/roots.leaves': 'used root leaves',
+        'validator/blocks.leaves': 'used block leaves',
+        'validator/receipts.leaves': 'used receipt leaves',
     }
     # The payout service's wallet and log, and one it set aside before.
     PAYOUT = {
@@ -352,7 +379,7 @@ class StagingSite(unittest.TestCase):
 
     def host_config(self, base, data, change=lambda config: config):
         """The staging config as installed on a host whose data is in `data`."""
-        config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test', str(data))
+        config = CONFIG.replace('/var/lib/glass-faucet-test', str(data))
         path = base / 'glass_coins.toml'
         path.write_text(change(config))
         # The stand-in for the build's binary beside it, whose `faucet
@@ -438,7 +465,7 @@ class StagingSite(unittest.TestCase):
         config that sets `marker`; `record` is what the host holds already,
         or None on a host that has never had the directory."""
         host = Host(base)
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         config = change(config) if change else config.replace('marker = "d3b6"', f'marker = "{marker}"')
         staged = base / 'glass_coins.toml'
         staged.write_text(config)
@@ -516,7 +543,7 @@ class StagingSite(unittest.TestCase):
         # aside with the network on each deploy (restart-node.sh). The CLI
         # keyfile under /run, which a build may refuse, goes at every start.
         unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
-        config = (STAGING / 'glass_coins.toml').read_text()
+        config = CONFIG
         kept = re.search(r'(?ms)^\[faucet\]\n.*?^data_dir = "([^"]+)"', config).group(1)
         self.assertEqual(kept, '/var/lib/glass-faucet-test/faucet')
         states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
@@ -641,6 +668,10 @@ class StagingSite(unittest.TestCase):
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),
             lambda config, data: config.replace(f'{data}/faucet"', '/var/lib/another-site/faucet"'),
+            # The validator's leaf stores where the reset would empty them.
+            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/node-v12/archive/validator"'),
+            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/faucet"'),
+            lambda config, data: config.replace(f'data_dir = "{data}/validator"', f'data_dir = "{data}/previous-network/validator"'),
         ]
         for case, change in enumerate(outside):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
@@ -654,7 +685,7 @@ class StagingSite(unittest.TestCase):
     def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/glass_coins.toml',),
               change=lambda config: config, markers=''):
         config = base / 'glass_coins.toml'
-        config.write_text(change((STAGING / 'glass_coins.toml').read_text()))
+        config.write_text(change(CONFIG))
         record = base / 'staging-markers'
         if markers is not None:
             record.write_text(markers)
@@ -672,7 +703,7 @@ class StagingSite(unittest.TestCase):
     def test_each_deploy_takes_a_marker_and_a_scan_start_of_its_own(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
-            before = (STAGING / 'glass_coins.toml').read_text()
+            before = CONFIG
             result, config = self.fresh(base)
             self.assertEqual(result.returncode, 0, result.stderr)
             marker, height = self.network_of(config)
@@ -765,7 +796,7 @@ class StagingSite(unittest.TestCase):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
                 result, config = self.fresh(Path(temporary), **arguments)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(config.read_text(), arguments.get('change', lambda c: c)((STAGING / 'glass_coins.toml').read_text()))
+                self.assertEqual(config.read_text(), arguments.get('change', lambda c: c)(CONFIG))
 
     def test_services_that_do_not_start_say_why_whichever_way_they_fail(self):
         step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)

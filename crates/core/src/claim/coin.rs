@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::sigil::{Nullifier, Sigil, Signature},
+    claim::sigil::{Nullifier, Receipt, Sigil},
     hash::{Digest, ZERO_DIGEST, hash, kind},
     ledger::{
         StateRoot,
@@ -249,10 +249,11 @@ impl<P: AccountProver> SentCoin<P> {
 /// payee completes it once the sigil is published ([`Self::complete`]); the
 /// sender can go offline as soon as it is delivered.
 ///
-/// The receipt is the admitting party's signature over the sigil
-/// ([`crate::claim::sigil::verify_receipt`]), its promise that the sigil
-/// will land: with it the payee holds the same preconfirmation the sender
-/// does. It settles which sigil will land under the key, since the admitting
+/// The receipt is the admitting party's, in its sequencing mode's form
+/// ([`Receipt`], checked with
+/// [`ReceiptKey::verify`](crate::claim::sigil::ReceiptKey::verify)), its promise that the
+/// sigil will land: with it the payee holds the same preconfirmation the
+/// sender does. It settles which sigil will land under the key, since the admitting
 /// party admits one sigil per nullifier, but it is a promise, not evidence:
 /// nothing is credited until the publication completes the coin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +261,7 @@ impl<P: AccountProver> SentCoin<P> {
 pub struct PendingCoin<P: AccountProver = Mock> {
     pub coin: SentCoin<P>,
     pub sigil: Sigil,
-    pub receipt: Signature,
+    pub receipt: Receipt,
 }
 
 impl<P: AccountProver> PendingCoin<P> {
@@ -500,8 +501,9 @@ mod tests {
         assert!(coin.anchor_is_attested(&attested(&key, at_time), &itself));
         assert!(
             key.sign(&crate::parameters::NetworkId::unbound(), at_time)
+                .unwrap()
                 .attested(
-                    &validator_key(6).public(),
+                    &validator_key(6).service_key(),
                     &crate::parameters::NetworkId::unbound()
                 )
                 .is_none()

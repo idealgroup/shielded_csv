@@ -25,6 +25,9 @@ LOCAL = json.loads((ROOT / 'web/client/network.json').read_text())
 IDENTITY = ROOT / 'deploy/network-identity.py'
 STAGING = ROOT / 'deploy/staging/network-json.py'
 RENDER = ROOT / 'deploy/render-l2-node-config.sh'
+# A validator service key (49 bytes of hex) in place of the main and staging
+# configs' placeholders: no key exists for those networks yet.
+SERVICE_KEY = 'a1' * 49
 
 # (section, key, a plain value line's right-hand side) for every setting of
 # the network identity, and the validator key the wallet pins.
@@ -34,7 +37,7 @@ SETTINGS = [
     ('', 'max_anchor_age', '90'),
     ('', 'sequencing', '"validator"'),
     ('publisher', 'pubkey', '"' + 'c0' * 32 + '"'),
-    ('validator', 'pubkey', '"' + 'd3' * 32 + '"'),
+    ('validator', 'service_key', '"' + 'd3' * 49 + '"'),
 ]
 
 
@@ -55,10 +58,14 @@ def run_generator(name, config):
         return result, json.loads(network_path.read_text())
 
 
-GENERATORS = {
+SHIPPED = {
     'main': (ROOT / 'deploy/glass_coins.toml').read_text(),
     'staging': (ROOT / 'deploy/staging/glass_coins.toml').read_text(),
 }
+# Each generator's input with a service key in place of its placeholder.
+PLACEHOLDERS = {'main': 'VALIDATOR_SERVICE_KEY', 'staging': 'STAGING_VALIDATOR_SERVICE_KEY'}
+GENERATORS = {name: config.replace(f'service_key = "{PLACEHOLDERS[name]}"', f'service_key = "{SERVICE_KEY}"')
+              for name, config in SHIPPED.items()}
 
 
 def without(config, section, key):
@@ -130,7 +137,9 @@ class Generators(unittest.TestCase):
             with self.subTest(generator=name):
                 result, _ = run_generator(name, GENERATORS[name])
                 self.assertEqual(result.returncode, 0, result.stderr)
-        values = node_config.app_settings((ROOT / 'config/glass_coins.example.toml').read_text())
+        example = (ROOT / 'config/glass_coins.example.toml').read_text()
+        values = node_config.app_settings(example.replace('service_key = "VALIDATOR_SERVICE_KEY"',
+                                                          f'service_key = "{SERVICE_KEY}"'))
         self.assertEqual((values['uniqueness_window'], values['max_anchor_age']), (200, 100))
 
     def test_a_setting_in_a_form_the_reader_does_not_take_stops_every_generator(self):
@@ -196,7 +205,7 @@ class Generators(unittest.TestCase):
 
     def test_settings_set_twice_or_tables_opened_twice_stop_the_build(self):
         for name, config in GENERATORS.items():
-            for edit in [lambda c: in_section(c, 'validator', 'pubkey = "' + 'd3' * 32 + '"'),
+            for edit in [lambda c: in_section(c, 'validator', 'service_key = "' + 'd3' * 49 + '"'),
                          lambda c: in_section(c, '', 'marker = "ffff"'),
                          lambda c: c + '\n[validator]\nenable = true\n']:
                 with self.subTest(generator=name):
@@ -321,42 +330,53 @@ class Generators(unittest.TestCase):
                     self.assertEqual(network['marker'], good)
 
     def test_the_validator_key_is_the_configs_and_required(self):
-        custom = 'D3' * 32
+        custom = 'D3' * 49
         for name, config in GENERATORS.items():
-            set_key = lambda c, line: in_section(without(c, 'validator', 'pubkey'), 'validator', line)
+            set_key = lambda c, line: in_section(without(c, 'validator', 'service_key'), 'validator', line)
             with self.subTest(generator=name):
-                result, network = run_generator(name, set_key(config, f'pubkey = "{custom}"  # ours'))
+                result, network = run_generator(name, set_key(config, f'service_key = "{custom}"  # ours'))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(network['validator'], custom.lower())
                 self.assertNotEqual(network['validator'], LOCAL['validator'])
-                # 64 hex digits are not yet a key: the node parses an x-only
-                # key, and refuses an x at or above the field prime, or one
-                # no point on the curve has.
-                for broken in [None, 'pubkey = "d0d0"', 'pubkey = "L2_VALIDATOR_PUBKEY_OTHER"',
-                               'pubkey = "' + 'ff' * 32 + '"', 'pubkey = "' + 'd0' * 32 + '"',
-                               'pubkey = "L2_PUBLISHER_PUBKEY"']:
-                    edited = without(config, 'validator', 'pubkey') if broken is None else set_key(config, broken)
+                # Unset, a placeholder, a wrong length (a BIP340 key's 32
+                # bytes among them) or not hex stops the build.
+                for broken in [None, 'service_key = "d0d0"', 'service_key = "' + 'd0' * 32 + '"',
+                               'service_key = "' + 'd0' * 48 + '"', 'service_key = "' + 'd0' * 50 + '"',
+                               'service_key = "' + 'zz' * 49 + '"', 'service_key = "' + 'd0' * 49 + '#"',
+                               *(['service_key = "' + p + '"' for p in PLACEHOLDERS.values()]),
+                               'service_key = "@VALIDATOR@"', 'service_key = "L2_VALIDATOR_SERVICE_KEY"']:
+                    edited = without(config, 'validator', 'service_key') if broken is None else set_key(config, broken)
                     result, network = run_generator(name, edited)
                     self.assertNotEqual(result.returncode, 0, broken)
-                    self.assertIn('pubkey', result.stderr)
+                    self.assertIn('[validator] service_key', result.stderr)
                     self.assertEqual(network['chain'], 'local')
+
+    def test_a_shipped_placeholder_stops_the_build_with_what_to_do(self):
+        # No service key exists for main or staging: their shipped configs
+        # stop the app build, naming the setting and keygen, and leave
+        # network.json as it was.
+        for name in PLACEHOLDERS:
+            with self.subTest(generator=name):
+                result, network = run_generator(name, SHIPPED[name])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('[validator] service_key', result.stderr)
+                self.assertIn('glass node keygen', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertEqual(network['chain'], 'local')
+        # The checked-in local network.json pins the placeholder, not a key.
+        self.assertEqual(LOCAL['validator'], 'VALIDATOR_SERVICE_KEY')
 
     def test_under_validator_sequencing_the_validator_is_the_publisher(self):
         # The app pins no separate publisher key there: network.json loses
-        # the local file's. A [publisher] pubkey equal to the validator's
-        # changes nothing; any other stops the build, as the node refuses to
-        # start with it.
+        # the local file's. Any [publisher] pubkey stops the build: the
+        # validator's service key is the publisher, and a BIP340 key names
+        # no key there.
         for name in ['staging']:
             config = GENERATORS[name]
             with self.subTest(generator=name):
                 result, network = run_generator(name, config)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn('publisher_key', network)
-                same = in_section(config, 'publisher',
-                                  f'pubkey = "{node_config.setting(config, "validator", "pubkey")}"')
-                result, named = run_generator(name, same)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(named, network)
                 other = in_section(config, 'publisher', f'pubkey = "{LOCAL["publisher_key"]}"')
                 result, unchanged = run_generator(name, other)
                 self.assertNotEqual(result.returncode, 0)
@@ -367,15 +387,15 @@ class Generators(unittest.TestCase):
         # A config names its keys by placeholders until it is rendered; the
         # script takes no option that would keep a key from network.json
         # in their place.
-        template = in_section(without(GENERATORS['staging'], 'validator', 'pubkey'), 'validator',
-                              'pubkey = "L2_VALIDATOR_PUBKEY"')
+        template = in_section(without(GENERATORS['staging'], 'validator', 'service_key'), 'validator',
+                              'service_key = "L2_VALIDATOR_SERVICE_KEY"')
         with tempfile.TemporaryDirectory() as temporary:
             toml = Path(temporary) / 'glass_coins.toml'
             toml.write_text(template)
             path = Path(temporary) / 'network.json'
             path.write_text(json.dumps(LOCAL))
             for flags in [[], ['--publisher-placeholder', 'L2_PUBLISHER_PUBKEY',
-                               '--validator-placeholder', 'L2_VALIDATOR_PUBKEY']]:
+                               '--validator-placeholder', 'L2_VALIDATOR_SERVICE_KEY']]:
                 with self.subTest(flags=flags):
                     result = subprocess.run([sys.executable, str(IDENTITY), *flags, str(toml), str(path)],
                                             capture_output=True, text=True)
@@ -385,9 +405,9 @@ class Generators(unittest.TestCase):
 
 # A template as render-l2-node-config.sh takes one: the validator key, the
 # scan start height and the public host as placeholders.
-TEMPLATE = ('sequencing = "validator"\nscan_start_height = 0\n[validator]\npubkey = "L2_VALIDATOR_PUBKEY"\n'
-            '[courier]\nurl = "https://DEPLOY_HOST/courier"\n')
-RENDER_ENV = {'L2_VALIDATOR_PUBKEY': 'b0' * 32, 'L2_SCAN_START_HEIGHT': '123456', 'DEPLOY_HOST': 'l2.example'}
+TEMPLATE = ('sequencing = "validator"\nscan_start_height = 0\n[validator]\n'
+            'service_key = "L2_VALIDATOR_SERVICE_KEY"\n[courier]\nurl = "https://DEPLOY_HOST/courier"\n')
+RENDER_ENV = {'L2_VALIDATOR_SERVICE_KEY': 'b0' * 49, 'L2_SCAN_START_HEIGHT': '123456', 'DEPLOY_HOST': 'l2.example'}
 
 
 class Render(unittest.TestCase):
@@ -405,11 +425,11 @@ class Render(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(output.stat().st_mode & 0o077, 0)
             text = output.read_text()
-            self.assertIn('pubkey = "' + 'b0' * 32 + '"\n', text)
+            self.assertIn('service_key = "' + 'b0' * 49 + '"\n', text)
             self.assertIn('scan_start_height = 123456\n', text)
             self.assertIn('\nurl = "https://l2.example/courier"\n', text)
-            self.assertNotIn('L2_VALIDATOR_PUBKEY', text)
-            self.assertEqual(node_config.app_settings(text)['validator'], 'b0' * 32)
+            self.assertNotIn('L2_VALIDATOR_SERVICE_KEY', text)
+            self.assertEqual(node_config.app_settings(text)['validator'], 'b0' * 49)
         with tempfile.TemporaryDirectory() as temporary:
             result, output = self.render(Path(temporary), L2_SCAN_START_HEIGHT='4294967295')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -418,7 +438,7 @@ class Render(unittest.TestCase):
     def test_an_invalid_value_leaves_no_output(self):
         for name, value in [('L2_SCAN_START_HEIGHT', origin)
                             for origin in ['', 'abc', '-1', '01', '4294967296', '99999999999999999999']] + \
-                           [('L2_VALIDATOR_PUBKEY', bad) for bad in ['', 'aa' * 31, 'zz' * 32, 'aa' * 32 + '#']] + \
+                           [('L2_VALIDATOR_SERVICE_KEY', bad) for bad in ['', 'aa' * 48, 'zz' * 49, 'aa' * 49 + '#', 'aa' * 32]] + \
                            [('DEPLOY_HOST', bad) for bad in ['', 'Host.example', 'a/b', 'example.org-']]:
             with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as temporary:
                 result, output = self.render(Path(temporary), **{name: value})

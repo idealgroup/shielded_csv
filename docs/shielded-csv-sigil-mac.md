@@ -18,7 +18,8 @@ other Shielded CSV documents still describe the layout before this change.
 
 ## 1. Goal
 
-In v24 a sigil is authorised by a Schnorr signature alone, and the first
+At the PR's base, consensus version 24, a sigil is authorised by a
+Schnorr signature alone, and the first
 sigil published under a nullifier wins. Whoever can forge Schnorr can
 publish first under an account's nullifier and block it for good.
 
@@ -451,8 +452,8 @@ Each row has a named refusal in `morps-scsv`'s tests, but for those of
     and not by the window as of that block.
 
 Unchanged from the PR: the keys and their commitments, the tag and
-admission. Where the code departs from the PR on the Schnorr message is in
-§10 item 14.
+admission. Where the code departs from the PR on the Schnorr message, the
+receipts and the service key is in §10 items 14 and 18.
 
 ## 10. Open, and not checked
 
@@ -529,8 +530,12 @@ admission. Where the code departs from the PR on the Schnorr message is in
 10. **Lean** is untouched and does not know this layout.
 11. **Inherited from the PR:** a validator that accepts a sigil outside the
     age rule blocks the account; the Schnorr key schedule should be hardened
-    derivation; the 128-bit seed bounds the post-quantum margin; the
-    leanXMSS parameters were not reviewed.
+    derivation; the 128-bit seed bounds the post-quantum margin. The
+    leanXMSS sizes (18-byte message hash, 21-byte randomizer, 18-byte
+    parameter, 31-byte tweak hash) meet the authors' lower bounds at height
+    32, radix 256 and 20 chains, recomputed by `sizes_meet_the_security_bounds` (`glass_core::xmss`);
+    their proof, and the bound for several service keys at once, were not
+    reviewed.
 12. **Expiry of an unlanded sigil under spam** (found by the wallet's
     tests; *decided*, and built natively as `vrpc::candidate_expiry` with
     one verifier for the payee, the bridge and the sender's own dead
@@ -589,8 +594,11 @@ admission. Where the code departs from the PR on the Schnorr message is in
     it signed before this change with the tag added,
     `H(0x06 ‖ core ‖ anchor ‖ t)`, not the PR's `H_SIGN_V2`. With
     the 16-byte tag and the anchor as its count a published sigil is 152
-    bytes (§11.7). Receipts, XMSS and the PR's bundle encoding are not
-    built, and the wallet keeps one blind an account.
+    bytes (§11.7). The validator signs roots, blocks and its receipts
+    with the service key (item 18; consensus version 27). Not built: the
+    PR's bundle encoding, the L1 publisher's receipts and bundle signature
+    in the service-key form (its receipt is still BIP340), and the bridge
+    acknowledgement. The wallet keeps one blind an account.
 15. **Two copies of one wallet.** *Decided:* both copies' sigils are
     admitted, since their tags differ. An entry ahead of the wallet's own
     sigil whose tag verifies under its own MAC key is another copy's: the
@@ -613,15 +621,20 @@ admission. Where the code departs from the PR on the Schnorr message is in
     the adapter compares the wallet's core and account digests with the
     relations at only a few steps of its histories, and its coin record
     never directly.
-18. **The validator's XMSS key covers part of the tree** (*decided; not
-    built here*). The PR says computing the public root "requires all
-    $2^{32}$ leaves". A deployed key may instead be a seed and an active
-    range of whole bottom subtrees ($2^{16}$ leaves each, at least two),
-    with the top tree's other nodes filled in, as leanSig's `key_gen` does
-    at the revision the PR pins. The public key and the signature keep
-    their format and verify the same way. A leaf outside the range can
-    never sign. Under validator sequencing the key cannot be replaced, so
-    the active range is the network's lifetime in signatures.
+18. **The validator's service key covers part of the tree**
+    (*decided*). The PR says computing the public root "requires all
+    $2^{32}$ leaves". Here a key is a seed and an active range of whole
+    bottom subtrees ($2^{16}$ leaves each), written by `glass node keygen
+    --leaves START END`; the top tree's other nodes are filled in, as
+    leanSig's `key_gen` does at the revision the PR pins. The public key
+    and the signature keep the PR's format and verify the same way
+    (`glass_core::xmss`; [`consensus.md`](consensus.md), "The validator
+    key"). A leaf outside the range can never sign. The range is split
+    among roots, blocks and receipts, so receipts running out does not
+    stop the other two. Under validator sequencing the key cannot be
+    replaced, so the active range is the network's lifetime in signatures.
+    Not done: nothing gives failover instances disjoint ranges, and a key
+    whose leaf stores were lost cannot tell which leaves it has used.
 19. **A published leaf from another block of the same nullifier** is
     refused by the link: its head carries another ordinal (the contested
     history's forgery `another block`, item 2).

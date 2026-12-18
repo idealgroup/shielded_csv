@@ -43,7 +43,7 @@ def main():
     for template in sorted(templates.iterdir()):
         if template.suffix in (".toml", ".service", ".caddy"):
             content = template.read_text().replace("@RELEASE@", args.release)
-            content = content.replace("@PUBLISHER@", network["publisher_key"])
+            content = content.replace("@VALIDATOR@", network["validator"])
             content = content.replace("@COURIER_URL@", network["courier"])
             (args.output / template.name).write_text(content)
 

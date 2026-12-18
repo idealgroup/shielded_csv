@@ -107,14 +107,44 @@ pub struct NodeArgs {
     /// (default) or `witness` (commit-reveal). The node reads both.
     #[arg(long)]
     da_publish: Option<String>,
-    /// The root-signing key (hex) of the validator service; unset reads
-    /// `GLASS_VALIDATOR_SECRET`, then uses the fixed demo key.
-    #[arg(long)]
-    validator_secret: Option<String>,
     /// Sequencing mode: `l1` (default) or `validator`. A protocol parameter
     /// — identical on every node.
     #[arg(long)]
     sequencing: Option<String>,
+    /// An offline task instead of running the services.
+    #[command(subcommand)]
+    command: Option<NodeCommand>,
+}
+
+/// The node's offline tasks.
+#[derive(clap::Subcommand, Debug)]
+pub enum NodeCommand {
+    /// Generate the validator's service key and write its secret key file
+    /// (`[validator] service_key_file`), printing the 49-byte public key
+    /// (`[validator] service_key`). Builds every active bottom subtree, about
+    /// 82 s each in a release build, one after another.
+    Keygen(KeygenArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KeygenArgs {
+    /// The secret key file to write; refused if it exists.
+    #[arg(long)]
+    out: PathBuf,
+    /// The key's active leaves `START END` (`[validator] service_leaves`):
+    /// whole bottom subtrees of 2^16 leaves, which roots, blocks and
+    /// receipts split ([`glass_core::validator::Duties`]).
+    #[arg(long, num_args = 2, value_names = ["START", "END"])]
+    leaves: Vec<u64>,
+    /// The key's 32-byte secret seed (hex); unset reads
+    /// `GLASS_SERVICE_SEED`, which keeps it off the command line.
+    #[arg(long)]
+    seed: Option<String>,
+    /// The validator's `[validator] data_dir`, to leave the bottom subtrees
+    /// the duties sign in first cached there, so the node's first
+    /// signatures need not build them.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 /// Everything resolved from CLI + config + defaults.
@@ -122,13 +152,14 @@ struct Settings {
     da: String,
     /// The consensus every service runs, persisted with the ledger.
     consensus: Consensus,
-    /// The publisher the ledger attributes sigils to and receipts verify
-    /// under: the one publisher whose bundles count under L1 sequencing, the
-    /// validator under validator sequencing.
-    publisher_key: PublicKey,
-    /// Under validator sequencing, the validator whose signed roots carried
-    /// blocks must reproduce.
-    validator_pubkey: Option<secp256k1::XOnlyPublicKey>,
+    /// Under L1 sequencing, the one publisher whose bundles count, which
+    /// the ledger attributes sigils to and receipts verify under; `None`
+    /// under validator sequencing, where the validator is the publisher.
+    publisher_key: Option<PublicKey>,
+    /// Under validator sequencing, the validator's service key: what
+    /// carried blocks and receipts verify under, and whose service ID the
+    /// ledger attributes sigils to.
+    validator_pubkey: Option<glass_core::xmss::PublicKey>,
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
@@ -152,7 +183,7 @@ struct Settings {
     /// A validator elsewhere whose signatures the proof services relay, when
     /// this node does not run one, and the key the node pins it to: only
     /// that key's signatures are relayed.
-    validator_relay: Option<(String, secp256k1::XOnlyPublicKey)>,
+    validator_relay: Option<(String, glass_core::xmss::PublicKey)>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
@@ -170,7 +201,7 @@ impl Settings {
             NetworkId::derive(
                 &self.consensus,
                 self.marker,
-                Some(&self.publisher_key),
+                self.publisher_key.as_ref(),
                 self.validator_pubkey.as_ref(),
             )
         }
@@ -209,7 +240,7 @@ struct PublisherSettings {
     key: Option<PublisherKey>,
     /// Under validator sequencing, the co-located validator's key, which
     /// signs receipts and blocks, and the minimum time between blocks.
-    sequencing: Option<(ValidatorKey, Duration)>,
+    sequencing: Option<(Arc<ValidatorKey>, Duration)>,
 }
 
 struct VrpcSettings {
@@ -228,8 +259,8 @@ struct ArchiveSettings {
 
 struct ValidatorSettings {
     addr: String,
-    /// The key this validator signs roots with.
-    key: ValidatorKey,
+    /// The process's one validator key, which signs roots.
+    key: Arc<ValidatorKey>,
 }
 
 struct CourierSettings {
@@ -243,9 +274,9 @@ struct CourierSettings {
 const MAINNET_DA: &str = "bitcoin";
 
 /// Secret keys anyone with the repository has: the fixed demo keys a role
-/// falls back to without one of its own (validator `0x11…`, publisher
-/// `0x22…`, bridge `0x33…`), and the keys the shipped configs, examples and
-/// tests use (`0x44…`, `0x07…`, and the Mutinynet test wallet
+/// falls back to without one of its own (publisher `0x22…`, bridge
+/// `0x33…`), and the keys the shipped configs, examples and tests use
+/// (`0x11…`, `0x44…`, `0x07…`, and the Mutinynet test wallet
 /// `1234567890abcdef…`). Fine on a test chain; on mainnet a DA key among
 /// them is a wallet anyone can drain, and a signing key among them lets
 /// anyone sign for the network, so `da = "bitcoin"` refuses all of them.
@@ -273,14 +304,17 @@ fn public_test_keys<K>(key: impl Fn(SecretKey) -> K) -> impl Iterator<Item = K> 
 ///
 /// - `da_publish = "annex"`: Bitcoin Core does not relay a non-empty annex,
 ///   so no publication would ever leave the node's own mempool.
-/// - Any key of [`PUBLIC_TEST_SECRETS`], for any role: the DA funding key,
-///   the validator's, the publisher's (including its demo default under L1
+/// - Any key of [`PUBLIC_TEST_SECRETS`], for any Schnorr role: the DA
+///   funding key, the publisher's (including its demo default under L1
 ///   sequencing) and the bridge's (including its demo default), and the
-///   public key of one pinned as the network's validator or publisher by a
-///   node that does not sign as it. Keys are compared by their x-only
-///   public keys, which is all any role signs or pays to, so a key's
-///   negation, with the same x-only key and funding address, is refused
-///   too.
+///   public key of one pinned as the network's publisher by a node that
+///   does not sign as it. Keys are compared by their x-only public keys,
+///   which is all any role signs or pays to, so a key's negation, with the
+///   same x-only key and funding address, is refused too.
+/// - A public test service key ([`glass_core::xmss::PublicKey::is_public_test_key`]) as the
+///   validator's `[validator] service_key`, signing or pinned. The key has
+///   no demo default, and a build without `testing` reads no sparse test
+///   key from its key file ([`glass_core::xmss::SecretKey::from_bytes`]).
 /// - `[bridge] payout_secret`: the bridge would pay real bitcoin for coins
 ///   that are demo issuance, backed by nothing.
 /// - A `[bitcoind] url` that is not on the loopback interface: JSON-RPC is
@@ -306,34 +340,24 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
     {
         refuse("the DA funding key is a public demo or test key, which anyone can spend from")?;
     }
-    if let Some(validator) = &settings.validator
-        && public_test_keys(ValidatorKey::new).any(|key| key.public() == validator.key.public())
+    if let Some(publisher) = &settings.publisher
+        && let Some(key) = &publisher.key
+        && public_test_keys(PublisherKey::new).any(|demo| demo.public() == key.public())
     {
-        refuse("[validator] secret is a public demo or test key")?;
+        refuse("[publisher] secret is unset or a public demo or test key")?;
     }
-    if let Some(publisher) = &settings.publisher {
-        if let Some(key) = &publisher.key
-            && public_test_keys(PublisherKey::new).any(|demo| demo.public() == key.public())
-        {
-            refuse("[publisher] secret is unset or a public demo or test key")?;
-        }
-        if let Some((key, _)) = &publisher.sequencing
-            && public_test_keys(ValidatorKey::new).any(|demo| demo.public() == key.public())
-        {
-            refuse("[validator] secret is a public demo or test key")?;
-        }
-    }
-    // A node that does not sign pins the network's signers by their public
-    // keys; a demo key there makes a network anyone can sign for.
-    let pinned_validators = (settings.validator_pubkey.iter())
-        .chain(settings.validator_relay.iter().map(|(_, key)| key));
-    for pinned in pinned_validators {
-        if public_test_keys(ValidatorKey::new).any(|demo| demo.public() == *pinned) {
-            refuse("[validator] pubkey is a public demo or test key")?;
-        }
-    }
-    if public_test_keys(PublisherKey::new).any(|demo| demo.public() == settings.publisher_key) {
+    // A node that does not sign pins the network's publisher by its public
+    // key; a demo key there makes a network anyone can sign for.
+    if public_test_keys(PublisherKey::new).any(|demo| Some(demo.public()) == settings.publisher_key)
+    {
         refuse("[publisher] pubkey is a public demo or test key")?;
+    }
+    // The validator's service key, pinned by every node of the network.
+    if (settings.validator_pubkey.iter())
+        .chain(settings.validator_relay.iter().map(|(_, key)| key))
+        .any(|key| key.is_public_test_key())
+    {
+        refuse("[validator] service_key is a public test service key")?;
     }
     if let Some(bridge) = &settings.bridge {
         if bridge.payout_key.is_some() {
@@ -376,7 +400,7 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
 /// or on the command line.
 const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
 const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
-const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
+const SERVICE_SEED_ENV: &str = "GLASS_SERVICE_SEED";
 const BRIDGE_PAYOUT_SECRET_ENV: &str = "GLASS_BRIDGE_PAYOUT_SECRET";
 
 /// The secret in environment variable `name`, for a service that is enabled.
@@ -400,20 +424,19 @@ fn validate_payout_funding_key(da_key: SecretKey, payout_key: SecretKey) -> anyh
     Ok(())
 }
 
-/// The publisher's protocol identity: what ingest attributes accepted
-/// sigils to and what receipts verify under. Under L1 sequencing it is a
-/// key of its own, which signs bundles, separate from both the DA funding
-/// key (`secret`) and the root-signing `[validator] secret`. Under
-/// validator sequencing the validator is the publisher: its key is the
-/// identity, and `[publisher] secret` is not read.
+/// The L1 publisher's protocol identity: what ingest attributes accepted
+/// sigils to and what receipts verify under, a key of its own, which signs
+/// bundles and receipts, separate from the DA funding key (`secret`) and
+/// the validator's service key. Under validator sequencing the validator
+/// is the publisher, and `[publisher]`'s keys are not read: `None`.
 ///
-/// Returns the identity and, under L1 sequencing, the key that signs as it.
+/// Returns the identity and the key that signs as it.
 fn resolve_publisher(
     file: &Config,
-    validator_pubkey: Option<secp256k1::XOnlyPublicKey>,
-) -> anyhow::Result<(PublicKey, Option<PublisherKey>)> {
-    match validator_pubkey {
-        None => {
+    sequencing: Sequencing,
+) -> anyhow::Result<Option<(PublicKey, PublisherKey)>> {
+    match sequencing {
+        Sequencing::L1 => {
             let publisher_secret = match file
                 .publisher
                 .secret
@@ -453,22 +476,9 @@ fn resolve_publisher(
                      the one publisher whose bundles the ledger accepts"
                 ),
             };
-            Ok((publisher_key, Some(signer)))
+            Ok(Some((publisher_key, signer)))
         }
-        Some(validator) => {
-            let validator = PublicKey(validator);
-            if let Some(hex) = file.publisher.pubkey.as_deref()
-                && parse_publisher_pubkey(hex)? != validator
-            {
-                anyhow::bail!(
-                    "[publisher] pubkey is not the validator's public key: under validator \
-                     sequencing the validator is the publisher, so [publisher] pubkey must equal \
-                     [validator] pubkey ({}) or be left unset",
-                    hex::encode(validator.to_bytes())
-                );
-            }
-            Ok((validator, None))
-        }
+        Sequencing::Validator => Ok(None),
     }
 }
 
@@ -478,15 +488,102 @@ fn parse_publisher_pubkey(hex: &str) -> anyhow::Result<PublicKey> {
         .context("parsing [publisher] pubkey as an x-only key")
 }
 
-fn validate_validator_pin(secret: SecretKey, pinned: Option<&str>) -> anyhow::Result<()> {
-    if let Some(pinned) = pinned {
-        let pinned = secp256k1::XOnlyPublicKey::from_str(pinned)
-            .context("parsing [validator] pubkey as an x-only key")?;
-        anyhow::ensure!(
-            pinned == ValidatorKey::new(secret).public(),
-            "[validator] pubkey does not match [validator] secret"
-        );
+fn parse_service_key(hex: &str) -> anyhow::Result<glass_core::xmss::PublicKey> {
+    let bytes = hex::decode(hex).context("parsing [validator] service_key as hex")?;
+    glass_core::xmss::PublicKey::from_bytes(&bytes)
+        .map_err(|e| anyhow::anyhow!("parsing [validator] service_key: {e}"))
+}
+
+/// The validator's one key: the service key `[validator] service_key_file` holds
+/// (written by `glass node keygen`), which must be `[validator]
+/// service_key` over `[validator] service_leaves`, signing each duty through
+/// its leaf store in `[validator] data_dir`.
+fn open_validator_key(
+    section: &crate::config::ValidatorSection,
+) -> anyhow::Result<Arc<ValidatorKey>> {
+    use glass_core::validator::Duties;
+    let path = section.service_key_file.as_ref().context(
+        "[validator] service_key_file is required to run the validator: write it with `glass node keygen`",
+    )?;
+    let service = crate::validator::read_key_file(path)
+        .with_context(|| format!("reading [validator] service_key_file {}", path.display()))?;
+    let pinned = parse_service_key(section.service_key.as_deref().context(
+        "[validator] service_key is required to run the validator: the key file is checked \
+         against it",
+    )?)?;
+    anyhow::ensure!(
+        service.public_key() == pinned,
+        "[validator] service_key_file holds another key than [validator] service_key"
+    );
+    let [start, end] = section
+        .service_leaves
+        .context("[validator] service_leaves = [start, end] is required to run the validator")?;
+    anyhow::ensure!(
+        service.active() == (start..end),
+        "[validator] service_key_file is active over leaves {:?}, not [validator] service_leaves {:?}",
+        service.active(),
+        start..end
+    );
+    let dir = section
+        .data_dir
+        .as_ref()
+        .context("[validator] data_dir is required: it keeps the duties' leaf stores")?;
+    let duties = Duties::of(start..end)
+        .map_err(|_| anyhow::anyhow!("[validator] service_leaves is too small to split by duty"))?;
+    let stores = crate::validator::key_file_stores(path, dir, &pinned, &duties)
+        .context("opening the validator's leaf stores")?;
+    let cache = service.share();
+    let key = ValidatorKey::new(service, stores)
+        .map(Arc::new)
+        .map_err(|_| anyhow::anyhow!("[validator] service_leaves does not fit the key"))?;
+    crate::validator::keep_subtrees(&key, cache, dir.clone());
+    Ok(key)
+}
+
+/// `glass node keygen`: the service key of the seed over the leaves,
+/// written to its secret key file; the public key printed.
+fn keygen(args: KeygenArgs) -> anyhow::Result<()> {
+    let seed: [u8; 32] = hex::decode(
+        args.seed
+            .or_else(|| std::env::var(SERVICE_SEED_ENV).ok())
+            .context("a seed is required: --seed or GLASS_SERVICE_SEED")?,
+    )
+    .ok()
+    .and_then(|bytes| bytes.try_into().ok())
+    .context("the seed must be 32 bytes of hex")?;
+    let [start, end] = args.leaves[..] else {
+        anyhow::bail!("--leaves takes START END");
+    };
+    let duties = glass_core::validator::Duties::of(start..end)
+        .map_err(|_| anyhow::anyhow!("--leaves is too small to split by duty"))?;
+    let began = std::time::Instant::now();
+    let key = glass_core::xmss::SecretKey::generate(&seed, start..end)
+        .map_err(|_| anyhow::anyhow!("--leaves must be whole subtrees of 2^16 leaves"))?;
+    crate::validator::write_key_file(&args.out, &key)
+        .with_context(|| format!("writing {}", args.out.display()))?;
+    if let Some(dir) = &args.data_dir {
+        std::fs::create_dir_all(dir).context("creating --data-dir")?;
+        // The subtree each duty signs in first.
+        let firsts: std::collections::BTreeSet<u64> =
+            [duties.roots, duties.blocks, duties.receipts]
+                .into_iter()
+                .map(|range| range.start >> (glass_core::xmss::GLASS_HEIGHT / 2))
+                .collect();
+        for index in firsts {
+            let bytes = key.subtree(index).expect("an active subtree");
+            crate::validator::write_subtree(dir, index, &bytes)
+                .with_context(|| format!("caching bottom subtree {index} in {}", dir.display()))?;
+        }
     }
+    eprintln!(
+        "wrote {} in {:.1} s; set [validator] service_key_file to it, service_leaves = [{start}, {end}], and",
+        args.out.display(),
+        began.elapsed().as_secs_f64()
+    );
+    println!(
+        "service_key = \"{}\"",
+        hex::encode(key.public_key().to_bytes())
+    );
     Ok(())
 }
 
@@ -566,12 +663,18 @@ fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<Stri
              sequences no blocks, and bundles go out every [publisher] interval seconds"
         ));
     }
-    if file.publisher.secret.is_some() && sequencing == Sequencing::Validator {
-        ignored.push(
-            "[publisher] secret is not used under validator sequencing: the validator is the \
-             publisher, and its key signs receipts and blocks"
-                .to_string(),
-        );
+    if sequencing == Sequencing::Validator {
+        for (set, name) in [
+            (file.publisher.secret.is_some(), "secret"),
+            (file.publisher.pubkey.is_some(), "pubkey"),
+        ] {
+            if set {
+                ignored.push(format!(
+                    "[publisher] {name} is not used under validator sequencing: the validator \
+                     is the publisher, and its service key signs receipts and blocks"
+                ));
+            }
+        }
     }
     if let Some(retention) = file.vrpc.retention
         && file.vrpc.enable.unwrap_or(false)
@@ -586,6 +689,9 @@ fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<Stri
 }
 
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
+    if let Some(NodeCommand::Keygen(args)) = opts.command {
+        return keygen(args);
+    }
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
     let genesis_deposit = file.genesis_deposit()?;
@@ -607,39 +713,6 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         eprintln!("warning: {ignored}");
     }
 
-    let validator_secret = opts
-        .validator_secret
-        .or_else(|| file.validator.secret.clone())
-        .or_else(|| secret_from_env(VALIDATOR_SECRET_ENV, file.validator.enable));
-    if validator_secret.is_some() && !file.validator.enable.unwrap_or(false) {
-        anyhow::bail!(
-            "a validator secret is set but the validator is not enabled — set `enable = true` \
-             in the [validator] section, or remove the secret"
-        );
-    }
-    let validator_secret = match validator_secret {
-        Some(hex) => {
-            SecretKey::from_str(&hex).context("parsing [validator] secret as a hex key")?
-        }
-        None => {
-            if sequencing == Sequencing::Validator && file.validator.enable.unwrap_or(false) {
-                anyhow::bail!(
-                    "[validator] secret is required for validator sequencing: the demo key must not sign blocks or receipts"
-                );
-            }
-            if file.validator.enable.unwrap_or(false) {
-                eprintln!(
-                    "warning: [validator] secret is not set, so the validator signs roots with \
-                     the public demo key; anyone with the repository can sign roots that wallets \
-                     pinning this validator accept. Set [validator] secret to a private key."
-                );
-            }
-            SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid")
-        }
-    };
-    if file.validator.enable.unwrap_or(false) {
-        validate_validator_pin(validator_secret, file.validator.pubkey.as_deref())?;
-    }
     if file.validator.url.is_some() && file.validator.enable.unwrap_or(false) {
         anyhow::bail!(
             "[validator] url names a validator elsewhere, but this node runs the validator \
@@ -653,13 +726,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // identity signatures are made under does not commit its key.
     let validator_relay = match &file.validator.url {
         Some(url) => {
-            let hex = file.validator.pubkey.as_deref().context(
-                "[validator] pubkey is required with [validator] url: the node relays only \
-                 signatures made by the validator key it pins",
+            let hex = file.validator.service_key.as_deref().context(
+                "[validator] service_key is required with [validator] url: the node relays \
+                 only signatures made by the validator key it pins",
             )?;
-            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
-                .context("parsing [validator] pubkey as an x-only key")?;
-            Some((url.clone(), pinned))
+            Some((url.clone(), parse_service_key(hex)?))
         }
         None => None,
     };
@@ -675,19 +746,18 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                      validator — set `enable = true` in the [validator] section"
                 );
             }
-            Some(if validator_enabled {
-                ValidatorKey::new(validator_secret).public()
-            } else {
-                let hex = file.validator.pubkey.as_deref().context(
-                    "[validator] pubkey is required under validator sequencing on a node that \
-                     does not run the validator: carried blocks count only if it signed them",
-                )?;
-                secp256k1::XOnlyPublicKey::from_str(hex)
-                    .context("parsing [validator] pubkey as an x-only key")?
-            })
+            let hex = file.validator.service_key.as_deref().context(
+                "[validator] service_key is required under validator sequencing: carried \
+                 blocks count only if it signed them, and the network identity names it",
+            )?;
+            Some(parse_service_key(hex)?)
         }
     };
-    let (publisher_key, publisher_signer) = resolve_publisher(&file, validator_pubkey)?;
+    let (publisher_key, publisher_signer) = resolve_publisher(&file, sequencing)?.unzip();
+    // Last of the validator's checks: it reads the key file.
+    let validator_key = validator_enabled
+        .then(|| open_validator_key(&file.validator))
+        .transpose()?;
     let bundle = file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS);
     if bundle == 0 || bundle > MAX_BUNDLE_SIGILS {
         anyhow::bail!(
@@ -978,7 +1048,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 data_dir: file.publisher.data_dir,
                 key: publisher_signer,
                 sequencing: (sequencing == Sequencing::Validator)
-                    .then(|| (ValidatorKey::new(validator_secret), block_time)),
+                    .then(|| validator_key.clone().map(|key| (key, block_time)))
+                    .flatten(),
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
@@ -1006,7 +1077,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .validator
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8120".into()),
-                key: ValidatorKey::new(validator_secret),
+                key: validator_key.clone().expect("built when enabled"),
             }),
         validator_relay,
         courier,
@@ -1076,8 +1147,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     }
     if let Some(validator) = &settings.validator {
         println!(
-            "node validator pubkey: {} (clients pin roots to this)",
-            hex::encode(validator.key.public().serialize())
+            "node validator service key: {} (clients pin roots to this)",
+            hex::encode(validator.key.service_key().to_bytes())
         );
     }
 
@@ -1450,7 +1521,7 @@ fn build_services<D: NullifierDa>(
             marker: settings.marker,
             unbound_for_testing: settings.unbound_for_testing,
             scan_start_height: settings.scan_start_height,
-            publisher: Some(settings.publisher_key),
+            publisher: settings.publisher_key,
             validator: settings.validator_pubkey,
             genesis_deposit: settings.genesis_deposit,
             ..Vrpc::ledger_config(vrpc_config)
@@ -1577,7 +1648,7 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
 ) -> anyhow::Result<SharedPublisher<D, S>> {
     let mut publisher = Publisher::with_ledger(da, config, settings.key.clone(), ledger);
     if let Some((key, _)) = &settings.sequencing {
-        publisher = publisher.sequencing_with(key.clone());
+        publisher = publisher.sequencing_with(Arc::clone(key));
     }
     if let Some(dir) = data_dir {
         if let Err(error) = publisher.persist(dir) {
@@ -1612,7 +1683,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         marker: settings.marker,
         unbound_for_testing: settings.unbound_for_testing,
         scan_start_height: settings.scan_start_height,
-        publisher: Some(settings.publisher_key),
+        publisher: settings.publisher_key,
         validator: settings.validator_pubkey,
         genesis_deposit: settings.genesis_deposit,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
@@ -1969,7 +2040,7 @@ async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> any
         }
         if services.committer.cursor().await.is_none() {
             services.index.mark_caught_up(asked);
-            return Ok(());
+            return check_block_store(services).await;
         }
         if !D::MAY_LAG {
             return Err(StaleScan(
@@ -1994,7 +2065,18 @@ async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> any
     )
     .await?;
     mark_caught_up(services, asked).await;
-    Ok(())
+    check_block_store(services).await
+}
+
+/// `Publisher::check_block_store` against the ledger as the DA rebuilt it
+/// ([`catch_up`]), before the sequencing loop signs a block.
+async fn check_block_store<D: NullifierDa>(services: &Services<D>) -> anyhow::Result<()> {
+    let checked = match &services.publisher {
+        Some(PubHandle::Pruned(p)) => p.lock().await.check_block_store(),
+        Some(PubHandle::Full(p)) => p.lock().await.check_block_store(),
+        None => Ok(()),
+    };
+    checked.map_err(|why| anyhow::anyhow!("refusing to sequence: {why}"))
 }
 
 /// Record that the history holds every block the DA chain carried at
@@ -3001,10 +3083,13 @@ where
     // over their root: this node's own when it runs the validator, else the
     // one at `[validator] url`, if any.
     let attestations = match (&services.validator, &s.validator) {
-        (Some(ledger), Some(cfg)) => Attestations::local(cfg.key.clone(), ledger.clone()),
+        (Some(ledger), Some(cfg)) => Attestations::local(Arc::clone(&cfg.key), ledger.clone()),
         _ => match &s.validator_relay {
             Some((url, validator)) => {
-                println!("proofs relay the signatures of the validator {validator} at {url}");
+                println!(
+                    "proofs relay the signatures of the validator {} at {url}",
+                    hex::encode(validator.to_bytes())
+                );
                 Attestations::remote(url, *validator, s.consensus, s.marker, s.network())
             }
             None => Attestations::None,
@@ -3042,7 +3127,7 @@ where
         }
     }
     if let (Some(ledger), Some(cfg)) = (&services.validator, &s.validator) {
-        let (key, ledger, addr) = (cfg.key.clone(), ledger.clone(), cfg.addr.clone());
+        let (key, ledger, addr) = (Arc::clone(&cfg.key), ledger.clone(), cfg.addr.clone());
         println!("validator listening on http://{addr}");
         set.spawn(async move { validator_server::serve(key, ledger, &addr).await });
     }
@@ -3052,7 +3137,11 @@ where
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
         // The publisher signs receipts: under validator sequencing that is
         // the validator.
-        let receipt_key = s.publisher_key;
+        let receipt_key = match (s.validator_pubkey, s.publisher_key) {
+            (Some(validator), _) => glass_core::claim::sigil::ReceiptKey::Validator(validator),
+            (None, Some(publisher)) => glass_core::claim::sigil::ReceiptKey::L1(publisher),
+            (None, None) => unreachable!("L1 sequencing pins a publisher"),
+        };
         let config = BridgeConfig {
             key: cfg.key.clone(),
             receipt_key,
@@ -3619,6 +3708,7 @@ mod tests {
             .unwrap();
             async move {
                 let result = run(NodeArgs {
+                    command: None,
                     config: Some(path.clone()),
                     da: None,
                     da_publish: None,
@@ -3627,7 +3717,6 @@ mod tests {
                     secret: None,
                     marker: None,
                     scan_start_height: None,
-                    validator_secret: None,
                     sequencing: None,
                 })
                 .await;
@@ -3678,6 +3767,7 @@ mod tests {
             std::fs::write(&path, format!("[publisher]\nenable = true\n{config}\n")).unwrap();
             async move {
                 let result = run(NodeArgs {
+                    command: None,
                     config: Some(path.clone()),
                     da: None,
                     da_publish: None,
@@ -3686,7 +3776,6 @@ mod tests {
                     secret: None,
                     marker: None,
                     scan_start_height: None,
-                    validator_secret: None,
                     sequencing: None,
                 })
                 .await;
@@ -3753,7 +3842,7 @@ mod tests {
     /// bitcoind which chain it follows.
     #[tokio::test]
     async fn mainnet_refuses_what_is_unsafe_there() {
-        const OK: &str = r#"
+        const BASE: &str = r#"
 da = "bitcoin"
 da_publish = "witness"
 secret = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
@@ -3762,10 +3851,54 @@ sequencing = "validator"
 url = "http://127.0.0.1:1"
 [publisher]
 enable = true
-[validator]
-enable = true
-secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
 "#;
+        // The validator's service key: a key file of a key no test key is,
+        // read without building its bottom subtree, so its root there is
+        // not the PRF's (it gets no further than the chain question).
+        let dir = std::env::temp_dir().join(format!("glass-node-mainnet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("service.key");
+        let parameter: Vec<u8> = (1..=18).collect();
+        let bytes = [
+            &b"GLXSKEY1\0"[..],
+            &[0x5e; 32],
+            &parameter,
+            &0u64.to_le_bytes(),
+            &65536u64.to_le_bytes(),
+            &[7; 31],
+        ]
+        .concat();
+        std::fs::write(&key_file, bytes).unwrap();
+        let service_key = crate::validator::read_key_file(&key_file).unwrap();
+        let validator_with =
+            |key: &glass_core::xmss::SecretKey, file: &std::path::Path, leaves: &str| {
+                format!(
+                    "[validator]\nenable = true\nservice_key = \"{}\"\nservice_key_file = \"{}\"\n\
+                 service_leaves = {leaves}\ndata_dir = \"{}\"\n",
+                    hex::encode(key.public_key().to_bytes()),
+                    file.display(),
+                    file.with_extension("leaves").display(),
+                )
+            };
+        let ok = format!(
+            "{BASE}{}",
+            validator_with(&service_key, &key_file, "[0, 65536]")
+        );
+        // A public test service key, signing (this test build reads its key
+        // file) or pinned by a node that does not sign.
+        let test_key = glass_core::xmss::SecretKey::sparse_for_testing(5, 0..4).unwrap();
+        let test_key_file = dir.join("test-service.key");
+        crate::validator::write_key_file(&test_key_file, &test_key).unwrap();
+        let test_service_key = format!(
+            "{BASE}{}",
+            validator_with(&test_key, &test_key_file, "[0, 4]")
+        );
+        let pinned_test_service_key = format!(
+            "{}[validator]\nservice_key = \"{}\"\n[vrpc]\nenable = true\n",
+            BASE.replace("[publisher]\nenable = true\n", ""),
+            hex::encode(test_key.public_key().to_bytes()),
+        );
         let run_with = |config: String, name: &str| {
             let path = std::env::temp_dir().join(format!(
                 "glass-node-mainnet-{name}-{}.toml",
@@ -3773,6 +3906,7 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             ));
             std::fs::write(&path, config).unwrap();
             let args = NodeArgs {
+                command: None,
                 config: Some(path.clone()),
                 da: None,
                 da_publish: None,
@@ -3781,7 +3915,6 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
                 secret: None,
                 marker: None,
                 scan_start_height: None,
-                validator_secret: None,
                 sequencing: None,
             };
             async move {
@@ -3801,75 +3934,45 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             hex::encode(key.negate().secret_bytes())
         };
         let demo = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let demo_validator = hex::encode(ValidatorKey::new(demo).public().serialize());
         let demo_publisher = hex::encode(PublisherKey::new(demo).public().to_bytes());
+        // Under L1 sequencing, with no validator.
+        let l1 = BASE.replace("sequencing = \"validator\"\n", "");
         for (name, config, refusal) in [
             (
                 "annex",
-                OK.replace("da_publish = \"witness\"\n", ""),
+                ok.replace("da_publish = \"witness\"\n", ""),
                 "da_publish is \"annex\"",
             ),
             (
                 "test-da-key",
-                OK.replace(&"5a".repeat(32), &test_key),
+                ok.replace(&"5a".repeat(32), &test_key),
                 "the DA funding key is a public demo or test key",
             ),
             (
                 "negated-test-da-key",
-                OK.replace(&"5a".repeat(32), &negated(&test_key)),
+                ok.replace(&"5a".repeat(32), &negated(&test_key)),
                 "the DA funding key is a public demo or test key",
             ),
             (
-                "negated-demo-validator-key",
-                OK.replace(&"5b".repeat(32), &negated(&"11".repeat(32))),
-                "[validator] secret is a public demo or test key",
-            ),
-            (
-                "demo-validator-key",
-                OK.replace(&"5b".repeat(32), &"11".repeat(32)),
-                "[validator] secret is a public demo or test key",
-            ),
-            (
                 "demo-publisher-key",
-                OK.replace("sequencing = \"validator\"\n", "")
-                    .replace("[validator]\nenable = true\n", "[validator]\n")
-                    .replace(&format!("secret = \"{}\"\n", "5b".repeat(32)), ""),
+                l1.clone(),
                 "[publisher] secret is unset or a public demo or test key",
-            ),
-            (
-                "demo-validator-pubkey",
-                format!(
-                    "{}[vrpc]\nenable = true\n",
-                    OK.replace("[publisher]\nenable = true\n", "").replace(
-                        &format!("enable = true\nsecret = \"{}\"\n", "5b".repeat(32)),
-                        &format!("pubkey = \"{demo_validator}\"\n"),
-                    )
-                ),
-                "[validator] pubkey is a public demo or test key",
             ),
             (
                 "demo-publisher-pubkey",
                 format!(
                     "{}[vrpc]\nenable = true\n",
-                    OK.replace("sequencing = \"validator\"\n", "")
-                        .replace(
-                            "[publisher]\nenable = true\n",
-                            &format!("[publisher]\npubkey = \"{demo_publisher}\"\n"),
-                        )
-                        .replace(
-                            &format!(
-                                "[validator]\nenable = true\nsecret = \"{}\"\n",
-                                "5b".repeat(32)
-                            ),
-                            "",
-                        )
+                    l1.replace(
+                        "[publisher]\nenable = true\n",
+                        &format!("[publisher]\npubkey = \"{demo_publisher}\"\n"),
+                    )
                 ),
                 "[publisher] pubkey is a public demo or test key",
             ),
             (
                 "bridge-payouts",
                 format!(
-                    "{OK}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
+                    "{ok}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
                      \"http://127.0.0.1:8160\"\nsecret = \"{}\"\npayout_secret = \"{}\"\n",
                     "5c".repeat(32),
                     "5d".repeat(32)
@@ -3879,15 +3982,25 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
             (
                 "demo-bridge-key",
                 format!(
-                    "{OK}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
+                    "{ok}[vrpc]\nenable = true\n[bridge]\nenable = true\nlightning = \
                      \"http://127.0.0.1:8160\"\n"
                 ),
                 "[bridge] secret is unset or a public demo or test key",
             ),
             (
                 "remote-rpc",
-                OK.replace("127.0.0.1:1", "10.1.2.3:8332"),
+                ok.replace("127.0.0.1:1", "10.1.2.3:8332"),
                 "[bitcoind] url is not on the loopback interface",
+            ),
+            (
+                "test-service-key",
+                test_service_key,
+                "[validator] service_key is a public test service key",
+            ),
+            (
+                "pinned-test-service-key",
+                pinned_test_service_key,
+                "[validator] service_key is a public test service key",
             ),
         ] {
             let refused = run_with(config, name).await;
@@ -3897,24 +4010,34 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
                 "{name}: {refused}"
             );
         }
-        let reached = run_with(OK.to_string(), "ok").await;
+        let reached = run_with(ok, "ok").await;
         assert!(
             reached.starts_with("asking bitcoind which chain it follows"),
             "{reached}"
         );
 
-        // The deployed config, with keys of its own in place of the
-        // environment and an unreachable bitcoind, passes every refusal and
-        // the fee settings' checks, and stops at the chain question.
-        let dir = std::env::temp_dir().join(format!("glass-node-mainnet-{}", std::process::id()));
-        let deployed = include_str!("../../../deploy/glass_coins_mainnet.toml")
+        // The deployed config, with its DA key and the test service key in
+        // place of the host's and an unreachable bitcoind, passes every
+        // refusal and the fee settings' checks, and stops at the chain
+        // question.
+        let node = dir.join("node");
+        let rendered = include_str!("../../../deploy/glass_coins_mainnet.toml")
             .replace(
                 "da = \"bitcoin\"\n",
                 &format!("da = \"bitcoin\"\nsecret = \"{}\"\n", "5a".repeat(32)),
             )
             .replace(
-                "pubkey = \"L2_VALIDATOR_PUBKEY\"",
-                &format!("secret = \"{}\"", "5b".repeat(32)),
+                "/var/lib/glasscoins/mainnet-validator-key/validator.key",
+                key_file.to_str().unwrap(),
+            )
+            .replace(
+                "/var/lib/glasscoins/validator-mainnet",
+                key_file.with_extension("leaves").to_str().unwrap(),
+            )
+            // The test key file's one subtree, not the deployed range.
+            .replace(
+                "service_leaves = [0, 5242880]",
+                "service_leaves = [0, 65536]",
             )
             .replace("FAUCET_ADDRESS", &"ab".repeat(32))
             .replace("DEPLOY_HOST", "wallet.example")
@@ -3923,18 +4046,55 @@ secret = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"
                 "cookie = \"/var/lib/bitcoind/.cookie\"",
                 "user = \"u\"\npassword = \"p\"",
             )
-            .replace("/var/lib/glasscoins/node-mainnet", dir.to_str().unwrap());
+            .replace("/var/lib/glasscoins/node-mainnet", node.to_str().unwrap());
+        // Its service key placeholder, left in place, is no key.
+        let placeholder = run_with(rendered.clone(), "placeholder").await;
+        assert!(
+            placeholder.starts_with("parsing [validator] service_key"),
+            "{placeholder}"
+        );
+        let deployed = rendered.replace(
+            "service_key = \"L2_VALIDATOR_SERVICE_KEY\"",
+            &format!(
+                "service_key = \"{}\"",
+                hex::encode(service_key.public_key().to_bytes())
+            ),
+        );
         // Give the candidate the same one-use permit as an authorized
         // first install. It must reach the chain check without any reset.
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&node).unwrap();
         let candidate: Config = toml::from_str(&deployed).unwrap();
-        std::fs::write(dir.join("first-start"), candidate.nonce.unwrap()).unwrap();
+        std::fs::write(node.join("first-start"), candidate.nonce.unwrap()).unwrap();
         let reached = run_with(deployed, "deployed").await;
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             reached.starts_with("asking bitcoind which chain it follows"),
             "{reached}"
         );
+    }
+
+    /// Every public test service key is recognised by its parameter: the
+    /// sparse test keys the tests sign with (`test_service_key(n)` is one
+    /// over another range, with the same parameter), the spec's vector keys and the
+    /// repeated-byte pins of the configs and deploy tests; a key whose
+    /// parameter is not one byte repeated is not.
+    #[test]
+    fn public_test_service_keys_are_recognised() {
+        for byte in [1, 2, 3, 4, 5, 6, 7, 9, 0x60, 0x62, 0x63, 0x79] {
+            let key = glass_core::xmss::SecretKey::sparse_for_testing(byte, 0..4)
+                .unwrap()
+                .public_key();
+            assert!(key.is_public_test_key(), "{byte}");
+        }
+        for byte in [
+            "02", "11", "a1", "aa", "ab", "b0", "b1", "c3", "d0", "d3", "dd",
+        ] {
+            let key = parse_service_key(&byte.repeat(49)).unwrap();
+            assert!(key.is_public_test_key(), "{byte}");
+        }
+        let parameter: String = (1..=18u8).map(|byte| format!("{byte:02x}")).collect();
+        let generated = parse_service_key(&format!("{}{parameter}", "07".repeat(31))).unwrap();
+        assert!(!generated.is_public_test_key());
     }
 
     /// The fee settings default to 1 sat/vB up to 10, estimated for six
@@ -4008,6 +4168,7 @@ payout_secret = "{}"
         )
         .unwrap();
         let error = run(NodeArgs {
+            command: None,
             config: Some(path.clone()),
             da: None,
             da_publish: None,
@@ -4016,7 +4177,6 @@ payout_secret = "{}"
             secret: None,
             marker: None,
             scan_start_height: None,
-            validator_secret: None,
             sequencing: None,
         })
         .await
@@ -4048,6 +4208,7 @@ payout_secret = "{}"
             )
             .unwrap();
             let refused = run(NodeArgs {
+                command: None,
                 config: Some(path.clone()),
                 da: None,
                 da_publish: None,
@@ -4056,7 +4217,6 @@ payout_secret = "{}"
                 secret: None,
                 marker: None,
                 scan_start_height: None,
-                validator_secret: None,
                 sequencing: None,
             })
             .await
@@ -4080,6 +4240,7 @@ payout_secret = "{}"
                 std::env::temp_dir().join(format!("glass-node-{name}-{}.toml", std::process::id()));
             std::fs::write(&path, config).unwrap();
             let args = NodeArgs {
+                command: None,
                 config: Some(path.clone()),
                 da: None,
                 da_publish: None,
@@ -4088,7 +4249,6 @@ payout_secret = "{}"
                 secret: None,
                 marker: None,
                 scan_start_height: None,
-                validator_secret: None,
                 sequencing: None,
             };
             async move {
@@ -4097,14 +4257,24 @@ payout_secret = "{}"
                 refused
             }
         };
-        let no_secret = run_with(
+        let no_service_key = run_with(
             "sequencing = \"validator\"\n[publisher]\nenable = true\n[validator]\nenable = true\n",
-            "no-sequencer-secret",
+            "no-service-key",
         )
         .await;
-        assert!(no_secret.contains("secret is required"), "{no_secret}");
-        let mismatched = run_with("[publisher]\nenable = true\n[validator]\nenable = true\nsecret = \"1111111111111111111111111111111111111111111111111111111111111111\"\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n", "wrong-validator-pin").await;
-        assert!(mismatched.contains("pubkey does not match"), "{mismatched}");
+        assert!(
+            no_service_key.contains("service_key is required"),
+            "{no_service_key}"
+        );
+        let no_key_file = run_with(
+            "[publisher]\nenable = true\n[validator]\nenable = true\n",
+            "no-key-file",
+        )
+        .await;
+        assert!(
+            no_key_file.contains("service_key_file is required"),
+            "{no_key_file}"
+        );
         let zero_time = run_with(
             "[publisher]\nenable = true\n[validator]\nblock_time_ms = 0\n",
             "zero-block-time",
@@ -4139,7 +4309,7 @@ payout_secret = "{}"
         )
         .await;
         assert!(
-            unnamed.contains("[validator] pubkey is required"),
+            unnamed.contains("[validator] service_key is required"),
             "{unnamed}"
         );
         // A relay with no pinned key would hand wallets whatever key its
@@ -4150,7 +4320,7 @@ payout_secret = "{}"
         )
         .await;
         assert!(
-            unpinned_relay.contains("[validator] pubkey is required with [validator] url"),
+            unpinned_relay.contains("[validator] service_key is required with [validator] url"),
             "{unpinned_relay}"
         );
         let unknown = run_with(
@@ -4159,73 +4329,86 @@ payout_secret = "{}"
         )
         .await;
         assert!(unknown.contains("sequencing must be"), "{unknown}");
-        // Under validator sequencing the validator is the publisher: a
-        // `[publisher] pubkey` naming another key refuses to start.
-        let other_publisher = run_with(
-            "sequencing = \"validator\"\n[publisher]\nenable = true\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n[validator]\nenable = true\nsecret = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
-            "l2-other-publisher",
-        )
-        .await;
-        assert!(
-            other_publisher.contains("[publisher] pubkey is not the validator's public key"),
-            "{other_publisher}"
-        );
     }
 
     /// The publisher identity each mode resolves. Under L1 sequencing it is
-    /// the `[publisher]` key, which signs. Under validator sequencing it is
-    /// the validator's key: `[publisher] secret` is not read, and
-    /// `[publisher] pubkey` may be left unset or name the validator, and is
-    /// refused naming any other key.
+    /// the `[publisher]` key, which signs. Under validator sequencing there
+    /// is none: the validator's service key is the publisher, and
+    /// `[publisher]`'s keys are not read.
     #[test]
     fn the_publisher_identity_is_the_validator_under_validator_sequencing() {
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[0x11; 32]).unwrap()).public();
         let other = PublisherKey::new(SecretKey::from_slice(&[0x22; 32]).unwrap()).public();
+        let pinned = PublisherKey::new(SecretKey::from_slice(&[0x11; 32]).unwrap()).public();
         let config = |section: &str| -> Config { toml::from_str(section).unwrap() };
         let hex = |key: &PublicKey| hex::encode(key.to_bytes());
 
         for section in [
             "[publisher]\nenable = true\n".to_string(),
-            format!(
-                "[publisher]\nenable = true\npubkey = \"{}\"\n",
-                hex(&PublicKey(validator))
-            ),
+            format!("[publisher]\nenable = true\npubkey = \"{}\"\n", hex(&other)),
             // Not a key at all: a secret that is never read is never parsed.
             "[publisher]\nenable = true\nsecret = \"not a key\"\n".to_string(),
             "[vrpc]\nenable = true\n".to_string(),
         ] {
-            let (identity, signer) = resolve_publisher(&config(&section), Some(validator))
+            let resolved = resolve_publisher(&config(&section), Sequencing::Validator)
                 .unwrap_or_else(|e| panic!("{section}: {e}"));
-            assert_eq!(identity, PublicKey(validator), "{section}");
-            assert!(signer.is_none(), "{section}");
+            assert!(resolved.is_none(), "{section}");
         }
-        let refused = resolve_publisher(
-            &config(&format!("[publisher]\npubkey = \"{}\"\n", hex(&other))),
-            Some(validator),
-        )
-        .err()
-        .expect("another publisher key is refused")
-        .to_string();
-        assert!(
-            refused.contains("must equal [validator] pubkey"),
-            "{refused}"
-        );
 
         // Under L1 sequencing the publisher has a key of its own.
         let (identity, signer) =
-            resolve_publisher(&config("[publisher]\nenable = true\n"), None).unwrap();
+            resolve_publisher(&config("[publisher]\nenable = true\n"), Sequencing::L1)
+                .unwrap()
+                .unwrap();
         assert_eq!(identity, other, "the demo key when no secret is set");
-        assert_eq!(signer.unwrap().public(), other);
+        assert_eq!(signer.public(), other);
         let (identity, _) = resolve_publisher(
-            &config(&format!(
-                "[publisher]\npubkey = \"{}\"\n",
-                hex(&PublicKey(validator))
-            )),
-            None,
+            &config(&format!("[publisher]\npubkey = \"{}\"\n", hex(&pinned))),
+            Sequencing::L1,
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(identity, PublicKey(validator));
-        assert!(resolve_publisher(&config("[vrpc]\nenable = true\n"), None).is_err());
+        assert_eq!(identity, pinned);
+        assert!(resolve_publisher(&config("[vrpc]\nenable = true\n"), Sequencing::L1).is_err());
+    }
+
+    /// Startup opens the validator from its key file, and refuses a file
+    /// holding another key than `[validator] service_key`, or another range
+    /// than `[validator] service_leaves`.
+    #[test]
+    fn startup_refuses_a_key_file_for_another_key_or_range() {
+        // A small sparse key: reading a key file builds its listed leaves.
+        let test_service_key =
+            |byte| glass_core::xmss::SecretKey::sparse_for_testing(byte, 0..4).unwrap();
+        let dir = std::env::temp_dir().join(format!("glass-key-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("service.key");
+        crate::validator::write_key_file(&file, &test_service_key(5)).unwrap();
+        let section = |key: u8, leaves: [u64; 2]| -> crate::config::ValidatorSection {
+            toml::from_str(&format!(
+                "service_key = \"{}\"\nservice_key_file = \"{}\"\nservice_leaves = {leaves:?}\n\
+                 data_dir = \"{}\"\n",
+                hex::encode(test_service_key(key).public_key().to_bytes()),
+                file.display(),
+                dir.join("leaves").display(),
+            ))
+            .unwrap()
+        };
+        let whole = [0, 4];
+        let key = open_validator_key(&section(5, whole)).unwrap();
+        assert_eq!(key.service_key(), test_service_key(5).public_key());
+        drop(key);
+        let other = open_validator_key(&section(6, whole))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(other.contains("another key"), "{other}");
+        let range = open_validator_key(&section(5, [0, 8]))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(range.contains("service_leaves"), "{range}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -4582,15 +4765,15 @@ payout_secret = "{}"
         use crate::publisher::{Publisher, PublisherConfig};
         use glass_core::testing::test_validator;
         let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
-        let validator = test_validator();
+        let validator = std::sync::Arc::new(test_validator());
         let da = MemoryDa::default();
-        let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
+        let follower = scanning_node_under(&da, consensus, Some(validator.service_key())).await;
 
         let ledger =
             glass_core::ledger::share(Ledger::<glass_core::ledger::Pruned>::new(LedgerConfig {
                 consensus,
                 publisher: Some(test_publisher().public()),
-                validator: Some(validator.public()),
+                validator: Some(validator.service_key()),
                 ..LedgerConfig::new(200)
             }));
         let mut publisher = Publisher::with_ledger(
@@ -4604,19 +4787,22 @@ payout_secret = "{}"
             None,
             ledger.clone(),
         )
-        .sequencing_with(validator.clone());
+        .sequencing_with(std::sync::Arc::clone(&validator));
         let receipt = publisher.submit(sigil(1)).unwrap();
-        assert!(glass_core::claim::sigil::verify_receipt(
-            &glass_core::resource::id::PublicKey(validator.public()),
-            &sigil(1),
-            &receipt
-        ));
+        let anchor = ledger.lock().unwrap().ledger_ref_at(sigil(1).anchor);
+        assert!(
+            glass_core::claim::sigil::ReceiptKey::Validator(validator.service_key()).verify(
+                &sigil(1),
+                &anchor.unwrap(),
+                &receipt
+            )
+        );
         publisher.submit(sigil(2)).unwrap();
         let block = publisher.sequence().expect("a block");
         assert_eq!(block.sigils.len(), 2);
         let signed = ledger.lock().unwrap().root();
         assert_eq!(block.root, signed);
-        assert!(validator.attest(&ledger.lock().unwrap(), &signed).is_some());
+        assert!(validator.attest(&ledger.lock().unwrap(), &signed).is_ok());
         let before = da.tip_height().await.unwrap();
         assert_eq!(before, None, "nothing posted yet");
 
@@ -4641,16 +4827,22 @@ payout_secret = "{}"
         use glass_core::ledger::batch::Batch;
         use glass_core::testing::test_validator;
         let da = MemoryDa::default();
-        let validator = test_validator();
+        let validator = std::sync::Arc::new(test_validator());
         let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
-        let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
+        let follower = scanning_node_under(&da, consensus, Some(validator.service_key())).await;
         let mut source = Ledger::<glass_core::ledger::Archival>::new(LedgerConfig {
             consensus,
-            validator: Some(validator.public()),
+            validator: Some(validator.service_key()),
             ..LedgerConfig::new(200)
         });
-        let first = source.sequence_block(&[sigil(1)], &validator).unwrap();
-        let second = source.sequence_block(&[sigil(2)], &validator).unwrap();
+        let first = source
+            .sequence_block(&[sigil(1)], &validator)
+            .unwrap()
+            .unwrap();
+        let second = source
+            .sequence_block(&[sigil(2)], &validator)
+            .unwrap()
+            .unwrap();
         // A validly bundled body the validator signed under the second
         // block's root, which it does not produce.
         let bad = glass_core::testing::rebodied(&second, vec![sigil(99)]);
@@ -4749,7 +4941,7 @@ payout_secret = "{}"
         let mut settings = Settings {
             da: "memory".into(),
             consensus: Consensus::new(100, 200),
-            publisher_key: test_publisher().public(),
+            publisher_key: Some(test_publisher().public()),
             validator_pubkey: None,
             secret: None,
             unbound_for_testing: true,
@@ -4829,7 +5021,7 @@ payout_secret = "{}"
     async fn scanning_node_under(
         da: &MemoryDa,
         consensus: Consensus,
-        validator: Option<secp256k1::XOnlyPublicKey>,
+        validator: Option<glass_core::xmss::PublicKey>,
     ) -> Services<MemoryDa> {
         let settings = vrpc_only_settings(consensus, validator);
         let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
@@ -4843,12 +5035,12 @@ payout_secret = "{}"
     /// pinning `validator`.
     fn vrpc_only_settings(
         consensus: Consensus,
-        validator: Option<secp256k1::XOnlyPublicKey>,
+        validator: Option<glass_core::xmss::PublicKey>,
     ) -> Settings {
         Settings {
             da: "memory".into(),
             consensus,
-            publisher_key: test_publisher().public(),
+            publisher_key: validator.is_none().then(|| test_publisher().public()),
             validator_pubkey: validator,
             secret: None,
             unbound_for_testing: true,

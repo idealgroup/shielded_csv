@@ -55,13 +55,16 @@ impl Validator {
     }
 
     /// The validator's identity — the key clients pin attestations against.
-    pub fn public(&self) -> crate::resource::id::PublicKey {
-        PublicKey(self.key.public())
+    pub fn public(&self) -> crate::xmss::PublicKey {
+        self.key.service_key()
     }
 
-    /// Sign the ledger's current root.
+    /// Sign the ledger's current root. Panics once the key's root leaves
+    /// are used up: this wiring is a prototype, not a service.
     pub fn attest(&self) -> SignedRoot {
-        self.key.sign(&self.ledger.network(), self.ledger.root())
+        self.key
+            .sign(&self.ledger.network(), self.ledger.root())
+            .expect("root leaves left")
     }
 }
 
@@ -79,7 +82,7 @@ impl State for Validator {
     ) -> SignedRoot {
         // The prior proof must be this validator's own attestation of the
         // state being advanced — not just any valid signature.
-        assert_eq!(ledger_validity_proof.validator, self.key.public());
+        assert_eq!(ledger_validity_proof.validator, self.key.service_key());
         assert_eq!(ledger_validity_proof.root, self.ledger.root());
         assert!(ledger_validity_proof.verify(&self.ledger.network()));
         let signed = Sigil {
@@ -133,8 +136,6 @@ impl State for Validator {
 
 #[cfg(test)]
 mod tests {
-    use secp256k1::SecretKey;
-
     use super::*;
     use crate::ledger::LedgerConfig;
 
@@ -147,7 +148,7 @@ mod tests {
     fn validator() -> Validator {
         Validator::new(
             Ledger::new_for_testing(LedgerConfig::new(8)),
-            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
+            crate::testing::validator_key(7),
             crate::testing::test_publisher(),
         )
     }
@@ -163,7 +164,7 @@ mod tests {
         // The returned proof attests the *new* root, by this validator.
         assert!(attestation.verify(&validator.ledger().network()));
         assert_eq!(attestation.root, validator.ledger().root());
-        assert_eq!(attestation.validator, validator.public().0);
+        assert_eq!(attestation.validator, validator.public());
 
         // The ingested sigil proves inclusion under the root right after its
         // block.

@@ -7,7 +7,8 @@
 # previous-network. This includes the ledger with its
 # signed-block log, queue and publication records, the courier's mailboxes
 # and backups, the bridge's claim log and gate, the faucet's wallet and
-# records, and the names registries.
+# records, and the names registries. The validator's key file and leaf
+# stores stay: a reset refuses a [validator] data_dir inside what it moves.
 # They are moved to one directory, previous-network, which holds the last
 # network only: the one before that is deleted here.
 #
@@ -88,6 +89,14 @@ for section in archive vrpc publisher courier bridge names faucet; do
 done
 lightning=$(dir_of lightning)
 inside "$data_dir" "$lightning" || { echo "[lightning] data_dir is not a directory inside $data_dir" >&2; exit 1; }
+# The validator's leaf stores outlive every network: the key signs on from
+# them, and fresh ones beside its key file would sign used leaves again.
+validator=$(dir_of validator)
+for dir in "${old[@]}" "$lightning" "$data_dir/previous-network"; do
+  case "$validator/" in
+    "$dir"/*) echo "[validator] data_dir is inside $dir, which a reset empties" >&2; exit 1 ;;
+  esac
+done
 faucet=$(dir_of faucet)
 # The genesis deposit's recipient is filled here, so it must be unfilled.
 grep -qx 'recipient = "FAUCET_ADDRESS"' "$config" \

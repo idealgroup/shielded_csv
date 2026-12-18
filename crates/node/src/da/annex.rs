@@ -6266,7 +6266,7 @@ mod tests {
 
         let config = LedgerConfig {
             consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
-            validator: Some(test_validator().public()),
+            validator: Some(test_validator().service_key()),
             ..LedgerConfig::new(8)
         };
         let mut validator = Ledger::<Archival>::new(config);
@@ -6275,6 +6275,7 @@ mod tests {
             .map(|sigils| {
                 validator
                     .sequence_block(&sigils, &test_validator())
+                    .unwrap()
                     .unwrap()
             })
             .collect::<Vec<_>>();

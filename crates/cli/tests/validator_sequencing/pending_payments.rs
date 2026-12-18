@@ -57,7 +57,9 @@ impl Payments {
         assert!(node.network.publisher_key.is_none());
         assert_eq!(
             node.network.pinned_publisher(),
-            Some(validator_key().public())
+            Some(glass_core::claim::sigil::ReceiptKey::Validator(
+                node.key.service_key()
+            ))
         );
         Self {
             node,
@@ -148,7 +150,16 @@ impl Payments {
         let mut saved = Wallet::from_keyfile(&sender.wallet().to_keyfile()).unwrap();
         let sigil = *saved.pending_sigil().unwrap();
         saved.mark_published(&sigil.nullifier());
-        saved.set_receipt(validator_key().receipt(&sigil));
+        let Some(glass_core::relations::prepare::PrepareStatement::Sigil { sigil_anchor, .. }) =
+            saved.pending_prepared().map(|prepared| &prepared.statement)
+        else {
+            panic!("a pending sigil");
+        };
+        let d =
+            glass_core::claim::sigil::sigil_digest(&sigil.nullifier().0, &sigil.msg, sigil_anchor);
+        saved.set_receipt(glass_core::claim::sigil::Receipt::Validator(
+            self.node.key.receipt(&d, &sigil.t).unwrap(),
+        ));
         self.open(&saved.to_keyfile(), ReqwestTransport::shared())
             .await
     }
@@ -302,7 +313,8 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     let old = pending(&alice, 0).await;
     // A publisher signature is not an L2 receipt, even for this exact sigil.
     let mut wrong_receipt = old.clone();
-    wrong_receipt.receipt = publisher_key().receipt(&old.sigil);
+    wrong_receipt.receipt =
+        glass_core::claim::sigil::Receipt::L1(publisher_key().receipt(&old.sigil));
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(wrong_receipt)))
             .await,
@@ -591,7 +603,7 @@ async fn l2_expiry_uses_archive_when_the_vrpc_is_behind_the_deadline() {
             shadow,
             fixture.node.index.clone(),
             Attestations::local(
-                validator_key(),
+                fixture.node.key.clone(),
                 ValidatorLedger::Full(fixture.node.ledger.clone()),
             ),
         )

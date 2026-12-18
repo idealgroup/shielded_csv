@@ -10,8 +10,11 @@
 # sign-ins, and the gated bridge and Lightning payout service pay withdrawals.
 #
 # The host holds the keys, and the job never reads or writes them:
-# /etc/glass-faucet-test/node.env (GLASS_DA_SECRET, GLASS_VALIDATOR_SECRET,
-# GLASS_BRIDGE_PAYOUT_SECRET) and /etc/glass-faucet-test/faucet.env
+# /etc/glass-faucet-test/node.env (GLASS_DA_SECRET,
+# GLASS_BRIDGE_PAYOUT_SECRET), the validator's key file
+# /var/lib/glass-faucet-test/validator-key/validator-service.key (made
+# offline by `glass node keygen`, mode 600) and its leaf stores in
+# /var/lib/glass-faucet-test/validator and /etc/glass-faucet-test/faucet.env
 # (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET), and, for Report an
 # issue, /etc/glass-faucet-test/app.env (REPORT_GITHUB_APP_ID,
 # REPORT_GITHUB_INSTALLATION_ID, REPORT_GITHUB_PRIVATE_KEY_B64), which the

@@ -10,7 +10,7 @@ import { createWithdrawRails } from "../../web/client/src/withdraw.js";
 import { payoutServer, preflight } from "./payouts.mjs";
 
 const network = {
-  chain: "main", sequencing: "validator", validator: "11".repeat(32),
+  chain: "main", sequencing: "validator", validator: "11".repeat(49),
   courier: "https://wallet.example/courier", withdraw: "https://wallet.example/bridge",
 };
 const policy = {

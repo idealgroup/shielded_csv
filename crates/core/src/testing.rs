@@ -315,7 +315,7 @@ impl Payment {
                 ..self.coin(slot)
             },
             sigil: self.sigil,
-            receipt: self.sigil.sig,
+            receipt: crate::claim::sigil::Receipt::L1(self.sigil.sig),
         }
     }
 }
@@ -371,7 +371,7 @@ pub fn pending_coins_over(
         .unwrap();
     let sigil = sign_sigil(&id, &account, anchor);
     let state = AccountState::new(account.state, Vec::new(), slots, Vec::new()).unwrap();
-    let receipt = publisher.receipt(&sigil);
+    let receipt = crate::claim::sigil::Receipt::L1(publisher.receipt(&sigil));
     (coins.iter().enumerate())
         .map(|(index, coin)| PendingCoin {
             coin: SentCoin {
@@ -381,7 +381,7 @@ pub fn pending_coins_over(
                 landing: None,
             },
             sigil,
-            receipt,
+            receipt: receipt.clone(),
         })
         .collect()
 }
@@ -404,9 +404,96 @@ pub fn with_bad_response(mut sigil: Sigil) -> Sigil {
     sigil
 }
 
-/// A deterministic [`ValidatorKey`] from a single seed byte.
+/// The leaves of a test validator's sparse service key ([`validator_key`]):
+/// its duties split them ([`crate::validator::Duties`]).
+pub const TEST_SERVICE_LEAVES: std::ops::Range<u64> = 0..512;
+
+/// A deterministic [`ValidatorKey`] from a single seed byte: the sparse
+/// service key of test byte `byte` over [`TEST_SERVICE_LEAVES`]
+/// ([`ServiceSecretKey::sparse_for_testing`], public test data, never
+/// deployable), each duty's leaves in memory.
+///
+/// Each call is a new signer with empty stores, as a second machine holding
+/// the same key would be: two instances of one byte sign different
+/// messages at the same leaf. Build one per byte per test and share it
+/// (`Arc`); a restart is modelled by stores that outlive the key
+/// ([`validator_key_with`]).
+///
+/// [`ServiceSecretKey::sparse_for_testing`]: crate::xmss::ServiceSecretKey::sparse_for_testing
 pub fn validator_key(byte: u8) -> ValidatorKey {
-    ValidatorKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())
+    let duties = crate::validator::Duties::of(TEST_SERVICE_LEAVES).expect("whole duties");
+    validator_key_with(
+        byte,
+        crate::validator::DutyStores {
+            roots: Box::new(MemoryLeafStore::at(duties.roots.start)),
+            blocks: Box::new(MemoryLeafStore::at(duties.blocks.start)),
+            receipts: Box::new(MemoryLeafStore::at(duties.receipts.start)),
+        },
+    )
+}
+
+/// [`validator_key`] over `stores`, each at its duty's start.
+pub fn validator_key_with(byte: u8, stores: crate::validator::DutyStores) -> ValidatorKey {
+    ValidatorKey::new(test_service_key(byte), stores).expect("a range of whole duties")
+}
+
+/// [`validator_key`]'s service key, built once a process for each byte.
+pub fn test_service_key(byte: u8) -> crate::xmss::SecretKey {
+    static KEYS: [std::sync::OnceLock<crate::xmss::SecretKey>; 256] =
+        [const { std::sync::OnceLock::new() }; 256];
+    KEYS[usize::from(byte)]
+        .get_or_init(|| {
+            crate::xmss::SecretKey::sparse_for_testing(byte, TEST_SERVICE_LEAVES)
+                .expect("a range inside the tree")
+        })
+        .share()
+}
+
+/// A [`crate::xmss::LeafStore`] in memory, from its first leaf: for tests,
+/// never durable.
+#[derive(Debug, Default)]
+pub struct MemoryLeafStore {
+    pub start: u64,
+    /// Each reserved leaf's slot and message, from `start`.
+    pub reserved: Vec<(crate::hash::Digest, crate::hash::Digest)>,
+}
+
+impl MemoryLeafStore {
+    pub fn at(start: u64) -> Self {
+        Self {
+            start,
+            reserved: Vec::new(),
+        }
+    }
+}
+
+impl crate::xmss::LeafStore for MemoryLeafStore {
+    type Error = std::io::Error;
+    fn next(&self) -> u64 {
+        self.start + self.reserved.len() as u64
+    }
+    fn reserve(
+        &mut self,
+        leaf: u32,
+        slot: &crate::hash::Digest,
+        message: &crate::hash::Digest,
+    ) -> std::io::Result<()> {
+        assert_eq!(u64::from(leaf), self.next(), "reserved in order");
+        self.reserved.push((*slot, *message));
+        Ok(())
+    }
+    fn reserved(&self, leaf: u32) -> Option<crate::hash::Digest> {
+        let index = u64::from(leaf).checked_sub(self.start)?;
+        self.reserved
+            .get(index as usize)
+            .map(|(_, message)| *message)
+    }
+    fn leaf_in(&self, slot: &crate::hash::Digest) -> Option<u32> {
+        self.reserved
+            .iter()
+            .position(|(held, _)| held == slot)
+            .map(|index| (self.start + index as u64) as u32)
+    }
 }
 
 /// `root` as attested by `key` on the unbound test network and checked
@@ -414,7 +501,8 @@ pub fn validator_key(byte: u8) -> ValidatorKey {
 pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
     let network = crate::parameters::NetworkId::unbound();
     key.sign(&network, root)
-        .attested(&key.public(), &network)
+        .expect("a test key's root leaves")
+        .attested(&key.service_key(), &network)
         .expect("the key's own signature")
 }
 
@@ -586,12 +674,14 @@ pub fn rebodied(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
     let mut sigils = sigils;
     sigils.sort_by_key(crate::claim::sigil::publication_order);
     let published: Vec<_> = sigils.iter().map(Sigil::published).collect();
-    let signature = test_validator().sign_block(
-        &crate::parameters::NetworkId::unbound(),
-        block.ordinal,
-        &published,
-        &block.root,
-    );
+    let signature = test_validator()
+        .sign_block(
+            &crate::parameters::NetworkId::unbound(),
+            block.ordinal,
+            &published,
+            &block.root,
+        )
+        .expect("a fresh test key signs");
     L2Block {
         sigils,
         signature,

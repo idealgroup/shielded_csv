@@ -216,7 +216,7 @@ test("WASM settles every call whatever a host's fetch answers", async () => {
       asked = [];
       const settled = await settle({
         ...network, vrpc: url, validator_url: url,
-        validator: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        validator: "b0".repeat(49), // a service key's 49 bytes
       });
       assert.match(settled, /^rejected: .*builder error/, url);
       assert.equal(asked.length, 0, `${url}: fetch was called`);

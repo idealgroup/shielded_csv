@@ -18,7 +18,6 @@ use glass_core::parameters::{
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
-use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_core::wire;
 use glass_node::courier::{CourierLimits, CourierStore};
@@ -101,8 +100,8 @@ impl Nodes {
             ..
         } = consensus;
         let da = MemoryDa::default();
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
-        let vpub = validator.public();
+        let validator = Arc::new(glass_core::testing::validator_key(5));
+        let service_key = validator.service_key();
         let publisher = Arc::new(Mutex::new(Publisher::new(
             da.clone(),
             PublisherConfig {
@@ -141,7 +140,7 @@ impl Nodes {
                     index.clone(),
                     Attestations::remote(
                         &validator_url,
-                        vpub,
+                        service_key,
                         consensus,
                         "",
                         glass_core::parameters::NetworkId::unbound(),
@@ -160,7 +159,7 @@ impl Nodes {
             courier: None,
             backup: None,
             chain: Chain::Local,
-            validator: Some(vpub),
+            validator: Some(service_key),
             publisher_key: Some(
                 PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
                     .public()
@@ -256,7 +255,7 @@ impl Nodes {
                 },
             ))
         };
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let validator = glass_core::testing::validator_key(5);
         let consensus = self.network.consensus;
         let validator_url = self.network.validator_url.clone().unwrap();
         self.network.vrpc = Some(
@@ -265,7 +264,7 @@ impl Nodes {
                 self.index.clone(),
                 Attestations::remote(
                     &validator_url,
-                    validator.public(),
+                    validator.service_key(),
                     consensus,
                     "",
                     glass_core::parameters::NetworkId::unbound(),
@@ -1152,7 +1151,7 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     // word alone that another sigil landed first does not condemn this one.
     let mut doubted = reopen(
         Network {
-            validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+            validator: Some(glass_core::testing::validator_key(6).service_key()),
             ..nodes.network.clone()
         },
         spent.wallet().to_keyfile(),
@@ -2314,8 +2313,9 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
     // A pending coin whose receipt is not the pinned publisher's is refused,
     // and so is one whose coin is not in the sigil's state.
     let mut forged = pending.clone();
-    forged.receipt =
-        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil);
+    forged.receipt = glass_core::claim::sigil::Receipt::L1(
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil),
+    );
     courier
         .post(
             &request.mailbox(),
@@ -3345,7 +3345,9 @@ async fn a_candidate_is_held_while_a_kept_proof_of_its_coin_may_still_credit_it(
     let old = *alice.wallet().pending_sigil().unwrap();
     let mut saved = glass_wallet::Wallet::from_keyfile(&alice.wallet().to_keyfile()).unwrap();
     saved.mark_published(&old.nullifier());
-    saved.set_receipt(PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&old));
+    saved.set_receipt(glass_core::claim::sigil::Receipt::L1(
+        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&old),
+    ));
     let mut alice = open_saved_wallet(network.clone(), &saved.to_keyfile()).await;
     let pending = alice.handoff_for(0).await.unwrap();
     assert!(matches!(pending, CoinHandoff::Pending(_)));
@@ -15806,7 +15808,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     // nothing: the sweep is an error to try again, not "received", and
     // neither it nor the status says the gift is gone.
     let rogue = Network {
-        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        validator: Some(glass_core::testing::validator_key(6).service_key()),
         ..network.clone()
     };
     let mut doubted = WalletService::open_gift(
@@ -16008,7 +16010,7 @@ async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
     // A different validator key must not turn the same publication into a
     // terminal verdict. The frozen signature is preserved for a safe retry.
     let wrong_validator = Network {
-        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        validator: Some(glass_core::testing::validator_key(6).service_key()),
         ..network.clone()
     };
     let mut doubted = open(&wrong_validator, Some(&saved)).await;
@@ -16364,7 +16366,7 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     let mut age = 1u32; // The sweep's own publication is one block after its anchor.
     let mut filler = 0u32;
     let wrong_validator = Network {
-        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        validator: Some(glass_core::testing::validator_key(6).service_key()),
         ..network.clone()
     };
     for target_age in [max_age - 1, max_age, max_age + 1] {
@@ -16861,13 +16863,13 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
 
     let consensus = CONSENSUS.with_sequencing(Sequencing::Validator);
     let da = MemoryDa::default();
-    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let validator = Arc::new(glass_core::testing::validator_key(5));
     let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
     // One node: publisher, vRPC, archive and validator over one ledger.
     let ledger = share(Ledger::<Archival>::new(LedgerConfig {
         consensus,
         publisher: Some(publisher_key.public()),
-        validator: Some(validator.public()),
+        validator: Some(validator.service_key()),
         ..LedgerConfig::unbounded_retention(B)
     }));
     let publisher = Arc::new(Mutex::new(
@@ -16916,7 +16918,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         courier: None,
         backup: None,
         chain: Chain::Local,
-        validator: Some(validator.public()),
+        validator: Some(validator.service_key()),
         // Nothing the publisher signs is needed under validator sequencing.
         publisher_key: None,
         validator_url: Some(
@@ -17204,7 +17206,9 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
                 lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
                 // L1 sequencing: the publisher signs receipts.
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -17336,7 +17340,9 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: other_key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -17424,7 +17430,9 @@ async fn a_withdrawal_outside_the_bridges_window_makes_no_coin() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -17500,7 +17508,9 @@ async fn a_claim_put_off_by_an_unpinned_closing_point_is_made_again() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -17584,8 +17594,9 @@ async fn an_offline_bridge_does_not_hold_up_claims_at_another() {
                     BridgeConfig {
                         lightning: LIGHTNING_URL.into(),
                         key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
-                        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
-                            .public(),
+                        receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                        ),
                         depth: 1,
                         policy: WithdrawalPolicy::default(),
                     },
@@ -17696,7 +17707,9 @@ async fn bridge_refusing_claims(
     let config = BridgeConfig {
         lightning: LIGHTNING_URL.into(),
         key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
-        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        ),
         depth: 1,
         policy: WithdrawalPolicy::default(),
     };
@@ -17798,7 +17811,9 @@ async fn a_claim_the_bridge_no_longer_holds_is_handed_over_again() {
     let config = BridgeConfig {
         lightning: LIGHTNING_URL.into(),
         key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
-        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        ),
         depth: 1,
         policy: WithdrawalPolicy::default(),
     };
@@ -18253,7 +18268,9 @@ async fn a_403_in_front_of_the_bridge_spends_no_token() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap()),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -18455,7 +18472,9 @@ async fn a_replacement_token_is_refused_after_the_bridge_key_changes() {
     let config = |seed: u8| BridgeConfig {
         lightning: LIGHTNING_URL.into(),
         key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
-        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        ),
         depth: 1,
         policy: WithdrawalPolicy::default(),
     };
@@ -18711,7 +18730,9 @@ async fn a_withdrawal_script_is_not_reused_without_the_explicit_override() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -19933,7 +19954,9 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -20085,8 +20108,9 @@ async fn withdrawal_claim_failures_preserve_the_result_and_ratchet() {
                 BridgeConfig {
                     lightning: LIGHTNING_URL.into(),
                     key: bridge_key.clone(),
-                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
-                        .public(),
+                    receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                    ),
                     depth: 1,
                     policy: WithdrawalPolicy::default(),
                 },
@@ -20261,7 +20285,9 @@ async fn replacement_handoffs_complete_in_session_and_after_reopen() {
     let old = *alice.wallet().pending_sigil().unwrap();
     let mut saved = glass_wallet::Wallet::from_keyfile(&alice.wallet().to_keyfile()).unwrap();
     saved.mark_published(&old.nullifier());
-    saved.set_receipt(PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&old));
+    saved.set_receipt(glass_core::claim::sigil::Receipt::L1(
+        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&old),
+    ));
     let mut alice = open_saved_wallet(network.clone(), &saved.to_keyfile()).await;
     alice.deliver_pending().await;
     assert_eq!(alice.history()[0].status, Status::Delivered);
@@ -20477,8 +20503,9 @@ async fn unknown_pending_endpoints_are_not_persisted_or_marked_seen() {
     }
     unknown.coin.prepared.proof =
         glass_core::relations::prepare::PrepareProof(unknown.coin.prepared.statement.digest());
-    unknown.receipt =
-        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&unknown.sigil);
+    unknown.receipt = glass_core::claim::sigil::Receipt::L1(
+        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&unknown.sigil),
+    );
     courier
         .post(
             &bob.opening().mailbox(),
@@ -20825,8 +20852,9 @@ async fn rejected_pending_receipts_name_the_pinned_key_and_are_consumed() {
     let CoinHandoff::Pending(mut pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("pending");
     };
-    pending.receipt =
-        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil);
+    pending.receipt = glass_core::claim::sigil::Receipt::L1(
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil),
+    );
     let handoff = CoinHandoff::Pending(pending);
     let mut bob = open_saved_wallet(
         Network {
@@ -21055,8 +21083,9 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
                 BridgeConfig {
                     lightning: LIGHTNING_URL.into(),
                     key: key.clone(),
-                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
-                        .public(),
+                    receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                    ),
                     depth: 1,
                     policy: WithdrawalPolicy::default(),
                 },
@@ -21205,8 +21234,9 @@ async fn a_recorded_withdrawal_recovers_after_a_lost_acknowledgement_and_reload(
                 BridgeConfig {
                     lightning: LIGHTNING_URL.into(),
                     key: key.clone(),
-                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
-                        .public(),
+                    receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                    ),
                     depth: 1,
                     policy: WithdrawalPolicy::default(),
                 },
@@ -21590,8 +21620,9 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
                 BridgeConfig {
                     lightning: LIGHTNING_URL.into(),
                     key: bridge_key.clone(),
-                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
-                        .public(),
+                    receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                        PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                    ),
                     depth: 1,
                     policy: WithdrawalPolicy {
                         max_value: Some(Value(6_000)),
@@ -22549,7 +22580,9 @@ async fn a_withdrawal_that_cannot_be_saved_makes_no_coin_and_keeps_its_token() {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
@@ -22754,15 +22787,15 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
 /// wallet configured for a network without one of them would be made on a
 /// network no node runs, saved, and then refused as another network's once
 /// the key is supplied. It is refused first, with nothing made or stored, as
-/// is one under validator sequencing naming a publisher other than its
-/// validator.
+/// is one under validator sequencing naming a publisher key, which names no
+/// key there.
 #[tokio::test]
 async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     use glass_core::parameters::Sequencing;
     let publisher = PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
         .public()
         .0;
-    let validator = ValidatorKey::new(SecretKey::from_slice(&[5; 32]).unwrap()).public();
+    let validator = glass_core::testing::validator_key(5).service_key();
     let network = |sequencing, publisher_key, validator| Network {
         publisher: "http://127.0.0.1:1".into(),
         vrpc: None,
@@ -22845,18 +22878,21 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     let l1 = network(Sequencing::L1, Some(publisher), None);
     let l2 = network(Sequencing::Validator, None, Some(validator));
     // One publisher key per network, resolved from the configuration: the
-    // publisher's under L1 sequencing, the validator's under validator
-    // sequencing, where naming it as the publisher too changes nothing.
-    assert_eq!(l1.pinned_publisher(), Some(publisher));
+    // publisher's under L1 sequencing, the validator's service key under
+    // validator sequencing.
+    use glass_core::claim::sigil::ReceiptKey;
+    let l1_receipts = Some(ReceiptKey::L1(glass_core::resource::id::PublicKey(
+        publisher,
+    )));
+    assert_eq!(l1.pinned_publisher(), l1_receipts);
     assert_eq!(
         network(Sequencing::L1, Some(publisher), Some(validator)).pinned_publisher(),
-        Some(publisher)
+        l1_receipts
     );
-    assert_eq!(l2.pinned_publisher(), Some(validator));
-    let named = network(Sequencing::Validator, Some(validator), Some(validator));
-    assert!(named.require_identity().is_ok());
-    assert_eq!(named.pinned_publisher(), Some(validator));
-    assert_eq!(named.id(), l2.id());
+    assert_eq!(
+        l2.pinned_publisher(),
+        Some(ReceiptKey::Validator(validator))
+    );
     WalletService::create(
         l1.clone(),
         ReqwestTransport::shared(),
@@ -22890,7 +22926,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
         .await,
         Err(Error::MissingConfig(_))
     ));
-    let other = ValidatorKey::new(SecretKey::from_slice(&[6; 32]).unwrap()).public();
+    let other = glass_core::testing::validator_key(6).service_key();
     assert_eq!(
         network(Sequencing::L1, Some(publisher), Some(other)).id(),
         l1.id()
@@ -23715,7 +23751,9 @@ async fn add_bridge(nodes: &mut Nodes) {
             BridgeConfig {
                 lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
-                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
             },
