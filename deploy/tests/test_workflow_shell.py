@@ -63,7 +63,7 @@ class WorkflowShell(unittest.TestCase):
         directory = ROOT / '.github/workflows'
         workflows = sorted(directory.glob('deploy*.yml'))
         self.assertTrue(workflows)
-        workflows.append(directory / 'build-mainnet.yml')
+        workflows.extend([directory / 'build-mainnet.yml', directory / 'mainnet-build-fit.yml'])
         heredocs = 0
         for workflow in workflows:
             for line, script in run_blocks(workflow):

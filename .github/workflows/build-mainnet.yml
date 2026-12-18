@@ -50,6 +50,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Start hosted build measurements
+        id: measure
+        run: python3 deploy/mainnet/measure-build-fit.py start
       - name: Require the publication baseline
         run: python3 deploy/mainnet/check-baseline.py
 
@@ -110,6 +113,10 @@ jobs:
           echo "Raw release.tar SHA-256: \`$RELEASE_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Withdrawals: $MAINNET_WITHDRAWALS" >> "$GITHUB_STEP_SUMMARY"
           echo "Accelerated native build: $ACCELERATED_X86" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report hosted build measurements
+        if: always() && steps.measure.outcome == 'success'
+        run: python3 deploy/mainnet/measure-build-fit.py report
 
       - name: Clean build inputs
         if: always() && env.INPUTS != ''

@@ -118,9 +118,9 @@ branch rule on private repositories. Finish the offline review before issuing th
 
 The build runs on a fresh standard GitHub-hosted `ubuntu-24.04` x64 VM.
 Before checkout it checks the hosting environment, OS and architecture.
-It installs
+Build and rehearsal use the same tool setup. It installs
 Rust from `rust-toolchain.toml` with its WASM target, Nix 2.35.6 and
-Node 22.23.5. It starts without an Actions dependency cache.
+Node 22.23.5. Both start without an Actions dependency cache.
 [Hosted build tool setup](../../.github/actions/mainnet-build-tools/action.yml)
 
 The private Team allocation for that label is 2 vCPUs, 8 GB RAM and
@@ -129,6 +129,28 @@ organization's **$0 spending cap** in force and verify sufficient included
 minutes and artifact storage before authorizing a build. If the standard
 runner lacks capacity or quota, keep launch on hold. [Standard hosted
 runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+
+Before accepting a production build, require a successful
+[build-only capacity rehearsal](../../.github/workflows/mainnet-build-fit.yml)
+on the reviewed main revision, with the same `accelerated_x86` setting.
+Run it after the rehearsal workflow is on the default branch. Only the
+configured operator may dispatch it from main in the original private
+repository. The rehearsal uses synthetic public values and the
+release toolchain to
+compile the native CLI and both WASM modules, build the wallet and SDK,
+package the tar, and check the receiver's file list and public sidecars.
+The synthetic archive stays on the runner. Only the production workflow
+can supply an artifact to the manual deploy. The rehearsal can exercise
+packaging before the version-1 reset lands.
+
+Review the run's image and architecture, elapsed time, peak observed RAM
+use, minimum available RAM and free disk on each measured filesystem.
+The job has a 60-minute ceiling including setup. Account for the cold
+toolchain and dependency downloads, and allow time and storage for the
+artifact upload in the production build. A timed-out,
+cancelled or failed run, or missing measurements, leaves hosted fit
+unverified. Repeat the rehearsal when a toolchain, runner image or build
+profile change calls the previous measurement into question.
 
 Run the read-only settings check as the solo operator before a release and
 after the freeze rename. It compares the private repository ID, your
