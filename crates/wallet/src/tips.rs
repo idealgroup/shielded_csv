@@ -806,8 +806,8 @@ where
         };
         let escrow = &self.wallet.escrows()[at];
         let secret = self.wallet.escrow_secret(&escrow.handle, escrow.epoch);
-        let account = Gift::wallet(&self.network, &secret, self.wallet.prover().clone())?;
-        Self::account_key_published(&proofs, &account).await
+        let keys = Gift::keys_of(&self.network, &secret)?;
+        Self::account_key_published(&proofs, keys.first_nullifier(), keys.anchor()).await
     }
 
     /// Hand escrow `at`'s secret to the names service with its tip's coin
@@ -1467,7 +1467,10 @@ where
     /// gift or escrow account that has not swept, another copy of it has.
     pub async fn key_spent(&self) -> Result<bool, Error> {
         match self.proofs()? {
-            Some(proofs) => Self::account_key_published(&proofs, &self.wallet).await,
+            Some(proofs) => {
+                let (nullifier, anchor) = (self.wallet.next_nullifier(), self.wallet.anchor());
+                Self::account_key_published(&proofs, nullifier, anchor).await
+            }
             None => Ok(false),
         }
     }

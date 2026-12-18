@@ -55,7 +55,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
-use crate::wallet::PublicationKey;
+use crate::wallet::{AccountKeys, PublicationKey};
 mod contacts;
 mod proofs;
 #[cfg(test)]
@@ -2025,53 +2025,53 @@ impl Gift {
     /// each network.
     pub fn from_secret(network: &Network, secret: &str) -> Result<Self, Error> {
         let secret = secret.to_ascii_lowercase();
-        let prover = Mock {
-            uniqueness_window: network.consensus.uniqueness_window,
-        };
-        let address = Self::wallet(network, &secret, prover)?.address();
+        let address = Self::keys_of(network, &secret)?.address();
         Ok(Self { secret, address })
     }
 
-    fn wallet<P: AccountProver>(
-        network: &Network,
-        secret: &str,
-        prover: P,
-    ) -> Result<Wallet<P>, Error> {
+    /// The keys of the account `secret` names on `network`, derived from the
+    /// secret alone: reading a gift or escrow account proves nothing.
+    pub(crate) fn keys_of(network: &Network, secret: &str) -> Result<AccountKeys, Error> {
+        Ok(AccountKeys::from_mnemonic(
+            &Self::mnemonic(network, secret)?,
+            network.genesis(),
+            network.id(),
+        )?)
+    }
+
+    /// The gift account's mnemonic: the secret's 16 bytes as entropy.
+    fn mnemonic(network: &Network, secret: &str) -> Result<bip39::Mnemonic, Error> {
         network.consensus.check_bounds()?;
         let entropy = hex::decode(secret)
             .ok()
             .filter(|e| e.len() == 16)
             .ok_or(Error::BadGift)?;
-        let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
-        let mut rng: rand::rngs::StdRng = rand::make_rng();
-        Ok(
-            Wallet::from_mnemonic_with_prover(&mut rng, &mnemonic, network.genesis(), prover)?
-                .on_network(network.id()),
-        )
+        bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)
     }
 
-    /// The gift account's keys, address and genesis state, derived from
-    /// the secret alone: built with [`Mock`], whose stand-in genesis proof is
-    /// never kept or shown, so reading a gift needs no prover's genesis.
-    fn keys(&self, network: &Network) -> Result<Wallet<Mock>, Error> {
-        self.checked_wallet(
-            network,
-            Mock {
-                uniqueness_window: network.consensus.uniqueness_window,
-            },
-        )
+    /// The gift account's keys ([`Self::keys_of`]), checked against its
+    /// address.
+    fn keys(&self, network: &Network) -> Result<AccountKeys, Error> {
+        let keys = Self::keys_of(network, &self.secret)?;
+        if keys.address() != self.address {
+            return Err(Error::GiftAddressMismatch);
+        }
+        Ok(keys)
     }
 
+    /// The gift account, its genesis proved by `prover`: for a sweep.
     fn checked_wallet<P: AccountProver>(
         &self,
         network: &Network,
         prover: P,
     ) -> Result<Wallet<P>, Error> {
-        let wallet = Self::wallet(network, &self.secret, prover)?;
-        if wallet.address() != self.address {
-            return Err(Error::GiftAddressMismatch);
-        }
-        Ok(wallet)
+        self.keys(network)?;
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let mnemonic = Self::mnemonic(network, &self.secret)?;
+        Ok(
+            Wallet::from_mnemonic_with_prover(&mut rng, &mnemonic, network.genesis(), prover)?
+                .on_network(network.id()),
+        )
     }
 
     /// The request that pays the gift account, naming `courier` for its proof.
@@ -2080,16 +2080,7 @@ impl Gift {
         network: &Network,
         courier: Option<String>,
     ) -> Result<PaymentRequest, Error> {
-        let prover = Mock {
-            uniqueness_window: network.consensus.uniqueness_window,
-        };
-        Ok(self.checked_wallet(network, prover)?.signed_request(
-            network.chain,
-            0,
-            courier,
-            None,
-            None,
-        )?)
+        Ok(self.keys(network)?.signed_request(network.chain, courier)?)
     }
 }
 
@@ -3384,10 +3375,10 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<GiftStatus, Error> {
         // Keys alone: no account is made, so the prover proves nothing here;
         // it names only the handoff type the mailbox is decoded as.
-        let wallet = gift.keys(network)?;
+        let keys = gift.keys(network)?;
         let proofs = Self::proofs_for(network, &transport)?;
         if let Some(proofs) = &proofs
-            && Self::account_key_published(proofs, &wallet).await?
+            && Self::account_key_published(proofs, keys.first_nullifier(), keys.anchor()).await?
         {
             return Ok(GiftStatus::Claimed);
         }
@@ -3397,8 +3388,8 @@ impl<P: AccountProver> WalletService<P> {
         let client = CourierClient::with_transport(&url, transport, network.chain.hrp())?
             .with_clock(default_clock(), Arc::default());
         let mailbox = Mailbox {
-            opening: wallet.opening_at(0),
-            key: wallet.mailbox_key(0),
+            opening: keys.opening_at(0),
+            key: keys.mailbox_key(0),
         };
         let entries = match client.list(std::slice::from_ref(&mailbox)).await {
             (mut lists, None) => lists.remove(0),
@@ -3492,7 +3483,12 @@ impl<P: AccountProver> WalletService<P> {
         // The account's first nullifier in the ledger means another copy
         // of the account swept the gift: nothing this copy signs can publish.
         if let Some(proofs) = self.proofs()?
-            && Self::account_key_published(&proofs, &self.wallet).await?
+            && Self::account_key_published(
+                &proofs,
+                self.wallet.next_nullifier(),
+                self.wallet.anchor(),
+            )
+            .await?
         {
             return Err(Error::AlreadySwept);
         }
@@ -5883,7 +5879,12 @@ impl<P: AccountProver> WalletService<P> {
             Err(e) => {
                 // If the ledger holds a sigil under the key, the wallet is
                 // behind its own account and a retry cannot sign.
-                let spent = Self::account_key_published(&proofs, &self.wallet).await;
+                let spent = Self::account_key_published(
+                    &proofs,
+                    self.wallet.next_nullifier(),
+                    self.wallet.anchor(),
+                )
+                .await;
                 Err(if matches!(spent, Ok(true)) {
                     Error::StaleWallet
                 } else {
@@ -9051,7 +9052,9 @@ impl<P: AccountProver> WalletService<P> {
             "vrpc, validator and validator_url are required to tell whether a wallet is an \
              older copy of its account",
         ))?;
-        if Self::account_key_published(&proofs, &self.wallet).await? {
+        if Self::account_key_published(&proofs, self.wallet.next_nullifier(), self.wallet.anchor())
+            .await?
+        {
             return Ok(true);
         }
         let window = self.network.consensus.uniqueness_window;
@@ -9069,16 +9072,13 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// A publication blocks this account only within the lifetime of its key.
-    async fn account_key_published<Q: AccountProver>(
+    async fn account_key_published(
         proofs: &Proofs,
-        wallet: &Wallet<Q>,
+        nullifier: Nullifier,
+        anchor: StateRoot,
     ) -> Result<bool, Error> {
         Ok(proofs
-            .publication(
-                &wallet.next_nullifier(),
-                InclusionStart::At(wallet.anchor()),
-                None,
-            )
+            .publication(&nullifier, InclusionStart::At(anchor), None)
             .await?
             .settled()?
             .is_some())
