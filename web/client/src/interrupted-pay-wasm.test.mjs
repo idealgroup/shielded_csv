@@ -5,7 +5,7 @@ import init, { GlassWallet } from "../pkg/glass_wallet.js";
 
 // The compiled wallet, as a tab that is closed or reloaded while `pay`
 // waits on the publisher: the next open finds what the call had saved.
-test("a pay cut short before signing is unmade when the wallet is next opened", async () => {
+test("a pay cut short before signing is unmade when the wallet is next opened", async (t) => {
   class BrowserWindow {
     static [Symbol.hasInstance](value) { return value === globalThis; }
   }
@@ -78,6 +78,14 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     const kept = await GlassWallet.open(network);
     assert.equal(kept.balance(), 4n);
     assert.deepEqual(sent(kept), ["pending"]);
+
+    await t.test("a handoff acknowledgement cannot truncate a 64-bit payment ID to zero", async () => {
+      // The real payment is awaiting finalisation. Only its exact ID may reach that check.
+      await assert.rejects(kept.mark_handoff_shared(0n), /not among this wallet's finalised payments/);
+      await assert.rejects(kept.mark_handoff_shared(1n << 32n), /no sent payment with id 4294967296/);
+      assert.equal(kept.history()[0].handoff_delivered, false);
+      assert.equal(kept.history()[0].proof_delivered, false);
+    });
 
     // A storage failure after the unsigned payment was saved can leave a
     // marker which reverts that payment on open. Keep the send intent.

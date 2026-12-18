@@ -3215,7 +3215,10 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     fn transfer(&self, id: u64) -> Option<Transfer> {
-        self.wallet.history().get(id as usize).cloned()
+        self.wallet
+            .history()
+            .get(usize::try_from(id).ok()?)
+            .cloned()
     }
 
     /// The sent payments the sigil `nullifier` exposes finalises.

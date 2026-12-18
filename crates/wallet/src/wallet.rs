@@ -1714,13 +1714,15 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Err(WalletError::BadKeyfile);
         }
-        // A tip's handle labels a sent payment, and is one the names
-        // service would take.
-        if wallet.history.iter().any(|t| {
-            t.tip.as_ref().is_some_and(|handle| {
-                t.direction != Direction::Sent
-                    || crate::names::normalise_handle(handle).as_deref() != Some(handle.as_str())
-            })
+        // Transfers are addressed by their position, including when recording
+        // delivery. A tip labels a sent payment with a valid handle.
+        if wallet.history.iter().enumerate().any(|(index, t)| {
+            t.id != index as u64
+                || t.tip.as_ref().is_some_and(|handle| {
+                    t.direction != Direction::Sent
+                        || crate::names::normalise_handle(handle).as_deref()
+                            != Some(handle.as_str())
+                })
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -7778,6 +7780,20 @@ mod tests {
             .expect("serialises");
         assert_eq!(
             Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    #[test]
+    fn reopening_rejects_a_transfer_id_that_disagrees_with_its_position() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(w.history[0].id, 0);
+        assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
+        w.history[0].id = 1;
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()).err(),
             Some(WalletError::BadKeyfile)
         );
     }
