@@ -32,17 +32,17 @@ fn faucet_network_prints_the_configs_network_identity() {
     let config = template
         .replace("/etc/glasscoins/morps-keys.bin", keys.to_str().unwrap())
         .replace("/var/lib/glasscoins/", &format!("{}/", dir.display()))
-    .replace(
-        "\"VALIDATOR_SERVICE_KEY\"",
-        &format!(
-            "\"{}\"",
-            hex::encode(
-                glass_core::testing::test_service_key(5)
-                    .public_key()
-                    .to_bytes()
-            )
-        ),
-    );
+        .replace(
+            "\"VALIDATOR_SERVICE_KEY\"",
+            &format!(
+                "\"{}\"",
+                hex::encode(
+                    glass_core::testing::test_service_key(5)
+                        .public_key()
+                        .to_bytes()
+                )
+            ),
+        );
     let identity = |config: &str| {
         let path = dir.join("glass_coins.toml");
         std::fs::write(&path, config).unwrap();
