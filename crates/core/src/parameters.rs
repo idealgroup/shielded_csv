@@ -27,7 +27,8 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 /// nullifier-bearing block. A tree of depth `D` has `4^D` positions; every
 /// depth below is a consensus or account limit. The sigil, pending and
 /// finalisation trees, and a deposit tree, may fill all their positions;
-/// the history and the indexed trees hold fewer.
+/// the indexed trees hold fewer, and so does the history, by ingest alone
+/// (`Ledger::room`): its openings and prefix proofs admit a full tree.
 pub const LEDGER_DEPTH: usize = 16;
 /// A block's sigil tree, which
 /// [`MAX_BLOCK_SIGILS`](crate::ledger::batch::MAX_BLOCK_SIGILS) fits.

@@ -103,6 +103,22 @@ class ValidatorKey(unittest.TestCase):
             result = self.check(config)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_marker_the_node_would_refuse_is_refused(self):
+        # A dangling link and unknown contents are refused, as the node
+        # refuses them, not passed or met with a traceback.
+        for case in ['dangling', 'unknown']:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                config, key, leaves = self.fixture(Path(tmp))
+                for name in ['blocks.leaves', 'receipts.leaves', 'roots.checkpoints']:
+                    (leaves / name).write_bytes(b'')
+                marker = key.with_name(key.name + '.used')
+                if case == 'dangling':
+                    marker.symlink_to(Path(tmp) / 'nowhere')
+                    self.refused(self.check(config), 'cannot be read')
+                else:
+                    marker.write_bytes(b'GLXUSEDX')
+                    self.refused(self.check(config), 'is not a used marker')
+
     def test_the_node_can_write_the_used_marker_beside_the_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             config, key, _ = self.fixture(Path(tmp))

@@ -158,9 +158,11 @@ who moves.
   `morps_scsv::transition::deposit_xi` (MORPS commit `e7b48219a`,
   `docs/wallet-integration.md` §5.2); running MORPS's own `deposit_xi` on
   those inputs is owed.
-- An optional tightening, where MORPS's circuit admits more than this code:
-  ledger `N ≤ 4^16`, against `4^16 − 1` here. The native check is stricter,
-  so nothing is admitted that should not be. The account trees agree: both
+- An optional tightening, where MORPS's circuit admits more than ingest:
+  ingest stops the ledger at `4^16 − 1` leaves (`Ledger::room`), so no
+  ledger reaches `N = 4^16`, which the circuit and the native relation
+  checks both admit, as every append tree's openings and prefix proofs do
+  (`CountedTree`). The account trees agree: both
   sides fill the pending tree to `4^6` and the finalisations to `4^12`, and a
   deposit tree, never appended to, may fill all `4^6`.
 

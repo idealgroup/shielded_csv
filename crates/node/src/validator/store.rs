@@ -503,8 +503,12 @@ impl Checkpoints for FileCheckpoints {
             .file
             .write_all(&record)
             .and_then(|()| self.file.sync_all());
-        if written.is_err() {
+        if let Err(error) = &written {
             self.broken = true;
+            eprintln!(
+                "validator: writing a root checkpoint failed ({error}); no later root is \
+                 signed until the node restarts (docs/consensus.md, \"The validator key\")"
+            );
         }
         written?;
         self.held.insert(*network, checkpoint);

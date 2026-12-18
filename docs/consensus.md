@@ -663,13 +663,17 @@ only by a ledger that has the checkpoint's root at its count. The root's
 leaf is reserved next, which refuses an exhausted range or a taken slot;
 then a later root moves the checkpoint, synced, and only then is the
 signature made (`ValidatorKey::attest`). So every root the key signs on a
-network lies on one history, and the checkpoint is always a root that
-history was signed through. A ledger rebuilt after a reorganisation deeper
-than its scan trail, which parts from that history, gets no signature at
-any count (`RootError::Forked`, HTTP 409, and a line in the node's log)
-until the node follows the signed history again. A ledger that has not yet
-reached the checkpoint's count is `RootError::Behind` (HTTP 503), which
-clears as it catches up.
+network lies on one history. The checkpoint is a root that history had,
+with its leaf reserved: should the signature then fail, the checkpoint has
+already moved, and a retry signs that same leaf. A ledger rebuilt after a
+reorganisation deeper than its scan trail, which parts from that history,
+gets no signature at any count (`RootError::Forked`, HTTP 409, and one line
+in the node's log, at the first refusal) until the node follows the signed
+history again. A ledger that has not yet reached the checkpoint's count is
+`RootError::Behind` (HTTP 503), which clears as it catches up. A checkpoint
+write that fails leaves the file's tail uncertain, so no later root moves
+the checkpoint until the node restarts: each is HTTP 503, and the node logs
+the failure once.
 
 **Bottom subtrees.** Signing at a leaf needs its bottom subtree's 2^16
 one-time leaves, about a minute to build. The three duties' signers are

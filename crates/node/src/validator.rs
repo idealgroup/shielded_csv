@@ -339,11 +339,15 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
         )
             .into_response(),
         Err(RootError::Forked) => {
-            eprintln!(
-                "validator: the ledger is not the history this key has signed; it signs no \
-                 root until the node follows that history again (docs/consensus.md, \
-                 \"The validator key\")"
-            );
+            // Once a process: any client can ask again, and the line says it all.
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "validator: the ledger is not the history this key has signed; it signs no \
+                     root until the node follows that history again (docs/consensus.md, \
+                     \"The validator key\")"
+                );
+            }
             (StatusCode::CONFLICT, RootError::Forked.to_string()).into_response()
         }
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),

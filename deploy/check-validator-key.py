@@ -59,6 +59,7 @@ PUBLIC_KEY = NODE + PARAMETER
 LEAF_FILES = ("roots.leaves", "blocks.leaves", "receipts.leaves")
 CHECKPOINT_FILE = "roots.checkpoints"
 USED_BEFORE_CHECKPOINTS = b"GLXUSED1"
+USED_MAGIC = b"GLXUSED2"
 LEAVES = re.compile(r"\[[ \t]*(0|[1-9][0-9]*)[ \t]*,[ \t]*(0|[1-9][0-9]*)[ \t]*\]")
 HOW = ("it is made offline with `glass node keygen` and installed on this host once "
        "(docs/consensus.md, The validator key); a deploy never makes or copies it")
@@ -149,8 +150,14 @@ def check(config, user, away):
                 refuse(f"the leaf store {path} is not a regular file")
     marker = key_file.with_name(key_file.name + ".used")
     if marker.exists() or marker.is_symlink():
+        try:
+            held = marker.read_bytes()
+        except OSError as error:
+            refuse(f"{marker} cannot be read ({error.strerror}): the node would refuse to start")
+        if held not in (USED_BEFORE_CHECKPOINTS, USED_MAGIC):
+            refuse(f"{marker} is not a used marker: the node would refuse to start")
         required = LEAF_FILES
-        if marker.read_bytes() != USED_BEFORE_CHECKPOINTS:
+        if held == USED_MAGIC:
             required += (CHECKPOINT_FILE,)
         missing = [name for name in required
                    if not ((data_dir / name).exists() or (data_dir / name).is_symlink())]
