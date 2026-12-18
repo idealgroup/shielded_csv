@@ -20493,13 +20493,24 @@ async fn unknown_pending_endpoints_are_not_persisted_or_marked_seen() {
     let CoinHandoff::Pending(mut unknown) = alice.handoff_for(0).await.unwrap() else {
         panic!("pending");
     };
-    // The current recursive stub permits this crafted statement. Even a
-    // correctly signed receipt must not allow its unknown root into storage.
-    if let glass_core::relations::prepare::PrepareStatement::Sigil { sigil_anchor, .. } =
-        &mut unknown.coin.prepared.statement
+    // The current recursive stub permits this crafted statement, its entry
+    // opening to the new anchor. Even a correctly signed receipt must not
+    // allow its unknown root into storage.
+    if let glass_core::relations::prepare::PrepareStatement::Sigil {
+        entry,
+        nf,
+        core,
+        sigil_anchor,
+        ..
+    } = &mut unknown.coin.prepared.statement
     {
         sigil_anchor.root = [42; 32];
         unknown.sigil.anchor = sigil_anchor.n;
+        entry.d = glass_core::claim::sigil::sigil_digest(
+            nf,
+            &glass_core::claim::sigil::AccountStateCommitment(*core),
+            sigil_anchor,
+        );
     }
     unknown.coin.prepared.proof =
         glass_core::relations::prepare::PrepareProof(unknown.coin.prepared.statement.digest());

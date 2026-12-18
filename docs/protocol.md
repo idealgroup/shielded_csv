@@ -252,8 +252,10 @@ landing evidence.
   signed sigil and the publisher's receipt. The sender hands it over as soon as
   the receipt is held, before the sigil lands, and can go offline. The payee
   verifies it against the configured window, matches the prepare statement's
-  nullifier digest, core and anchor count to the sigil (`PendingCoin::verify`),
-  and checks the receipt under the network's receipt key. The payee completes it (`PendingCoin::complete`)
+  nullifier digest, core and anchor count to the sigil, and requires the sigil
+  entry the proof binds to open to them under the sigil's tag
+  (`PendingCoin::verify`): the three are not in the proof's digest. It then
+  checks the receipt under the network's receipt key. The payee completes it (`PendingCoin::complete`)
   if the landing is next after the excluded point in that proof. A landing
   behind an earlier unaccounted entry fails this handoff. If the sender can
   disprove the earlier tags, it can prepare the same sigil again for a new

@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::sigil::{Nullifier, Receipt, Sigil},
+    claim::sigil::{Nullifier, Receipt, Sigil, sigil_digest},
     hash::{Digest, ZERO_DIGEST, hash, kind},
     ledger::{
         StateRoot,
@@ -274,10 +274,14 @@ impl<P: AccountProver> PendingCoin<P> {
     }
 
     /// Whether the prepare statement is this sigil's: its key, core and
-    /// sigil anchor's count. Decides no proof.
+    /// sigil anchor's count, its tag, and the entry the proof names opening
+    /// to them, as [`next`](crate::relations::landing::next) requires. The
+    /// key, core and anchor are no part of the proof's digest; the entry is.
+    /// Decides no proof.
     pub fn names_its_sigil(&self) -> bool {
         match &self.coin.prepared.statement {
             PrepareStatement::Sigil {
+                entry,
                 nf,
                 core,
                 sigil_anchor,
@@ -286,6 +290,8 @@ impl<P: AccountProver> PendingCoin<P> {
                 *nf == self.sigil.nullifier().0
                     && *core == self.sigil.msg.0
                     && sigil_anchor.n == self.sigil.anchor
+                    && entry.t == self.sigil.t
+                    && entry.d == sigil_digest(nf, &self.sigil.msg, sigil_anchor)
             }
             PrepareStatement::Finalised(_) => false,
         }
@@ -432,6 +438,27 @@ mod tests {
         let mut resigned = pending.clone();
         resigned.sigil = sigil(1);
         assert!(!resigned.verify(&MOCK));
+        // The statement's key, core and anchor relabelled to another sigil's:
+        // its proof still verifies, as none of them is in its digest, but
+        // its entry does not open to them.
+        let mut relabelled = resigned.clone();
+        if let PrepareStatement::Sigil {
+            nf,
+            core,
+            sigil_anchor,
+            ..
+        } = &mut relabelled.coin.prepared.statement
+        {
+            (*nf, *core) = (relabelled.sigil.nullifier().0, relabelled.sigil.msg.0);
+            sigil_anchor.n = relabelled.sigil.anchor;
+        }
+        assert!(relabelled.coin.opens(&MOCK));
+        assert!(!relabelled.verify(&MOCK));
+        let mut retagged = relabelled.clone();
+        if let PrepareStatement::Sigil { entry, .. } = &mut retagged.coin.prepared.statement {
+            entry.t = relabelled.sigil.t;
+        }
+        assert!(!retagged.verify(&MOCK));
         assert_eq!(
             resigned.complete(pay.landing.clone(), &MOCK),
             Err(RelationError::Violated(
