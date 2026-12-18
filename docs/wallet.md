@@ -5200,28 +5200,79 @@ the transition and emit the event once.
 The set is in memory, so a restart before re-delivery needs another request.
 A dedicated delivery worker wakes immediately for recovery and also retries
 five seconds after the previous pass completes, without catching up missed timer
-ticks. `WalletService::deliver_shared_observed` visits transfers in history
-order, which keeps the payments of one sigil together. A transfer whose attempt
-failed this session (its preparation, upload or acknowledgement save) goes after
-the others, least recently failed first, until its delivery is saved. Once a
-pass has attempted a transfer that had not failed, the failed ones it held are
-owed a turn: the least recently failed due one leads the next pass holding both
-kinds, and that attempt spends the turn of every failed transfer of its pass.
-This state lives on the transfers, in memory only, and changes only when an
-attempt has a result. With one upload per pass, as when a caller's time budget
-ends passes early, attempts on a batch's transfers therefore alternate between
-new and due failed ones: after a transfer fails, the next attempt goes to
-another and the one after that to the least recently failed due one, whatever
-passes that attempt nothing or other batches run in between. After a
-successful upload and durable acknowledgement a pass retains one local prepare
-proof for the rest of that pass, replacing it on the next success. A coin can
-reuse it only for the identical finalisation (pending
-root and count, publication root and count) and consensus window. Each
-recipient still gets its own coin, opening and encrypted message. Retries
-keep their individual prepared payloads. A fresh pass or restart can prove
-again without a persisted cache. Preparation takes the wallet lock, releases
-it for the courier call, then reacquires it to persist the result. Account
-settlement and welcome batching run separately, so slow
+ticks. Its passes, ordinary retries and explicit recovery, visit transfers in
+history order, which keeps the payments of one sigil together, except that the
+ordinary retry pass first posts any handoffs kept from an earlier pass. A transfer whose attempt failed this
+session (its preparation, upload or acknowledgement save) goes after the
+others, least recently failed first, until its delivery is saved. Once a pass
+has attempted a transfer that had not failed, the failed ones it held are
+owed a turn: the least recently failed due one leads the next pass holding
+both kinds, and that attempt spends the turn of every failed transfer of its
+pass. This state lives on the transfers, in memory only, and changes only when
+an attempt has a result. With one upload per pass, as when a caller's time
+budget ends passes early, attempts on a batch's transfers therefore alternate
+between new and due failed ones: after a transfer fails, the next attempt goes
+to another and the one after that to the least recently failed due one,
+whatever passes that attempt nothing or other batches run in between. A pass
+retains the most recent local prepare proof, starting from a handoff an earlier
+pass prepared when one is kept. A coin can reuse it only for the identical
+finalisation (pending root and count, publication root and count) and
+consensus window. Each recipient gets its own coin, opening and encrypted
+message. Each payment ID names its position in wallet history. Opening a
+wallet checks that the saved IDs match those positions. Acknowledging an
+out-of-range ID returns a missing-payment error on both native and browser
+wallets. When local delivery is enabled and a ratchet confirms a sigil, the
+background settlement's ratchet or the one a claim runs first, the
+faucet snapshots that sigil’s finalisation witness, coin openings and courier
+routes while it holds the wallet: it finds the sigil's finalisation once,
+from the end of history, looks the other coins up in that finalisation only,
+and builds the batch's pending tree once.
+Up to two batches for the configured faucet
+courier can be in flight. A worker prepares one proof for the batch and posts
+each coin separately, in groups of up to 16. After each group it reacquires
+the wallet to record that group's individual outcomes in one revision, then
+posts the next, so a stalled upload holds back only its own group's
+acknowledgements; a group whose save fails does not stop later groups. Its
+failed uploads, unrecordable entries and unsaved groups are ranked like
+ordinary delivery failures, once per upload, as is a refusal's backoff.
+While a worker owns a batch, the ordinary retry pass
+skips the IDs of its groups not yet recorded; once a group is recorded its
+IDs return to ordinary retry, while the batch keeps its worker slot until the
+worker exits. When a group upload is cancelled, the job keeps the completed
+outcomes and the sealed envelope of the interrupted upload. Resuming sends
+the same bytes, so the courier can recognise a copy it already stored. A failed worker or a restart releases the
+reservation.
+Confirmed transfers without durable acknowledgements remain eligible for
+ordinary delivery, and a durable acknowledgement from a worker clears a
+transfer's failed rank. The ordinary retry pass prepares up to 16 transfers
+under one wallet lock, releases the lock for the courier calls, then saves
+their individual outcomes in one wallet revision. A lock covers at most one fresh prepare proof:
+transfers that reuse it join the group, and the first that needs another proof
+starts the next group, so claims and recovery wait for one proof at most. It
+checks for waiting recovery work before each fresh proof and each upload. When
+the pass yields, it records the attempted uploads and leaves the rest for a
+later pass. Once a group is recorded, each of its handoffs whose upload was
+attempted and that is still waiting (refused, unrecorded or unsaved) is
+released to its payment ID, so a courier outage holds IDs, not proofs; it is
+prepared again on its next attempt. The faucet keeps the ordinary retry
+pass's batch in memory between passes. It keeps only handoffs prepared and not yet
+uploaded, at most one group (a held handoff whose payment is backing off gives
+up its payload when a pass skips it), and the next pass posts them before
+preparing others, without proving again: a group holding such a handoff starts
+no fresh proof before uploading it. When a kept handoff's turn comes, the pass
+checks that its proof still covers the coin's finalisation under the current
+window, else proves it again, and resolves its courier route again. Each pass
+drops a payment that no longer waits for delivery. A restart proves again.
+Explicit recovery handles one transfer at a time, takes the wallet lock to
+prepare it, releases it for the courier call and reacquires it to persist the
+result. It keeps its prepared payloads while its batch is retained, and lets a
+transfer reuse only a proof whose delivery was saved. A transfer whose outcome
+cannot be recorded is reported alone and stays in the batch; the rest of its
+group is still saved. If the save fails, each affected transfer remains
+retryable. The worker reports the shared failure once and still reports
+each courier refusal under the payment that received it. A restart after an
+upload can post the coin again. The recipient deduplicates it by coin ID.
+Account settlement and welcome batching run separately, so slow
 recovery uploads do not hold up claims or new welcomes. A payout not yet
 finalized stays with ordinary delivery; an earlier finalized coin can be delivered
 while a later sigil is pending. The faucet keeps its

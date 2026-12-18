@@ -1714,13 +1714,15 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Err(WalletError::BadKeyfile);
         }
-        // A tip's handle labels a sent payment, and is one the names
-        // service would take.
-        if wallet.history.iter().any(|t| {
-            t.tip.as_ref().is_some_and(|handle| {
-                t.direction != Direction::Sent
-                    || crate::names::normalise_handle(handle).as_deref() != Some(handle.as_str())
-            })
+        // Transfers are addressed by their position, including when recording
+        // delivery. A tip labels a sent payment with a valid handle.
+        if wallet.history.iter().enumerate().any(|(index, t)| {
+            t.id != index as u64
+                || t.tip.as_ref().is_some_and(|handle| {
+                    t.direction != Direction::Sent
+                        || crate::names::normalise_handle(handle).as_deref()
+                            != Some(handle.as_str())
+                })
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -4404,23 +4406,125 @@ impl<P: AccountProver> Wallet<P> {
             .finalisation_for(index)
             .ok_or(WalletError::NotFinalised)?;
         if let Some(prepared) = previous
-            && prepared.uniqueness_window == self.uniqueness_window()
-            && prepared.statement == PrepareStatement::Finalised(*finalisation)
+            && self.proves_finalisation(prepared, finalisation)
         {
             return Ok(self.sent_coin(prepared.clone(), index));
         }
-        let witness = PrepareWitness::Finalised {
-            finalisation: *finalisation,
-            opening: self
-                .state
-                .finalisation_opening(k as u64)
-                .expect("a finalisation the account holds"),
-        };
+        let witness = self.finalisation_witness(k, *finalisation);
         let prepared = self
             .prover
             .prepare(&self.account(), &witness, prover_seed())
             .map_err(WalletError::Relation)?;
         Ok(self.sent_coin(prepared, index))
+    }
+
+    /// Whether [`Self::coin_proof_reusing`] would run the prover for the
+    /// coin `code` names: it is finalised, and `previous` is not a prepare
+    /// proof of its finalisation under the current window. Cheap: it proves
+    /// nothing, so a delivery pass can decide before preparing.
+    pub(crate) fn coin_proof_needs_prover(
+        &self,
+        code: &CoinCode,
+        previous: Option<&Prepared<P>>,
+    ) -> bool {
+        self.finalised_coin_index(code)
+            .and_then(|index| self.finalisation_for(index))
+            .is_some_and(|(_, finalisation)| {
+                !previous.is_some_and(|prepared| self.proves_finalisation(prepared, finalisation))
+            })
+    }
+
+    /// Whether [`Self::coin_proof_reusing`] would hand out `prepared` as it
+    /// is for the coin `code` names: the coin is finalised and `prepared`
+    /// proves its finalisation under the current window. False for a coin
+    /// that is not finalised, which has no proof to reuse.
+    pub(crate) fn coin_proof_reuses(&self, code: &CoinCode, prepared: &Prepared<P>) -> bool {
+        self.finalised_coin_index(code)
+            .and_then(|index| self.finalisation_for(index))
+            .is_some_and(|(_, finalisation)| self.proves_finalisation(prepared, finalisation))
+    }
+
+    /// Whether `prepared` proves `finalisation` under the current window,
+    /// so that any coin of that finalisation can reuse it.
+    fn proves_finalisation(&self, prepared: &Prepared<P>, finalisation: &Finalisation) -> bool {
+        prepared.uniqueness_window == self.uniqueness_window()
+            && prepared.statement == PrepareStatement::Finalised(*finalisation)
+    }
+
+    /// Capture the witness and coin openings for one confirmed finalisation.
+    /// The worker owns only what this proof needs and cannot mutate or sign for
+    /// the wallet. Reject mixed finalisations before returning a proof job.
+    /// The finalisation is found once, from the first coin, searching the
+    /// latest first, where a freshly ratcheted batch is; the other coins are
+    /// looked up in that finalisation's own coins only.
+    pub(crate) fn finalised_batch_job(
+        &self,
+        codes: &[CoinCode],
+    ) -> Result<impl FnOnce() -> Result<Vec<SentCoin<P>>, WalletError> + use<P>, WalletError> {
+        let first = codes.first().ok_or(WalletError::NotFinalised)?;
+        let sent = self.state.sent_coins();
+        let mut end = self.state.finalised_sent().len();
+        let mut batch = None;
+        for (k, finalisation) in self.state.finalisations().iter().enumerate().rev() {
+            let start = end - finalisation.pending.n as usize;
+            if sent[start..end]
+                .iter()
+                .any(|coin| coin.seed == first.identifier)
+            {
+                batch = Some((k, *finalisation, start..end));
+                break;
+            }
+            end = start;
+        }
+        let (k, finalisation, range) = batch.ok_or(WalletError::NotFinalised)?;
+        // Each seed at its first position in the batch.
+        let mut positions = BTreeMap::new();
+        for index in range.rev() {
+            positions.insert(sent[index].seed, index as u64);
+        }
+        let indices = codes
+            .iter()
+            .map(|code| positions.get(&code.identifier).copied())
+            .collect::<Option<Vec<_>>>()
+            .ok_or(WalletError::NotFinalised)?;
+        // The batch's tree is built once for all its coins.
+        let coins: Vec<_> = indices
+            .iter()
+            .zip(self.state.sent_openings(&indices))
+            .map(|(&index, opening)| {
+                (
+                    self.state.sent_coins()[index as usize],
+                    opening.expect("a sent coin"),
+                )
+            })
+            .collect();
+        let witness = self.finalisation_witness(k, finalisation);
+        let account = self.account();
+        let prover = self.prover.clone();
+        Ok(move || {
+            let prepared = prover
+                .prepare(&account, &witness, prover_seed())
+                .map_err(WalletError::Relation)?;
+            Ok(coins
+                .into_iter()
+                .map(|(coin, opening)| SentCoin {
+                    prepared: prepared.clone(),
+                    coin,
+                    opening,
+                    landing: None,
+                })
+                .collect())
+        })
+    }
+
+    fn finalisation_witness(&self, index: usize, finalisation: Finalisation) -> PrepareWitness {
+        PrepareWitness::Finalised {
+            finalisation,
+            opening: self
+                .state
+                .finalisation_opening(index as u64)
+                .expect("a finalisation the account holds"),
+        }
     }
 
     /// The sent coin at `index` as this account recorded it — not as a code
@@ -7746,6 +7850,20 @@ mod tests {
             .expect("serialises");
         assert_eq!(
             Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    #[test]
+    fn reopening_rejects_a_transfer_id_that_disagrees_with_its_position() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(w.history[0].id, 0);
+        assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
+        w.history[0].id = 1;
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()).err(),
             Some(WalletError::BadKeyfile)
         );
     }
