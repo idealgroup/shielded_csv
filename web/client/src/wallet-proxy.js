@@ -118,6 +118,10 @@ function receive({ data }) {
       pending.delete(data.id);
       // A wallet the call made is adopted first: its snapshot is in this answer.
       const made = data.ok && data.instance ? adopt(data.instance) : undefined;
+      // So is one the answer carries as a member (`create`'s `wallet`).
+      const value = data.ok && data.members
+        ? { ...data.value, ...Object.fromEntries(Object.entries(data.members).map(([key, member]) => [key, adopt(member)])) }
+        : data.value;
       absorb(data.snapshots);
       if (writeFailure) {
         // The worker's copy holds what could not be saved: it takes the
@@ -130,7 +134,7 @@ function receive({ data }) {
         worker.postMessage({ t: "reset", entries: now });
         call?.reject(error);
       } else if (data.ok) {
-        call?.resolve(data.instance ? made : data.value);
+        call?.resolve(data.instance ? made : value);
       } else {
         call?.reject(unpackError(data.error));
       }

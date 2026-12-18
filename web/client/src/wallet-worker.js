@@ -172,7 +172,24 @@ export function serve({ glass, port, entries, scope }) {
             }
           }
           const instance = hold(value);
-          reply = instance ? { id, ok: true, instance } : { id, ok: true, value };
+          if (instance) {
+            reply = { id, ok: true, instance };
+          } else {
+            // An answer may carry an instance as a member (`create` answers
+            // `{ wallet, address, mnemonic }`). Posted as it is, the wallet
+            // would reach the page as a copy of its fields with no methods,
+            // so each such member is held here and named by its handle.
+            let members;
+            if (value && Object.getPrototypeOf(value) === Object.prototype) {
+              for (const [key, member] of Object.entries(value)) {
+                const made = hold(member);
+                if (!made) continue;
+                (members ??= {})[key] = made;
+                value = { ...value, [key]: undefined };
+              }
+            }
+            reply = members ? { id, ok: true, value, members } : { id, ok: true, value };
+          }
         } catch (error) {
           reply = { id, ok: false, error: packError(error) };
         }

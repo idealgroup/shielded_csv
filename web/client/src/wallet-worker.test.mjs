@@ -12,6 +12,7 @@ function fakeModule(log) {
     constructor() { this.n = 0; }
     static use_storage(s) { storage = s; }
     static async open() { return new GlassWallet(); }
+    static async create() { return { wallet: new GlassWallet(), address: "addr", mnemonic: "words" }; }
     balance() { return BigInt(this.n); }
     identity() { return "id"; }
     request_status(request) { if (request === "bad") throw new Error("unknown"); return { status: "open", request }; }
@@ -91,5 +92,21 @@ test("an error keeps what the module set on it", async () => {
   const error = unpackError(failed.error);
   assert.equal(error.message, "no");
   assert.equal(error.paymentOutcome, "not-made");
+  h.close();
+});
+
+test("a wallet an answer carries as a member is held and named by its handle", async () => {
+  const h = harness();
+  const created = await h.call(null, "create", ["net"]);
+  assert.equal(created.ok, true);
+  // The wallet itself is not posted: a copy of it would have no methods.
+  assert.deepEqual(created.value, { wallet: undefined, address: "addr", mnemonic: "words" });
+  assert.equal(created.members.wallet.kind, "wallet");
+  const handle = created.members.wallet.handle;
+  // Its snapshot comes with the answer, and it takes calls by that handle.
+  assert.equal(created.snapshots[handle].values.identity.value, "id");
+  const paid = await h.call(handle, "pay", [3]);
+  assert.equal(paid.value, "done");
+  assert.equal(paid.snapshots[handle].values.balance.value, 3n);
   h.close();
 });

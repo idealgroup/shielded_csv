@@ -44,7 +44,10 @@ args}` with `{id, ok, value}` or `{id, ok: false, error}`, the error's
 `message` and `name` kept so the page's classification of errors does not
 change. `target` is a static name or an instance handle: the worker keeps
 its instances in a table, and an `instance` result is returned as its
-handle.
+handle. So is one a result carries as a member: `create` answers
+`{ wallet, address, mnemonic }`, and its `wallet` crosses as a handle
+(`members`) that the page adopts, since a posted copy of it would have no
+methods.
 
 `web/client/src/wallet-proxy.js` is the page's `GlassWallet`: the same
 names, each a call to the worker. The instance's 47 synchronous methods
