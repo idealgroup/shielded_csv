@@ -59,8 +59,11 @@ use self::{
 /// output statement, and one decide method per proof kind. A prover holds
 /// its own public parameters — the consensus window `B` for [`Mock`] — so no
 /// method takes them. The associated types are the proofs the statements
-/// carry; a relation that consumes a predecessor statement decides it with
-/// the same prover. A refused witness is the first violated constraint.
+/// carry; a relation that consumes a coin's prepare statement decides it
+/// with the same prover. An account predecessor is the caller's own, decided
+/// when its wallet was built (`Wallet::build`) or proved by this prover, and
+/// a prover may take it as given; [`Mock`] decides it. A refused witness is
+/// the first violated constraint.
 ///
 /// A prover computes no state. The next account state is its caller's to
 /// compute (the [`AccountRecord`] methods) and to pass in as the claimed

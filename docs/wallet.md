@@ -410,7 +410,8 @@ decides the stored proof and opens its commitment with the state and blind
 The pending sigil is kept **prepared** (`Pending { prepared, sigil, receipt }`):
 a `Prepared` whose statement names the sigil by its nullifier digest,
 commitment and anchor, and the pending tree `(R, N)` it finalises.
-`AccountProver::prepare` decides the account proof, opens its commitment, and
+`AccountProver::prepare` opens the account proof's commitment (`Mock` also
+decides the proof; MORPS takes the wallet's own as given), and
 requires the account caught up, `anchor = ledger_state`; `Wallet::finalise`
 then signs the sigil over the signed root of that anchor, which the sigil
 names by its leaf count alone. Ratchet opens the
