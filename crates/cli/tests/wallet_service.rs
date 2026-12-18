@@ -16694,6 +16694,84 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A group shares one keyfile revision. Only the acknowledged recipients
+/// advance, and a refused recipient remains eligible after its backoff.
+#[tokio::test]
+async fn grouped_delivery_commits_mixed_outcomes_in_one_revision() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let first = bob.new_request(None, None).await.unwrap();
+    let full = bob.new_request(None, None).await.unwrap();
+    let last = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![
+            recipient(&first, Some(2), None),
+            recipient(&full, Some(3), None),
+            recipient(&last, Some(4), None),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier
+            .post(&full.mailbox(), &[n as u8; 32], unix_now())
+            .unwrap();
+    }
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    alice.set_clock(Box::new(move || unix_now() + clock.load(Ordering::SeqCst)));
+    let revision = alice.wallet().revision();
+    let ids = paid.ids;
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(ids.iter().copied());
+    let failures = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == ids[1] && e.is_mailbox_full())
+    );
+    {
+        let wallet = alice.lock().await;
+        assert_eq!(wallet.wallet().revision(), revision + 1);
+        assert!(wallet.history()[ids[0] as usize].proof_delivered);
+        assert_eq!(
+            wallet.history()[ids[1] as usize].status,
+            Status::DeliveryFailed
+        );
+        assert!(wallet.history()[ids[2] as usize].proof_delivered);
+    }
+    for entry in courier.list(&full.mailbox(), unix_now()).unwrap() {
+        courier
+            .delete(&full.mailbox(), &entry.id, unix_now())
+            .unwrap();
+    }
+    ahead.store(15, Ordering::SeqCst);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    for request in [&first, &full, &last] {
+        assert_eq!(
+            courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+            1
+        );
+    }
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        3
+    );
+    assert_eq!(bob.balance(), Value(9));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_delivery_save_leaves_the_event_retryable() {
     use glass_wallet::storage::StorageError;
@@ -16725,15 +16803,19 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
         }
     }
     let mut nodes = Nodes::start().await;
+    let (url, _, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(5)).await.unwrap();
     let to = signed_request(&alice, None, None);
     alice
-        .pay_deferred(vec![recipient(
-            &to,
-            Some(2),
-            Some(Destination::FileDownload),
-        )])
+        .pay_deferred(vec![
+            recipient(&to, Some(2), Some(Destination::FileDownload)),
+            recipient(&request, Some(1), None),
+            recipient(&request, Some(1), None),
+        ])
         .await
         .unwrap();
     nodes.flush_and_scan().await;
@@ -16801,6 +16883,38 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
         store.fail.load(Ordering::SeqCst),
         "no save attempted for an unchanged Delivered transfer"
     );
+    // The armed failure now rejects the single save for two acknowledged
+    // uploads. Both stay retryable and neither emits a delivery event.
+    let alice = Mutex::new(alice);
+    let mut batch = glass_wallet::service::DeliveryBatch::new([1, 2]);
+    let failed = WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true).await;
+    assert!(matches!(&failed[..], [(_, Error::Storage(_))]));
+    assert!(!batch.is_empty());
+    {
+        let wallet = alice.lock().await;
+        assert!(wallet.history()[1..3].iter().all(|t| !t.proof_delivered));
+    }
+    let group_events = || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::PaymentDelivered(t) if [1, 2].contains(&t.id)))
+            .count()
+    };
+    assert_eq!(group_events(), 0);
+    assert!(
+        WalletService::deliver_grouped_while(|| alice.lock(), &mut batch, || true)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    assert_eq!(group_events(), 2);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        2
+    );
+    assert_eq!(bob.balance(), Value(2));
     let reopened = WalletService::open(
         nodes.network.clone(),
         ReqwestTransport::shared(),
@@ -16808,7 +16922,12 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
     )
     .await
     .unwrap();
-    assert_eq!(reopened.history()[0].status, Status::Delivered);
+    assert!(
+        reopened.history()[..3]
+            .iter()
+            .all(|t| t.proof_delivered && t.status == Status::Delivered)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// CLI pay uses this ordinary service path: a zero wait for the new payment

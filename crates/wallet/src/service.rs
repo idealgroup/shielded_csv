@@ -7375,47 +7375,64 @@ impl<P: AccountProver> WalletService<P> {
     /// Persist the result of uploading a prepared proof. Transfer IDs are
     /// stable while other wallet operations run between preparation and upload.
     pub async fn record_delivery(&mut self, payment: u64, delivered: bool) -> Result<(), Error> {
+        self.record_deliveries(&[(payment, delivered)]).await
+    }
+
+    /// Commit all statuses from one bounded upload group in a single revision.
+    /// Roll back tentative flags before the first await that can save them.
+    async fn record_deliveries(&mut self, results: &[(u64, bool)]) -> Result<(), Error> {
         self.settle().await?;
-        let transfer = self
-            .transfer(payment)
-            .filter(|t| t.direction == Direction::Sent)
-            .ok_or(Error::NoSuchPayment(payment))?;
-        if delivered {
-            self.refused.remove(&payment);
+        let mut changes = Vec::new();
+        for &(payment, delivered) in results {
+            let transfer = self
+                .transfer(payment)
+                .filter(|t| t.direction == Direction::Sent)
+                .ok_or(Error::NoSuchPayment(payment))?;
+            if delivered {
+                self.refused.remove(&payment);
+            }
+            if transfer.proof_delivered
+                || (transfer.status == Status::Delivered
+                    && transfer.confirmation != crate::Confirmation::Confirmed)
+            {
+                continue;
+            }
+            changes.push((transfer, delivered));
         }
-        // Only a successfully persisted transition leaves this status in
-        // memory. Recovery acknowledges no new state and needs no keyfile write.
-        if transfer.proof_delivered
-            || (transfer.status == Status::Delivered
-                && transfer.confirmation != crate::Confirmation::Confirmed)
-        {
+        if changes.is_empty() {
             return Ok(());
         }
-        let marked = if delivered {
-            self.wallet.mark_delivered(payment)
-        } else {
-            self.wallet.mark_delivery_failed(payment)
-        };
-        if !marked {
-            return Err(WalletError::NotFinalised.into());
+        for (idx, (transfer, delivered)) in changes.iter().enumerate() {
+            if !self.mark_delivery(transfer.id, *delivered) {
+                for (prior, _) in &changes[..idx] {
+                    self.wallet.restore_delivery(prior);
+                }
+                return Err(WalletError::NotFinalised.into());
+            }
         }
-        // Serialize the new status, then restore the old one while saving.
-        // A failed or cancelled save leaves the transition (and event) retryable.
         self.wallet.count_revision();
         let snapshot = self.wallet.to_keyfile();
-        self.wallet.restore_delivery(&transfer);
-        self.save_snapshot(&snapshot).await?;
-        if delivered {
-            self.wallet.mark_delivered(payment);
-        } else {
-            self.wallet.mark_delivery_failed(payment);
+        for (transfer, _) in &changes {
+            self.wallet.restore_delivery(transfer);
         }
-        if delivered && !transfer.handoff_delivered {
-            self.emit(Event::PaymentDelivered(
-                self.transfer(payment).expect("existing payment"),
-            ));
+        self.save_snapshot(&snapshot).await?;
+        for (transfer, delivered) in changes {
+            self.mark_delivery(transfer.id, delivered);
+            if delivered && !transfer.handoff_delivered {
+                self.emit(Event::PaymentDelivered(
+                    self.transfer(transfer.id).expect("existing payment"),
+                ));
+            }
         }
         Ok(())
+    }
+
+    fn mark_delivery(&mut self, id: u64, delivered: bool) -> bool {
+        if delivered {
+            self.wallet.mark_delivered(id)
+        } else {
+            self.wallet.mark_delivery_failed(id)
+        }
     }
 
     /// Deliver a batch through short caller-supplied wallet locks. Uploads
@@ -7459,7 +7476,60 @@ impl<P: AccountProver> WalletService<P> {
         lock: L,
         batch: &mut DeliveryBatch<P>,
         may_upload: C,
+        on_upload: U,
+    ) -> Vec<(u64, Error)>
+    where
+        L: Fn() -> F,
+        F: Future<Output = G>,
+        G: std::ops::DerefMut<Target = Self>,
+        C: Fn() -> bool,
+        U: FnMut(),
+    {
+        Self::deliver_groups(lock, batch, may_upload, on_upload, 1).await
+    }
+
+    /// Deliver normal faucet traffic in bounded groups. The wallet is held
+    /// during preparation and durable recording, and released for every upload.
+    /// A recovery request can yield the turn before any remaining upload.
+    pub async fn deliver_grouped_while<L, F, G, C>(
+        lock: L,
+        batch: &mut DeliveryBatch<P>,
+        may_upload: C,
+    ) -> Vec<(u64, Error)>
+    where
+        L: Fn() -> F,
+        F: Future<Output = G>,
+        G: std::ops::DerefMut<Target = Self>,
+        C: Fn() -> bool,
+    {
+        Self::deliver_groups(lock, batch, may_upload, || {}, 16).await
+    }
+
+    fn prepare_delivery(
+        &self,
+        id: u64,
+        previous: Option<&Prepared<P>>,
+    ) -> Result<PreparedDelivery<P>, Error> {
+        let transfer = self.transfer(id).ok_or(Error::NoSuchPayment(id))?;
+        let courier = transfer.courier.as_ref().ok_or(Error::NoCourier)?;
+        Ok(PreparedDelivery {
+            client: self.delivery_client(courier)?,
+            sender: transfer
+                .sender_card
+                .map(|index| self.wallet.mailbox_key(index)),
+            card: self.attached_card(&transfer)?,
+            opening: transfer.recipient_opening.ok_or(Error::NoOpening(id))?,
+            note: self.wallet.note(&transfer.coin).map(<[u8]>::to_vec),
+            proof: self.delivery_proof_reusing(id, previous)?,
+        })
+    }
+
+    async fn deliver_groups<L, F, G, C, U>(
+        lock: L,
+        batch: &mut DeliveryBatch<P>,
+        may_upload: C,
         mut on_upload: U,
+        width: usize,
     ) -> Vec<(u64, Error)>
     where
         L: Fn() -> F,
@@ -7469,95 +7539,78 @@ impl<P: AccountProver> WalletService<P> {
         U: FnMut(),
     {
         let mut failures = Vec::new();
-        // History IDs put payments from one sigil together. Keep only the
-        // last successful local preparation for this pass. The wallet checks
-        // the full finalisation before reuse, regardless of ordering.
         let mut ids: Vec<_> = batch.pending.keys().copied().collect();
         ids.sort_unstable();
         let mut previous = None;
-        for id in ids {
+        for group in ids.chunks(width) {
             if !may_upload() {
                 break;
             }
-            if batch.pending[&id].is_none() {
+            let mut ready = Vec::new();
+            {
                 let wallet = lock().await;
-                if !wallet.delivery_due(id) {
-                    continue;
-                }
-                let prepared = (|| {
-                    let transfer = wallet.transfer(id);
-                    let courier = transfer
-                        .as_ref()
-                        .and_then(|t| t.courier.clone())
-                        .ok_or(Error::NoCourier)?;
-                    let sender_card = transfer.as_ref().and_then(|t| t.sender_card);
-                    let card = match &transfer {
-                        Some(transfer) => wallet.attached_card(transfer)?,
-                        None => None,
-                    };
-                    let opening = transfer
-                        .as_ref()
-                        .and_then(|t| t.recipient_opening)
-                        .ok_or(Error::NoOpening(id))?;
-                    let note = transfer
-                        .as_ref()
-                        .and_then(|t| wallet.wallet.note(&t.coin))
-                        .map(<[u8]>::to_vec);
-                    Ok::<_, Error>(PreparedDelivery {
-                        proof: wallet.delivery_proof_reusing(id, previous.as_ref())?,
-                        client: wallet.delivery_client(&courier)?,
-                        sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
-                        card,
-                        opening,
-                        note,
-                    })
-                })();
-                match prepared {
-                    Ok(prepared) => {
-                        batch.pending.insert(id, Some(prepared));
-                    }
-                    Err(e) => {
-                        failures.push((id, e));
+                for &id in group {
+                    if !wallet.delivery_due(id) {
                         continue;
                     }
-                }
-            } else {
-                // A short lock: the upload runs with none held.
-                let due = lock().await.delivery_due(id);
-                if !due {
-                    continue;
-                }
-            }
-            if !may_upload() {
-                break;
-            }
-            let prepared = batch.pending[&id].as_ref().expect("prepared");
-            on_upload();
-            let message = handoff_message(
-                CoinHandoff::Coin(Box::new(prepared.proof.clone())),
-                prepared.card.clone(),
-                prepared.note.clone(),
-            );
-            let result = prepared
-                .client
-                .send(&prepared.opening, prepared.sender.as_ref(), &message)
-                .await;
-            let recorded = {
-                let mut wallet = lock().await;
-                if let Err(e) = &result {
-                    wallet.record_refusal(id, e);
-                }
-                wallet.record_delivery(id, result.is_ok()).await
-            };
-            match (result, recorded) {
-                (_, Err(e)) => failures.push((id, e)),
-                (Err(e), _) => failures.push((id, e.into())),
-                (Ok(_), Ok(())) => {
-                    // Move the proof out only after the result is durable.
-                    // Failed uploads keep their own immutable retry payload.
-                    if let Some(Some(sent)) = batch.pending.remove(&id) {
-                        previous = Some(sent.proof.prepared);
+                    let slot = batch.pending.get_mut(&id).expect("pending");
+                    if slot.is_none() {
+                        match wallet.prepare_delivery(id, previous.as_ref()) {
+                            Ok(prepared) => {
+                                // Only local preparations enter the cache. The wallet
+                                // checks the full finalisation before reuse.
+                                previous = Some(prepared.proof.prepared.clone());
+                                *slot = Some(prepared);
+                            }
+                            Err(e) => {
+                                failures.push((id, e));
+                                continue;
+                            }
+                        }
                     }
+                    ready.push(id);
+                }
+            }
+            let mut outcomes = Vec::new();
+            for id in ready {
+                if !may_upload() {
+                    break;
+                }
+                let prepared = batch.pending[&id].as_ref().expect("prepared");
+                on_upload();
+                let message = handoff_message(
+                    CoinHandoff::Coin(Box::new(prepared.proof.clone())),
+                    prepared.card.clone(),
+                    prepared.note.clone(),
+                );
+                let result = prepared
+                    .client
+                    .send(&prepared.opening, prepared.sender.as_ref(), &message)
+                    .await;
+                outcomes.push((id, result));
+            }
+            if outcomes.is_empty() {
+                continue;
+            }
+            let mut wallet = lock().await;
+            let mut statuses = Vec::with_capacity(outcomes.len());
+            for (id, result) in &outcomes {
+                statuses.push((*id, result.is_ok()));
+                if let Err(e) = result {
+                    wallet.record_refusal(*id, e);
+                }
+            }
+            if let Err(e) = wallet.record_deliveries(&statuses).await {
+                // All prepared handoffs remain available to retry this save.
+                failures.push((statuses[0].0, e));
+                continue;
+            }
+            for (id, result) in outcomes {
+                match result {
+                    Ok(_) => {
+                        batch.pending.remove(&id);
+                    }
+                    Err(e) => failures.push((id, e.into())),
                 }
             }
         }

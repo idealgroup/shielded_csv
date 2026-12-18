@@ -2908,7 +2908,7 @@ impl Faucet {
         let normal_turn = RecoveryInstant::now();
         let recovery_generation = self.recovery_generation.load(Ordering::Relaxed);
         let yield_to_recovery = std::sync::OnceLock::new();
-        for (id, e) in WalletService::<NetworkProver>::deliver_shared_while(
+        for (id, e) in WalletService::<NetworkProver>::deliver_grouped_while(
             || self.wallet.lock(),
             &mut normal,
             || {

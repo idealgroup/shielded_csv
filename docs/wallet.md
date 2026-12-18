@@ -5199,15 +5199,17 @@ the transition and emit the event once.
 The set is in memory, so a restart before re-delivery needs another request.
 A dedicated delivery worker wakes immediately for recovery and also retries
 five seconds after the previous pass completes, without catching up missed timer
-ticks. `WalletService::deliver_shared_observed` visits transfers in history
-order. After a successful upload and durable acknowledgement it retains one
-local prepare proof for the rest of that pass, replacing it on the next
-success. A coin can reuse it only for the identical finalisation (pending
-root and count, publication root and count) and consensus window. Each
-recipient still gets its own coin, opening and encrypted message. Retries
-keep their individual prepared payloads. A fresh pass or restart can prove
-again without a persisted cache. Preparation takes the wallet lock, releases
-it for the courier call, then reacquires it to persist the result. Account settlement and welcome batching run separately, so slow
+ticks. The faucet visits transfers in history order and retains the most recent
+local prepare proof during a pass. A coin can reuse it only for the identical
+finalisation (pending root and count, publication root and count) and consensus
+window. Each recipient gets its own coin, opening and encrypted message.
+Normal delivery prepares up to 16 transfers under one wallet lock, releases
+the lock for the courier calls, then saves their individual outcomes in one
+wallet revision. It checks for waiting recovery work before each upload.
+Explicit recovery handles one transfer at a time. Failed uploads keep their
+prepared payloads while their batch is retained. If a save fails, each
+affected transfer remains retryable. A restart after an upload can post the
+coin again. The recipient deduplicates it by coin ID. Account settlement and welcome batching run separately, so slow
 recovery uploads do not hold up claims or new welcomes. A payout not yet
 finalized stays with ordinary delivery; an earlier finalized coin can be delivered
 while a later sigil is pending. The faucet keeps its
