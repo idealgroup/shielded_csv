@@ -873,16 +873,31 @@ thread_local! {
 }
 
 /// The prover of `network`'s proof system ([`NetworkProver::new`]), over the
-/// key directory the page handed in.
+/// key directory the page handed in. A MORPS prover a keyfile read already
+/// built ([`keyfile_prover`]) under the network's family key and window is
+/// taken over, not built again.
 fn prover(network: &Network) -> Result<NetworkProver, JsValue> {
+    use glass_core::relations::AccountProver;
     let consensus = network.consensus;
     if let Some((built, prover)) = PROVER.with_borrow(Clone::clone)
         && built == consensus
     {
         return Ok(prover);
     }
-    let keys = MORPS_KEYS.with_borrow(Clone::clone);
-    let prover = NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?;
+    let prover = match KEYFILE_PROVER.take() {
+        Some(NetworkProver::Morps(built))
+            if consensus.proof_system
+                == glass_core::parameters::ProofSystem::Morps(built.key())
+                && built.uniqueness_window() == consensus.uniqueness_window =>
+        {
+            NetworkProver::Morps(built)
+        }
+        other => {
+            KEYFILE_PROVER.set(other);
+            let keys = MORPS_KEYS.with_borrow(Clone::clone);
+            NetworkProver::new(&consensus, keys.as_deref()).map_err(error)?
+        }
+    };
     PROVER.set(Some((consensus, prover.clone())));
     Ok(prover)
 }
