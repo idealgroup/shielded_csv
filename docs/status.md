@@ -1,8 +1,8 @@
 # Implementation status and spec differences
 
-This is an experimental demo: unaudited, incomplete, and unsuitable for real
-money. Compare implementation behavior with the [protocol specification](spec.md).
-The list below is an implementation guide, not an exhaustive conformance or security audit.
+Shielded CSV is experimental, unaudited software for test funds only. Demo
+`mint` issuance has no BTC backing. Compare implementation behavior with
+the [protocol specification](spec.md).
 
 ## Implemented checks
 
@@ -16,51 +16,44 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   step past one of its trees is refused with a typed error. All ledger shapes
   maintain the same root. Persistence has checkpoint/reopen and crash-recovery
   tests. See [consensus](consensus.md).
-- The account relations are the spec's account and prepare proofs, checked on
-  concrete witnesses and output states in Rust. Each proof exposes one digest:
-  an account proof the complete output-state commitment, a prepare proof
-  `H_PREP(ξd ‖ R ‖ N)` or a finalisation `H_FIN`. The wallet runs the relation
-  checks and stores the resulting account proof. Amount checks use
-  `MAX_MONEY` and checked arithmetic. Received coins occupy an indexed tree of
-  coin IDs; the coins sent since the last finalisation occupy a pending tree,
-  sixteen slots a Send, and each Ratchet appends the pending tree's
-  finalisation to a finalisations tree. See [relations](relations.md) and
-  [coin formats](protocol.md).
-- The spec's prepare proofs: `finalise` catches the account up with Exclude
-  and proves Prepare (`f = false`) over the state it signs, and once the
-  receipt is held the sender hands each payee a `PendingCoin` (prepare proof,
-  coin opening, signed sigil, receipt) and may go offline. The payee keeps it
-  and completes the coin itself once the sigil lands
-  (`PendingCoin::complete`, then `SentCoin::check`: the publication check plus
-  the opening below the stated pending count), without the sender's ratchet.
-  After its ratchet the sender re-delivers any coin it finalised with a prepare
-  proof of that finalisation (`f = true`, `Wallet::coin_proof`), which needs
-  no publication; it keeps no proof of an earlier state. The publication
-  ledger supplies the coin's time. The receiver verifies the opening,
-  recipient, absence, and history tie. `CoinCode` alone cannot credit a
-  receiver. The wallet records ratcheted keys and refuses a keyfile whose
-  rotation index differs from that count. The bridge proves nothing: it runs
-  the same `SentCoin::check`.
-- The account anchor moves: Exclude steps of three window tiles show the
-  current key absent from every block after it and move it to the ledger they
-  open under, with one prefix proof ordering that ledger against the account's
-  ledger state. A dormant account runs several steps; catching up is a step to
-  a newer ledger. There is no standalone ledger update. Root authentication
-  remains external, and recursive proof verification remains a stub.
-- Prepare binds the signed sigil anchor to the account anchor.
-  Receivers authenticate that anchor before persisting a pending handoff,
-  retain replacement candidates separately, and drop only the candidate whose
-  expiry or refusal was established. Incoming storage has count, per-coin and
-  byte limits. Landed handoffs bypass a full queue after the same publication
-  and history checks; unlanded overflow remains retryable without marking
-  courier entries seen.
-  Delivery is independent of confirmation progress. An online sender sends the
-  coin again after ratcheting even if its pending handoff was delivered;
-  a persisted flag tracks that second delivery and retries after reopening. Recursive verification
-  remains a stub; these checks do not establish payment security.
-- Nodes, `WalletService` and the CLI refuse a maximum anchor age `A` above the
-  uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
-  the wallet cannot ratchet one landing more than `B` blocks after its anchor. See [consensus](consensus.md#system-parameters-and-the-two-windows).
+- Account proofs state the complete output-state commitment. Prepare
+  proves a pending sigil as `H_PREP(H_AUTH(d ‖ t) ‖ R ‖ N_le64 ‖ excl ‖ form)`
+  or states an existing finalisation leaf `H_FIN`. Sends append sixteen
+  slots to the pending tree. Ratchet appends a finalisation and rotates
+  the key slots. Received coin IDs occupy an indexed tree. Amount checks
+  use `MAX_MONEY` and checked arithmetic. See [account relations](relations.md).
+- An ordinary sigil carries a 16-byte MAC tag and its anchor's leaf count.
+  The verifier reconstructs the anchor root from its history. Admission
+  verifies the BIP340 signature and accepts distinct `(d, t)` pairs under
+  the same nullifier. Exclude advances through window tiles where the
+  nullifier is absent or the authenticated list head matches the account's
+  disproved head. Disprove folds entries with invalid tags under the
+  current key. See [protocol formats](protocol.md).
+- A pending coin carries the prepare proof, coin opening, signed sigil
+  and receipt. The payer can go offline and the payee completes it if
+  the pair lands next after the prepared proof's excluded point. The
+  wallet and bridge reject a handoff whose sigil lands behind an
+  earlier entry its proof has not handled. When earlier tags are
+  invalid, the payer can advance disproof and prepare the same sigil
+  again. The wallet resends updated courier handoffs after saving that
+  progress. After Ratchet the sender can also deliver a finalisation
+  proof, which establishes the coin without another landing proof.
+  The receiver verifies the coin opening, recipient, absence and
+  relation to its history. `CoinCode` alone cannot credit a receiver.
+  Receivers keep distinct replacement candidates and apply expiry or refusal
+  to the affected candidate. Incoming queues enforce count and byte limits.
+  An online sender persists and retries delivery of the finalised coin.
+- The signed sigil anchor and the prepare proof's excluded anchor serve
+  different checks. The node enforces the sigil's maximum anchor age
+  `A`. The shared landing check bounds publication to at most `B` blocks
+  after the excluded anchor. Node and wallet configurations require
+  `1 ≤ A ≤ B`. See [consensus](consensus.md#system-parameters-and-the-two-windows).
+- Under L1 sequencing the publisher signs the full submission with
+  BIP340. Under validator sequencing the validator signs the pair with
+  its leanXMSS service key, which also signs roots and blocks under
+  distinct domains. The wallet checks the receipt under the mode's
+  configured key. Validator authentication and history checks establish
+  the roots the relation witnesses may rely on.
 - Historical replay is opt-in: fresh nodes with `scan_start_height` set replay
   from that inclusive height (`0` means DA genesis) before serving or publishing.
   With no origin configured they seed at the live tip, skipping earlier
@@ -100,7 +93,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the wallet calls a payment paid only when the preimage the service reports
   hashes to the invoice's payment hash. It needs a separately funded Lightning
   node and outbound channel liquidity, and carries the same unbacked demo
-  issuance and stub-proof limitations. See [wallet](wallet.md#lightning-payments)
+  issuance and proof limitations described here. See [wallet](wallet.md#lightning-payments)
   and [API](../API.md#lightning-payout-service).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles (under validator sequencing, only blocks the
@@ -121,35 +114,20 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Missing security and functionality
 
-- **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
-  checks each relation in the clear and returns stub proofs. `Account::verify`
-  decides the stub with the prover and opens
-  the statement's commitment with the state and blind. A real verifier must
-  authenticate the account and prepare proof statements. Its circuits must bind
-  the complete predecessor state and enforce the transition constraints.
-  For Genesis this includes the ID opening to the genesis ledger, first
-  digest and salt, and the output commitment. Publication-key derivation and
-  signed-sigil admission are outside that proof, as specified in
-  [Genesis](spec.md#genesis).
-  `Mock`'s decide methods check the account and prepare proof
-  statements' declared window against its own, built from the verifier's
-  configuration. A serialized stub proof can
-  claim any window, so a real proof backend still needs to bind the configured
-  window to every recursive verification and to Exclude's tile spacing.
-  See the [proof boundary](relations.md#proof-boundary). The wallet and
-  `WalletService` are generic over the prover (`*_with_prover`
-  constructors), and so is the node's bridge (`Bridge<S, P = Mock>`,
-  `Bridge::open_with_prover`), whose claim log stores claims of its prover
-  (the `Mock` encoding is unchanged) and is refused on reopen by a prover
-  that does not verify them. The bridge holds handoffs to its ledger's window
-  whatever window its prover holds, and the wallet service checks a new
-  wallet against the network before saving it. The node, CLI and WASM wallet build
-  `Mock` only.
-- **Window consensus is not lifetime account validity.** The ledger enforces
-  uniqueness within `B`. The wallet checks a range from its own account anchor;
-  the publisher cannot authenticate a client-chosen account anchor without PCD.
-  The account folds the range's tiles in, three a step, by Exclude, whose
-  proof is the stub. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
+- **Proofs are experimental.** Mock checks the relations in the clear
+  and returns stub account and prepare proofs. A Mock proof does not
+  authenticate a transition chain. On a MORPS network, the experimental
+  adapter constructs and verifies recursive proofs under the configured
+  family key and consensus window. The node, CLI and browser wallet
+  select the configured backend. The MORPS adapter refuses `mint`. The
+  node's bridge verifies handoffs under its configured prover and checks
+  their window against its ledger. See the [proof boundary](relations.md#proof-boundary).
+  Running relation and proof tests does not certify production security.
+- **Window admission and lifetime validity have separate checks.** The
+  ledger rejects repeated pairs within `B` and authenticates the order
+  of competing entries. The account checks its history with Disprove,
+  Exclude and the shared landing check. Validator root authentication
+  remains external to those relations.
 - **Deposits only at genesis, no backed L1 payouts, no fees.** Deposits are
   implemented for the [genesis deposit](spec.md#genesis-deposit) alone: a
   configured coin whose deposit sigil leads block 1, under both sequencing
@@ -239,8 +217,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
     [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml),
     on a network of its own (its own marker and keys) on another host than
     the L1-sequenced demo.
-- **Validator trust remains.** Wallets pin the validator key and authenticate
-  roots outside the relations. Only the validator role holds that key: vRPCs
+- **Validator trust remains.** Wallets pin the leanXMSS service key and
+  authenticate roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet
   relies on is still one that single key signed, whether the wallet fetched
   the signature or the serving node relayed it. A signature says the root
@@ -261,15 +239,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Coins and handoffs.** A coin is the spec's: a prepare proof, the coin's
   leaf and its path and index in the pending tree the proof states, and for a
   prepared sigil its publication. The prepare proof's statement holds the
-  preimage of its digest beside it: the sigil's nullifier digest, commitment
-  and anchor and the pending tree `(R, N)`, or the finalisation. Recipients can
+  preimage of its digest beside it. For a prepared sigil it carries the
+  pair, its nullifier digest, core, sigil anchor, excluded point, form and
+  pending tree `(R, N)`. The other form carries the finalisation. Recipients can
   compare `R`, `N` and the time to recognise coins paid in the same
   finalisation and learn the batch's size. A filler's tag is derived like a
   payment's, so a path does not show which sibling slots hold fillers. The pending tree is emptied at every finalisation, so
   nothing in it links two finalisations of one account. A pending coin's
   receipt is a promise checked under a pinned key. Publication evidence comes
-  from the ledger. Anyone can sign a demo receipt because the demo publisher's
-  secret key is public.
+  from the ledger. The demo's published L1 publisher key material lets
+  anyone sign an L1 receipt under that example identity.
 
 ## Tips to X handles: known limits
 
@@ -301,7 +280,7 @@ publication serving. These are not open divergences.
 
 Archive storage still involves a deliberate tradeoff: it keeps 184-byte sigil
 records (nullifier, commitment, anchor root and count, publisher, tag, list head)
-plus block metadata so it can reconstruct publication proofs from a nullifier alone. A
-64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
-missing preimage. Revisit only if disk pressure or settled proof query patterns
-justify giving up recovery from a nullifier-only request.
+plus block metadata so it can reconstruct publication proofs. A nullifier
+query finds its first occurrence. An exact pair query identifies a specific
+competitor under that nullifier. A 64-byte `(nullifier, leaf_hash)` log
+would require requests to supply the missing preimage.

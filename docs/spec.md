@@ -1,13 +1,15 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 14 Dec 2026*
+*Last revised: 17 Dec 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
 BTC enters through L1 deposits, which consensus finalises as outgoing coins of a public deposit account. BTC leaves through withdrawals: coins addressed to commitments to L1 output scripts. The bridge holds the deposited BTC and pays those scripts once the coins are finalised.
 
 This document specifies a minimum viable Shielded CSV metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
+
+See the [Ratchet vectors](spec/ratchet-vectors.json), [validator and receipt vectors](spec/validator-vectors.json) and [vector guide](spec/vectors.md) for reproducible examples.
 
 Read the [Overview](#overview) for the concepts and payment flows, then the [Specification](#specification) for the data structures and ledger rules. The [Relations](#relations) define the proof constraints; both Specification and Relations are normative. [Operation](#operation) explains how nodes and wallets use them, including trust assumptions, and [Future work](#future-work) lists unresolved extensions.
 
@@ -19,19 +21,19 @@ Begin with [accounts and coins](#accounts-and-coins) to understand private state
 
 An account’s state is private to its owner. It holds a balance, the coins received, the coins sent since its last finalisation, a record of its finalisations, and an **account proof** that every transition producing it was valid. Transitions happen off-chain. $\mathsf{Send}$ debits the balance and appends outgoing **coins**, values addressed to recipients. $\mathsf{Receive}$ credits a coin once it is shown to lie in a sender state that has been finalised. The account proof stays with its owner and is extended at each transition. What a sender hands over is a **prepare proof**, which states one digest about the sender’s state, so a recipient verifies one proof rather than the sender’s history.
 
-Consensus prevents an account from finalising conflicting states and spending the same balance twice. An account may perform multiple off-chain transitions between finalisations. It finalises the resulting state by publishing a **sigil** that nullifies its previously finalised state and commits to the new one.
+The consensus ledger orders signed publications. The account relations use this order and the account’s MAC key to select a single finalisation at each key rotation. An account may perform multiple off-chain transitions between finalisations. It finalises the resulting state by publishing a **sigil** that nullifies its previously finalised state and commits to the new one.
 
 ### Sigils and finalisation
 
-An outgoing coin becomes receivable when the sender publishes a sigil committing to it. To finalise again, the account must publish under a key that has not appeared on-chain since its last finalisation.
+An outgoing coin becomes receivable when a sigil committing to it lands as the first entry with a valid account MAC after that account’s last finalisation or Genesis. Consensus can record several entries under one publication key. The account proves which earlier entries have invalid MACs and advances its keys once it has a landing for its own sigil.
 
 The sigil for the account’s $i$-th finalisation commits to the resulting state:
 
 $$
-\xi_i=(P_i,\mathsf{cm}(\Sigma_i),\mathsf{anchor}_i,\mathsf{sig}_i).
+\xi_i=(P_i,\mathsf{core}(\Sigma_i),\mathsf{anchor}_i,\mathsf{sig}_i,t_i).
 $$
 
-Here, $P_i$ nullifies the previous committed account state, and $\mathsf{cm}(\Sigma_i)$ commits to the state being finalised.
+Here, $P_i$ nullifies the previous committed account state, and $\mathsf{core}(\Sigma_i)$ commits to its identity, key slots, coin state and finalisations. The tag $t_i$ authenticates the sigil under the account’s MAC key.
 
 For one account, the off-chain state sequence is:
 
@@ -47,7 +49,7 @@ $$
 
 The state $\Sigma_i=\sigma_{i,j_i}$ is the state committed by the published sigil. The double arrow denotes $\mathsf{Ratchet}$. It verifies finalisation, records it in the account, and advances the account’s keys and anchor.
 
-The diagram shows two successive finalisations, their committed states and sigils, and the ratchets that follow. $\mathsf{Ratchet}$ sets the anchor to the root $\ell_i$ the sigil was published in. Between finalisations, $\mathsf{Exclude}$ moves it forward, to $\ell_i'$, over blocks it proves free of the account’s current key, and the account signs its next sigil at that anchor.
+The diagram shows two successive finalisations, their committed states and sigils, and the ratchets that follow. $\mathsf{Ratchet}$ sets the anchor to the root $\ell_i$ the sigil was published in. Between finalisations, $\mathsf{Exclude}$ moves it forward, to $\ell_i'$, over blocks where the current key is absent or whose entries it has disproved. The diagram shows an uncontested publication. The wallet initially signs at its current account anchor.
 
 $$
 \begin{tikzpicture}[
@@ -81,9 +83,9 @@ $$
   {$\Sigma_2=\sigma_{2,n}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_1'$\\\scriptsize$\mathsf{pubkey}=P_2$\\\scriptsize$\mathsf{nullifier}=P_3$\end{tabular}};
 
 % ---------------- Sigils on the DA layer ----------------
-\node[sigil, c1] (X1) at (0, 6.4) {$\xi_1=(P_1,\mathsf{cm}(\Sigma_1),\mathsf{anchor}_1,\mathsf{sig}_1)$};
+\node[sigil, c1] (X1) at (0, 6.4) {$\xi_1=(P_1,\mathsf{core}(\Sigma_1),\mathsf{anchor}_1,\mathsf{sig}_1,t_1)$};
 \node[lbl, above=2pt of X1] {accepted in the block with ledger root $\ell_1$};
-\node[sigil, c2] (X2) at (11.4, 6.4) {$\xi_2=(P_2,\mathsf{cm}(\Sigma_2),\mathsf{anchor}_2,\mathsf{sig}_2)$};
+\node[sigil, c2] (X2) at (11.4, 6.4) {$\xi_2=(P_2,\mathsf{core}(\Sigma_2),\mathsf{anchor}_2,\mathsf{sig}_2,t_2)$};
 \node[lbl, above=2pt of X2] {accepted in the block with ledger root $\ell_2$};
 
 \draw[dashed] (-2.2, 5.0) -- (18.8, 5.0);
@@ -110,7 +112,7 @@ $$
 \end{tikzpicture}
 $$
 
-Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes historical sigil data. It guarantees nullifier uniqueness only within a recent window. For older sigils, clients obtain exclusion proofs from other services, such as a verifiable RPC (vRPC).
+Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes historical sigil data. The window suppresses repeats of a sigil’s digest and tag. Clients obtain authenticated landing and exclusion evidence from a verifiable RPC (vRPC) or, where historical data are needed, an archive.
 
 ### L2 blocks and sequencing
 
@@ -135,13 +137,21 @@ An L2 block’s **ordinal** is its zero-based position in the ledger’s history
 
 Its **L1 confirmation height** is the height of the L1 block carrying it, where its sigils receive their first L1 confirmation (see [Confirmations](#confirmations)). The ledger leaf stores this L1 height under L1 sequencing and the ordinal under validator sequencing (see [Ledger accumulator](#ledger-accumulator)).
 
-The validator posts consecutive L2 blocks in a **batch**: one DA payload carrying each block's sigils together with the ledger root after it. Under validator sequencing the validator is also the publisher, so a block carries no publisher key or signature of its own. The validator signs each block as a whole, with a Schnorr signature over
+The validator posts consecutive L2 blocks in a **batch**. Its DA encoding is
 
-$$
-\mathsf{H}_{\mathsf{blk}}(\mathsf{net},\ h,\ m,\ \ell),
-$$
+```text
+first_ordinal_le64 ‖ aggregate_response[32]
+  ‖ (body_len_le32 ‖ anchor_groups ‖ ledger_root[32] ‖ service_signature[1637])+
+```
 
-where $\mathsf{net}$ is the [network identity](#parameters), $h$ the block’s height, $m$ a domain-separated digest of the block’s sigils in their canonical encoding and $\ell$ the ledger root after the block. $\mathsf{H}_{\mathsf{blk}}$ has a domain separator of its own, distinct from those of a signed bundle, a signed root and a receipt. This signature is the only one over a block. It needs no publisher field: under validator sequencing the network identity names the validator as both publisher and sequencer. A block signature verifies only under the network identity the validator signed. A different protocol version or DA identifier changes that identity even when both deployments use the same keys. Apart from the identity, which a full node derives from its own parameters, everything signed is in the batch. A full node therefore checks a block’s signature without the blocks that come before it, and the height a batch states for a block is the validator’s, not the poster’s. This mode does not bind an L2 block to the L1 state it was built against. Deposits and forced inclusion need that binding and remain future work.
+Each block’s body is the canonical [anchor groups](#sigil-bundle). Its ordinal is the first ordinal plus its zero-based position in the batch. The validator’s [leanXMSS service key](#leanxmss-signatures) signs each block over
+
+```text
+body_digest = H(0x2e ‖ anchor_groups)
+block_message = H(0x13 ‖ network ‖ ordinal_le64 ‖ body_digest ‖ ledger_root)
+```
+
+Here the ledger root is the bound root after the block. The [network identity](#parameters) pins the service ID as publisher and sequencer. Full nodes can verify a carried block’s service signature before they have its preceding blocks. They check the batch’s single BIP 458 account-signature aggregate over blocks in ordinal order and sigils in publication order, using the verifier’s history to resolve the account signatures’ anchor counts. Applying a block verifies that it produces the signed root. The L2 body carries the account signature nonces. The batch-wide aggregate response is computed when signed blocks are assembled for posting. The block signature binds the body, ordinal and root independently of how the blocks are batched. A block does not bind an L1 origin. Deposits beyond the configured genesis deposit and forced inclusion under validator sequencing require one.
 
 **Trust.** Until a batch reaches L1, the validator is the only source of its L2 blocks. Full nodes can verify the validator’s signatures but cannot independently check the roots. The protocol trusts the validator to make signed blocks available and to sign only one block at each height. It can:
 
@@ -161,12 +171,12 @@ Suppose Alice pays Bob. Alice creates a coin addressed to Bob and debits her pri
 2. The sender catches its account up with $\mathsf{Exclude}$, so that its anchor is its ledger state $\ell_t$, proves $\mathsf{Prepare}$ with $f=\mathsf{false}$, giving the prepare proof $\pi_{\mathsf{prep}}$, and signs its sigil at anchor $\ell_t$.
 3. The sender submits the sigil and obtains a receipt (see [Preconfirmations](#preconfirmations)).
 4. The sender gives each recipient its **coin**: $\pi_{\mathsf{prep}}$, the coin’s outgoing leaf, its path and index in the pending tree $\pi_{\mathsf{prep}}$ names, and the receipt, encrypted to the recipient’s mailbox key (see [Courier messages](#courier-messages)).
-5. The recipient verifies the handoff and receipt, checking that the coin is addressed to it and that the sigil’s anchor is a ledger root of its own network (see the wallet’s [confirmation checks](#confirmations-1)). The incoming payment is now preconfirmed.
-6. Once the sigil is published, anyone with the handoff data can fetch its publication proof from the ledger.
-7. The recipient checks the coin with that publication and credits it using $\mathsf{Receive}$.
+5. The recipient verifies the handoff and receipt, checking that the coin is addressed to it and that the sigil’s anchor is a ledger root of its own network (see the wallet’s [confirmation checks](#wallet-confirmations)). The incoming payment is now preconfirmed.
+6. Once the sigil is published, anyone with the handoff data can request its [landing](#2-publication-proofs) from the ledger service.
+7. The recipient checks that the prepare proof and landing establish finalisation, then credits the coin using $\mathsf{Receive}$.
 8. The sender applies $\mathsf{Ratchet}$ before publishing its next sigil.
 
-The sender may go offline after step 4. Anyone with the handoff data can check the same coin; it does not depend on the sender’s $\mathsf{Ratchet}$, which advances only the sender’s account. A coin carries no proof of its own: the prepare proof and the hash paths are all it is.
+The recipient can complete an uncontested payment from the initial handoff and its landing while the sender is offline. If earlier validly signed entries with invalid MACs obstruct that landing, the sender proves through them with [Disprove](#disprove) and [Exclude](#2-exclude) and hands over a refreshed prepare proof for the same sigil. A different entry with a valid MAC ahead of the sender’s entry prevents that sender copy from finalising. The sender’s $\mathsf{Ratchet}$ advances its own account. A recipient verifies a prepare proof and hash paths to credit the coin.
 
 Once the sender has ratcheted, it can deliver any coin it sent again, however long ago, with a prepare proof with $f=\mathsf{true}$ over the finalisation that holds it, read from its account. That coin needs no publication proof, since the sender’s $\mathsf{Ratchet}$ already checked the publication (see [Prepare](#1-prepare)).
 
@@ -179,7 +189,7 @@ If $\xi$ expires unpublished, the sender can prove its expiry and non-inclusion,
 A payment passes through three kinds of confirmation, each a statement about the sigil that finalises it:
 
 1. **Preconfirmation.** The admitting party has promised that consensus will accept the sigil (see [Preconfirmations](#preconfirmations)).
-2. **L2 confirmation.** A publication proof places the sigil under a ledger root the validator has signed, or under a prefix of one. Under validator sequencing, this precedes the first L1 confirmation; under L1 sequencing, this follows it, because the validator signs only after the carrying L1 block exists.
+2. **L2 confirmation.** The prepare proof and landing establish finalisation in a ledger covered by an authenticated root. Under validator sequencing, this precedes the first L1 confirmation; under L1 sequencing, this follows it, because the validator signs only after the carrying L1 block exists.
 3. **L1 confirmations.** The sigil has $k$ L1 confirmations when the DA transaction carrying it has $k$ confirmations on Bitcoin.
 
 Light clients treat L2 confirmation as final under the [validator trust assumptions](#validator). Receiving a coin does not require the sender to ratchet its account.
@@ -189,11 +199,11 @@ Light clients treat L2 confirmation as final under the [validator trust assumpti
 A sigil is **preconfirmed** when the **admitting party** returns a signed [receipt](#receipt) promising that consensus will accept it. This party is the publisher under L1 sequencing and the validator under validator sequencing. Wallets pin its **receipt key**.
 
 1. The sender signs its sigil, records it as its account’s single live sigil, and submits it to the publisher. Under validator sequencing, the publisher forwards it to the validator.
-2. The admitting party checks that consensus would accept the sigil in the next L2 block, admitting at most one live sigil per nullifier. The admitting party durably records the sigil and signs a receipt, which the publisher returns to the sender. The sender may replace a sigil under the same key after proving both anchor expiry and non-inclusion (see [Signing and retries](#signing-and-retries)).
-3. The sender verifies the receipt against its live sigil and pinned receipt key, then stores it. The payment is now preconfirmed. Recipients receive the same assurance through the [payment handoff](#payment-flow).
+2. The admitting party checks the sigil’s signature, anchor and admission limits. It may admit several distinct digest and tag pairs under one nullifier. The admitting party durably records the sigil and signs a receipt, which the publisher returns to the sender. The sender may replace a sigil under the same key after proving both anchor expiry and non-inclusion (see [Signing and retries](#signing-and-retries)).
+3. The sender verifies the receipt for its live candidate under the pinned receipt key, then stores it. The payment is now preconfirmed. Recipients receive the same assurance through the [payment handoff](#payment-flow).
 4. The sigil is posted to the DA layer in a bundle or L2 block. If publication is lost, the responsible [publisher](#publisher) or [validator](#validator) resubmits the same bytes.
 
-A receipt does not establish publication. The account makes no further transition until the sigil is published and ratcheted on.
+A receipt does not establish publication. The wallet freezes changes to the core while the candidate is live. Exclude and Disprove may advance its exclusion evidence during this period.
 
 ### Deposit flow
 
@@ -236,8 +246,7 @@ reports hashes to the invoice's payment hash. Nothing about Lightning is
 committed on the ledger: implementation consensus version 22 removed the
 Lightning withdrawal destination that version 12 had added, and its hash
 domain `0x12` is retired. This retains the implementation's unbacked demo
-issuance and stub recursive proofs; it establishes no audited backing or
-security.
+issuance. Mock uses stub recursive proofs. Deployments using MORPS check its proof statements under their configured family key. The implementation is unaudited and suitable only for test funds.
 
 ### Notation guide
 
@@ -247,18 +256,18 @@ The formal definitions below use the following notation. Ledger heights count L2
 | --- | --- |
 | $\sigma$, $\sigma'$ | Input and output account states of a transition |
 | $\Sigma$ | The account state committed by a sigil |
-| $\xi$ | A sigil: publication key, state commitment, sigil anchor and signature |
-| $\xi_d$ | A sigil’s digest: its nullifier digest, commitment and anchor, without the signature |
-| $\mathsf{cm}(\Sigma)$ | A hiding, binding commitment to the complete state |
+| $\xi$ | A sigil with a publication key, account core, anchor count, signature and MAC tag |
+| $d$ or $\xi_d$, $t$ | The digest binding the nullifier, core and sigil anchor, and its 16-byte MAC tag |
+| $\mathsf{cm}(\Sigma)$, $\mathsf{core}(\Sigma)$ | The complete state commitment and the part of it a sigil commits to |
 | $\ell$; $h(\ell)$ | A ledger, the pair $(\ell.\mathsf{root},\ell.N)$ of its history tree’s root and leaf count; the height of its newest leaf, $\ell.N-1$ |
-| Account anchor, $\Sigma.\mathsf{anchor}$ | Ledger through which the account’s current key is proven unpublished since its last finalisation, or its genesis; set by $\mathsf{Ratchet}$, moved by $\mathsf{Exclude}$ |
-| Sigil anchor, $\xi.\mathsf{anchor}=\ell_t$ | The account’s anchor when it prepared the sigil, at height $t$. Consensus may accept the sigil only at heights $t+1$ through $t+A$. |
+| Account anchor, $\Sigma.\mathsf{anchor}$ | Ledger through which the account has excluded entries under its current nullifier since its last finalisation or Genesis |
+| Sigil anchor, $a$ | The history at the count $\xi.\mathsf{anchor}$. Consensus may accept the sigil only in the next $A$ blocks after $a$. |
 | Publication root, $\ell_{\mathsf{pub}}$ | Ledger whose newest block contains the sigil; also the time of the coins it finalises |
 | $\pi_{\mathsf{prep}}$; $f$ | Prepare proof; its bit: $\mathsf{false}$ for a prepared sigil, $\mathsf{true}$ for a finalisation the account recorded |
-| $\Pi_{\mathsf{pub}}$; tiles | Publication proof; window snapshots that show a key absent |
+| $\Pi_{\mathsf{pub}}$, tiles | A block’s sigil inclusion proof, and window proofs that show a nullifier absent or present at a given list head |
 | $\pi_{\mathsf{hist}}$ | Prefix proof: one ledger’s history is a prefix of another’s |
 | $R$, $N$; $i$ | Pending tree root and count; a zero-based coin index |
-| $A$; $B$ | Maximum sigil-anchor age and nullifier uniqueness window, in L2 blocks; $A\le B$ |
+| $A$; $B$ | Maximum sigil-anchor age and window for nullifier lists and repeat suppression, in L2 blocks; $A\le B$ |
 | L1 confirmation height | Height of the Bitcoin block carrying a sigil or L2 batch; distinct from the ledger’s L2 height |
 
 ## Specification
@@ -273,7 +282,7 @@ The [deposit coin](#deposit-coin), [deposit account](#deposit-account) and [depo
 
 #### Hashes
 
-Every hash of the protocol is SHA3-256 in the MORPS proof system’s fresh-sponge format ([MORPS](morps.md#2-hash)), under a tag whose type says its family. A 136-byte rate block holds 128 payload bytes and an 8-byte side channel, which no payload byte reaches. Block 0’s side channel is the family’s byte, a payload under 128 bytes is zero-filled to 128, every later block’s side channel is zero, and the last block closes with FIPS 202’s padding. A digest is therefore stock SHA3-256 of those bytes, and a payload of $n$ bytes costs $\max(1,\lceil n/128\rceil)$ permutations.
+Protocol records, tree nodes and tagged protocol strings use SHA3-256 in the MORPS proof system’s fresh-sponge format ([MORPS](morps.md#2-hash)), under a tag whose type says its family. A 136-byte rate block holds 128 payload bytes and an 8-byte side channel, which no payload byte reaches. Block 0’s side channel is the family’s byte, a payload under 128 bytes is zero-filled to 128, every later block’s side channel is zero, and the last block closes with FIPS 202’s padding. A digest is therefore stock SHA3-256 of those bytes, and a payload of $n$ bytes costs $\max(1,\lceil n/128\rceil)$ permutations.
 
 * **Proven** hashes, side-channel byte $0x14$, are those a proof opens. Each is exactly one 128-byte block. A **record** $\mathsf{H}_K(x)$ lays its fields $x$ out from byte 0, zeros after them, and the kind word $\texttt{"SCSV"}\,\|\,0^3\,\|\,K$ at bytes 120–127. A **tree node** is the payload of its four 32-byte children in order, with no kind word.
 * **Unproven** hashes, side-channel byte $0x17$, are every digest no proof opens: seed derivations, signing messages, receipts, mailboxes, identifiers and withdrawal commitments. Their payload is $\mathsf{len}(d)_{\mathrm{le64}}\,\|\,d$, and a protocol string’s $d$ opens with its own one-byte tag from the [tag registry](protocol.md#hashing). $\mathsf{H}$ with a leading tag byte, as in $\mathsf{H}(0x22\,\|\,\dots)$, denotes this hash.
@@ -285,30 +294,37 @@ The side-channel byte keeps the families apart, so the same 128 payload bytes ha
 | $0x01$ | $\mathsf{H}_{\mathsf{LEDGER}}$, a signed ledger root | root 0–31, $N$ 32–39 |
 | $0x02$ | $\mathsf{H}_{\mathsf{BLOCK}}$, a ledger leaf | window root 0–31, sigil root 32–63, height 64–71 |
 | $0x03$ | $\mathsf{H}_{\mathsf{SIGIL}}$, the deposit sigil's sigil-tree leaf | $\xi_d$ 0–31, zero 32–63, zero 64–95 |
-| $0x04$ | $\mathsf{H}_{\mathsf{GAP}}$, a gap leaf | key 0–31, next 32–63 |
-| $0x05$ | $\mathsf{H}_{\mathsf{ACCOUNT}}$, the account commitment | keys 0–31, ledger 32–63, coins 64–95, blind 96–111 |
-| $0x06$ | $\mathsf{H}_{\mathsf{KEYS}}$ | $\mathsf{id}$ 0–31, $\mathsf{nf}_{\mathsf{cur}}$ 32–63, $\mathsf{nf}_{\mathsf{next}}$ 64–95 |
-| $0x07$ | $\mathsf{H}_{\mathsf{ACCOUNT\_LEDGER}}$ | $\mathsf{ledgerState}$ root 0–31, $\mathsf{anchor}$ root 32–63, finalisations root 64–95, and their counts 96–103, 104–111, 112–119 |
-| $0x08$ | $\mathsf{H}_{\mathsf{ID}}$, an account ID | ledger root 0–31, $\mathsf{nf}_0$ 32–63, salt 64–95, ledger count 96–103 |
+| $0x04$ | $\mathsf{H}_{\mathsf{GAP}}$, a gap leaf | key 0–31, next 32–63, list head 64–95 |
+| $0x05$ | $\mathsf{H}_{\mathsf{ACCOUNT}}$, the account commitment | core 0–31, excluded point digest 32–63, ledger state root 64–95, ledger state count 96–103, mode 104 |
+| $0x06$ | $\mathsf{H}_{\mathsf{KEYS}}$ | ID 0–31, current slot digest 32–63, next slot digest 64–95 |
+| $0x08$ | $\mathsf{H}_{\mathsf{ID}}$, an account ID | ledger root 0–31, $\mathsf{nf}_0$ 32–63, first MAC key commitment $C_0$ 64–95, ledger count 96–103 |
 | $0x09$ | $\mathsf{H}_{\mathsf{ADDRESS}}$, an address | $\mathsf{id}$ 0–31, blind 32–63 |
 | $0x0A$ | $\mathsf{H}_{\mathsf{OUT\_COIN}}$, an outgoing leaf | seed 0–31, recipient 32–63, value 64–71 |
 | $0x0E$ | $\mathsf{H}_{\mathsf{COINS}}$ | received root 0–31, pending root 32–63, balance 64–71, received count 72–79, pending count 80–87 |
 | $0x11$ | $\mathsf{H}_{\mathsf{SEND}}$, a coin ID | seed 0–31 |
 | $0x12$ | $\mathsf{H}_{\mathsf{DEP}}$, a deposit coin's ID | seed 0–31 |
-| $0x13$ | $\mathsf{H}_{\mathsf{XI}}$, a sigil digest $\xi_d$ | $\mathsf{nf}$ 0–31, $\mathsf{cm}$ 32–63, anchor root 64–95, anchor count 96–103 |
-| $0x14$ | $\mathsf{H}_{\mathsf{PREP}}$, a prepared sigil | $\xi_d$ 0–31, $R$ 32–63, $N$ 64–71 |
+| $0x13$ | $\mathsf{H}_{\mathsf{XI}}$, a sigil digest $\xi_d$ | $\mathsf{nf}$ 0–31, core 32–63, anchor root 64–95, anchor count 96–103 |
+| $0x14$ | $\mathsf{H}_{\mathsf{PREP}}$, a prepared sigil | authorisation 0–31, $R$ 32–63, $N$ 64–71, excluded point digest 72–103, form 104 |
 | $0x16$ | $\mathsf{H}_{\mathsf{DEP\_NF}}$, a deposit account's nullifier | ledger root 0–31, ledger count 32–39 |
-| $0x46$ | $\mathsf{H}_{\mathsf{PUBL}}$, a published sigil's sigil-tree leaf | $\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)$ 0–31, publisher 32–63, list head 64–95 |
 | $0x17$ | $\mathsf{H}_{\mathsf{FIN}}$, a finalisation | $R$ 0–31, $\ell_{\mathsf{pub}}$ root 32–63, $N$ 64–71, $\ell_{\mathsf{pub}}$ count 72–79 |
+| $0x40$ | $\mathsf{H}_{\mathsf{KEYCOMMIT}}$ | MAC key $K$ 0–31 |
+| $0x41$ | $\mathsf{H}_{\mathsf{KEYSLOT}}$ | nullifier digest 0–31, MAC key commitment $C$ 32–63 |
+| $0x42$ | $\mathsf{H}_{\mathsf{TAG}}$ | sigil digest $d$ 0–31, MAC key $K$ 32–63 |
+| $0x43$ | $\mathsf{H}_{\mathsf{AUTH}}$ | sigil digest $d$ 0–31, tag $t$ 32–47 |
+| $0x45$ | $\mathsf{H}_{\mathsf{OCC}}$, a link in the nullifier’s list | previous head 0–31, block segment 32–63, block ordinal 64–71 |
+| $0x46$ | $\mathsf{H}_{\mathsf{PUBL}}$, a published sigil's sigil-tree leaf | authorisation 0–31, publisher 32–63, list head 64–95 |
+| $0x47$ | $\mathsf{H}_{\mathsf{ENT}}$, a segment entry | sigil digest $d$ 0–31, tag $t$ 32–47, rest 48–79 |
+| $0x48$ | $\mathsf{H}_{\mathsf{CORE}}$, the account core | keys 0–31, coins 32–63, finalisations root 64–95, finalisations count 96–103, blind 104–119 |
+| $0x49$ | $\mathsf{H}_{\mathsf{EXCL}}$, the excluded point | head $q$ 0–31, account anchor root 32–63, anchor count 64–71, segment $x$ 72–103 |
 
-These byte values and layouts are consensus format.
+These byte values and layouts are consensus format. Proven record kind `0x07` is retired.
 
 #### Trees
 
 Every tree is a fixed-depth 4-ary Merkle tree. A tree of depth $D$ has $4^D$ leaf positions, filled densely from index 0; leaf $i$ sits under digit $(i\gg 2k)\mathbin{\&}3$ at level $k+1$, least significant first. A node is the tree-node hash of its four children. An empty position at level $k$ is $Z_k$, with $Z_0=0^{32}$ and $Z_{k+1}$ the node of four $Z_k$. A path to a position is its index and three siblings at each level.
 
 * An **append tree** binds its count: it is named by the pair $(\mathsf{root},N)$ of its root and leaf count, and holds fewer than $4^D$ leaves, so the position $N$ always exists. Appending needs its **frontier**, the path of position $N$, which is part of the state that holds the tree and is committed through its root. A **prefix proof** shows the tree of $N_1$ leaves a prefix of the tree of $N_2\ge N_1$: the paths of position $N_1$ in both, which agree left of the path and the older of which is empty right of it. A tree is a prefix of itself. The ledger’s history, an account’s pending tree and its finalisations are append trees.
-* An **indexed tree** holds a set of 32-byte keys, ordered as byte strings, with sentinels $0^{32}$ and $1^{256}$. Its leaves are **gap leaves** $\mathsf{H}_{\mathsf{GAP}}(k\,\|\,k^+)$ in arrival order: leaf 0 is the sentinel gap $(0^{32},1^{256})$, and inserting $x$ rewrites the gap $(k,k^+)$ holding it to $(k,x)$ and appends $(x,k^+)$ at the next free index $n$. Absence of $x$ is one leaf with $k<x<k^+$. An insert is proven from the root by that leaf and the path of position $n$. It holds at most $4^D-2$ keys. The window and an account’s received set are indexed trees.
+* An **indexed tree** holds a set of 32-byte keys, ordered as byte strings, with sentinels $0^{32}$ and $1^{256}$. Its leaves are **gap leaves** $\mathsf{H}_{\mathsf{GAP}}(k\,\|\,k^+\,\|\,\mathsf{head})$ in arrival order: leaf 0 is the sentinel gap $(0^{32},1^{256})$, and inserting $x$ rewrites the gap $(k,k^+)$ holding it to $(k,x)$ and appends $(x,k^+)$ at the next free index $n$. Absence of $x$ is one leaf with $k<x<k^+$. An insert is proven from the root by that leaf and the path of position $n$. It holds at most $4^D-2$ keys. The window uses the list head for each key. The received set and sentinel gap use a zero head.
 * A **sigil tree** is a plain tree of a block’s sigil leaves, in accepted order; its root does not bind its count.
 
 | Tree | Depth | Positions |
@@ -324,68 +340,55 @@ These depths are consensus limits (see [Consensus rules](#consensus-rules)). An 
 
 #### Account
 
-The plaintext account state is not published on-chain. A hiding, binding commitment to the complete account state is published as part of its sigil. Commitment openings, including blinding randomness, remain private.
+The private account holds an identity, a balance, coin trees and its key schedule. A key slot pairs an ephemeral BIP340 publication key with a secret MAC key $K$. The state holds $\mathsf{nf}=\mathsf{H}(0x29\|P)$, where $P$ is the x-only public key, and $C=\mathsf{H}_{\mathsf{KEYCOMMIT}}(K)$. The slot digest is $\mathsf{H}_{\mathsf{KEYSLOT}}(\mathsf{nf}\|C)$. The current slot is open as $(\mathsf{nf}_{\mathsf{cur}},C_{\mathsf{cur}})$ and the next slot is committed by its digest. After Ratchet, the next slot becomes the current slot. Keys must be unpredictable and unique to one rotation index of one account.
 
-The account fields are grouped below.
+The state’s ledger state $\lambda$ is its latest incorporated ledger. Its **excluded point** $(q,\alpha,x)$ holds a list head $q$, the account anchor $\alpha$ and an in-progress block segment $x$. The mode byte describes the segment.
 
-**Identity and keys**
+| Mode | Byte | Meaning |
+| --- | --- | --- |
+| none | 0 | No block in progress. Disprove starts with a zero segment. |
+| partial | 1 | The recorded segment consists of entries disproved in a block in progress. |
+| own | 2 | The segment starts from an authenticated entry for this core and folds invalid entries ahead of it. |
+
+A ledger is the pair $(\mathsf{root},N)$ of its history tree. Its 32-byte bound root is $\mathsf{H}_{\mathsf{LEDGER}}(\mathsf{root}\|N)$.
 
 | Field | Meaning |
 | --- | --- |
 | $\mathsf{id}$ | Long-lived account identifier. |
-| $\mathsf{nf}_{\mathsf{cur}}$ | Digest of the ephemeral publication key used for the account’s next finalisation. |
-| $\mathsf{nf}_{\mathsf{next}}$ | Digest of the ephemeral public key that becomes the publication key after the next successful finalisation. |
+| $\mathsf{balance}$ | Integer balance up to $\mathsf{MAX\_MONEY}$. |
+| $\mathsf{receivedCoins}$ | Indexed tree of received coin IDs, with root and next index $n$. Empty, it holds the sentinel alone at index 0. |
+| $\mathsf{pending}$ | Outgoing leaves since the last finalisation, fillers included, with root $R$ and count $N$. |
+| $\mathsf{finalisations}$ | Append tree of entries recorded by Ratchet, with root and count $F$. |
 
-The state represents each publication key by its **nullifier digest** $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(P)=\mathsf{H}(0x29\,\|\,P)$, an unproven hash of its x-only bytes. The client keeps the keys and supplies their digests to the account relations. The relations use the digest bytes directly. They neither open $\mathsf{H}_{\mathsf{nf}}$ nor establish that a digest has a key preimage. For a signed sigil, [consensus](#consensus-rules) computes the digest from its verified publication key. Every client-generated key must be unpredictable to anyone without the client’s secrets and unique to one rotation index of one account. The client may sample it at random or derive it deterministically from its seed, as described under [Genesis key generation](#genesis-key-generation). These are client requirements. Exclusion prevents competing finalisations under a digest from the same account anchor. A publication before a later anchor falls outside that exclusion interval. A client whose keys others can predict lets them link its sigils on the DA layer.
-
-**Ledgers**
-
-| Field | Meaning |
-| --- | --- |
-| $\mathsf{anchor}$ | Ledger through which $\mathsf{nf}_{\mathsf{cur}}$ is proven unpublished since the account’s last finalisation. $\mathsf{Ratchet}$ sets it to the publication ledger, and $\mathsf{Exclude}$ moves it forward. Before the first finalisation, it starts at the ledger bound by $\mathsf{id}$. |
-| $\mathsf{ledgerState}$ | Latest ledger incorporated into the account’s proved state. |
-| $\mathsf{finalisations}$ | Append tree of the account’s finalisations, one leaf a $\mathsf{Ratchet}$, named by its root and count $F$. |
-
-A ledger is held as the pair $(\mathsf{root},N)$ of its history tree. The 32-byte ledger root that validators sign, and that sigils, coins and receipts carry, is $\mathsf{H}_{\mathsf{LEDGER}}(\mathsf{root}\,\|\,N)$ of that pair.
-
-**Balance and coins**
-
-| Field | Meaning |
-| --- | --- |
-| $\mathsf{balance}$ | Integer balance, bounded by $\mathsf{MAX\_MONEY}$. |
-| $\mathsf{receivedCoins}$ | Indexed tree of the IDs of the coins received, in arrival order, named by its root and its next free index $n$; empty, it holds the sentinel alone, $n=1$. |
-| $\mathsf{pending}$ | Append tree of the outgoing leaves sent since the last finalisation, in sending order, fillers included, named by its root $R$ and count $N$. |
-
-The commitment to a state is
+With $\beta$ a private 16-byte blind, the hashes use the field layouts in [Hashes](#hashes).
 
 $$
 \begin{aligned}
-\mathsf{cm}(\sigma)&=\mathsf{H}_{\mathsf{ACCOUNT}}(\mathsf{keys}\,\|\,\mathsf{ledger}\,\|\,\mathsf{coins}\,\|\,\beta),\\
-\mathsf{keys}&=\mathsf{H}_{\mathsf{KEYS}}(\mathsf{id}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{nf}_{\mathsf{next}}),\\
-\mathsf{ledger}&=\mathsf{H}_{\mathsf{ACCOUNT\_LEDGER}}(\mathsf{ledgerState}\,\|\,\mathsf{anchor}\,\|\,\mathsf{finalisations}),\\
-\mathsf{coins}&=\mathsf{H}_{\mathsf{COINS}}(\mathsf{receivedCoins}\,\|\,R\,\|\,\mathsf{balance}\,\|\,n\,\|\,N),
+\mathsf{keys} &= \mathsf{H}_{\mathsf{KEYS}}(\mathsf{id}\|\mathsf{currentSlot}\|\mathsf{nextSlot}),\\
+\mathsf{coins} &= \mathsf{H}_{\mathsf{COINS}}(\mathsf{receivedRoot}\|R\|\mathsf{balance}\|n\|N),\\
+\mathsf{core} &= \mathsf{H}_{\mathsf{CORE}}(\mathsf{keys}\|\mathsf{coins}\|\mathsf{finalisationsRoot}\|F\|\beta),\\
+\mathsf{excl} &= \mathsf{H}_{\mathsf{EXCL}}(q\|\alpha.\mathsf{root}\|\alpha.N\|x),\\
+\mathsf{cm} &= \mathsf{H}_{\mathsf{ACCOUNT}}(\mathsf{core}\|\mathsf{excl}\|\lambda.\mathsf{root}\|\lambda.N\|\mathsf{mode}).
 \end{aligned}
 $$
 
-with the field offsets of [Hashes](#hashes) and $\beta$ a 16-byte blind. The trees’ frontiers and contents are not part of the commitment; the client keeps them to append, insert and open leaves. An outgoing leaf never changes after it is appended.
+A sigil commits to $\mathsf{core}$. An account proof states $\mathsf{cm}$, including the actual stored $x$ at every mode. Exclude and Disprove can change the excluded point without changing the core. The wallet keeps one blind for the account. The committed tree roots and counts bind the leaves, and the wallet keeps frontiers and openings to use them. An outgoing leaf never changes after it is appended.
 
-A **finalisation** is the leaf $\mathsf{H}_{\mathsf{FIN}}(R\,\|\,\ell_{\mathsf{pub}}\,\|\,N)$: the pending tree a sigil finalised and the ledger it was published in. A sent coin is **finalised** once a sigil committing to a state whose pending tree contains it is published as the first publication of its key after the account’s last finalisation. $\mathsf{Ratchet}$ then appends that finalisation to $\mathsf{finalisations}$ and empties the pending tree, so every coin the account ever finalised lies in exactly one finalisation’s pending tree. That is what a [coin](#4-coins) shows, from the prepare proof’s statement.
+A **finalisation** records the pending tree and its publication ledger in $\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$. Ratchet records it after proving that the sigil is the first entry authenticated by the account’s MAC for that rotation. Ratchet empties the pending tree and advances the current key slot.
 
 <a id="anchor-prefix-invariant"></a>
 
-Every valid account state also satisfies the **anchor invariant**: $\mathsf{nf}_{\mathsf{cur}}$ is absent from every block after the account’s last finalisation, or its genesis ledger, through $h(\mathsf{anchor})$, and $\mathsf{anchor}$ is a prefix of $\mathsf{ledgerState}$. By induction over the [account transitions](#account-transitions), $\mathsf{Genesis}$ sets both ledgers to the same root, $\mathsf{Ratchet}$ sets both to the publication root, $\mathsf{Exclude}$ moves $\mathsf{anchor}$ to a ledger it proves free of the key and $\mathsf{ledgerState}$ to the newer of that ledger and itself, and $\mathsf{Send}$ and $\mathsf{Receive}$ preserve $\mathsf{anchor}$ and either preserve $\mathsf{ledgerState}$ or replace it with a root it is a prefix of. The account anchor therefore lies in the history of every root that extends $\mathsf{ledgerState}$, and its height $h(\mathsf{anchor})$ is a height in that history.
+The account anchor $\alpha$ is a prefix of $\lambda$. Genesis sets both to the genesis ledger for the account. Ratchet sets both to the landing ledger. Exclude authenticates the tiles under a ledger on the same chain, moves the anchor forward to that ledger and keeps the newer ledger state. Disprove keeps both ledgers. Send preserves the ledgers, and each Receive can advance the ledger state along the same chain. Exclude advances over entries whose visible window list is absent or matches the running head $q$. A Disprove step can extend $q$ through completed segments between Exclude steps, so the head can cover entries newer than $\alpha$ while the account is preparing to advance it.
 
 #### ID
 
-An account ID is:
+An account ID binds its genesis ledger $\ell$, its first nullifier digest $\mathsf{nf}_0$ and the first MAC key commitment $C_0$.
 
 $$
-\mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_0\,\|\,\mathsf{salt}\,\|\,\ell.N),
+\mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\|\mathsf{nf}_0\|C_0\|\ell.N).
 $$
 
-a proven record. Here, $\ell$ is the ledger at which the account is created, $\mathsf{nf}_0$ is its first nullifier digest, and $\mathsf{salt}$ is a secret. The client computes $\mathsf{nf}_0=\mathsf{H}_{\mathsf{nf}}(P)$ from its genesis publication key $P$.
-
-The ID binds the account’s first nullifier digest to a point in ledger history. The salt prevents recovering the ID from the published key and the public ledger roots.
+The account relations use the nullifier digest bytes. Consensus derives them from the verified x-only publication key. The first MAC key remains secret and its commitment makes the account’s ID depend on it.
 
 #### Address
 
@@ -441,61 +444,63 @@ The bridge records paid coins under this key. A replacement handoff or a later p
 
 #### Sigil
 
-A sigil $\xi$ commits to an account state $\Sigma$ and contains:
+A signed sigil carries the x-only publication key $P$, the account core $\mathsf{core}$, the anchor’s leaf count $N_a$, a BIP340 signature $\mathsf{sig}$ and the 16-byte MAC tag $t$. These fields form the canonical standalone encoding.
 
-* **$\mathsf{nullifier}$**: The publication key, whose digest is $\Sigma.\mathsf{nf}_{\mathsf{cur}}$.
-* **$\mathsf{cm}$**: The hiding, binding commitment $\mathsf{cm}(\Sigma)$.
-* **$\mathsf{anchor}$**: The leaf count $N$ of $\Sigma.\mathsf{anchor}$, a recent ledger satisfying the anchor-age rule ($A$, see [Parameters](#parameters)). The sigil does not carry its root: a verifier reads the root at $N$ from its own history.
-* **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and the signed root of the sigil anchor.
+```text
+P[32] ‖ core[32] ‖ N_a_le64 ‖ sig[64] ‖ t[16]
+```
 
-The publication key’s digest was stored as $\mathsf{nf}_{\mathsf{next}}$ in the previous finalised state. For the first signed publication it is the digest bound by the account ID at Genesis. A deposit sigil carries the deposit account’s nullifier digest and has no publication key or signature.
-
-A proof names a sigil by its **digest**, without the signature:
+The verifier looks up the ledger $a$ at count $N_a$ in its own history. Write $\widehat a=\mathsf{H}_{\mathsf{LEDGER}}(a.\mathsf{root}\|a.N)$ for its bound root. The sigil’s digest and tag are
 
 $$
-\xi_d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\,\|\,\mathsf{cm}\,\|\,\ell_t),
+d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\|\mathsf{core}\|a.\mathsf{root}\|a.N),\qquad
+t=\mathsf{H}_{\mathsf{TAG}}(d\|K)[0:16].
 $$
 
-where $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(\xi.\mathsf{nullifier})$ and $\ell_t$ is the ledger of the verifier's own history at the count $\xi.\mathsf{anchor}$. Consensus computes it at acceptance, reading $\ell_t$ from its own history; a sigil signed over another history's root at that count fails its signature check. Two sigils with one digest are the same finalisation of the same state, and only the key’s holder can sign either.
+The tag uses the first 16 bytes of the digest in output order. $K$, $C$ and $d$ each occupy 32 bytes. The authorisation digest is $\mathsf{H}_{\mathsf{AUTH}}(d\|t)$. A sigil’s authenticated list entry is the pair $(d,t)$. Consensus authenticates a sigil’s BIP340 signature and records its pair. The account proves whether each tag is valid under the MAC key committed by that key slot.
 
-The sigil anchor and the account anchor are one ledger when the sigil is prepared: the account signs at its own anchor, after catching up. They serve different purposes:
-
-* The **sigil anchor** limits when consensus may accept a signed publication.
-* The **account anchor** ends the interval over which the account has proven its key unpublished.
+The sigil anchor $a$ controls when consensus accepts the signature. The account anchor $\alpha$ controls the exclusion interval and the landing check. The wallet initially signs at $\alpha$, and can refresh its excluded point and prepare proof while retaining the same signed sigil and $a$.
 
 #### Signature
 
-Sigils use BIP340 signatures:
+The account signs the message $\mathsf{H}(0x06\|\mathsf{core}\|\widehat a\|t)$ with its BIP340 publication key. The signature is the encoding of the nonce point $R_{\mathsf{sig}}$ followed by the response scalar $s$. The bound root makes a signature at one anchor count fail at the same count in a different history.
 
-$$
-\mathsf{sig}=(R,s).
-$$
+Consensus verifies account signatures individually or in BIP 458 aggregates. The admitting party verifies the full signature before queueing a submission. The publication leaf for an ordinary sigil is $\mathsf{H}_{\mathsf{PUBL}}(\mathsf{H}_{\mathsf{AUTH}}(d\|t)\|\mathsf{publisher}\|\mathsf{head})$, where $\mathsf{head}$ is the nullifier’s list head after processing the block. Two valid signatures over the same pair give the same leaf for the same publisher and head. The nonce and response are outside the leaf. The relation checks a leaf opening and its list-head link as described under [Landing](#2-landing). A deposit sigil uses a separate leaf construction.
 
-Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and the signed root of the sigil anchor, with a protocol-specific domain separator.
+#### LeanXMSS signatures
 
-Consensus verifies the signature of every published sigil other than the deposit sigil (see [Deposit sigil](#deposit-sigil)), whose $\mathsf{sigilRoot}$ leaf is $\mathsf{H}_{\mathsf{SIGIL}}(\xi_d\,\|\,0^{32}\,\|\,0^{32})$. The $\mathsf{sigilRoot}$ leaf of an accepted published sigil is
+The validator uses a single stateful leanXMSS service key for root attestations, and under validator sequencing for blocks and receipts. The profile is generalised XMSS with SHA3-256 and checksum Winternitz of radix 256. It uses height 32, 31-byte nodes, an 18-byte public parameter, and a 21-byte randomizer. There are 18 message digits and two checksum digits. The public key encodes the tree root followed by the public parameter (49 bytes). Its service ID is $\mathsf{H}(0x3b\|\mathsf{publicKey})$.
 
-$$
-\mathsf{H}_{\mathsf{PUBL}}(\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)\,\|\,\mathsf{publisher}\,\|\,\mathsf{head}),
-$$
+```text
+signature = leaf_index_le32 ‖ randomizer[21] ‖ chains[20][31] ‖ siblings[32][31]
+```
 
-which binds its $\mathsf{nullifier}$, $\mathsf{cm}$ and $\mathsf{anchor}$ through $\xi_d$, its tag $t$, the publisher’s key, and $\mathsf{head}$, the head of its nullifier's list after its block ([`docs/consensus.md`](consensus.md)). It binds no part of the signature $(R, s)$, so two valid signatures over one sigil give one leaf. $\xi_d$ and $t$ are the **leaf-bound fields**. Wherever a publication proof is said to open the exact sigil, it opens a leaf with the same leaf-bound fields. $\xi_d$ is computed by the node from the sigil's own nullifier, commitment and anchor, never read from the DA layer.
+The 1,637-byte signature orders its chains by digit and its siblings from leaf to root. The profile and signature encoding are pinned by the [leanXMSS primitive verification vectors](spec/leanxmss-primitive-vectors.json). The application digests in this specification use the [unproven protocol hash](#hashes).
 
-No relation verifies a sigil’s signature. Consensus accepts a leaf only after verifying the account’s signature, alone or within an aggregate. The full signature is verified by the publisher on admission. A [receipt](#receipt) covers it, so a party that checks a receipt for $\xi$ holds the publisher’s promise for that exact signature. A party that runs a relation over a publication first matches its signed sigil to the leaf's fields and checks the sigil's signature.
+The active range consists of whole bottom subtrees of $2^{16}$ leaves. The first quarter is reserved for roots, the second for blocks and the second half for receipts. Each duty durably reserves one leaf before releasing a signature. Root and receipt slots are keyed by their message digest. Block slots are keyed by $\mathsf{H}(0x13\|\mathsf{net}\|\mathsf{ordinal}_{\mathrm{le64}})$, so a block slot commits to one message at that ordinal on that network. A repeat of the same message at its slot returns the same signature. Each duty refuses another message at a reserved slot and refuses fresh signatures after exhausting its range. [The validator key](consensus.md#the-validator-key) describes signer persistence and operation.
 
 #### Receipt
 
-A receipt for a sigil $\xi$ is a BIP340 signature by the receipt key $K$ (see [Preconfirmations](#preconfirmations)) over
+A receipt promises inclusion under the admitting party’s pinned key. Its signed digest and encoding depend on the sequencing mode.
 
-$$
-\mathsf{H}_{\mathsf{rcpt}}(K,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
-$$
+| Mode | Signed digest | Receipt bytes |
+| --- | --- | --- |
+| L1 | $\mathsf{H}(0x07\|\mathsf{publisherKey}\|\mathsf{canonicalSigil})$ | 64-byte BIP340 signature |
+| Validator | $\mathsf{H}(0x33\|\mathsf{serviceID}\|d\|t)$ | 1,637-byte leanXMSS signature |
 
-with a protocol-specific domain separator. $K$ also signs bundles under L1 sequencing, or ledger roots and L2 blocks under validator sequencing, so the separator must differ from each of theirs. A receipt can never be read as a signed bundle, a signed root or a signed block, nor any of those as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message does not name the [network identity](#parameters) directly. It binds the sigil, whose signature is over its anchor's ledger root, and every ledger root belongs to one network (see [Ledger accumulator](#ledger-accumulator)), so a receipt is a promise on that network only. Whoever relies on a receipt must therefore know the sigil to be signed over a root of their own network: a sender’s live sigil carries an anchor the sender authenticated, and a recipient authenticates it (see the wallet’s [confirmation checks](#confirmations-1)).
+The L1 digest includes all 152 bytes of the standalone sigil, including its Schnorr signature. The validator digest binds the pair $(d,t)$, so the receipt remains valid for another valid Schnorr signature over that pair. The verifier recomputes $d$ using the authenticated ledger at the sigil’s count. The admitting party verifies the account signature before issuing either receipt. Both receipt digests bind the issuer and use domains distinct from the bundle, root and block digests.
 
 #### Sigil bundle
 
-A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
+Under L1 sequencing the publisher aggregates the account signatures in the same order as its encoded sigils and signs the compact body. Integers are little-endian.
+
+```text
+group = anchor_count_le64 ‖ entry_count_u8 ‖ (P[32] ‖ core[32] ‖ nonce[32] ‖ t[16]){entry_count}
+bundle = publisher_key[32] ‖ publisher_sig[64] ‖ aggregate_response[32] ‖ group+
+bundle_message = H(0x26 ‖ publisher_key ‖ aggregate_response ‖ group+)
+```
+
+The entries are strictly increasing by (anchor count, x-only key, core, tag), comparing the byte strings lexicographically after comparing the count numerically. Each group contains 1 to 255 entries. The same count starts another group only when the previous group for that count is full. A bundle with $m$ sigils in $g$ groups takes $128+9g+112m$ bytes. A verifier checks the publisher’s BIP340 signature, then the account aggregate over the ordered entries and the anchor roots in its history. Under validator sequencing the same groups constitute the L2 block’s body.
 
 #### Deposit coin
 
@@ -522,13 +527,13 @@ $\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte
 Consider an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$. Let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see [Future work](#future-work)), apart from the [genesis deposit](#genesis-deposit), which both modes carry. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
 
 * $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{dep}}(\ell)=\mathsf{H}_{\mathsf{DEP\_NF}}(\ell.\mathsf{root}\,\|\,\ell.N)$, a proven record. Consensus and $\mathsf{ReceiveDeposit}$ both compute it from $\ell$. Its separation from signed publications is enforced at [sigil admission](#deposit-sigil).
-* $\mathsf{nf}_{\mathsf{next}}:=0^{32}$. The account is never ratcheted, so it is unused.
-* $\mathsf{id}:=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,0^{32}\,\|\,\ell.N)$: the salt is zero.
-* $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
+* $C_{\mathsf{cur}}:=0^{32}$ and $\mathsf{nextSlot}:=0^{32}$. The account is never ratcheted.
+* $\mathsf{id}:=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,0^{32}\,\|\,\ell.N)$, with a zero first MAC key commitment.
+* $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$, $q:=x:=0^{32}$ and mode none.
 * $\mathsf{balance}:=0$, $\mathsf{receivedCoins}$ and $\mathsf{finalisations}$ empty.
 * $\mathsf{pending}$ contains the block’s deposit coins in order, with $N$ their number, at most $4^{D_P}$. A deposit account is never appended to, so its tree may fill every position.
 
-Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a zero blinding, so every party computes the same value. The account hides nothing, and anyone can check its coins. It has no account proof and needs none, since it is never the input of a transition. A receiver establishes it through the deposit sigil instead (see [Deposit coins](#deposit-coin-proof)).
+Its core $\mathsf{core}(\Sigma_{\mathsf{dep}})$ uses a zero blind, so every party computes the same value. The account hides nothing, and anyone can check its coins. It has no account proof and needs none, since it is never the input of a transition. A receiver establishes it through the deposit sigil instead (see [Deposit coins](#deposit-coin-proof)).
 
 The rule for L1 blocks with more than 4,096 qualifying deposit outputs is [future work](#future-work).
 
@@ -537,10 +542,10 @@ The rule for L1 blocks with more than 4,096 qualifying deposit outputs is [futur
 Consensus finalises the deposit account by inserting the **deposit sigil**
 
 $$
-\xi_{\mathsf{dep}}=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}_{\mathsf{dep}}(\ell)\,\|\,\mathsf{cm}(\Sigma_{\mathsf{dep}})\,\|\,\ell.\mathsf{root}\,\|\,\ell.N)
+\xi_{\mathsf{dep}}=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}_{\mathsf{dep}}(\ell)\,\|\,\mathsf{core}(\Sigma_{\mathsf{dep}})\,\|\,\ell.\mathsf{root}\,\|\,\ell.N)
 $$
 
-as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$. Matching it with another deposit anchor or with a signed sigil requires a hash collision. For a signed sigil, consensus verifies the signature under the supplied key and computes $\mathsf{H}_{\mathsf{nf}}$ from that key in the unproven family. An account witness may contain the same digest bytes as a deposit nullifier. That equality alone supplies neither an admissible signed sigil nor an opening of the deposit sigil’s commitment.
+as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$. The deposit’s window key has no ordinary occurrence of its own. Its nullifier is specific to $\ell$. Matching it with another deposit anchor or with a signed sigil requires a hash collision. For a signed sigil, consensus verifies the signature under the supplied key and computes $\mathsf{H}_{\mathsf{nf}}$ from that key in the unproven family. An account witness may contain the same digest bytes as a deposit nullifier. That equality alone supplies neither an admissible signed sigil nor an opening of the deposit sigil’s commitment.
 
 #### Genesis deposit
 
@@ -609,7 +614,7 @@ The ledger is defined from its [blocks](#blocks) upward: the [accumulator](#ledg
 
 #### Blocks
 
-The ledger is an append-only sequence of L2 blocks (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)). Each block contains its accepted sigils, led by a deposit sigil if it carries the deposits of an L1 block. Consensus enforces nullifier uniqueness over the $B$-block window (see [Parameters](#parameters)).
+The ledger is an append-only sequence of L2 blocks (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)). Each block contains its accepted sigils, led by a deposit sigil if it carries the deposits of an L1 block. Consensus suppresses repeats of the same digest and tag under one nullifier over the $B$-block window (see [Parameters](#parameters)).
 
 #### Ledger accumulator
 
@@ -628,8 +633,10 @@ $$
 $$
 
 * $\mathsf{daBlockHeight}$ is the block’s height. Under L1 sequencing, it is the height of the DA block carrying the accepted sigils. It therefore increases from one L2 block to the next, not necessarily by one. Under validator sequencing, it is the block’s ordinal (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)).
-* $\mathsf{windowRoot}$ is the root of the **window** after the block: an indexed tree of depth $D_W$ keyed by the nullifier digests of the sigils in the most recent $B$ Shielded CSV blocks, this one included. It is built by inserting those blocks’ nullifier digests into an empty tree, oldest block first and each block’s in accepted order. A proof of absence takes the gap leaf’s position as witness, so the order is invisible to it.
-* $\mathsf{sigilRoot}$ is the root of the block’s sigil tree, of depth $D_S$, whose leaves are its accepted sigils in order, the deposit sigil first. Each published sigil is recorded there together with the key of the publisher that submitted it, so the ledger says who published every published sigil it accepted.
+* $\mathsf{windowRoot}$ is the root of the indexed **window** keyed by nullifier digest. Its keys appeared in the most recent $B$ Shielded CSV blocks, this one included. Each gap leaf also holds the key’s current list head. A deposit may contribute a live key with an empty head.
+* $\mathsf{sigilRoot}$ is the root of the block’s sigil tree. Its leaves are the accepted sigils in order, the deposit first if present. Each ordinary leaf attributes its sigil to the L1 publisher’s x-only key or the validator’s service ID, according to the sequencing mode.
+
+For each nullifier, the accepted ordinary entries in one block form a **segment**. Build it from the end of the list with an empty suffix of $0^{32}$, folding each $(d,t)$ into $\mathsf{H}_{\mathsf{ENT}}(d\|t\|\mathsf{rest})$. The first accepted entry is outermost. The block links its segment onto the prior live head with $\mathsf{H}_{\mathsf{OCC}}(\mathsf{prev}\|\mathsf{segment}\|\mathsf{ordinal}_{\mathrm{le64}})$. All ordinary leaves for that nullifier in that block carry the same post-block head. A block without an ordinary entry for the key adds no link. The window preserves the head while the key stays live. When the last occurrence leaves the window, a new entry starts again over $0^{32}$.
 
 The Shielded CSV height is the leaf’s zero-based index, also called the block’s ordinal. $h(\ell)=\ell.N-1$.
 
@@ -649,20 +656,11 @@ A network identity is an unproven hash and a sigil root a proven node, so the ge
 
 #### Consensus rules
 
-Let $h(\ell)$ denote the height of the newest leaf of ledger $\ell$. The window at height $n$ contains the nullifier digests of blocks $(n-B,n].$ When validating a sigil in block $n$, consensus rejects its nullifier if it appears in a prior block in that interval or in an earlier accepted sigil in block $n$. Candidate sigils are processed in a deterministic order, the deposit sigil, if any, first. Under L1 sequencing the order is the one fixed for the DA block. Under validator sequencing it is the order the validator’s L2 block lists them. Only accepted sigils enter $\mathsf{sigilRoot}$ and the nullifier set. Consensus accepts a published sigil only with a valid signature. The deposit sigil, which it constructs itself, is the only unsigned one (see [Deposit sigil](#deposit-sigil)).
+In block $n$ the window retains keys from blocks $(n-B,n]$. Under L1 sequencing the ledger processes authenticated bundles in DA order and visits the sigils of each bundle in that bundle’s canonical order. Under validator sequencing it visits the sigils in the canonical order of the block. An ordinary candidate requires an authenticated account signature over a fresh anchor. A prior entry under the same nullifier suppresses it if the pair $(d,t)$ matches and the prior ordinal lies in $(n-B,n)$, or it was accepted earlier in block $n$. A distinct pair can enter the same block or window, even with an invalid MAC under the account’s secret key. Consensus has no MAC key. The reserved root-query nullifier ($0^{31}$ followed by the byte `0x01`) and entries beyond the tree or history limits are refused. A renewed occurrence under an already-live nullifier uses another sigil leaf and the existing window position.
 
-Consensus accepts published sigils only from the deployment’s publisher (see [Parameters](#parameters)). Under L1 sequencing, it reads only bundles signed by the publisher key and ignores every other bundle. The DA layer is open, so without this rule anyone could publish sigils directly. The [publisher](#publisher)’s receipts depend on it in two ways:
+Under L1 sequencing, consensus reads bundles authenticated by the pinned BIP340 publisher. Under validator sequencing, it reads blocks with valid service signatures under the pinned validator key and verifies their batch aggregate. The ledger attributes ordinary entries to that key’s service ID. A configured deposit sigil is placed first in its block and built by consensus.
 
-* A receipt promises that consensus will accept the sigil. The publisher can keep that promise only if no published sigil can reach the ledger without passing through it.
-* A different sigil published under a receipted sigil’s nullifier while the receipt is live, in the blocks $(a,a+A]$ after its anchor height $a$, shows that the publisher broke its promise (see [Security considerations](#security-considerations)). A later one shows nothing by itself: the receipted sigil may have been accepted first, or the promise broken already by its absence. If senders could publish directly, the sender could have posted that sigil itself.
-
-Under validator sequencing, consensus reads only L2 blocks the validator signed. The validator’s signature covers the network identity, the block’s height, its sigils and the ledger root after it, so a block counts only on the network the validator signed it for, at the height and with the contents the validator gave it. Under this mode the validator is the publisher: a block carries its sigils in the canonical encoding of a bundle’s sigils, with no publisher key or signature, and consensus attributes them to the validator key.
-
-In both modes the rule concerns published sigils. A deposit sigil enters its block without a publisher, since consensus builds it from L1.
-
-A ledger-history proof, the history’s prefix proof, establishes that one ledger is a prefix of another. Prefix proofs may be reflexive: a ledger is a prefix of itself.
-
-The tree depths are consensus limits. Consensus accepts into block $n$ at most as many sigils as its sigil tree has positions, $4^{D_S}$, and as the window has room for once the block leaving it is removed, $4^{D_W}-2$ keys in all; a sigil past them is refused. Once the history holds $4^{D_L}-1$ leaves it accepts no further block. A validator-sequenced block also holds at most 65,535 sigils, the bound of its encoding.
+A window of depth $D_W$ holds at most $4^{D_W}-2$ keys. A block holds at most $4^{D_S}$ sigil leaves. The history accepts no further block once it holds $4^{D_L}-1$ leaves. A validator-sequenced block holds at most 65,535 sigils. A history prefix proof can be reflexive.
 
 #### Parameters
 
@@ -671,16 +669,17 @@ The tree depths are consensus limits. Consensus accepts into block $n$ at most a
 * **DA identifier** $\mathsf{daId}$: On Bitcoin, the **DA marker** is a configured hex string encoding a whole-byte txid prefix. A transaction is a candidate for a published sigil bundle or validator batch only if its txid, in standard display byte order, starts with the decoded prefix. An empty marker matches every txid. A matching transaction must still carry a publication that passes the consensus checks for its sequencing mode.
 
   For network identity derivation, encode the marker as its configured UTF-8 text preceded by its byte length as a 32-bit little-endian integer. For example, `5c05` and `5C05` match the same txids and derive different network identities.
-* **Network identity** $\mathsf{net}$: Names one ledger history:
+* **Network identity** $\mathsf{net}$ names a ledger history. Its preimage is encoded as follows.
 
-  $$
-  \mathsf{net}=\mathsf{H}_{\mathsf{net}}(\mathsf{version},\ A,\ B,\ \mathsf{mode},\ \mathsf{daId},\ P_{\mathsf{pub}},\ P_{\mathsf{seq}},\ \mathsf{nonce},\ \mathsf{proofs}),
-  $$
+  ```text
+  H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ mode_u8
+       ‖ marker_len_le32 ‖ marker_utf8 ‖ publisher ‖ sequencer ‖ nonce[32] ‖ proofs)
+  ```
 
-  a domain-separated hash of the protocol version, $A$ and $B$, the sequencing mode, the DA identifier, the publisher key $P_{\mathsf{pub}}$, the sequencer’s key $P_{\mathsf{seq}}$, a 32-byte $\mathsf{nonce}$, which a new chain draws at random so that two chains of the same rules and keys are distinct networks, and the proof system $\mathsf{proofs}$ every account and prepare proof of the network is made in: the stand-in prover's, or MORPS's under the family key of its key directory, so that an account proved in one is on another network than an account proved in the other. The sequencer’s key is the validator key under validator sequencing, where the validator orders the blocks, and absent under L1 sequencing, where the L1 does; the encoding tells an absent key from every key. Under validator sequencing the publisher key is the validator key too. Under L1 sequencing the identity does not name the validator, and whose root signatures a client accepts is settled by the validator key it is configured with: rotating that key is an update of every client’s trusted configuration and leaves the identity and the genesis leaf unchanged, whereas under validator sequencing a new validator key is a new network. The genesis leaf commits the identity (see [Ledger accumulator](#ledger-accumulator)), and the validator signs it with every root and every L2 block. Full nodes and light clients are configured with the same values and derive the identity themselves.
+  Mode 0 means L1 sequencing and mode 1 means validator sequencing. Each key slot is either the byte `0x00` for absence or `0x01` followed by the 32-byte identifier. Under L1 sequencing the publisher slot holds the x-only publisher key and the sequencer slot is absent. Under validator sequencing both slots hold the validator’s service ID. The proof byte is `0x00` for Mock or `0x01` followed by the 32-byte MORPS family key. The 32-byte nonce distinguishes new deployments with otherwise identical parameters. The genesis leaf commits to the identity, and the validator signs roots and blocks under it. The L1 chain, scan origin, bridge script and configured genesis deposit are outside this preimage. Deployments differing only in those settings need distinct committed parameters.
 
-  Independent ledger deployments must differ in at least one committed parameter, which the nonce ensures. The L1 chain, DA scan origin, bridge script and [genesis deposit](#genesis-deposit) are outside the identity preimage. Deployments that differ only in those settings use distinct DA identifiers.
-* **Publisher key**: The key of the deployment’s one [publisher](#publisher), fixed per deployment as a consensus parameter, and the key ledger leaves attribute sigils to. Under L1 sequencing it signs every bundle and every receipt, and consensus accepts published sigils only in bundles it signed (see [Consensus rules](#consensus-rules)). Under validator sequencing the validator is the publisher: the publisher key is the validator key, which signs each L2 block and every receipt.
+* **Publisher and validator keys.** The L1 publisher signs L1 bundles and receipts with its pinned BIP340 key. The validator signs root attestations in either mode and also blocks and receipts under validator sequencing. The validator’s full service public key is pinned for verification. Rotating it under L1 sequencing updates the clients’ trust configuration and preserves the network identity. Under validator sequencing it creates a new network identity.
+
 * **$T_{\mathsf{L1}}$**: The L1 block time, about 600 seconds on Bitcoin. It is a property of the L1, not a protocol choice.
 * **$T_{\mathsf{L2}}$**: The L2 block time. Under L1 sequencing it is not a parameter, and $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$. Under validator sequencing it is a deployment parameter that may be shorter than $T_{\mathsf{L1}}$. $A$ and $B$ are counted in L2 blocks, so their shortest duration in time is $A\cdot T_{\mathsf{L2}}$ and $B\cdot T_{\mathsf{L2}}$. Shortening $T_{\mathsf{L2}}$ shortens both windows unless $A$ and $B$ grow with it.
 * $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits (see [Deposit coin](#deposit-coin)).
@@ -688,11 +687,9 @@ The tree depths are consensus limits. Consensus accepts into block $n$ at most a
   $$
   1\le n-a\le A.
   $$
-* **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks. A nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
-* **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
-  * Consider a sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation under L1 sequencing. It is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
-  * Let $t$ be the height of the sigil’s signed anchor. $\mathsf{Prepare}$ requires the sigil’s anchor to be the account’s anchor, through which it has proven its key unpublished. Consensus requires $1\le n-t\le A$, and $\mathsf{verifySigil}$ requires $1\le n-t\le B$. With $A\le B$, the original preparation meets the publication-gap check through the last admissible block. If $A>B$ were permitted, a sigil landing at $B<n-t\le A$ would fail that check in both a coin’s check and $\mathsf{Ratchet}$. A later anchor requires a different signed sigil and a publication of that sigil, subject to the [replacement rules](#signing-and-retries).
-* **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. Keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots. It changes neither sigil acceptance nor ledger roots. Historical proof availability needs each snapshot's whole $B$-block window, or snapshots stored separately, so $B'$ retained blocks do not imply $B'$ blocks of snapshot availability.
+* **$B\ge1$ (`UNIQUENESS_WINDOW`)** is the window length in Shielded CSV blocks, used for live list heads, exact repeat suppression and the relation bounds on exclusion tiles and landings.
+* **$A\le B$** ensures any later replay of a pair accepted at anchor age at least one is still suppressed or already stale. It gives a prepared sigil initially anchored at the account’s excluded ledger a long enough landing window. A contested sigil can still require a fresh prepare proof to show earlier invalid entries. The bound also allows candidate expiry to be shown at a window that covers its full admission interval.
+* **$B'\ge B$ (retention)** is a node-local storage bound. Retaining more blocks enables older proof requests and preserves the same admission rules and ledger roots.
 
 ## Relations
 
@@ -708,7 +705,7 @@ There are two kinds of proof. Every account transition makes an **account proof*
 
 #### Root authentication
 
-A history proof establishes extension, not consensus validity. Clients authenticate an adopted ledger root $\ell$ using the validator’s Schnorr signature over $\mathsf{H}_{\mathsf{root}}(\mathsf{net},\ell)$, a domain-separated hash of the [network identity](#parameters) and the root whose separator differs from those of a signed bundle, a signed block and a receipt. A client derives $\mathsf{net}$ from its own parameters and rejects a signature that does not verify under it, as one made for another network does not. Clients authenticate earlier roots through history proofs linking them to that adopted root.
+Clients authenticate an adopted ledger’s bound root $\widehat\ell$ with the pinned validator’s [leanXMSS service signature](#leanxmss-signatures) over $\mathsf{H}(0x2d\|\mathsf{net}\|\widehat\ell)$. The client derives the network identity from its own configuration. It can then authenticate earlier ledgers with prefix proofs to that adopted ledger. The service signature authenticates the endpoint. A history proof establishes extension and carries no validator signature.
 
 An account’s $\mathsf{ledgerState}$ is private, bound by its commitment. Its owner must not treat the account as anchored to an authenticated ledger unless that ledger is authenticated. Proving it a prefix of an authenticated root suffices.
 
@@ -719,14 +716,14 @@ A coin’s check binds its time to the proven finalisation. The $\mathsf{Receive
 Each proof exposes one public digest, and nothing else:
 
 * an account proof, the commitment $C_\sigma=\mathsf{cm}(\sigma)$ to its complete output state;
-* a prepare proof, $\mathsf{prep}=\mathsf{H}_{\mathsf{PREP}}(\xi_d\,\|\,R\,\|\,N)$ when $f=\mathsf{false}$, or a finalisation $\mathsf{fin}=\mathsf{H}_{\mathsf{FIN}}(R\,\|\,\ell_{\mathsf{pub}}\,\|\,N)$ when $f=\mathsf{true}$.
+* a prepare proof, $\mathsf{prep}=\mathsf{H}_{\mathsf{PREP}}(\mathsf{auth}\|R\|N\|\mathsf{excl}\|\mathsf{form})$ when $f=\mathsf{false}$, or a finalisation $\mathsf{fin}=\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$ when $f=\mathsf{true}$.
 
-The digest’s kind word tells the three apart, so a relation that opens one refuses the others. Every other field is a private witness, the predecessor’s digest included. A proof handed over may travel with the preimage of its digest, which its holder checks against it.
+The three commitments use distinct record kinds in their preimages. A relation checks the expected kind when it opens the corresponding record. Every other field is a private witness, the predecessor’s digest included. A proof handed over may travel with the preimage of its digest, which its holder checks against it.
 
 Every non-genesis transition:
 
-1. recursively verifies a predecessor proof: the account’s account proof, or for $\mathsf{Ratchet}$ the account’s own prepare proof with $f=\mathsf{false}$, which certifies the committed state $\Sigma$ through the $\mathsf{cm}$ in $\xi_d$ (see [Prepare](#1-prepare));
-2. checks that its private input account state opens the commitment certified by that proof;
+1. recursively verifies a predecessor proof: the account’s account proof, or for $\mathsf{Ratchet}$ the account’s own prepare proof with $f=\mathsf{false}$, which certifies the core of the committed state $\Sigma$ through $d$ (see [Prepare](#1-prepare));
+2. opens the complete account commitment or, for Ratchet, the core certified by the prepare proof;
 3. enforces the transition’s constraints; and
 4. produces an account proof of the complete output state.
 
@@ -736,7 +733,7 @@ The predecessor proofs and commitment-opening witnesses are implicit in the rela
 
 ### Subroutines
 
-[newer](#1-newer) orders two ledgers on one chain, and [verifySigil](#2-verifysigil) checks a finalisation. These helpers are called within relations and do not produce independent proofs.
+[newer](#1-newer) orders two ledgers on one chain, and [Landing](#2-landing) checks a finalisation. These helpers are called within relations and do not produce independent proofs.
 
 #### 1. newer
 
@@ -762,35 +759,22 @@ $$
 
 Prefix proofs are reflexive, so either value of $b$ holds equal ledgers.
 
-#### 2. verifySigil
+<a id="2-verifysigil"></a>
 
-Checks that a prepared sigil was published close enough after its anchor. It is then the first publication of its key after the account’s last finalisation. $\xi_d$ and its anchor $\ell_t$ are taken from the statement of a prepare proof with $f=\mathsf{false}$ that the caller has verified. That proof ties $\xi_d$ to its committed state, whose anchor invariant shows the key unpublished from the account’s last finalisation through $t=h(\ell_t)$.
+#### 2. Landing
 
-$$
-\mathsf{verifySigil}
-(\xi_d,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)
-$$
+The shared check $\mathsf{next}$ decides that a verified prepare statement with $f=\mathsf{false}$ has landed next after its excluded point. The statement supplies $(d,t)$, $\mathsf{nf}$, $\mathsf{core}$, the sigil anchor $a$, the excluded point $(q,\alpha,x)$ and the form. The witness supplies an ordinary published leaf, its block and Merkle paths, a landing ledger $\ell_{\mathsf{pub}}$, a history prefix proof, and a suffix digest $\mathsf{rest}$.
 
-**Arguments**
+1. Check $d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\|\mathsf{core}\|a.\mathsf{root}\|a.N)$.
+2. Check that the landing block at ordinal $n$ is the newest leaf of $\ell_{\mathsf{pub}}$. Verify $\alpha\preceq\ell_{\mathsf{pub}}$ and $1\le n-h(\alpha)\le B$.
+3. Open an ordinary published leaf under that block’s sigil root and obtain its head. Its authorisation and publisher are witness fields of the leaf hash.
+4. Set $\mathsf{segment}:=\mathsf{H}_{\mathsf{ENT}}(d\|t\|\mathsf{rest})$ at form first, or $\mathsf{segment}:=x$ at form within. Require $\mathsf{head}=\mathsf{H}_{\mathsf{OCC}}(q\|\mathsf{segment}\|n)$.
 
-| Field | Meaning |
-| --- | --- |
-| $\xi_d$, $\ell_t$ | Sigil digest and its anchor, from the verified prepare-proof statement. |
-| $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ | Publication proof and ledger. |
-| $\pi_t$ | Proof that $\ell_t$ is a prefix of the publication ledger. |
-
-**Checks**
-
-1. $\Pi_{\mathsf{pub}}$ opens a published sigil's leaf $\mathsf{H}_{\mathsf{PUBL}}(\mathsf{H}_{\mathsf{AUTH}}(\xi_d\,\|\,t)\,\|\,\mathsf{publisher}\,\|\,\mathsf{head})$ in the $\mathsf{sigilRoot}$ of a block leaf, $t$ the tag the prepare-proof statement names, with $\mathsf{publisher}$ and $\mathsf{head}$ free witness. $\xi.\mathsf{sig}$ is not verified.
-2. That block leaf is the newest leaf of $\ell_{\mathsf{pub}}$, at height $n=h(\ell_{\mathsf{pub}})$.
-3. The history proof $\pi_t$ shows that $\ell_t$ is a prefix of $\ell_{\mathsf{pub}}$. The count $\ell_t.N$ determines the ordinal $t$ of the anchor.
-4. The publication block follows the anchor by at most $B$ blocks: $1\le n-t\le B.$ The account’s anchor invariant and consensus’s uniqueness window then together cover every possible earlier publication, from the account’s last finalisation through publication.
-
-$\mathsf{verifySigil}$ reads no account state: its inputs are a sigil digest, two ledgers and the proofs linking them. Anyone who holds $\pi_{\mathsf{prep}}$ can therefore run it once the sigil is published.
+At form first, the prepared entry must be outermost in the block segment. At form within, the account’s Disprove history authenticated the core’s entry and folded invalid entries ahead of it. This form can use a prepared digest with a different sigil anchor for the same core. The link to $x$ is what places that authenticated entry in the ledger. Under collision resistance, the link proves the relevant nullifier’s segment and its place after $q$. The leaf used for the opening can be another ordinary leaf with that same head. The verifier uses the account anchor $\alpha$ for the history proof and bound. This check uses Merkle and hash commitments and reads neither the account MAC key nor an account signature. The caller authenticates the ledger endpoint.
 
 ### Account transitions
 
-[Genesis](#1-genesis) creates the initial state. An account can then [exclude its key from new blocks](#2-exclude), [send coins](#3-send-outgoing-coins), [ratchet after publication](#4-ratchet), [receive coins](#5-receive-incoming-coin), or [receive deposits](#6-receive-deposit). Each entry presents its public statement, private witness and constraints in that order.
+[Genesis](#1-genesis) creates the initial state. An account can then [exclude entries from new blocks](#2-exclude), [disprove invalid tags](#disprove), [send coins](#3-send-outgoing-coins), [ratchet after publication](#4-ratchet), [receive coins](#5-receive-incoming-coin), or [receive deposits](#6-receive-deposit). Each entry presents its public statement, private witness and constraints in that order.
 
 Each account transition exposes one digest, the commitment to its complete output state. Every account field is private.
 
@@ -802,81 +786,35 @@ These relations produce a new account state. Genesis is the base case; every oth
 
 #### 1. Genesis
 
-$\mathsf{Genesis}$ requires no on-chain publication. The account may receive coins before its first finalisation.
+Genesis outputs an account proof over $\mathsf{cm}(\sigma)$ for a new account. Its private inputs are a genesis ledger $\ell$ with $\ell.N\ge1$, a first key-slot opening $(\mathsf{nf}_0,C_0)$, the next slot digest and the opening of the output commitment. The verifier supplies $B\ge1$.
 
-**Public statement**
-
-| Field | Meaning |
-| --- | --- |
-| $C_\sigma=\mathsf{cm}(\sigma)$ | Commitment to the complete genesis state. |
-
-**Private witness**
-
-| Field | Meaning |
-| --- | --- |
-| $\ell$, $\mathsf{salt}$ | Genesis ledger and secret salt. |
-| $\mathsf{nf}_0$, $\mathsf{nf}_1$ | First and next nullifier digests, supplied by the client. |
-| $\sigma$ | Complete output state and its commitment opening. |
-
-**Constraints**
-
-1. Check $B\ge1$.
-2. Set $\sigma.\mathsf{ledgerState}:=\ell$ and $\sigma.\mathsf{anchor}:=\ell$, and check $\ell.N\ge1$, so that $h(\ell)$ is a block.
-3. Set $\sigma.\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_0$.
-4. Check $\sigma.\mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\sigma.\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{salt}\,\|\,\ell.N)$.
-5. Set $\sigma.\mathsf{balance}:=0$.
-6. Set $\sigma.\mathsf{nf}_{\mathsf{next}}:=\mathsf{nf}_1$.
-7. Set $\mathsf{receivedCoins}$, $\mathsf{pending}$ and $\mathsf{finalisations}$ empty.
-
-The client computes both digests from its keys outside the relation. Genesis binds the supplied $\mathsf{nf}_0$ to the ID and binds both digests through the output commitment. $\mathsf{Prepare}$ commits to the state’s current digest in $\xi_d$. To use a signed publication in $\mathsf{Ratchet}$ or to complete a prepared coin, the publication proof must open that same $\xi_d$ in the ledger. The ledger has computed its nullifier digest from the signature’s public key.
-
-> **Soundness note.** Under collision resistance, two genesis states with the same ID bind the same first digest $\mathsf{nf}_0$ and genesis ledger $\ell$. A first finalisation must use a publication after $\ell$ with this digest. The first occurrence of the digest after $\ell$ excludes every later one by the anchor invariant and $\mathsf{verifySigil}$’s bound. That occurrence binds a single state commitment, so competing states cannot both finalise under the first digest. A publication under another ID commits to a different state and cannot be used here. Earlier occurrences at or before $\ell$ lie outside the exclusion interval. This argument assumes the account and prepare proof constraints are enforced.
+The account’s ID is $\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\|\mathsf{nf}_0\|C_0\|\ell.N)$. Set the current and next slots from the witness. Set both ledgers to $\ell$, $(q,x)$ to zeros, mode to none, balance to zero and the received, pending and finalisation trees to their empty states. The account can receive before its first finalisation. Equal IDs bind the same first nullifier, MAC key commitment and ledger under collision resistance.
 
 <a id="exclude"></a>
 
 #### 2. Exclude
 
-$\mathsf{Exclude}$ moves the account anchor forward over blocks proven free of $\sigma.\mathsf{nf}_{\mathsf{cur}}$, three window tiles a step (see [Exclusion evidence](#3-exclusion-evidence)). A dormant account runs several steps. Catching up is a step to a ledger $\ell$ that extends $\sigma.\mathsf{ledgerState}$, after which $\mathsf{anchor}=\mathsf{ledgerState}=\ell$.
+Exclude takes an input account and predecessor proof, the target ledger $\ell$, a history proof ordering it against the account’s ledger state and three authenticated window tiles. Its output proof commits to the complete new state.
 
-**Public statement**
+1. Set the new ledger state to $\mathsf{newer}(\sigma.\mathsf{ledgerState},\ell,b,\pi_{\mathsf{hist}})$.
+2. Set $h_0=h(\alpha)$ for the input account anchor. Verify each tile’s block leaf at ordinal $h_j$ under $\ell$, with $0\le h_j-h_{j-1}\le B$ and $h_3=h(\ell)$.
+3. Start the running head at the input $q$. A verified gap for the current nullifier resets it to zero. A verified present leaf must carry the running head.
+4. Set the new anchor to $\ell$ and the new $q$ to the running head. Preserve the core, blind, $x$ and mode.
 
-| Field | Meaning |
-| --- | --- |
-| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+Each tile covers its last $B$ blocks. A tile can repeat to fill a step with fewer than three distinct tiles. The account anchor is already a prefix of the input ledger state. The history proof between that state and $\ell$, together with the tile height checks, places the old anchor on $\ell$’s history.
 
-**Private witness**
+<a id="disprove"></a>
 
-| Field | Meaning |
-| --- | --- |
-| $\sigma$ | Input state and its commitment opening. |
-| Predecessor proof | Account proof certifying the input state. |
-| $\ell$, $b$, $\pi_{\mathsf{hist}}$ | The ledger the anchor moves to, its order against $\sigma.\mathsf{ledgerState}$, and the prefix proof. |
-| Tiles $1,2,3$ | Each a block leaf at ordinal $h_j$ with its path under $\ell$, and an absence proof in its window root. |
-| $\sigma\prime$ | Complete output state and its commitment opening. |
+#### Disprove
 
-**Constraints**
+Disprove verifies its predecessor account proof and opens the current slot’s MAC key by requiring $\mathsf{H}_{\mathsf{KEYCOMMIT}}(K)=C_{\mathsf{cur}}$. It takes at most 56 fold slots and can start with an optional own entry. Each slot can fold an invalid entry, end a block, or do both in that order. An empty slot leaves the state unchanged. Its output proof commits the updated $q$, $x$ and mode and preserves both ledgers and the core.
 
-With $a=h(\sigma.\mathsf{anchor})$ and $h_0=a$:
+1. Start from the recorded segment $x$, interpreted as zero at mode none.
+2. An optional own entry requires mode none. Compute its $d$ from the current nullifier, the current core and a witness sigil anchor. Compute its valid tag from $K$. Set $x:=\mathsf{H}_{\mathsf{ENT}}(d\|t\|\mathsf{rest})$, with the suffix $\mathsf{rest}$ supplied by the witness, and set mode own.
+3. For each invalid entry folded in front of the segment, require $t\ne\mathsf{H}_{\mathsf{TAG}}(d\|K)[0:16]$ and set $x:=\mathsf{H}_{\mathsf{ENT}}(d\|t\|x)$. A fold from mode none sets mode partial. Folding follows reverse accepted order.
+4. Ending a block at ordinal $j$ requires mode other than own. Set $q:=\mathsf{H}_{\mathsf{OCC}}(q\|x\|j)$, $x:=0^{32}$ and mode none. An own segment remains in $x$ until it is used at a within-form landing.
 
-1. Set $\lambda:=\mathsf{newer}(\sigma.\mathsf{ledgerState},\ell,b,\pi_{\mathsf{hist}})$.
-2. For each tile $j$, verify that its block leaf opens at ordinal $h_j$ under $\ell$, and that $\sigma.\mathsf{nf}_{\mathsf{cur}}$ is absent from its window root.
-3. Check $0\le h_j-h_{j-1}\le B$ for $j=1,2,3$, and $h_3=h(\ell)$.
-4. Set $\sigma'.\mathsf{anchor}:=\ell$ and $\sigma'.\mathsf{ledgerState}:=\lambda$.
-5. Preserve all other account fields.
-
-A tile at $h$ shows the key unpublished in $(h-B,h]$, so the tiles cover every block of $(a,h(\ell)]$, and no chain of steps moves an anchor past a publication of its key. A repeated tile pads a step that needs fewer than three. A dormant span of $T$ blocks takes $\lceil T/B\rceil$ tiles in $\lceil T/(3B)\rceil$ steps.
-
-No proof that the anchor is a prefix of $\ell$ runs. The [anchor invariant](#anchor-prefix-invariant) gives it with the one prefix proof of constraint 1: if $\ell$ extends $\mathsf{ledgerState}$, then $\mathsf{anchor}\preceq\mathsf{ledgerState}\preceq\ell$; if $\ell$ is a prefix of $\mathsf{ledgerState}$, both are prefixes of one root and constraint 3 gives $h(\mathsf{anchor})\le h(\ell)$, so $\mathsf{anchor}\preceq\ell$. The intermediate ledgers a dormant account steps through are signed by no validator. Each is a prefix of the next, and the last is the anchor of a sigil, which consensus checks to be a ledger prefix, so every one is real history by the time a sigil is admitted. An account stepped along a ledger that is not the real one can never publish.
-
-The first tile may sit a whole window after the anchor, $h_1\le h(\mathsf{anchor})+B$: the anchor’s own block needs no cover.
-
-> **Soundness note.** Two sigils that a given valid account’s proofs can consume never lie in the same block; a sigil carrying one of its keys but another anchor is not one of them. Three facts give this:
->
-> * hash binding: a sigil carrying $\ell_t$ cannot sit in a block that $\ell_t$ commits to, so it is published at $n>t$;
-> * consensus’s within-block nullifier check: one block accepts at most one sigil under a key;
-> * the proof binding the sigil’s anchor to the account’s anchor: [Prepare](#1-prepare) states $\xi_d$ over the account’s own anchor, so a state’s proofs consume only sigils carrying that state’s anchor.
->
-> Let $a^*$ be the anchor’s height when $\mathsf{nf}_{\mathsf{cur}}$ became the current key, at $\mathsf{Genesis}$ or $\mathsf{Ratchet}$. $\mathsf{Exclude}$ only moves the anchor forward, so every sigil a descendant state prepares under that key has $t\ge a^*$ and is published at $n>a^*$; none lies in block $a^*$. Two states that differ share an ancestor, and at the last one they share the current key and $a^*$. Each must publish that key after $a^*$, at $n_1\le n_2$. If $n_1=n_2$, the block accepts one of them. Otherwise the second state’s tiles and consensus’s window show its key absent from $(a^*,n_2)$, which holds $n_1$. So one of the two never finalises, whatever block $a^*$ holds. Steps therefore chain on tiles spaced exactly $B$, with no tile repeated at a boundary.
+Disprove constructs a proposed head or segment. Exclude and Landing authenticate it against the ledger. An earlier valid tag cannot be folded as invalid under the same committed key. The first valid entry for a rotation is the only one that can satisfy the finalisation checks on that history, assuming the relation constraints and commitments hold.
 
 <a id="send-outgoing-coin"></a>
 
@@ -902,7 +840,7 @@ The first tile may sit a whole window after the anchor, $h_1\le h(\mathsf{anchor
 1. Check that $\sigma.N$ is a multiple of 16.
 2. For each slot $k=1,\dots,16$ in order, constrain $0\le c_k.\mathsf{value}\le\mathsf{MAX\_MONEY}$, check $\mathsf{balance}\ge c_k.\mathsf{value}$, and set $\mathsf{balance}:=\mathsf{balance}-c_k.\mathsf{value}$.
 3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{seed}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must stay below $4^{D_P}$.
-4. Preserve all other account fields.
+4. Set the mode to none and preserve the remaining fields and the blind.
 
 An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not check the seeds, which are the sender’s to choose. The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s time is established when it is [checked](#4-coins).
 
@@ -910,37 +848,15 @@ An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not chec
 
 #### 4. Ratchet
 
-$\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is the account’s own prepare proof with $f=\mathsf{false}$, not an account proof. The input state $\Sigma$ must open the commitment and match the nullifier digest that proof’s $\xi_d$ names.
+Ratchet outputs an account proof of the complete ratcheted state. Its predecessor is the account’s own prepare proof of a sigil ($f=\mathsf{false}$). The witness supplies the committed input core’s opening, the landing, the opening of the former next slot $(\mathsf{nf}',C')$ and the new next slot digest.
 
-**Public statement**
+1. Verify the prepare proof and run [$\mathsf{next}$](#2-landing) on its statement and landing.
+2. Verify that the input state and blind open the statement’s core and that its current nullifier equals the statement’s $\mathsf{nf}$. The statement’s excluded point, used in step 1, supplies the relevant ledger and list constraints.
+3. Append the finalisation of the input pending tree at $\ell_{\mathsf{pub}}$ and clear the pending tree. Refuse if no finalisation can be appended.
+4. Require $\mathsf{H}_{\mathsf{KEYSLOT}}(\mathsf{nf}'\|C')$ equal to the input next slot. Move the opening into the current slot and set the next slot to the supplied digest.
+5. Set $(q,\alpha,x)=(0^{32},\ell_{\mathsf{pub}},0^{32})$, mode none and ledger state $\ell_{\mathsf{pub}}$. Preserve the ID, balance, received set and blind.
 
-| Field | Meaning |
-| --- | --- |
-| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
-
-**Private witness**
-
-| Field | Meaning |
-| --- | --- |
-| $\Sigma$ | Committed input state and its commitment opening. |
-| $\pi_{\mathsf{prep}}$ | Prepare proof with $f=\mathsf{false}$, stating $\xi_d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\,\|\,\mathsf{cm}\,\|\,\ell_t)$, $R$ and $N$. |
-| $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ | Publication proof and ledger. |
-| $\pi_t$ | History proof from $\ell_t$ to the publication ledger. |
-| Next nullifier digest | Digest supplied by the client under the same rules as Genesis. |
-| $\sigma\prime$ | Complete output state and its commitment opening. |
-
-**Constraints**
-
-1. Execute $\mathsf{verifySigil}(\xi_d,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)$.
-2. Check $\mathsf{cm}=\mathsf{cm}(\Sigma)$, using the private opening, and $\mathsf{nf}=\Sigma.\mathsf{nf}_{\mathsf{cur}}$.
-3. Append the finalisation $\mathsf{H}_{\mathsf{FIN}}(\Sigma.R\,\|\,\ell_{\mathsf{pub}}\,\|\,\Sigma.N)$ to $\mathsf{finalisations}$, which must stay below $4^{D_H}$ leaves, and set the pending tree empty.
-4. Set $\sigma'.\mathsf{nf}_{\mathsf{cur}}:=\Sigma.\mathsf{nf}_{\mathsf{next}}$, and $\sigma'.\mathsf{nf}_{\mathsf{next}}$ to the supplied next key’s digest.
-5. Set $\sigma'.\mathsf{anchor}:=\sigma'.\mathsf{ledgerState}:=\ell_{\mathsf{pub}}$.
-6. Preserve $\mathsf{id}$, $\mathsf{balance}$ and $\mathsf{receivedCoins}$.
-
-$\Sigma.\mathsf{ledgerState}$ is $\ell_t$, since $\mathsf{Prepare}$ required the account caught up, so $\pi_t$ also shows $\Sigma.\mathsf{ledgerState}$ a prefix of $\ell_{\mathsf{pub}}$. $\ell_{\mathsf{pub}}$ is determined: the sigil’s block is its newest.
-
-The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
+The sigil commits to the input core. Updating the account’s exclusion evidence while its sigil is live leaves the signed core available for Ratchet.
 
 <a id="receive-incoming-coin"></a>
 
@@ -958,7 +874,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 | --- | --- |
 | $\sigma$ | Input state and its commitment opening. |
 | Predecessor proof | Account proof certifying the input state. |
-| Coin | Its prepare proof, outgoing leaf, path and index, and, when $f=\mathsf{false}$, the publication witness $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$, $\pi_t$ (see [Coins](#4-coins)). |
+| Coin | Its prepare proof, outgoing leaf, path and index, and, when $f=\mathsf{false}$, the landing witness (see [Coins](#4-coins)). |
 | Address opening | Blinding randomness $r$ of the recipient address. |
 | $b$, $\pi_{\mathsf{hist}}$ | The order of the coin’s time against $\sigma.\mathsf{ledgerState}$, and the prefix proof. |
 | $\pi_{\mathsf{ins}}$ | Insertion proof for $\mathsf{coinID}$ into $\sigma.\mathsf{receivedCoins}$. |
@@ -977,7 +893,7 @@ The input must be the exact state committed by the published sigil. Changes to a
    =\sigma.\mathsf{balance}+c.\mathsf{value},
    $$
    without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
-7. Preserve all other account fields.
+7. Set the mode to none and preserve the remaining fields and the blind.
 
 The history check always places the coin’s time in the history of the output account’s ledger state; only when $\ell_c$ extends it does the ledger state change. $\mathsf{anchor}$ carries over: a receive that moves the ledger state past it means the next $\mathsf{Exclude}$ reaches the new ledger state. A withdrawal commitment has no opening as an address, so the opening constraint rejects a withdrawal coin for every account.
 
@@ -1018,112 +934,52 @@ $\mathsf{ReceiveDeposit}$ credits a [deposit coin](#deposit-coin). It is $\maths
 
 #### 1. Prepare
 
-$\mathsf{Prepare}$ is not an account transition and produces no account state. It verifies an account proof and states one digest about that state, chosen by its bit $f$: before publication, the sigil the state is finalised by ($f=\mathsf{false}$); after the account has ratcheted, one of its finalisations ($f=\mathsf{true}$). Its proof $\pi_{\mathsf{prep}}$ with $f=\mathsf{false}$ is the predecessor of the $\mathsf{Ratchet}$ that applies the sigil, and every coin is checked against a $\pi_{\mathsf{prep}}$.
+Prepare verifies an account proof and authenticates a statement chosen by the private bit $f$. It produces a prepare proof and leaves the account unchanged.
 
-**Public statement**
+For $f=\mathsf{false}$, check that the account anchor equals the account’s ledger state. Check that the witness $K$ opens $C_{\mathsf{cur}}$. Use the witness sigil anchor $a$ with the current nullifier and core to compute $d$, then compute $t$ and $\mathsf{auth}=\mathsf{H}_{\mathsf{AUTH}}(d\|t)$. The excluded point is the account’s $(q,\alpha,x)$. The form is within (1) at mode own and first (0) otherwise. With the account’s pending root and count $(R,N)$, expose
 
-| Field | Meaning |
-| --- | --- |
-| $\mathsf{prep}$ or $\mathsf{fin}$ | $\mathsf{H}_{\mathsf{PREP}}(\xi_d\,\|\,R\,\|\,N)$ when $f=\mathsf{false}$; $\mathsf{H}_{\mathsf{FIN}}(R\,\|\,\ell_{\mathsf{pub}}\,\|\,N)$ when $f=\mathsf{true}$. |
+$$
+\mathsf{prep}=\mathsf{H}_{\mathsf{PREP}}(\mathsf{auth}\|R\|N\|\mathsf{excl}\|\mathsf{form}).
+$$
 
-**Private witness**
+The wallet initially uses its account anchor as $a$. A subsequent Prepare can use the same $a$, core and MAC after the wallet has updated its excluded point. The proof does not require $a=\alpha$. The absolute anchor root for the signature is authenticated outside the relation.
 
-| Field | Meaning |
-| --- | --- |
-| $\sigma$ | Complete state and its commitment opening. |
-| Account proof | Proof certifying $\sigma$. |
-| $f$ | The bit. |
-| $\phi$, its path | When $f=\mathsf{true}$: a finalisation $(R,\ell_{\mathsf{pub}},N)$ and its path in $\sigma.\mathsf{finalisations}$. |
+For $f=\mathsf{true}$, verify that the witness finalisation opens in the account’s finalisations tree at an index below its count $F$. Expose $\mathsf{fin}=\mathsf{H}_{\mathsf{FIN}}(R\|\ell_{\mathsf{pub}}.\mathsf{root}\|N\|\ell_{\mathsf{pub}}.N)$. Ratchet checked the landing that created this finalisation. An account can hand over any past finalisation without retaining the earlier account proof.
 
-**Constraints**
-
-1. Verify the account proof of $\sigma$, bound to its complete state commitment.
-2. If $f=\mathsf{false}$:
-   1. Check $\sigma.\mathsf{anchor}=\sigma.\mathsf{ledgerState}$, and call it $\ell_t$.
-   2. Set $\xi_d:=\mathsf{H}_{\mathsf{XI}}(\sigma.\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{cm}(\sigma)\,\|\,\ell_t)$.
-   3. Expose $\mathsf{prep}=\mathsf{H}_{\mathsf{PREP}}(\xi_d\,\|\,\sigma.R\,\|\,\sigma.N)$.
-3. If $f=\mathsf{true}$:
-   1. Verify that $\mathsf{H}_{\mathsf{FIN}}(\phi)$ opens in $\sigma.\mathsf{finalisations}$ at an index below $F$.
-   2. Expose $\mathsf{fin}=\mathsf{H}_{\mathsf{FIN}}(\phi)$.
-
-With $f=\mathsf{false}$ the sigil’s anchor is the account’s anchor, so the account’s $\mathsf{Exclude}$ steps are the sigil’s exclusion proof, and consensus anchor freshness and exclusion freshness refer to the same ledger. The client signs $\xi$ at the signed root of $\ell_t$. $\mathsf{Prepare}$ reads no signature, so the client may sign before or after it proves. A receipt alone does not establish the anchor’s equality; the proof does.
-
-With $f=\mathsf{true}$ the finalisation records a publication the account’s $\mathsf{Ratchet}$ already checked, so no sigil or publication proof is read. Any past finalisation qualifies, not only the latest. A sender therefore delivers again, from its current state, any coin it ever finalised, and keeps no proof of an earlier state to do so.
-
-$R$ and $N$ are public to whoever holds $\pi_{\mathsf{prep}}$ so that the sender proves its state once per sigil, however many coins the sigil finalises. Each coin is then opened under $R$ at an index below $N$, which any holder of the handoff checks without the sender (see [Coins](#4-coins)). A payment to many recipients costs one $\pi_{\mathsf{prep}}$, not one proof over the sender’s state per coin.
-
-Everything else about $\sigma$ stays private, including its anchor before it caught up, its ledger state, its received set, its finalisations and its balance. A recipient holding $\pi_{\mathsf{prep}}$ with $f=\mathsf{false}$ learns $\xi_d$, which names one publication, and its anchor $\ell_t$; with $f=\mathsf{true}$, the finalisation’s publication ledger, which is the coin’s time.
-
-The pending tree holds only the coins sent since the last finalisation, and $\mathsf{Ratchet}$ empties it. So $R$ is fresh at every finalisation, and $N$ is the size of that batch, a multiple of 16, not a lifetime count. Two finalisations of one account share no leaf, so neither their roots nor their paths link them. An empty batch, $(Z_{D_P},0)$, is the same for every account and carries no coin. Within one batch, every recipient sees the same $R$ and $N$ and its own coin’s index, so recipients who compare can tell that they were paid together, in one finalisation, and each learns the batch’s size. A path shows other leaves only as hashes, so it reveals no other coin’s seed, recipient or value. A filler’s seed is chosen like a payment’s, so a path does not show which sibling slots hold fillers. A delivery with $f=\mathsf{true}$ names the same finalisation, so it links to its batch in the same way. A sender that wants groups of recipients unlinked gives each group its own finalisation.
+Recipients receive the statement opening needed to check their coin under $(R,N)$. A sender proves its state once per pending tree. Each account send appends 16 leaves, fillers included. A handoff reveals the pending count and the recipient’s coin index, with sibling leaves represented by hashes. Anyone holding two handoffs from one batch can recognise the same pending root and count. A later handoff of a coin from that finalisation exposes the same pair. Ratchet empties the pending tree, so later batches do not accumulate that count or inherit those leaves.
 
 <a id="publication-proofs"></a>
 
 #### 2. Publication proofs
 
-**Public statement**
+A ledger service can locate the first publication of $(d,t)$ under a nullifier after a supplied starting ledger count. The service returns the published record, its path under the block’s sigil root and the block’s history opening. In an ordinary record, recompute the leaf from its authorisation, publisher and list head. For a deposit, recompute the deposit leaf. The block is checked as the newest of its publication ledger. The proof uses hashes and authenticates its contents relative to that ledger. A prepared coin and Ratchet also need the [Landing](#2-landing) check from the prepare statement. A successful landing additionally establishes the entry’s position after the statement’s excluded point.
 
-| Field | Meaning |
-| --- | --- |
-| $\xi_d$ | Published sigil, by its digest. |
-| $\ell_{\mathsf{pub}}$ | Ledger whose newest block contains the sigil. |
-
-**Proof data**
-
-| Field | Meaning |
-| --- | --- |
-| Sigil leaf and path | The leaf’s publisher and list head, and its path under the block’s $\mathsf{sigilRoot}$. |
-| Block leaf and history path | Open the newest block under $\ell_{\mathsf{pub}}$. |
-
-**Checks**
-
-A publication proof authenticates:
-
-1. the sigil’s leaf-bound fields as a leaf of a block’s $\mathsf{sigilRoot}$; and
-2. that block’s leaf as the newest leaf of $\ell_{\mathsf{pub}}$.
-
-The check is hash-only. It does not verify $\xi.\mathsf{sig}$, and the response $s$ is no part of the leaf. $\mathsf{verifySigil}$ adds the prefix proof from the sigil’s anchor.
-
-A sigil has one as soon as it is L2-confirmed (see [Confirmations](#confirmations)). Under L1 sequencing that is once the DA block carrying it exists. Under validator sequencing it is as soon as the validator signs the block’s root, before it posts the block.
-
-A lookup for a prepared sigil specifies its publication key $\xi.\mathsf{nullifier}$, its pair $(\xi_d, t)$ and its anchor $\ell_t$, all of which a recipient holds from the handoff. The service returns the first publication of that pair after $\ell_t$. Service behaviour is not trusted. The client verifies the publication, and a publication other than the prepared sigil itself fails $\mathsf{verifySigil}$.
+The landing witness also carries the prefix proof from the excluded ledger and, at form first, the segment suffix after the candidate. The sender can fetch list evidence to construct a new prepare proof when earlier entries require Disprove. The recipient can then use the refreshed statement with the same publication.
 
 <a id="exclusion-proofs"></a>
 
 #### 3. Exclusion evidence
 
-**Public statement**
+A tile consists of the block leaf and position under a target ledger, plus an opening under the block’s window root. It shows that the nullifier digest lies within a gap, or that a window key equal to that digest has the reported list head. A ledger service chooses tiles for an interval. The client verifies them against the independently chosen endpoint and the configured window, three at a time in [Exclude](#2-exclude).
 
-| Field | Meaning |
-| --- | --- |
-| Publication key | Key whose absence is claimed, by its digest $\mathsf{nf}$. |
-| Requested interval | The blocks after the account anchor through an endpoint. |
-| $\ell$ | Ledger the tiles open under. |
-
-**Proof data**
-
-| Field | Meaning |
-| --- | --- |
-| Tiles | Block leaves at heights $h_j$, each with its history path under $\ell$. |
-| Gap leaves and paths | Prove $\mathsf{nf}$ absent from each tile’s window root. |
-
-A **tile** is one block’s window, authenticated by its block leaf. A tile at height $h$ shows the key unpublished in blocks $(h-B,h]$. For a key and an interval, a vRPC selects tiles whose windows cover it and proves absence in each; the client checks heights, coverage and authentication as $\mathsf{Exclude}$ does, three tiles a step.
+The service can additionally return the ordered per-block entries under a nullifier. The client checks that folding their segments and ordinal links from its known start reaches the authenticated window head. A gap authenticates an empty live list. The wallet uses the verified entries for Disprove and verifies candidate expiry against the pair.
 
 <a id="coin-proofs"></a>
 
 #### 4. Coins
 
-A **coin** is a prepare proof $\pi_{\mathsf{prep}}$, the coin’s outgoing leaf, its path and index $i$ in the pending tree $\pi_{\mathsf{prep}}$ names, and, when $f=\mathsf{false}$, the sigil’s publication witness: the sigil leaf and its path, the block leaf and its history path, and the prefix proof from $\ell_t$. No prover runs to make one. Its check is hash-only beside the verification of $\pi_{\mathsf{prep}}$: a recipient runs it before proving $\mathsf{Receive}$, $\mathsf{Receive}$ runs it inside its proof, and the [bridge](#bridge) runs it in place of proving anything.
+A **coin** is a prepare proof $\pi_{\mathsf{prep}}$, the coin’s outgoing leaf, its path and index $i$ in the pending tree $\pi_{\mathsf{prep}}$ names, and, when $f=\mathsf{false}$, the sigil’s publication witness: the sigil leaf and its path, the block leaf and its history path, the prefix proof from the prepare statement’s excluded anchor and any segment suffix the landing uses. No prover runs to make one. Its check is hash-only beside the verification of $\pi_{\mathsf{prep}}$: a recipient runs it before proving $\mathsf{Receive}$, $\mathsf{Receive}$ runs it inside its proof, and the [bridge](#bridge) runs it in place of proving anything.
 
 <a id="finalised-account-coin-proof"></a>
 
 **Account coin.** Checking the coin $(\mathsf{seed},\mathsf{recipient},\mathsf{value})$:
 
-1. Verify $\pi_{\mathsf{prep}}$, whose statement gives $R$ and $N$ and either $\xi_d$ with its anchor $\ell_t$ or a finalisation.
+1. Verify $\pi_{\mathsf{prep}}$, whose statement gives $R$ and $N$ and either the prepared sigil and excluded point or a finalisation.
 2. Verify that the outgoing leaf $\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{seed}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})$ opens at index $i<N$ under $R$.
-3. If $f=\mathsf{false}$, execute $\mathsf{verifySigil}(\xi_d,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)$; the coin’s time is $\ell_{\mathsf{pub}}$.
+3. If $f=\mathsf{false}$, run [$\mathsf{next}$](#2-landing) on its statement and landing; the coin’s time is $\ell_{\mathsf{pub}}$.
 4. If $f=\mathsf{true}$, the coin’s time is the finalisation’s $\ell_{\mathsf{pub}}$.
 
-Every coin accepted lies in the state committed by a sigil that is the first publication of its key after the account’s last finalisation: for $f=\mathsf{false}$ by $\mathsf{verifySigil}$, and for $f=\mathsf{true}$ by the sender’s $\mathsf{Ratchet}$ that recorded the finalisation. These are exactly the coins that publication finalises: every leaf of the committed pending tree, at indices below $N$.
+Every accepted account coin lies in the core committed by the first MAC-valid entry for that rotation. A prepared coin establishes this by its landing. A finalised coin relies on the sender’s Ratchet recording that landing. These are exactly the coins that publication finalises: every leaf of the committed pending tree, at indices below $N$.
 
 $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_{\mathsf{prep}}$ and one publication proof therefore serve all of them, and recipients can recognise coins paid in the same finalisation (see [Prepare](#1-prepare)).
 
@@ -1146,7 +1002,7 @@ $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_
 
 No prepare proof and no exclusion evidence are involved. Under collision resistance, the deposit leaf enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block or, for the genesis deposit, from its configuration. Consensus inserts one per deposit block, under a nullifier specific to that block’s $\ell$. The relation relies on the committed deposit leaf to bind $\ell$ and the coins’ order. A wrong $\ell$ or $(R,N)$ yields a different $\xi_{\mathsf{dep}}$.
 
-> **Soundness note.** The commitment is binding and the blinding is fixed. A deposit tree other than the one consensus extracted from L1 therefore yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
+> **Soundness note.** The commitment is binding and the blinding is fixed. A deposit tree other than the one consensus extracted from L1 therefore yields a different $\mathsf{core}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
 
 ## Operation
 
@@ -1188,7 +1044,7 @@ A full node reads the DA layer and independently enforces the Shielded CSV conse
 * signature verification;
 * sigil anchor admissibility;
 * processing of candidate sigils in the order consensus fixes for the sequencing mode;
-* nullifier uniqueness within the $B$-block window; and
+* repeat suppression for the same digest and tag under a nullifier within the $B$-block window; and
 * deposit extraction, recomputing each block’s deposit sigil directly from the L1 block.
 
 Under validator sequencing, it applies the L2 blocks the DA layer carries in batches, in height order. It verifies the validator’s signature over each block before using it, rejects a block whose sigils do not produce the root it carries, and ignores bundles posted outside batches. It cannot check an L2 block that L1 does not yet carry.
@@ -1229,13 +1085,13 @@ The following parties hold keys the protocol depends on (see [Security considera
 
 The validator enforces the consensus rules and signs ledger roots. Each signature covers the network identity with the root and verifies only under that identity. Light clients relying on these signatures trust it to enforce the rules, construct the accumulator correctly, and not equivocate. Under validator sequencing they also trust it to post every block it signs to the DA layer. These are safety assumptions in addition to the liveness assumption of non-censorship.
 
-Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block, its root and the network identity included. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. It is also the publisher, so ledger leaves attribute each sigil to the validator key.
+Under validator sequencing it is also the admitting party (see [Preconfirmations](#preconfirmations)) and the sequencer. It orders admitted sigils into at most one block per $T_{\mathsf{L2}}$ and signs each block, its root and the network identity included. It posts the blocks to the DA layer in batches, in height order, and posts again a batch the DA layer loses. It is also the publisher, so ledger leaves attribute each sigil to the validator’s service ID.
 
 <a id="publisher"></a>
 
 **Publisher**
 
-Since consensus version 16, publishers aggregate independently submitted
+Publishers aggregate independently submitted
 account signatures using BIP 458. Under L1 sequencing the publisher aggregates each
 bundle: the DA bundle carries each public nonce and one response scalar over
 its complete ordered list, and consensus rejects the whole bundle if the
@@ -1245,13 +1101,13 @@ the block, and the validator aggregates per batch: one response scalar over ever
 block in the batch, in order. Consensus rejects the whole batch if that
 aggregate fails, so a block's account signatures can be checked only with its
 whole batch. Blocks can be regrouped into other batches by anyone who has their full signatures, which the validator's node serves and a one-sigil batch shows by itself; each block's validator signature binds its contents and ordinal whichever batch carries it. Each inclusion leaf
-binds the key’s digest, state commitment and anchor through the sigil digest, and the tag, publisher and list head. A wallet
-checks those fields and its original BIP340 signature when matching its sigil
-to a publication. The [bundle format](protocol.md#what-a-client-posts) and
+binds the key’s digest, the account core and anchor through the sigil digest, and the tag, publisher and list head. A wallet
+checks the prepared entry and authenticates the landing before using
+a publication for finalisation. The [bundle format](protocol.md#what-a-client-posts) and
 [batch format](protocol.md#batches) specify the signing transcripts and
 canonical encodings.
 
-The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing the validator is the publisher: the publisher service posts nothing, runs with the validator, submits each sigil to it and returns the validator’s receipt. There is no separate publisher key; ledger leaves attribute sigils to the validator key, which signs ledger roots, L2 blocks and receipts.
+The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing the validator is the publisher: the publisher service posts nothing, runs with the validator, submits each sigil to it and returns the validator’s receipt. There is no separate publisher key; ledger leaves attribute sigils to the validator’s service ID. Its service key signs ledger roots, L2 blocks and receipts.
 
 Under L1 sequencing, the publisher counts every outstanding bundle that can still add an L2 block when admitting a sigil: a bundle whose sigils’ anchors are all inadmissible for the next block adds none. It may send several bundles in one flush provided the anchor of every outstanding receipt that is still live stays admissible in any landing order. A sigil whose anchor is already inadmissible has no live receipt (see [Preconfirmations](#preconfirmations)) and constrains neither. The publisher still resubmits the bundle that carries it, unchanged, and does not sign such a sigil into a new bundle.
 
@@ -1282,15 +1138,13 @@ The bridge has two deployment parameters:
 
 ### Wallet
 
-[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Mailbox keys](#mailbox-keys) covers how addresses and their keys are derived and used, and [Courier messages](#courier-messages) how wallets exchange encrypted messages through couriers. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
+[Genesis key generation](#genesis-key-generation) covers the account’s initial publication and MAC keys. [Mailbox keys](#mailbox-keys) covers how addresses and their keys are derived and used, and [Courier messages](#courier-messages) how wallets exchange encrypted messages through couriers. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
 
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
 
 #### Genesis key generation
 
-The client generates $P$, $\mathsf{salt}$ and every later nullifier key outside the circuit. It should derive them from its seed, so that a restored wallet can regenerate its keys given the original ledger root and rotation index from its backup: the keys as the children, by rotation index, of a master key derived from the seed and $\ell$ under its own hash domain, with $P$ at index 0, and the salt from the seed under another domain. Binding $\ell$ gives each of the client’s accounts a disjoint key schedule, so no two share a genesis key and no published key becomes another account’s genesis key.
-
-The requirement on these keys is the one stated under [Account](#account): unpredictable to others, and never reused. A key derived by a one-way function of a secret seed and a counter that only increases meets it as a sampled key does. Deriving them also lets a wallet restored from its seed find its current key by rotation index. Freshly sampled keys would have to be backed up after every finalisation.
+The wallet derives publication keys as non-hardened children by rotation index from the master key whose BIP32 master entropy is $\mathsf{H}(0x05\|\mathsf{seed}\|\widehat\ell)$, where $\widehat\ell$ is the bound genesis ledger root for the account. For index $i$, derive the 32-byte MAC key $\mathsf{H}(0x1b\|\mathsf{seed}\|\widehat\ell\|i_{\mathrm{le32}})$, and commit to it using $\mathsf{H}_{\mathsf{KEYCOMMIT}}$. Genesis uses index 0 for the current slot and commits to the slot at index 1. Ratchet advances the rotation index. These derivations let a restored wallet reconstruct its key slots from its seed, original ledger and rotation index. The wallet protects both key schedules and keeps the account blind private.
 
 #### Mailbox keys
 
@@ -1397,36 +1251,29 @@ Once it has the receipt, the wallet sends the claim to the bridge and verifies t
 
 #### Signing and retries
 
-The client catches its account up with $\mathsf{Exclude}$ and anchors each sigil at the account anchor $\ell_t$ that leaves. Consensus accepts it only in a block $n$ with $1\le n-t\le A\le B$, so a published sigil always satisfies the bound $\mathsf{verifySigil}$ checks, and $\pi_{\mathsf{prep}}$ never needs fresher evidence.
+The wallet catches its account up with Exclude, prepares with its current account anchor as the sigil anchor and records one live signed candidate before submitting it. Retries of a live candidate use the same signed bytes. Where the live sigil has landed behind invalid entries, the wallet checks the nullifier’s ordered list, runs Disprove and Exclude as needed and prepares the same signed candidate again. The sender delivers the refreshed proof to payees. If an earlier entry or the only published entry carries a valid tag for a different candidate, the wallet reports that another copy spent the state and cannot continue as if its own candidate landed.
 
-**Unsigned recovery.** The current wallet can roll back an interrupted payment or withdrawal if the attempt record remains and the only changes to the account apart from ledger catch-up are the attempt’s unsigned sends. It restores the saved account state and proof, removing those transfers and their coins, including the withdrawal record if present. An attempt that returned with its coin still in the wallet can be continued by publishing it.
+The wallet can roll back an interrupted unsigned send or withdrawal while its saved pre-send state still applies. Once signed, it can replace the candidate only with authenticated expiry evidence. Let $a$ be the ordinal of its signed anchor and $D=a+A$ its last admissible block. Evidence opens the nullifier’s window at an ordinal $m$ in $[D,a+B]$ under a ledger extending the signed anchor. A gap suffices. For a present key, the proof reconstructs the authenticated list head from the empty head or a starting link at or before $a$, with all entries of $(a,D]$ opened and the later block segments through $m$ linked. It must show the exact $(d,t)$ absent from $(a,D]$. A timeout or stale-anchor response supplies no such proof.
 
-**Signed sigils.** A publication key has at most one live sigil. While it is live, a retry uses the identical signed bytes. The wallet records those bytes durably before submitting them. To discard a signed candidate for replacement, the wallet needs both of the following at an authenticated ledger tip:
+After establishing expiry and updating the account’s exclusion evidence, the wallet can prepare and sign again for the same pending coins under the same key. It saves the replacement before submitting, obtains a new receipt when available and sends the new handoff or withdrawal claim. A landed candidate that passes the landing check is applied by Ratchet. A signed sigil’s prior receipt remains a statement about that candidate.
 
-* The old anchor is at least $A$ blocks behind the tip, so the next publication block is past the sigil’s admissible interval.
-* A verified range proves the nullifier absent in every block after the sigil’s anchor through that tip. Before re-signing, the wallet also establishes lifetime exclusion from the account anchor through the same tip and catches up with $\mathsf{Exclude}$.
-
-A submission timeout, a publisher’s stale-anchor response or a bridge’s expired-claim report alone is insufficient. If the exact sigil has already landed, the wallet applies [$\mathsf{Ratchet}$](#4-ratchet) to the state it committed.
-
-**Replacement and retry.** Publication retry and wallet maintenance can replace a proven-dead sigil. The wallet discards the old sigil and its receipt. Every original coin stays pending with its existing debit. The wallet runs $\mathsf{Prepare}$ at the new anchor, signs under the same key and saves the replacement before submitting it. The sender gives each recipient an updated handoff when retrying delivery. For a withdrawal this means retrying the claim for the same coin. Historical exclusion prevents a later publication under the same key from being accepted as another valid finalisation.
+<a id="wallet-confirmations"></a>
 
 #### Confirmations
 
-The wallet accepts a receipt only if it verifies under the receipt key it pins and over its exact live sigil. It keeps the receipt with that sigil and reports the payment as preconfirmed only while it holds one. A sigil found already in the ledger, after a submission whose answer was lost, has no receipt and is not reported as preconfirmed. It reports the payment as L2-confirmed once a publication proof for its sigil verifies under an authenticated ledger root.
-
-A receiving wallet verifies the prepare proof, the coin’s membership at an index below the pending count it states, and the receipt over the prepared sigil under its pinned receipt key. It authenticates the sigil’s anchor $\ell_t$ as a ledger root of its own network (see [Root authentication](#root-authentication)). One receipt key may serve several networks, so the receipt’s signature alone does not say which network the promise was made on, and the prepare proof does not authenticate its anchor: only the authenticated root shows that the promise was made on the recipient’s network. It checks that the coin pays an address the wallet issued, the one whose mailbox it arrived on if it came through a courier, and that the coin has not already been received. It runs the cheap checks first, so that junk posted to its mailboxes costs little to refuse: it opens the envelope, verifies the receipt, checks the recipient and that the coin is new, then checks the membership opening, and verifies $\pi_{\mathsf{prep}}$ last. It caches a verified $\pi_{\mathsf{prep}}$ by its sigil, so a later handoff on that sigil needs no proof work: it checks that handoff’s membership under the cached $R$ and $N$, and refuses one whose prepare proof differs, and remembers a proof that failed by its hash, so an identical copy is refused at once; it may bound that set, forgetting the oldest. A coin handed over with its publication proof, or with a prepare proof of $f=\mathsf{true}$, has no receipt: the wallet checks its recipient, that the coin is new, and that its time is authenticated before checking it. It never rejects a sigil for one failed proof: anyone holding that sigil’s receipt, such as another of its recipients, could otherwise attach it to junk and block the genuine handoff. It reports the incoming payment as preconfirmed while it holds one, and as received once $\mathsf{Receive}$ credits the coin.
+The wallet checks receipts using the pinned key and the digest for its sequencing mode. The sender keeps the receipt with its live candidate. The recipient verifies the receipt and authenticates the sigil anchor. It checks the recipient address, replay protection, outgoing-leaf membership and the prepare proof. The handoff associates the signed sigil with the prepare statement by its nullifier digest, core and sigil-anchor count. For finalisation, the landing check uses the pair in the verified prepare statement. The wallet can reuse a verified prepare statement for another coin in its pending tree. A refreshed prepare proof for a contested sigil must itself verify. The node or archive can supply publication evidence. A recipient credits a prepared coin once the landing check and Receive succeed. For a proof of an already recorded finalisation the recipient uses its stated publication ledger, and verifies the recorded finalisation from the prepare proof. A failed handoff does not establish failure of every handoff using the same sigil.
 
 ### Security considerations
 
 Clients verify every proof they accept; proof-serving services are not trusted for correctness. The protocol still relies on three parties:
 
 * **[Validator](#validator).** Light clients trust it to enforce the consensus rules and build the accumulator behind the roots it signs, and never to sign two roots at one height. Under validator sequencing they also trust it to post every block it signs to the DA layer. Full nodes reject an invalid sigil and recompute every deposit sigil from L1. Two signed roots at one height are transferable evidence of equivocation. A withheld block shows only as its absence from L1 (see the trust note under [L2 blocks and sequencing](#l2-blocks-and-sequencing)). No penalty in this version.
-* **Admitting party** (see [Preconfirmations](#preconfirmations)). Trusted to publish each receipted sigil before its anchor expires. For anchor height $a$, the deadline is $a+A$. A receipt, an authenticated root at that height, and an exclusion proof covering $(a,a+A]$ demonstrate a broken promise. A proof of a different sigil published under the same nullifier in that interval also suffices. This version defines no penalty.
+* **Admitting party** (see [Preconfirmations](#preconfirmations)). Trusted to publish each receipted sigil before its anchor expires. For anchor height $a$, the deadline is $a+A$. A receipt and authenticated evidence that its $(d,t)$ was absent through its deadline demonstrate a broken inclusion promise. Distinct pairs can share a nullifier and one block. This version defines no penalty.
 * **[Bridge](#bridge).** Trusted with custody of the deposited BTC and to pay every withdrawal it acknowledged. The acknowledgement and the coin show an unpaid claim, and L1 alone shows a withdrawal key paid twice or outflow exceeding inflow. No penalty in this version; the multisig limits what one signer can do.
 
-A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients check self-contained coins and need no further sender participation after the handoff.
+A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients verify coin statements and their landing or recorded finalisation. A contested landing can require a refreshed prepare proof from the sender.
 
-On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin exposes: the sender’s pending root $R$, its count $N$, the sigil digest and its anchor or the finalisation, the coin’s time, and the path of its own leaf. Recipients can compare $R$, $N$ and the time to recognise coins paid in the same finalisation. The pending tree is emptied at every finalisation, so its roots and paths do not link two finalisations of one account (see [Prepare](#1-prepare)). The rest of the sender’s state, including its account anchor before it caught up, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
+On privacy, the DA layer exposes each sigil’s publication key, core commitment, anchor count, nonce and tag. A recipient learns what its coin exposes: the sender’s pending root $R$, its count $N$, the prepared entry, its anchor and excluded point or the finalisation, the coin’s time, and the path of its own leaf. Recipients can compare $R$, $N$ and the time to recognise coins paid in the same finalisation. The pending tree is emptied at every finalisation, so its roots and paths do not link two finalisations of one account (see [Prepare](#1-prepare)). The rest of the sender’s state, including its balance, received set and earlier account anchors, stays private. Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
 
 The bridge learns the coin and its prepare proof’s statement; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 
@@ -1442,7 +1289,6 @@ A [courier](#courier) cannot read courier messages, but sees every mailbox’s a
 * Atomic swaps, payment channels, and timelocks.
 * Penalising broken preconfirmations, e.g. via Bitcoin staking.
 * Penalising validator equivocation and withholding of signed L2 blocks.
-* Further reducing the wire size of sigil anchors.
 * **L1 deposit overflow.** Before enabling L1 deposits, support building a full 4,096-coin [deposit tree](#deposit-account) and verifying its inclusion proofs. Define a deterministic rule for every qualifying [deposit output](#deposit-coin) beyond that capacity, including how its value is credited or how the BTC can be recovered. The demo credits only the configured [genesis deposit](#genesis-deposit).
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
 

@@ -429,7 +429,7 @@ credit deferral while the receiver's own ratchet is pending. Receipts must
 verify under the validator key, not the publisher key, and every scenario
 finishes before any batch is posted to the DA layer. The replacement and
 expiry fixtures explicitly model an issuer that signs a receipt but withholds
-the candidate. These are functional checks; recursive PCD remains stubbed.
+the candidate. These functional tests use Mock's stub proofs.
 Run them with `cargo test --locked -p glass-cli --test validator_sequencing pending_payments`.
 
 ## Account ID, addresses, and keys
@@ -4348,10 +4348,9 @@ withdrawals it made there; a new withdrawal, and the code and tokens for
 one, need `withdraw`. The browser follows withdrawals only while `withdraw`
 is set.
 
-What a successful withdrawal demonstrates has the same limits as a payment:
-the coin's account validity rests on the PCD stub
-([status](status.md)), and this demo's bridge by default records the payout
-it would make rather than paying BTC, since nothing backs the ledger's value.
+The bridge checks the coin with the configured proof backend
+([status](status.md)). Mock uses stub proofs. Demo issuance has no BTC
+backing. With the default settings the bridge records the intended payout.
 A bridge run with a funded payout key does broadcast it, from that key's own
 balance ([API](../API.md#payout-transactions)); the wallet's `withdrawals`
 still reports the recorded payout, and the transaction's id is read from the

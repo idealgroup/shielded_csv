@@ -466,6 +466,9 @@ impl AttestedRoot {
 }
 
 #[cfg(test)]
+mod vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::claim::sigil::Sigil;
@@ -558,48 +561,6 @@ mod tests {
         );
     }
 
-    /// #318's validator-sequencing block and receipt vectors: the block's
-    /// signing digest rebuilt from its network, ordinal 1, body digest and
-    /// the root after it (the root-attestation case's root at leaf count 2),
-    /// verifying as a block signature and refused under the bridge key or
-    /// at another ordinal. The body digest is the vector's: its anchor
-    /// groups are #318's 41-byte headers, which this implementation's body
-    /// does not encode yet. #318's receipt vector is over a 32-byte MAC,
-    /// which a receipt here, over a 16-byte tag, cannot be.
-    #[test]
-    fn the_upstream_block_vector_verifies() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../../../docs/spec/validator-vectors.json"))
-                .unwrap();
-        let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
-        let digest = |value: &serde_json::Value| -> Digest { bytes(value).try_into().unwrap() };
-        let key = |role: &str| {
-            xmss::PublicKey::from_bytes(&bytes(&vectors["service_keys"][role]["public_key"]))
-                .unwrap()
-        };
-        let sequencing = &vectors["validator_sequencing"];
-        let network = NetworkId(digest(&vectors["network_id"]));
-        let root = digest(&sequencing["root_attestation"]["bound_root"]);
-        let case = &sequencing["carried_block"];
-        let at = |ordinal: u64| {
-            hash(
-                tag::BLOCK_MESSAGE,
-                &[
-                    &network.0,
-                    &ordinal.to_le_bytes(),
-                    &digest(&case["body_digest"]),
-                    &root,
-                ],
-            )
-        };
-        assert_eq!(at(1), digest(&case["message_digest"]));
-        let signature = xmss::Signature::from_bytes(&bytes(&case["signature"])).unwrap();
-        assert_eq!(signature.leaf(), 1 << 31);
-        assert!(xmss::verify(&key("validator"), &at(1), &signature));
-        assert!(!xmss::verify(&key("bridge_ack"), &at(1), &signature));
-        assert!(!xmss::verify(&key("validator"), &at(2), &signature));
-    }
-
     /// A root signs at one leaf however often it is served, with the same
     /// bytes; a new root takes the next leaf. Once the root duty's leaves
     /// are used up the refusal is typed, and the leaves stayed inside the
@@ -637,9 +598,10 @@ mod tests {
     /// tampered.
     #[test]
     fn the_upstream_root_attestation_verifies_as_a_signed_root() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../../../docs/spec/validator-vectors.json"))
-                .unwrap();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/spec/leanxmss-primitive-vectors.json"
+        ))
+        .unwrap();
         let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
         let digest = |value: &serde_json::Value| -> Digest { bytes(value).try_into().unwrap() };
         let key = |role: &str| {

@@ -1234,9 +1234,8 @@ it describes is memory: those indexes and the root index each hold an entry
 per retained nullifier, logged nullifier or leaf.
 
 The prepared-coin lookup (`GET /landing/{nullifier}/{d}/{t}/{after}`,
-`Ledger::landing`) asks for the sigil's own pair `(d, t)` from the block
-strictly after the sigil's anchor, the ledger the account's exclusion
-reached, so another entry under the nullifier is never taken for it. A
+`Ledger::landing`) finds the exact pair `(d, t)` after the prepare proof's
+excluded anchor, which is the ledger the account's exclusion reached. A
 pruned vRPC answers from its retained blocks and refuses (`410`) when a block
 after the anchor has left them; a ledger with a sigil log, an archive's,
 reads the log over the whole history. The in-memory recurrence index is rebuilt from the existing sigil
@@ -1309,13 +1308,12 @@ The sigil then anchors where its exclusion evidence was checked. The relation
 fixes the step's size, so a range of any length enters the proof chain three
 tiles at a time.
 
-**Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`
-only. A publisher-side check would mean trusting a *client-supplied* anchor, which is
-exactly the trivialisable case: the wallet's anchor is trustworthy to the wallet
-because it is its own verified key history, but nothing transported alongside a sigil
-binds an anchor to the account. That binding is the account-chain PCD — the
-recursive account proof the relations thread forward, still a stub — so it is
-enforced once the proof backend exists.
+**Publisher admission.** The publisher authenticates the sigil against
+its ledger and checks the bounded pair-replay window. Wallets establish the
+account history with Exclude and Disprove, using the account's own anchor.
+Prepare binds the resulting excluded point for the shared landing check.
+MORPS verifies recursive proofs on networks configured for it. Mock uses
+stub proofs. See [account relations](relations.md).
 
 ### Sequencer recovery, indexing and service limits
 

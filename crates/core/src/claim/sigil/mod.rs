@@ -874,6 +874,9 @@ impl PublisherKey {
 }
 
 #[cfg(test)]
+mod ratchet_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ledger::StateRoot;

@@ -229,14 +229,15 @@ fn matches_leansig() {
     assert_eq!(signature.to_bytes(), field("SIG "));
 }
 
-/// #318's height-32 signatures (`docs/spec/validator-vectors.json`), at
-/// leaves 0, 2^31, 2^32 − 1 and 42, with their keys' service IDs. The
-/// receipt's digest is not checked: #318's is over a 32-byte MAC, and
-/// [`receipt_digest`] takes the 16-byte tag.
+/// #318's height-32 primitive vectors at leaves 0, 2^31, 2^32 − 1 and
+/// 42, with their keys' service IDs. Each historical message digest is
+/// an opaque input to this verifier.
 #[test]
 fn verifies_the_upstream_vectors() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../docs/spec/validator-vectors.json")).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/spec/leanxmss-primitive-vectors.json"
+    ))
+    .unwrap();
     let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
     let digest = |value: &serde_json::Value| -> Digest { bytes(value).try_into().unwrap() };
     let key = |role: &str| {
@@ -246,8 +247,6 @@ fn verifies_the_upstream_vectors() {
         key
     };
     let (validator, bridge) = (key("validator"), key("bridge_ack"));
-    key("l1_bundle");
-    key("l1_receipt");
     let cases = [
         (
             validator,
@@ -262,6 +261,8 @@ fn verifies_the_upstream_vectors() {
             1 << 31,
         ),
         (validator, bridge, "/validator_sequencing/receipt", u32::MAX),
+        (key("l1_bundle"), validator, "/l1_bundle", 1 << 31),
+        (key("l1_receipt"), validator, "/l1_receipt", u32::MAX),
         (bridge, validator, "/bridge_ack", 42),
     ];
     for (key, other, path, leaf) in cases {
@@ -332,8 +333,10 @@ fn a_shared_key_signs_as_the_key_and_a_sparse_key_round_trips() {
 /// own public key with the normal verifier.
 #[test]
 fn a_sparse_key_is_the_vector_construction() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../docs/spec/validator-vectors.json")).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/spec/leanxmss-primitive-vectors.json"
+    ))
+    .unwrap();
     let case = &vectors["validator_sequencing"]["root_attestation"];
     let message: Digest = hex::decode(case["message_digest"].as_str().unwrap())
         .unwrap()
