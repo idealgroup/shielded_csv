@@ -26,6 +26,7 @@ Each check has a stable key, which its messages name.
 | `scan lag` | the explorer's `scanned_height` is more than `MONITOR_MAX_SCAN_LAG_BLOCKS` behind bitcoind's tip: the node's scan has stalled. Judged whenever the metrics give the tip. The two are read a moment apart from the same bitcoind, so a tip below `scanned_height` (a block came between them) says nothing of the lag and leaves the check's status as it was. |
 | `sequencing` | `/status` reports a sequencing mode other than `validator`, the mode mainnet runs and the next two checks assume. Under another mode the `validator` and `unconfirmed` checks are not judged. |
 | `validator` | `/pending` reports sigils queued (`queued_count` above 0) and the newest ledger block has not changed for more than `MONITOR_STALL_SECONDS`, counted from the later of the block's arrival and the queue's becoming non-empty. The validator sequences only non-empty blocks, so an idle validator with nothing queued is not a stall. A `/pending` that cannot be read, or has no valid `queued_count`, is not an empty queue: it fails `explorer`, and `validator` keeps its status and its clock. |
+| `sign-in <provider>` | sign-ins at one of the faucet's login providers (`github`, `x`) keep failing: over the last `MONITOR_SIGN_IN_WINDOW_SECONDS` (default 3600), at least `MONITOR_SIGN_IN_MIN_FAILURES` (default 3) sign-ins failed and more failed than were verified. That catches a provider down (failures and no successes) and one failing most users, while one user's broken or abandoned sign-in never alerts. The alert reads `X sign-in failing: 5 failed, 1 verified in the last 60 min`. The counts are the faucet's `/status` `sign_ins` ([API.md](../../API.md#faucet)), which the monitor reads every run (`MONITOR_FAUCET_URL`) and keeps as readings in its state: `verified` (the provider gave the account, whatever the campaign answered), `failed` (exchanging the code or reading the provider's user info failed) and `denied` (the user cancelled at the provider), which never counts. A window counts the intervals between consecutive readings whose earlier reading falls within it. Once failing, the check resolves only on a window with at least one verified sign-in in which the rule no longer holds: failures with none verified keep it failing, and a window with no sign-ins at all, as at night, leaves it as it was. The faucet keeps its counters in memory and starts them at zero on every start, which its `since` dates: when `since` changes and is no earlier than the last reading, every count of the new process came after that reading and is counted; a `since` earlier than that, or a counter that goes down with the same `since`, leaves that interval out, so a restart can hide sign-ins but never invent failures. A faucet that cannot be read, one released before `sign_ins`, or one giving them in the wrong shape (a count that is not a whole number of 0 or more, or a provider name that is not a short lower-case word) leaves every sign-in check unjudged; a provider the faucet no longer offers resolves. `MONITOR_SIGN_IN_WINDOW_SECONDS=0`, or no `MONITOR_FAUCET_URL`, turns the check off and drops its record without a message. To find the cause, read the faucet's journal on the mainnet host: each failed sign-in logs `faucet: <provider> login failed: <cause>` (or `names: …` for the names service's sign-in), such as an HTTP 403 from the provider's user info. |
 | `unconfirmed` | the oldest ledger block not yet `l1_confirmed` (`/status.publication.oldest_open`, `sequenced` or `posted`) has waited more than `MONITOR_MAX_UNCONFIRMED_BLOCKS` Bitcoin blocks since it was sequenced. Heights are the node's own view of Bitcoin, its `scanned_height`, which the explorer gives with the summary, so one height both records and ages a block: a block is never overdue when first seen, and the check needs no other source. A node whose scan stalls stops the ages, and one that reports no `scanned_height` leaves the check unjudged; the `scan lag` check reports both. The node keeps no time a block was sequenced, so the monitor keeps a record of `[height, newest ordinal]` entries, one added by each run whose `newest` differs from the last entry's: block n was sequenced no later than the first entry whose newest is n or more, and its age is the height now minus that entry's height. While the alert stands the monitor keeps the highest height it failed at: a lower height (a reorg) cannot resolve it, however many runs it lasts, while the oldest open block would still be overdue at that height. The block landing, or the node's height reaching it, can. When that entry is the first kept (the block was already sequenced when the monitor started, or the entries before it were dropped), the age is a lower bound and the message says `at least`. The node reports the oldest open block whatever is newer: each batch lands on Bitcoin on its own, so a newer block can be `l1_confirmed` while an older one is still `posted`. The alert names the block, its state, its age and how many blocks await L1 confirmation (`open`). The record keeps its newest 2000 entries whether or not blocks are open, so a block a reorg reopens after it was confirmed is still aged from when it was sequenced; entries are added only when `newest` changes, at most one a run, so 2000 cover about a week of sequencing at one run in five minutes. A `newest` below the last entry's means the ledger started again (a new network): the record starts afresh, even on a run without a height. Otherwise, without the node's `scanned_height` the check is not judged and the record is left as it was; a saved record in the wrong shape is dropped when the state is loaded. |
 
 A run ends within `MONITOR_RUN_SECONDS` (default 180, at most 235: 5
@@ -84,13 +85,20 @@ Every `MONITOR_DIGEST_SECONDS` (default 3600; 0 turns it off) the monitor
 also sends one `DIGEST` message through the same queue, whatever the checks
 found:
 
-    [shielded CSV mainnet] DIGEST past 60 min: 4 new wallets (88 in all); 2 GitHub/X sign-ins (41 this campaign); 23 ledger blocks (1,321 in all); publisher spent 14,200 sats (210,000 spent since 2026-12-18 20:40 UTC); balance 790,000 sats, about 2.3 days at the rate of the last 24 h
+    [shielded CSV mainnet] DIGEST past 60 min: 4 new wallets (88 in all); 2 enrolled by GitHub/X sign-in (41 this campaign); GitHub sign-ins: 3 verified, 0 failed, 0 cancelled; X sign-ins: 20 verified, 5 failed, 1 cancelled; 23 ledger blocks (1,321 in all); publisher spent 14,200 sats (210,000 spent since 2026-12-18 20:40 UTC); balance 790,000 sats, about 2.3 days at the rate of the last 24 h
 
 - Wallets come from the faucet's `/status` (`MONITOR_FAUCET_URL`): its
   `welcomed`, what welcomes have paid in all, over `welcome_amount`.
-  Sign-ins are its `enrolled`, the accounts enrolled in the campaign window
+  Enrolments are its `enrolled`, the accounts enrolled in the campaign window
   under way; a new window starts that count again. A faucet that cannot be
   read, or one released before these fields, makes the line say so.
+- Each provider's sign-ins are the `sign-in <provider>` check's readings of
+  the faucet's `sign_ins` over the digest's period, counted as that check
+  counts them: how many the provider verified (whether or not the account
+  then enrolled), how many failed and how many the user cancelled. A partial
+  failure the check leaves alone (fewer failures than verified sign-ins)
+  shows here. A provider without two readings in the period, or a faucet
+  released before `sign_ins`, is left out.
 - Ledger blocks are the explorer's `shielded_blocks`.
 - Spend is read off the `balance` check's DA balance, confirmed plus
   unconfirmed: each run's drop from the last reading is spent (fees). A rise
@@ -114,6 +122,11 @@ found:
 - A block's age is counted in the node's scanned heights of the runs, so it
   is a lower bound by up to a run's interval. A state file of an earlier
   format is discarded and the record starts afresh.
+- Sign-in readings are kept for twice the longer of the sign-in window and
+  the digest's period, at most 1000 of them; a state file without them, or
+  with them in the wrong shape, starts with none. The monitor's own clock
+  times the readings and the faucet's dates `since`, so a restart within
+  a clock skew of the last reading leaves that interval out.
 
 ## Bitcoin metrics
 
@@ -150,7 +163,7 @@ example uses the wallet's public
 The monitor appends `/status` and `/pending` to that base.
 `MONITOR_METRICS_URL` is `https://<wallet>/monitor/bitcoin`, which answers
 only the staging host. `MONITOR_FAUCET_URL` is the faucet's public base,
-`https://<wallet>/faucet`, whose `/status` the digest reads.
+`https://<wallet>/faucet`, whose `/status` the sign-in check and the digest read.
 
 The `validator` and `unconfirmed` checks need a node whose `/status` carries
 `publication` (added with this monitor). The monitor timer can run before that

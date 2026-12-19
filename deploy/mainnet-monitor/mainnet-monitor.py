@@ -7,8 +7,8 @@ minutes (glass-mainnet-monitor.timer). It holds no key: it reads the node's
 public endpoints and the mainnet host's read-only Bitcoin metrics (what its
 own bitcoind reports), and sends alerts through a Telegram bot or to an
 incoming webhook. Every MONITOR_DIGEST_SECONDS it also sends a DIGEST: new
-wallets and sign-ins (from the faucet's /status), ledger blocks, and what the
-publisher spent (see track()).
+wallets, enrolments and how sign-ins ended at each provider (from the
+faucet's /status), ledger blocks, and what the publisher spent (see track()).
 Every host, URL and address comes from the environment (monitor.env.example
 lists them; README.md says what each check means). Python 3.10+, stdlib only.
 
@@ -93,6 +93,13 @@ MAX_HISTORY = 2000
 # validator sequencing with a genesis deposit, whose block 1 is the
 # ledger's own, and 1 otherwise.
 MAX_FIRST_LISTED = 2
+# A sign-in provider's name as the faucet's /status gives it, and how the
+# messages write the ones it offers.
+PROVIDER_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+PROVIDER_LABELS = {"github": "GitHub", "x": "X"}
+# The most readings of the faucet's sign-in counters kept (see
+# check_sign_ins()); past it the oldest go.
+MAX_SIGN_IN_SAMPLES = 1000
 
 
 class ConfigError(Exception):
@@ -166,6 +173,10 @@ def load_config(need_sink):
         "stall_seconds": env_int("MONITOR_STALL_SECONDS", 600),
         "max_scan_lag": env_int("MONITOR_MAX_SCAN_LAG_BLOCKS", 6),
         "repeat_seconds": env_int("MONITOR_REPEAT_SECONDS", 3600),
+        # The sign-in check's window (0: no check) and the failures in it
+        # that can fail it (see check_sign_ins()).
+        "sign_in_window": env_int("MONITOR_SIGN_IN_WINDOW_SECONDS", 3600),
+        "sign_in_min_failures": env_int("MONITOR_SIGN_IN_MIN_FAILURES", 3),
         "timeout": env_int("MONITOR_TIMEOUT_SECONDS", 15) or 15,
         "run_seconds": env_int("MONITOR_RUN_SECONDS", 180),
         "webhook": os.environ.get("MONITOR_WEBHOOK_URL", "").strip(),
@@ -595,7 +606,10 @@ def empty_state():
             "telegram_general": [],
             # What the digest counts from (see track()); null until the
             # first run that keeps one.
-            "digest": None}
+            "digest": None,
+            # Readings of the faucet's sign-in counters, oldest first (see
+            # check_sign_ins()).
+            "sign_ins": []}
 
 
 DIGEST_COUNTS = ("since", "started", "spent", "funded", "spent_total", "funded_total")
@@ -609,6 +623,24 @@ def valid_digest(digest):
             and isinstance(digest.get("recent"), list)
             and all(isinstance(entry, list) and len(entry) == 2 and all(map(is_count, entry))
                     for entry in digest["recent"]))
+
+
+def valid_sign_in_counts(counts):
+    """Whether `counts` is {provider: [verified, failed, denied]}, as a
+    reading of the faucet's sign-in counters is kept."""
+    return isinstance(counts, dict) and all(
+        isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and isinstance(entry, list)
+        and len(entry) == 3 and all(map(is_count, entry))
+        for name, entry in counts.items())
+
+
+def valid_sign_in_samples(samples):
+    """Whether `samples` is a list of [time, since, counts] readings: the
+    monitor's time, the faucet's `since`, and valid_sign_in_counts()."""
+    return isinstance(samples, list) and all(
+        isinstance(entry, list) and len(entry) == 3 and is_count(entry[0]) and is_count(entry[1])
+        and valid_sign_in_counts(entry[2])
+        for entry in samples)
 
 
 def valid_history(history):
@@ -642,6 +674,8 @@ def load_state(path):
         state["history"] = []
     if not valid_digest(state["digest"]):
         state["digest"] = None
+    if not valid_sign_in_samples(state["sign_ins"]):
+        state["sign_ins"] = []
     hold = state["hold"]
     state["hold"] = {key: hold[key] if isinstance(hold, dict) and is_count(hold.get(key)) else None
                      for key in ("height",)}
@@ -983,20 +1017,166 @@ def check_unconfirmed(config, state, publication, scanned, results):
         f"(height {height}, more than {bound}); {count} blocks await L1 confirmation")
 
 
+def fetch_faucet(config):
+    """The faucet's /status, read once a run for the sign-in check and the
+    digest: the answer, {"error"} when it could not be read, or None with no
+    faucet configured."""
+    if not config["faucet"]:
+        return None
+    try:
+        status = fetch_json(config["faucet"] + "/status", config)
+    except FetchError as error:
+        return {"error": str(error)}
+    if not isinstance(status, dict):
+        return {"error": "the answer is not an object"}
+    return status
+
+
+def faucet_sign_ins(status):
+    """The sign-in counters in the faucet's /status `status`: (since,
+    {provider: [verified, failed, denied]}), None when it gives none (a
+    faucet released before them), or False when they are in the wrong shape:
+    `since` and each count a whole number of 0 or more, `last_verified` one
+    or null, and each provider's name a short lower-case word."""
+    if "sign_ins" not in status:
+        return None
+    sign_ins = status["sign_ins"]
+    if not isinstance(sign_ins, dict) or not is_count(sign_ins.get("since")):
+        return False
+    providers = sign_ins.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    counts = {}
+    for name, entry in providers.items():
+        if not (isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and isinstance(entry, dict)
+                and all(is_count(entry.get(key)) for key in ("verified", "failed", "denied"))
+                and (entry.get("last_verified") is None or is_count(entry.get("last_verified")))):
+            return False
+        counts[name] = [entry["verified"], entry["failed"], entry["denied"]]
+    return sign_ins["since"], counts
+
+
+def sign_in_totals(samples, start):
+    """Per provider, the [verified, failed, denied] sign-ins between
+    consecutive readings in `samples`, counting only the intervals whose
+    earlier reading was taken at `start` or later, and the providers at
+    least one such interval covers. Within one faucet process (the same
+    `since`) an interval adds what each counter grew; a counter that went
+    down there says nothing, and the interval is left out. A later `since`
+    is a faucet restart: when it is no earlier than the earlier reading,
+    every count of the new process came after that reading, and all are
+    added; otherwise the interval is left out. Leaving one out can only
+    hide sign-ins, never add any."""
+    totals, covered = {}, set()
+    for (taken, since, before), (_, since_now, after) in zip(samples, samples[1:]):
+        if taken < start:
+            continue
+        for name, counts in after.items():
+            if since_now == since:
+                earlier = before.get(name)
+                if earlier is None or any(c < e for c, e in zip(counts, earlier)):
+                    continue
+                grew = [c - e for c, e in zip(counts, earlier)]
+            elif since_now >= taken:
+                grew = counts
+            else:
+                continue
+            total = totals.setdefault(name, [0, 0, 0])
+            for i, value in enumerate(grew):
+                total[i] += value
+            covered.add(name)
+    return totals, covered
+
+
+def label(provider):
+    return PROVIDER_LABELS.get(provider, provider)
+
+
+def span(seconds):
+    return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds} s"
+
+
+def sign_ins_on(config):
+    """Whether the sign-in check runs: it needs the faucet and a window."""
+    return bool(config["faucet"]) and config["sign_in_window"] > 0
+
+
+def check_sign_ins(config, state, faucet, now, results):
+    """Whether sign-ins at each provider the faucet offers keep failing.
+    Every run keeps a reading of the faucet's counters (`sign_ins` in its
+    /status); over the intervals of the last MONITOR_SIGN_IN_WINDOW_SECONDS
+    (sign_in_totals()), a provider fails when at least
+    MONITOR_SIGN_IN_MIN_FAILURES sign-ins failed and more failed than were
+    verified: a provider down, or failing most users. A cancelled sign-in
+    (denied) is the user's choice and never counts. Once failing, the check
+    resolves only on a window with a verified sign-in in which the rule no
+    longer holds: failures with none verified keep it failing, and a window
+    with no sign-ins at all (night) leaves it as it was. A faucet that
+    cannot be read, or that gives no counters (a release before them) or
+    gives them in the wrong shape, leaves every sign-in check unjudged."""
+    keys = sorted(key for key in state["checks"] if key.startswith("sign-in "))
+    if not sign_ins_on(config):
+        state["sign_ins"] = []
+        return
+    if faucet is None or "error" in faucet:
+        skip(results, keys, f"the faucet's /status could not be read: {(faucet or {}).get('error', '')[:120]}")
+        return
+    reading = faucet_sign_ins(faucet)
+    if reading is None:
+        skip(results, keys, "the faucet does not report its sign-ins")
+        return
+    if reading is False:
+        skip(results, keys, "the faucet's sign_ins is in the wrong shape")
+        return
+    since, counts = reading
+    samples = state["sign_ins"]
+    samples.append([now, since, counts])
+    keep = 2 * max(config["sign_in_window"], config["digest_seconds"])
+    samples[:] = [sample for sample in samples if sample[0] >= now - keep][-MAX_SIGN_IN_SAMPLES:]
+    window = config["sign_in_window"]
+    totals, covered = sign_in_totals(samples, now - window)
+    for provider in sorted(counts):
+        key = f"sign-in {provider}"
+        verified, failed, _ = totals.get(provider, [0, 0, 0])
+        failing = (f"{label(provider)} sign-in failing: {failed} failed, {verified} verified "
+                   f"in the last {span(window)}")
+        if key in state["checks"]:
+            if verified:
+                results[key] = (failing if failed >= config["sign_in_min_failures"]
+                                and failed > verified else None)
+            elif failed:
+                results[key] = failing
+            else:
+                results[key] = Skipped(f"no {label(provider)} sign-in in the last {span(window)}; "
+                                       "a verified one resolves the alert")
+        elif provider not in covered:
+            results[key] = Skipped("no two readings of its counters yet")
+        else:
+            results[key] = (failing if failed >= config["sign_in_min_failures"]
+                            and failed > verified else None)
+    # A provider the faucet no longer offers is no longer failing.
+    for key in keys:
+        results.setdefault(key, None)
+
+
 def run_checks(config, state, now):
     """The checks' results, and what the digest reads from the same
     answers: `balance`, the DA balance (confirmed and unconfirmed) when
-    bitcoind is current, and `blocks`, the ledger blocks /status lists."""
+    bitcoind is current, `blocks`, the ledger blocks /status lists, and
+    `faucet`, the faucet's /status (fetch_faucet())."""
     results, observed = {}, {}
     check_endpoints(config, results)
     tip = check_bitcoind(config, now, results, observed)
     check_explorer(config, state, tip, now, results, observed)
+    observed["faucet"] = fetch_faucet(config)
+    check_sign_ins(config, state, observed["faucet"], now, results)
     return results, observed
 
 
 # --- Digest -----------------------------------------------------------------
-# Every MONITOR_DIGEST_SECONDS one DIGEST message: the wallets welcomed and
-# the GitHub/X sign-ins (from the faucet's /status), the ledger blocks, and
+# Every MONITOR_DIGEST_SECONDS one DIGEST message: the wallets welcomed, the
+# accounts enrolled by GitHub/X sign-in and how sign-ins ended at each
+# provider (from the faucet's /status), the ledger blocks, and
 # what the publisher spent (from its DA balance). Spend is read off the
 # balance: each run's drop from the last reading is spent (fees: a commit's
 # change and a reveal's output go back to the same address). A rise of
@@ -1015,18 +1195,12 @@ FUNDING_MIN_SATS = 50_000
 RATE_SECONDS = 24 * 3600
 
 
-def faucet_counts(config):
-    """The faucet's counts as of now: {"welcomed", "welcome_amount",
-    "enrolled", "campaign"}, each a count or None when it gives none, or
-    {"error"}. None with no faucet configured."""
-    if not config["faucet"]:
-        return None
-    try:
-        status = fetch_json(config["faucet"] + "/status", config)
-    except FetchError as error:
-        return {"error": str(error)}
-    if not isinstance(status, dict):
-        return {"error": "the answer is not an object"}
+def faucet_counts(status):
+    """The faucet's counts in this run's /status (fetch_faucet()):
+    {"welcomed", "welcome_amount", "enrolled", "campaign"}, each a count or
+    None when it gives none, or {"error"}. None with no faucet configured."""
+    if status is None or "error" in status:
+        return status
     campaign = status.get("campaign")
 
     def count(value):
@@ -1054,7 +1228,7 @@ def track(config, state, observed, now):
     if digest is None:
         digest = state["digest"] = {"started": now, "spent_total": 0, "funded_total": 0,
                                     "balance": balance, "recent": []}
-        open_window(digest, now, observed, faucet_counts(config))
+        open_window(digest, now, observed, faucet_counts(observed.get("faucet")))
         return []
     if balance is not None:
         if digest["balance"] is not None:
@@ -1069,8 +1243,9 @@ def track(config, state, observed, now):
         digest["balance"] = balance
     if now - digest["since"] < config["digest_seconds"]:
         return []
-    faucet = faucet_counts(config)
-    text = digest_text(digest, observed, faucet, now)
+    faucet = faucet_counts(observed.get("faucet"))
+    sign_ins = sign_in_totals(state["sign_ins"], digest["since"]) if sign_ins_on(config) else ({}, set())
+    text = digest_text(digest, observed, faucet, now, sign_ins)
     digest["recent"].append([now - digest["since"], digest["spent"]])
     while sum(seconds for seconds, _ in digest["recent"][1:]) >= RATE_SECONDS:
         del digest["recent"][0]
@@ -1084,7 +1259,7 @@ def grown(start, now):
     return now - start if start is not None and now is not None and now >= start else None
 
 
-def digest_text(digest, observed, faucet, now):
+def digest_text(digest, observed, faucet, now, sign_ins=({}, set())):
     parts = []
     if faucet is not None and "error" in faucet:
         parts.append(f"faucet counts unknown ({faucet['error'][:120]})")
@@ -1101,8 +1276,16 @@ def digest_text(digest, observed, faucet, now):
         if enrolled is not None:
             same = digest["campaign"] == faucet["campaign"]
             new = grown(digest["enrolled"], enrolled) if same else None
-            parts.append(f"{new:,} GitHub/X sign-ins ({enrolled:,} this campaign)" if new is not None
-                         else f"GitHub/X sign-ins: {enrolled:,} this campaign")
+            parts.append(f"{new:,} enrolled by GitHub/X sign-in ({enrolled:,} this campaign)"
+                         if new is not None else f"enrolled by GitHub/X sign-in: {enrolled:,} this campaign")
+    # How sign-ins ended at each provider over the digest's window, whether
+    # or not they enrolled anyone: a partial failure the sign-in check
+    # leaves alone shows here.
+    totals, covered = sign_ins
+    for provider in sorted(covered):
+        verified, failed, denied = totals[provider]
+        parts.append(f"{label(provider)} sign-ins: {verified:,} verified, {failed:,} failed, "
+                     f"{denied:,} cancelled")
     blocks = observed.get("blocks")
     new = grown(digest["blocks"], blocks)
     if new is not None:
@@ -1132,15 +1315,25 @@ def digest_text(digest, observed, faucet, now):
 # --- Alerting ---------------------------------------------------------------
 
 
+def watched(config, key):
+    """Whether the check `key` is still configured: an endpoint of
+    MONITOR_HEALTH_URLS, or a sign-in check while it runs."""
+    if key.startswith("endpoint "):
+        return key[len("endpoint "):] in config["health_urls"]
+    if key.startswith("sign-in "):
+        return sign_ins_on(config)
+    return True
+
+
 def transitions(config, state, results, now):
     """Update each check's record and return the messages due: a new
     failure, a repeat every repeat_seconds while it lasts, a recovery. Each
     message is {"kind", "key", "text"}. A Skipped check changes nothing."""
     messages = []
     checks = state["checks"]
-    # An endpoint taken out of MONITOR_HEALTH_URLS is no longer watched.
-    for key in [key for key in checks if key.startswith("endpoint ")
-                and key[len("endpoint "):] not in config["health_urls"]]:
+    # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in check
+    # turned off, is no longer watched.
+    for key in [key for key in checks if not watched(config, key)]:
         del checks[key]
     for key, failure in sorted(results.items()):
         if isinstance(failure, Skipped):
@@ -1182,8 +1375,7 @@ def announce(config, state, results, now):
     alerted = {m["key"] for m in state["outbox"] if m["kind"] == "ALERT"}
     added = []
     for key, record in sorted(state["checks"].items()):
-        if key in alerted or (key.startswith("endpoint ")
-                              and key[len("endpoint "):] not in config["health_urls"]):
+        if key in alerted or not watched(config, key):
             continue
         failure = results.get(key)
         detail = failure if isinstance(failure, str) and not isinstance(failure, Skipped) and failure else None
