@@ -10,7 +10,6 @@ gh api "$api/runs/$BUILD_RUN_ID" | jq -e --arg workflow "$workflow_id" '
   (.id | tostring) == env.BUILD_RUN_ID and .run_attempt == 1 and
   (.repository.id | tostring) == env.GITHUB_REPOSITORY_ID and
   (.head_repository.id | tostring) == env.GITHUB_REPOSITORY_ID and
-  .repository.private == true and .head_repository.private == true and
   (.actor.id | tostring) == env.GITHUB_ACTOR_ID and
   (.workflow_id | tostring) == $workflow and
   .event == "workflow_dispatch" and .head_branch == "main" and

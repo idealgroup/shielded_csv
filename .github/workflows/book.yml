@@ -1,7 +1,6 @@
-# Build the docs/ mdBook and publish it to GitHub Pages. The repository is
-# private but the Pages site is public, so everything copied into the build
-# output is world-readable; the prune step removes source files that are not
-# meant for the site.
+# Build the docs/ mdBook and publish it to GitHub Pages. The Pages site
+# serves only what is copied into the build output; the prune step removes
+# source files that are not meant for the site.
 #
 # Pull requests that touch docs/ build and check the book without deploying,
 # and fail if they change docs/spec.md without changing its revision date.

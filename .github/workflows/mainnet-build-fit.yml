@@ -16,7 +16,6 @@ permissions:
 jobs:
   measure:
     if: >-
-      github.event.repository.private == true &&
       github.repository_id == '1179041667' &&
       github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
       vars.MAINNET_OPERATOR_ID != '' && github.actor_id == vars.MAINNET_OPERATOR_ID

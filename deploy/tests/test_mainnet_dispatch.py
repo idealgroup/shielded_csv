@@ -18,7 +18,8 @@ from deploy_test_support import ROOT, workflow_step
 REPOSITORY_ID = 1179041667
 ACTOR = 1042
 SHA = 'a' * 40
-REPO = {'id': REPOSITORY_ID, 'private': True}
+# The repository is public; only its numeric ID identifies it.
+REPO = {'id': REPOSITORY_ID, 'private': False}
 RUN = {
     'id': 31, 'run_attempt': 1, 'event': 'workflow_dispatch', 'actor': {'id': ACTOR},
     'repository': REPO, 'head_repository': REPO, 'head_branch': 'main', 'head_sha': SHA,
@@ -76,8 +77,7 @@ class MainnetDispatch(unittest.TestCase):
         name = 'Verify the build and artifact provenance'
         self.step(name, ok=True)
         for change in [{'id': 77}, {'actor': {'id': 9}}, {'repository': {**REPO, 'id': 7}},
-                       {'head_repository': {'id': 24}}, {'head_repository': {**REPO, 'private': False}},
-                       {'repository': {**REPO, 'private': False}}, {'event': 'push'},
+                       {'head_repository': {'id': 24}}, {'event': 'push'},
                        {'workflow_id': 20}, {'head_branch': 'dev'},
                        {'head_sha': 'b' * 40}, {'status': 'in_progress'}, {'conclusion': 'failure'},
                        {'run_attempt': 2}]:
