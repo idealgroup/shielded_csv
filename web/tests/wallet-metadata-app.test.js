@@ -6984,6 +6984,124 @@ test("real App: Home and Activity show inline actions for one transaction at a t
   } finally { await app.close(); }
 });
 
+// A settled payment whose proof file is prepared only when a test says
+// (`finish`), and the handoffs its Proof hands out (`shared`). With `hold`,
+// each hand-out's wallet turn stays open until a test settles it
+// (`settle("resolve" | "reject")`, the oldest first).
+async function proofHarness({ hold = false } = {}) {
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  app.book.contacts = [alice];
+  const transfers = [{
+    id: "sent", coin: "out", direction: "OUTGOING", status: "COMPLETED", amount: 3,
+    counterparty: alice.card, payee: alice.id, payAgainTo: alice.id, courier: "https://courier.test",
+    nullifier: "a".repeat(64), memo: "SETTLED PAYMENT", created: "2026-11-20T00:00:00.000Z",
+  }];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const preparing = [];
+  app.wallet.prepareHandoff = (id, { handOver = false } = {}) => new Promise((resolve, reject) => {
+    preparing.push({ resolve: () => resolve({ id, handOver, text: "sealed" }), reject: () => reject(new Error("no proof")) });
+  });
+  const shared = [];
+  const handing = [];
+  app.wallet.shareHandoff = (id, handoff) => {
+    shared.push({ id, text: handoff?.text });
+    if (!hold) return Promise.resolve();
+    return new Promise((resolve, reject) => { handing.push({ resolve, reject: () => reject(new Error("share failed")) }); });
+  };
+  const finish = async (how) => { await act(async () => { preparing.at(-1)[how](); await tick(); await tick(); }); };
+  const settle = async (how) => { await act(async () => { handing.shift()[how](); await tick(); await tick(); }); };
+  await app.activate("wallet-a");
+  await app.emit();
+  await app.click("Activity");
+  await app.expand("SETTLED PAYMENT");
+  // Long enough for a press still waiting to show (`PROOF_BUSY_MS`).
+  const linger = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); }); };
+  return { app, preparing, shared, finish, settle, linger };
+}
+
+test("real App: Proof pressed while its file is being prepared hands the file out once it is ready", async () => {
+  const { app, preparing, shared, finish, linger } = await proofHarness();
+  try {
+    assert.equal(preparing.length, 1, "the row's file is prepared when it opens");
+    // While it is prepared, Proof can be pressed: the press is remembered.
+    await app.click("Share handoff");
+    assert.deepEqual(shared, [], "nothing to hand out yet");
+    assert.ok(app.button("Share handoff"), "a press answered within a moment changes no label");
+    await linger();
+    const waiting = app.button("Preparing proof");
+    assert.ok(waiting?.disabled, "Proof says it is preparing, and takes no second press");
+    assert.equal(waiting.textContent, "Preparing…");
+    await finish("resolve");
+    assert.deepEqual(shared, [{ id: "sent", text: "sealed" }], "the file is handed out once, as soon as it is ready");
+    assert.ok(app.button("Share handoff") && !app.button("Preparing proof"));
+    // A later press hands it out again, within the tap.
+    await app.click("Share handoff");
+    assert.equal(shared.length, 2);
+  } finally { await app.close(); }
+});
+
+test("real App: Proof pressed while its file is being prepared hands nothing out if preparing fails", async () => {
+  const { app, shared, finish } = await proofHarness();
+  try {
+    await app.click("Share handoff");
+    await finish("reject");
+    assert.deepEqual(shared, []);
+    assert.ok(app.button("Proof file unavailable"), "the action says the wallet could not make the file");
+    assert.equal(app.button("Share handoff"), undefined);
+  } finally { await app.close(); }
+});
+
+test("real App: Proof pressed on a prepared file shows the press until its hand-out is done, and takes no second press meanwhile", async () => {
+  const { app, shared, finish, settle, linger } = await proofHarness({ hold: true });
+  try {
+    await finish("resolve");
+    assert.deepEqual(shared, [], "nothing is handed out unasked");
+    // The share is called within the tap, before anything is awaited; a
+    // second press before the row is drawn again does nothing.
+    let within;
+    await act(async () => {
+      const button = app.button("Share handoff");
+      button.click();
+      within = shared.length;
+      button.click();
+      await tick();
+    });
+    assert.equal(within, 1, "the share starts within the tap");
+    assert.equal(shared.length, 1, "a second press at once hands nothing out");
+    await linger();
+    const busy = app.button("Preparing proof");
+    assert.ok(busy?.disabled, "the press shows while the wallet turn waits");
+    assert.equal(busy.textContent, "Preparing…");
+    await act(async () => { busy.dispatchEvent(new window.MouseEvent("click", { bubbles: true })); await tick(); });
+    assert.equal(shared.length, 1, "a press meanwhile hands nothing out");
+    await settle("resolve");
+    const again = app.button("Share handoff");
+    assert.ok(again && !again.disabled && !app.button("Preparing proof"));
+    assert.equal(again.textContent, "Proof");
+    await app.click("Share handoff");
+    assert.equal(shared.length, 2, "a later press hands it out again");
+    await settle("resolve");
+  } finally { await app.close(); }
+});
+
+test("real App: Proof whose hand-out fails says so and can be pressed again", async () => {
+  const { app, shared, finish, settle, linger } = await proofHarness({ hold: true });
+  try {
+    await finish("resolve");
+    await app.click("Share handoff");
+    await settle("reject");
+    const failed = app.button("Share handoff");
+    assert.equal(failed?.textContent, "Failed");
+    assert.equal(failed.disabled, false, "a failed hand-out can be pressed again");
+    await app.click("Share handoff");
+    assert.equal(shared.length, 2);
+    await linger();
+    assert.equal(app.button("Preparing proof")?.textContent, "Preparing…");
+    await settle("resolve");
+    assert.equal(app.button("Share handoff")?.textContent, "Proof");
+  } finally { await app.close(); }
+});
+
 test("real App: Activity opened to show a payment just sent sets a filter that lists it", async () => {
   const app = await filterHarness();
   app.wallet.pay = async () => {};

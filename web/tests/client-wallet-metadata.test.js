@@ -32,7 +32,7 @@ const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "
 // `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
 // where the test has one, `sharedDb` (the keyfile store shared between
 // tabs; none: the browser has no IndexedDB).
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false, initError = null } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, desktop = false, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false, initError = null } = {}) {
   const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
@@ -303,8 +303,10 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       setItem: (key, value) => { if (blockSession) throw new DOMException("Session storage blocked", "SecurityError"); if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); },
       removeItem: key => { if (blockSession) throw new DOMException("Session storage blocked", "SecurityError"); session.delete(key); },
     },
-    // `share`: the device's share sheet, taking every file.
-    navigator: { locks: { request(name, ...args) { if (failLocks) return Promise.reject(failLocks()); locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
+    // `share`: the device's share sheet, taking every file; on a phone or
+    // tablet (a coarse pointer) unless `desktop`.
+    navigator: { locks: { request(name, ...args) { if (failLocks) return Promise.reject(failLocks()); locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) },
+    matchMedia: (query) => ({ matches: query === "(pointer: coarse)" && !desktop }), addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
     // Timers are recorded, never run: `timers` holds each one's delay.
     setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
@@ -1292,6 +1294,38 @@ test("a courier payment's proof file is the wallet's sealed handoff, and sharing
   // A handoff prepared for another payment is not shared under this one.
   await adapter.shareHandoff(view, 4, handoff);
   assert.equal(shared.length, 1);
+});
+
+test("a desktop browser saves the proof file, even where it offers a share sheet", async () => {
+  const shared = [];
+  const app = harness({ sharedDb: new Map(), share: async () => { shared.push(true); }, desktop: true });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const handoff = await adapter.prepareHandoff(view, 3, { handOver: true });
+  fixture.walletCalls.length = 0;
+  await adapter.shareHandoff(view, 3, handoff);
+  assert.deepEqual(shared, [], "no share sheet");
+  assert.deepEqual(app.downloads.map((file) => file.replace(/\d{4}-\d{2}-\d{2}/, "<date>")), ["shielded-csv-coin-proof-<date>.txt"]);
+  assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), ["mark_handoff_shared"], "the download is the delivery");
+});
+
+test("a courier payment's share is waited for until its share sheet has closed, outside the wallet's turns", async () => {
+  let close;
+  const share = () => new Promise((resolve) => { close = resolve; });
+  const app = harness({ sharedDb: new Map(), share });
+  const { adapter } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const handoff = await adapter.prepareHandoff(view, 3);
+  let settled = false;
+  const sharing = adapter.shareHandoff(view, 3, handoff).then(() => { settled = true; });
+  // The sheet is open: the wallet takes other turns meanwhile.
+  await adapter.prepareHandoff(view, 3);
+  assert.equal(settled, false, "the hand-out is under way while the sheet is open");
+  close();
+  await sharing;
+  assert.equal(settled, true);
 });
 
 test("a share the browser refuses is saved instead, and one the user closes is not", async () => {

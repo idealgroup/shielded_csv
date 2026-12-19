@@ -1264,10 +1264,11 @@ const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
 // still the one `view` names, checked under its lock before the share or
 // download starts (`bound`): a handoff prepared under a view that matches the
 // screen's still names a wallet another tab may have replaced since. The
-// share is started in that turn and not waited for there. Only a handoff that
-// is the payment's delivery (`handOver`: the payment has no courier) is
-// marked shared, in the wallet the view names, which counts it as delivered;
-// a courier payment's delivery state is left to its courier.
+// share is started in that turn and not waited for there; the call itself
+// resolves once the share sheet has closed or the download has started. Only
+// a handoff that is the payment's delivery (`handOver`: the payment has no
+// courier) is marked shared, in the wallet the view names, which counts it
+// as delivered; a courier payment's delivery state is left to its courier.
 async function shareHandoff(view, id, handoff) {
   if (!handoff || !sameView(handoff.view, view) || handoff.id !== id) return;
   // Named as the wallet file is (`shielded-csv-wallet-<date>.wallet`); Import
@@ -1278,7 +1279,22 @@ async function shareHandoff(view, id, handoff) {
   // wallet is checked again under its lock: the share sheet may have been
   // open while another tab replaced the wallet.
   const { handed } = await bound(view, () => ({ handed: handOverHandoff(file, (start) => bound(view, start)) }));
-  if (handoff.handOver && (await handed)) await bound(view, (wallet) => wallet.mark_handoff_shared(BigInt(id)));
+  // Waited for outside any wallet turn, for every payment: the caller shows
+  // the hand-out as under way until the share sheet has closed. A browser
+  // can take a second to put the sheet up (Chrome on macOS), and a second
+  // share asked for meanwhile is refused and saved as a download instead.
+  const done = await handed;
+  if (handoff.handOver && done) await bound(view, (wallet) => wallet.mark_handoff_shared(BigInt(id)));
+}
+
+// The share sheet on phones and tablets (a coarse pointer), as for a
+// request (`RequestPanel`); a desktop browser saves the file. On a desktop
+// a download is the usual way to hand a file on, and Chrome on macOS can
+// cancel a file share without ever showing its sheet (`AbortError`, which
+// reads as the user closing it), handing nothing out.
+function sharesFiles(file) {
+  const touch = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  return touch && !!navigator.canShare?.({ files: [file] });
 }
 
 // Whether `file` was handed over: shared, or its download started. Not when
@@ -1290,7 +1306,7 @@ async function shareHandoff(view, id, handoff) {
 // the tap that asked is too long ago, as after a long wait for the wallet's
 // lock); only the user closing the share sheet (`AbortError`) saves nothing.
 function handOverHandoff(file, checked) {
-  if (!navigator.canShare?.({ files: [file] })) {
+  if (!sharesFiles(file)) {
     downloadHandoff(file);
     return Promise.resolve(true);
   }
