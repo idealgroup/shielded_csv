@@ -223,6 +223,10 @@ local_delivery = true
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
 # in glass-faucet-test-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:9541"
+# A campaign sign-in starts only with a one-time pass the wallet app's
+# server asks welcome_addr for, once the browser has done the proof of work
+# it asks of each sign-in from its address, network or hosting provider.
+sign_in_pass = true
 welcome_amount = 2
 amount = 230
 first_amount = 800

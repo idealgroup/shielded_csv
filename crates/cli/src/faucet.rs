@@ -22,7 +22,8 @@
 //! ```text
 //! GET /status                         { amount, first_amount, balance, providers, issuer,
 //!                                       today, campaign, token_keys, places, request, .. }
-//! GET /login/{provider}?tokens=T&first=D  to the provider's login, with PKCE and a state
+//! GET /login/{provider}?tokens=T&first=D[&pass=P]
+//!                                     to the provider's login, with PKCE and a state
 //! GET /callback/{provider}?code&state the provider's answer: put the token requests T, of
 //!                                     a sign-in on day D, on record for the account, back
 //!                                     to the app with ?faucet=<outcome>
@@ -36,9 +37,15 @@
 //! one for token requests of its choice. The `state` names the login in
 //! memory, for ten minutes, and is also set as a cookie, so a callback in
 //! another browser than the one that started the login is refused (login
-//! CSRF). With `[faucet] created_before`, an account must have been made
-//! before that date, by the creation date its provider reports, so an
-//! account made for the campaign is not paid. With `min_followers` or
+//! CSRF). With `[faucet] sign_in_pass`, a login also needs a one-time
+//! sign-in pass (`pass`), which the wallet app's server asks the welcome
+//! listener for once a client has done the proof of work it asks of each
+//! sign-in (web/README.md), so running many accounts through from one
+//! address or one provider's rented servers costs work; a login without an
+//! unexpired, unused pass goes back to the app as `pass`. With `[faucet]
+//! created_before`, an account must have been made before that date, by the
+//! creation date its provider reports, so an account made for the campaign
+//! is not paid. With `min_followers` or
 //! `min_posts` in `[faucet.x]`, an account must also show that many
 //! followers and posts in X's user info, checked once it has passed the
 //! age cutoff, so an empty account made in bulk is turned away
@@ -75,6 +82,8 @@
 //! ```text
 //! POST /welcome { request, level }    202 once queued, to be paid welcome_amount
 //! POST /welcome-status { request }    exact existing payout identities; read-only
+//! POST /sign-in-pass                  { pass }: a one-time pass for a campaign sign-in,
+//!                                     `null` without `[faucet] sign_in_pass`
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
@@ -190,6 +199,11 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const FIRST_GRACE: Duration = LOGIN_TTL;
 /// The most logins under way at once; a new one beyond it drops the oldest.
 const MAX_LOGINS: usize = 10_000;
+/// How long a sign-in pass stays valid, unused: as long as a login.
+const PASS_TTL: Duration = LOGIN_TTL;
+/// The most sign-in passes kept at once; a new one beyond it drops the
+/// oldest.
+const MAX_PASSES: usize = 10_000;
 /// The most welcomes queued; beyond them the faucet refuses more.
 pub const MAX_WELCOMES: usize = 1_000;
 /// The most welcomes paid on one sigil.
@@ -395,6 +409,35 @@ impl Logins {
     }
 }
 
+/// The sign-in passes minted and not yet used ([`FaucetSection::sign_in_pass`]),
+/// each until it expires: in memory only, so a restart forgets them and a
+/// pass minted before it is refused.
+#[derive(Default)]
+struct Passes(HashMap<String, Instant>);
+
+impl Passes {
+    /// Keep `pass` until `expires`, dropping the oldest pass when too many
+    /// are kept: whoever mints many only cuts the others short.
+    fn insert(&mut self, pass: String, expires: Instant, now: Instant) {
+        self.0.retain(|_, expires| *expires > now);
+        if self.0.len() >= MAX_PASSES
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(pass, _)| pass.clone())
+        {
+            self.0.remove(&oldest);
+        }
+        self.0.insert(pass, expires);
+    }
+
+    /// Spend `pass`: whether it was kept and has not expired.
+    fn take(&mut self, pass: &str, now: Instant) -> bool {
+        self.0.remove(pass).is_some_and(|expires| expires > now)
+    }
+}
+
 /// Which sign-in a callback's state says started it ([`NAMES_STATE`]),
 /// for choosing the app to go back to when no login is on record for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +484,9 @@ pub enum Outcome {
     Inactive,
     /// Not token requests for a sign-in today.
     Request,
+    /// With `[faucet] sign_in_pass`, the login named no unexpired, unused
+    /// sign-in pass: nothing was started.
+    Pass,
     /// The provider failed, or the record could not be written.
     Failed,
 }
@@ -458,6 +504,7 @@ impl Outcome {
             Outcome::Young => "young",
             Outcome::Inactive => "inactive",
             Outcome::Request => "request",
+            Outcome::Pass => "pass",
             Outcome::Failed => "failed",
         }
     }
@@ -896,6 +943,9 @@ pub struct Faucet {
     /// campaign sign-in's return is labelled with ([`Self::back_faucet`]).
     names_origin: Option<String>,
     logins: std::sync::Mutex<Logins>,
+    /// Whether a campaign sign-in needs a sign-in pass, and those minted.
+    sign_in_pass: bool,
+    passes: std::sync::Mutex<Passes>,
     providers: Vec<Provider>,
     /// The day an account must have been made before to sign in, and that
     /// date as the config gives it.
@@ -1074,6 +1124,9 @@ struct LoginQuery {
     /// sign-in would, which binds nothing until the wallet registers it.
     #[serde(default)]
     names: Option<String>,
+    /// The sign-in pass, with `[faucet] sign_in_pass`.
+    #[serde(default)]
+    pass: Option<String>,
 }
 
 /// `GET /names/login/x`'s query.
@@ -1167,6 +1220,9 @@ struct StatusBody {
     /// How many accounts have enrolled in the campaign or window under
     /// way; `null` when none is open.
     enrolled: Option<u64>,
+    /// Whether a campaign sign-in needs a sign-in pass from the wallet
+    /// app's server (`[faucet] sign_in_pass`).
+    sign_in_pass: bool,
     /// A request for any amount that pays the faucet.
     request: String,
 }
@@ -1379,6 +1435,7 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
     Router::new()
         .route("/welcome", post(welcome))
         .route("/welcome-status", post(welcome_status))
+        .route("/sign-in-pass", post(mint_sign_in_pass))
         .layer(glass_node::rpc::timeout())
         .with_state(faucet)
 }
@@ -1513,6 +1570,12 @@ impl Faucet {
             }
             None => None,
         };
+        let sign_in_pass = section.sign_in_pass.unwrap_or(false);
+        anyhow::ensure!(
+            !sign_in_pass || welcome_addr.is_some(),
+            "[faucet] sign_in_pass needs welcome_addr: the wallet app's server asks for sign-in \
+             passes there"
+        );
         anyhow::ensure!(
             !providers.is_empty() || welcome_addr.is_some(),
             "no login provider is configured: set client_id and client_secret in [faucet.github] \
@@ -1776,6 +1839,8 @@ impl Faucet {
             issuer_name: issuer_name.to_owned(),
             names_origin: glass_wallet::names::service_origin(url),
             logins: Default::default(),
+            sign_in_pass,
+            passes: Default::default(),
             providers,
             cutoff,
             // The token and user-info calls follow no redirect, as the
@@ -3428,6 +3493,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         welcome_amount: faucet.welcome_addr.map(|_| faucet.welcome_amount.0),
         welcomed: faucet.welcome_settled.load(Ordering::Relaxed),
         enrolled,
+        sign_in_pass: faucet.sign_in_pass,
         request: faucet.request.clone(),
     })
 }
@@ -3462,6 +3528,17 @@ async fn login(
     let Some(requests) = Faucet::sign_in(&query.tokens, query.first, now, &campaign) else {
         return faucet.back(Outcome::Request).into_response();
     };
+    // The pass is spent last, once nothing else would turn the login away,
+    // so a sign-in refused for another reason does not cost its client
+    // another pass's work.
+    if faucet.sign_in_pass
+        && !query
+            .pass
+            .as_deref()
+            .is_some_and(|pass| faucet.passes.lock().unwrap().take(pass, Instant::now()))
+    {
+        return faucet.back(Outcome::Pass).into_response();
+    }
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let (url, state) = provider.authorize_url(challenge, "");
     let login = Login {
@@ -3542,6 +3619,27 @@ async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody
         Err(Unwelcome::Full) => (StatusCode::SERVICE_UNAVAILABLE, "full"),
     };
     (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// Mint a one-time sign-in pass for the wallet app's server, which asks for
+/// one once a client has done the proof of work it asks of a sign-in:
+/// `{ pass }`, `null` when sign-ins need none. The pass is never logged.
+async fn mint_sign_in_pass(State(faucet): State<Arc<Faucet>>) -> Response {
+    let pass = faucet.sign_in_pass.then(|| {
+        let pass = CsrfToken::new_random().secret().clone();
+        let now = Instant::now();
+        faucet
+            .passes
+            .lock()
+            .unwrap()
+            .insert(pass.clone(), now + PASS_TTL, now);
+        pass
+    });
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "pass": pass })),
+    )
+        .into_response()
 }
 
 /// Inspect the sender's known targets without any admission or delivery side
@@ -5189,6 +5287,33 @@ mod tests {
         assert!(logins.take("a", start).is_some());
         assert!(logins.take("a", start).is_none());
         assert!(logins.take("b", start + LOGIN_TTL).is_none());
+    }
+
+    #[test]
+    fn a_sign_in_pass_is_spent_once_and_not_after_it_expires() {
+        let start = Instant::now();
+        let mut passes = Passes::default();
+        passes.insert("a".into(), start + PASS_TTL, start);
+        passes.insert("b".into(), start + PASS_TTL, start);
+        assert!(!passes.take("unknown", start));
+        assert!(passes.take("a", start));
+        assert!(!passes.take("a", start));
+        assert!(!passes.take("b", start + PASS_TTL));
+    }
+
+    #[test]
+    fn sign_in_passes_are_bounded_by_dropping_the_oldest() {
+        let start = Instant::now();
+        let mut passes = Passes::default();
+        let expires = |i: usize| start + PASS_TTL + Duration::from_millis(i as u64);
+        for i in 0..MAX_PASSES {
+            passes.insert(i.to_string(), expires(i), start);
+        }
+        passes.insert("new".into(), expires(MAX_PASSES), start);
+        assert_eq!(passes.0.len(), MAX_PASSES);
+        assert!(!passes.take("0", start));
+        assert!(passes.take("1", start));
+        assert!(passes.take("new", start));
     }
 
     #[test]

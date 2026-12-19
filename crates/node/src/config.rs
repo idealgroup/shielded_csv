@@ -474,6 +474,11 @@ pub struct FaucetSection {
     pub welcome_addr: Option<String>,
     /// What each welcome pays.
     pub welcome_amount: Option<u64>,
+    /// Start a campaign sign-in only with a one-time sign-in pass, which the
+    /// wallet app's server asks for on `welcome_addr` once a client has done
+    /// the proof of work it asks (`POST /sign-in-pass`). Needs
+    /// `welcome_addr`. Default false: no pass.
+    pub sign_in_pass: Option<bool>,
     /// The courier a claim's payment request must name, where the faucet
     /// delivers; defaults to the wallet's courier.
     pub courier: Option<String>,

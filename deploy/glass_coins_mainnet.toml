@@ -198,6 +198,10 @@ courier = "https://DEPLOY_HOST/courier"
 # Only sealed payments for this exact public courier use its local listener.
 local_delivery = true
 welcome_addr = "127.0.0.3:9541"
+# A campaign sign-in starts only with a one-time pass the wallet app's
+# server asks welcome_addr for, once the browser has done the proof of work
+# it asks of each sign-in from its address, network or hosting provider.
+sign_in_pass = true
 welcome_amount = 2
 amount = 230
 first_amount = 800

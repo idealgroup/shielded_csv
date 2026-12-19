@@ -331,3 +331,12 @@ test("an account turned away for too little activity is told so, with no thresho
   // An outcome the page does not know reads as a failed sign-in.
   assert.equal(readFaucetOutcome("?faucet=unknown").note, "The sign-in failed");
 });
+
+test("a sign-in turned away for its spent or expired pass says to choose the sign-in again", () => {
+  const readFaucetOutcome = outcomeReader();
+  assert.deepEqual({ ...readFaucetOutcome("?faucet=pass") }, {
+    state: "failed",
+    note: "The browser check for this sign-in expired or was already used. Choose the sign-in again",
+    refused: true,
+  });
+});

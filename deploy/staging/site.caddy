@@ -62,6 +62,15 @@ FAUCET_HOST {
 	handle @assets {
 		reverse_proxy 127.0.0.1:9550
 	}
+	# The page asks the wallet server for a sign-in pass on its own origin
+	# (web/client/src/sign-in-pass.js): that path alone, POST only.
+	@pass {
+		method POST
+		path /sign-in-pass
+	}
+	handle @pass {
+		reverse_proxy 127.0.0.1:9550
+	}
 	header X-Robots-Tag noindex
 	handle {
 		respond "Not found" 404

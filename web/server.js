@@ -1,10 +1,10 @@
 // The web app's server: static files, the anonymous onboarding metrics
 // (client/src/metrics.js), the captcha on wallet creation
 // (client/src/captcha.js), which, with a faucet, decides which new wallets
-// it welcomes, and Report an issue (report-handler.js), which files a
+// it welcomes, the faucet's sign-in passes (client/src/sign-in-pass.js), and Report an issue (report-handler.js), which files a
 // report as a GitHub issue. The wallet runs in the browser and talks to the
 // node's services itself, so the metrics' counts, the day's wallet
-// creations and reports, and the reports' contacts file are the only state
+// creations, sign-in passes and reports, and the reports' contacts file are the only state
 // here, and any static file server that serves dist/ the same way would do
 // for the app without them.
 import dotenv from "dotenv";
@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { isIP } from "node:net";
 import http from "node:http";
 import https from "node:https";
-import { MAX_LEVEL, busy, challengeLimiter, createAdmissionHandler, json } from "./create-handler.js";
+import { MAX_LEVEL, busy, challengeLimiter, createAdmissionHandler, createSignInPassHandler, json } from "./create-handler.js";
 import { watchIntel } from "./ip-intel.js";
 import { createContactStore, createReportHandler, gitHubFromEnv } from "./report-handler.js";
 import fs from "node:fs";
@@ -92,6 +92,8 @@ const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toStr
 const STATUS_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("welcome-status").digest("hex");
 // Nor can either be spent on a report, or a report's on them.
 const REPORT_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("report").digest("hex");
+// Nor on a sign-in pass, or a sign-in pass's on any of them.
+const SIGN_IN_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("sign-in-pass").digest("hex");
 // Each challenge carries its key's signature under a key of its own, so a
 // solution is checked by that signature and not by deriving the key again.
 const keySecret = (secret) => crypto.createHmac("sha256", secret).update("derived-key").digest("hex");
@@ -165,13 +167,15 @@ function statusHasCapacity(client, res) {
 // this host: it pays each new wallet let through a welcome.
 const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
 
-// The read-only sibling is a separate route: an older faucet returning 404
-// cannot accidentally interpret inspection as another welcome submission.
-const welcomeStatusUrl = () => {
+// The listener's other routes, siblings of /welcome. The read-only one is a
+// separate route: an older faucet returning 404 cannot accidentally
+// interpret inspection as another welcome submission.
+const welcomeSibling = (name) => {
   const url = new URL(WELCOME_URL);
-  url.pathname = url.pathname.replace(/\/+$/, "").replace(/[^/]*$/, "welcome-status");
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/[^/]*$/, name);
   return url;
 };
+const welcomeStatusUrl = () => welcomeSibling("welcome-status");
 
 // A complete optional target set, shared by admission and read-only lookup.
 // Unknown and malformed metadata remain absent rather than invented empty.
@@ -196,8 +200,10 @@ async function verifiedSolution(payload, secret) {
   return verified;
 }
 
-async function solvedOnce(payload) {
-  if (!(await verifiedSolution(payload, CAPTCHA_KEY))) return false;
+// Whether `payload` solves an unexpired challenge signed under `secret`, not
+// solved before.
+async function solvedOnce(payload, secret = CAPTCHA_KEY) {
+  if (!(await verifiedSolution(payload, secret))) return false;
   const { nonce, expiresAt } = payload.challenge.parameters;
   const now = Date.now() / 1000;
   for (const [old, expires] of solved) if (expires < now) solved.delete(old);
@@ -318,6 +324,9 @@ async function welcomeStatus(req, res) {
 // `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
 // `/welcome-retry` uses the same exchange, always requiring a challenge
 // rather than consuming a free creation.
+// Hosting, VPN and Tor addresses (ip-intel-update.mjs writes the file), for
+// wallet creations and sign-in passes alike.
+const intel = process.env.IP_INTEL_FILE ? watchIntel(process.env.IP_INTEL_FILE) : null;
 const create = createAdmissionHandler({
   welcomeEnabled: Boolean(WELCOME_URL),
   solvedOnce,
@@ -325,8 +334,41 @@ const create = createAdmissionHandler({
   createChallenge: (level) => captchaChallenge(CAPTCHA_KEY, { level }, level),
   trustProxy: process.env.TRUST_PROXY === "loopback",
   overloaded,
-  // Hosting, VPN and Tor addresses (ip-intel-update.mjs writes the file).
-  ...(process.env.IP_INTEL_FILE ? { intel: watchIntel(process.env.IP_INTEL_FILE) } : {}),
+  ...(intel ? { intel } : {}),
+});
+
+// A one-time pass for a campaign sign-in, from the faucet's listener
+// (`POST /sign-in-pass`): the pass, null where the faucet asks for none
+// (`[faucet] sign_in_pass` off, or a faucet without the route), or a throw
+// when it cannot be reached or answers anything else. The pass is never
+// logged.
+async function grantSignInPass() {
+  const res = await fetch(welcomeSibling("sign-in-pass"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (res.status === 404) return null;
+  const answer = await res.json().catch(() => null);
+  if (!res.ok || !answer || !("pass" in answer)) throw new Error("unavailable");
+  if (answer.pass === null) return null;
+  if (typeof answer.pass !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(answer.pass)) throw new Error("unavailable");
+  return answer.pass;
+}
+
+// `POST /sign-in-pass` with `{}`: `{ pass }` for the faucet page to start a
+// campaign sign-in with, else `{ challenge }` to solve and send back as
+// `{ challenge, solution }` (create-handler.js). The faucet page calls it on
+// its own origin, which routes it here.
+const signInPass = createSignInPassHandler({
+  enabled: Boolean(WELCOME_URL),
+  solvedOnce: (payload) => solvedOnce(payload, SIGN_IN_CAPTCHA_KEY),
+  grant: grantSignInPass,
+  createChallenge: (level) => captchaChallenge(SIGN_IN_CAPTCHA_KEY, { level, purpose: "sign-in" }, level),
+  trustProxy: process.env.TRUST_PROXY === "loopback",
+  overloaded,
+  ...(intel ? { intel } : {}),
 });
 
 // Report an issue (report-handler.js): on when a GitHub App is configured
@@ -468,6 +510,7 @@ async function route(req, res) {
   }
   if (req.method === "POST" && requestUrl.pathname === "/welcome-status") return welcomeStatus(req, res);
   if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
+  if (req.method === "POST" && requestUrl.pathname === "/sign-in-pass") return signInPass(req, res);
   if (requestUrl.pathname === "/report") {
     if (req.method === "GET") return report.status(req, res);
     if (req.method === "POST") return report.submit(req, res);

@@ -1,6 +1,7 @@
-// Shared /create and /welcome-retry admission handler. Each instance owns its
-// client counters and cached initial results. Crypto verification, challenge
-// generation and listener submission are injected asynchronous boundaries.
+// The admission handlers: /create and /welcome-retry's, and /sign-in-pass's.
+// Each instance owns its client counters (and /create's its cached initial
+// results). Crypto verification, challenge generation and listener
+// submission are injected asynchronous boundaries.
 import crypto from "node:crypto";
 import net from "node:net";
 
@@ -40,6 +41,11 @@ const SURGE_FOR = 60_000;
 // rush of new users stays under it for a while; a farm spread over many
 // addresses that keeps the backlog short does not.
 export const SURGE_RATE = 1000;
+// Campaign sign-ins at the faucet climb the same ladder (TIERS, OPERATOR,
+// FLAGGED_LEVEL, MAX_LEVEL) with counts of their own: a wallet made does
+// not raise what its first sign-in costs, nor a sign-in what a wallet
+// costs. The faucet starts a sign-in only with a one-time pass, which this
+// server asks it for once the work asked is done (`createSignInPassHandler`).
 // Counts kept at most; past it, untracked clients share one count per tier.
 const MAX_CLIENTS = 200_000;
 const MAX_REQUESTS = 100_000;
@@ -158,22 +164,17 @@ export function busy(res, seconds) {
   res.end(JSON.stringify({ error: "busy", retry_after: seconds }));
 }
 
-// `overloaded` says the server has more challenges waiting to be made than it
-// makes in a couple of seconds: everyone is then told to wait (`busy`) rather
-// than held until their requests time out.
-export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, createChallenge, trustProxy = false, now = Date.now, intel = () => ({ flagged: false, asn: null }), overloaded = () => false }) {
+// A client's admissions, counted on the ladder: per address and network
+// (TIERS) and, for a flagged address, per network operator (OPERATOR), each
+// count falling by one an hour. Kept by a keyed hash of the prefix (the key
+// is made here and never stored), never the address itself.
+function admissionCounts() {
   const addressKey = crypto.randomBytes(32);
-  const challengeWait = challengeLimiter();
   // Per tier (the address tiers, then the operator's): keyed prefix →
   // { count, at }, `at` the start of the hour the count last fell in.
   const tiers = [...TIERS, OPERATOR];
   const counts = tiers.map(() => new Map());
   const pruned = tiers.map(() => 0);
-  let backlog = { queued: 0, at: -Infinity };
-  // When the latest SURGE_RATE new welcomes were paid, oldest first.
-  const paid = [];
-  // Initial requests admitted today, so a lost reply replays its result.
-  let requests = { day: "", map: new Map() };
 
   function current(tier, key, time) {
     const entry = key && counts[tier].get(key);
@@ -202,14 +203,13 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     });
   }
 
-  function required(keys, retry, time) {
-    const busy = backlog.queued > SURGE_BACKLOG && time - backlog.at < SURGE_FOR;
-    const sustained = paid.length === SURGE_RATE && time - paid[0] < HOUR;
-    const surge = busy || sustained ? SURGE_LEVEL : 0;
+  // The level asked of a client counting under `keys`: the highest of its
+  // tiers', FLAGGED_LEVEL for a flagged address, and `floor`, at most
+  // MAX_LEVEL.
+  function level(keys, time, floor = 0) {
     const flagged = keys[TIERS.length] ? FLAGGED_LEVEL : 0;
     const tierLevels = tiers.map((tier, i) => (keys[i] ? tierLevel(current(i, keys[i], time).count, tier) : 0));
-    const level = Math.max(surge, flagged, retry ? 1 : 0, ...tierLevels);
-    return Math.min(level, MAX_LEVEL);
+    return Math.min(Math.max(floor, flagged, ...tierLevels), MAX_LEVEL);
   }
 
   function add(keys, delta, time) {
@@ -220,6 +220,30 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
       if (next) counts[i].set(key, { count: next, at: count ? at : time });
       else counts[i].delete(key);
     });
+  }
+
+  return { keysOf, level, add };
+}
+
+// `overloaded` says the server has more challenges waiting to be made than it
+// makes in a couple of seconds: everyone is then told to wait (`busy`) rather
+// than held until their requests time out.
+export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, createChallenge, trustProxy = false, now = Date.now, intel = () => ({ flagged: false, asn: null }), overloaded = () => false }) {
+  const challengeWait = challengeLimiter();
+  const counts = admissionCounts();
+  // Keys the initial requests remembered below.
+  const addressKey = crypto.randomBytes(32);
+  let backlog = { queued: 0, at: -Infinity };
+  // When the latest SURGE_RATE new welcomes were paid, oldest first.
+  const paid = [];
+  // Initial requests admitted today, so a lost reply replays its result.
+  let requests = { day: "", map: new Map() };
+
+  function required(keys, retry, time) {
+    const busy = backlog.queued > SURGE_BACKLOG && time - backlog.at < SURGE_FOR;
+    const sustained = paid.length === SURGE_RATE && time - paid[0] < HOUR;
+    const surge = busy || sustained ? SURGE_LEVEL : 0;
+    return counts.level(keys, time, Math.max(surge, retry ? 1 : 0));
   }
 
   return async function create(req, res, retry = false) {
@@ -242,7 +266,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     };
     if (admitted()) return replay();
     const address = clientAddress(req, trustProxy);
-    const keys = keysOf(address, intel(address), now());
+    const keys = counts.keysOf(address, intel(address), now());
     const level = required(keys, retry, now());
     if (level > 0) {
       // The level a challenge was made for is signed into it: one made for a
@@ -271,7 +295,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     // The level asked of this client now, before this admission counts: the
     // faucet pays the welcomes asked the lowest first.
     const asked = required(keys, retry, now());
-    add(keys, 1, now());
+    counts.add(keys, 1, now());
     const result = welcome(body?.request, asked);
     if (requestKey && requests.map.size < MAX_REQUESTS) requests.map.set(requestKey, result);
     const { queued, recovery, ...answer } = await result;
@@ -288,7 +312,55 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     // Only new payouts make the rate the surge watches.
     if (welcomeEnabled && answer.payment_status === "new") {
       if (paid.push(now()) > SURGE_RATE) paid.shift();
-    } else if (welcomeEnabled && answer.error !== "request") add(keys, -1, now());
+    } else if (welcomeEnabled && answer.error !== "request") counts.add(keys, -1, now());
     json(res, 200, answer);
+  };
+}
+
+// `POST /sign-in-pass`: a one-time pass for a campaign sign-in at the faucet,
+// given once the client has done the work its sign-ins ask (the ladder
+// above, with counts of their own and no surge), so running many accounts
+// through from one address, network or provider costs work as making many
+// wallets does. `{ challenge }` to solve and send back as `{ challenge,
+// solution }`, `{ pass }` once it is done or none is asked, or `{ pass:
+// null }` where the faucet asks for none (`enabled` false: no faucet here;
+// or `grant` answers null). `grant` asks the faucet for a pass: a string,
+// null, or a throw when it cannot be reached, answered `503 { error:
+// "unavailable" }` and counting nothing. The count goes up with each pass
+// given. `solvedOnce` checks solutions signed for this purpose alone, so a
+// solution made for another (a wallet's creation, a report) is no use here.
+export function createSignInPassHandler({ enabled, solvedOnce, grant, createChallenge, trustProxy = false, now = Date.now, intel = () => ({ flagged: false, asn: null }), overloaded = () => false }) {
+  const challengeWait = challengeLimiter();
+  const counts = admissionCounts();
+  return async function signInPass(req, res) {
+    if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
+    if (!enabled) return json(res, 200, { pass: null });
+    const body = await readJson(req);
+    const address = clientAddress(req, trustProxy);
+    const keys = counts.keysOf(address, intel(address), now());
+    const level = counts.level(keys, now());
+    if (level > 0) {
+      const signed = body?.challenge?.parameters?.data?.level;
+      const enough = Number.isInteger(signed) && signed >= level;
+      // As /create: verification yields, so the level is read again after
+      // it, and the count is reserved with no await in between.
+      if (!(enough && (await solvedOnce(body))) || signed < counts.level(keys, now())) {
+        if (overloaded()) return busy(res, 2);
+        const wait = challengeWait(address, now());
+        if (wait) return busy(res, wait);
+        return json(res, 200, { challenge: await createChallenge(counts.level(keys, now())) });
+      }
+    }
+    counts.add(keys, 1, now());
+    let pass;
+    try {
+      pass = await grant();
+    } catch {
+      pass = undefined;
+    }
+    // Only a pass given counts.
+    if (typeof pass !== "string") counts.add(keys, -1, now());
+    if (pass === undefined) return json(res, 503, { error: "unavailable" });
+    json(res, 200, { pass });
   };
 }

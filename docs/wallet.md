@@ -5139,6 +5139,26 @@ unencrypted wallet: whoever reads it spends what is left. Its wallet keeps no
 a coin, a ratchet and a history row each payout, would pass the courier's
 1 MiB within some 4,000 claims.
 
+**Sign-in passes.** With `[faucet] sign_in_pass` (which needs
+`welcome_addr`), a campaign sign-in starts only with a one-time pass the
+faucet minted on its welcome listener (`POST /sign-in-pass`), for the wallet
+app's server, which asks for one only once a client has done the proof of
+work it asks of each sign-in: none for an address's first, more for each
+further sign-in from its address or network, and at least level 6 from a
+hosting provider, a VPN or a Tor exit, counted under its network operator
+too ([sign-in passes](../web/README.md#sign-in-passes)). So one address, or
+servers rented by the hundred from one provider, cannot run many accounts
+through without paying for each, while one person's first sign-in costs
+nothing; it is a cost, not a limit, since a script can do the work as the
+faucet page does. `GET /login` checks the pass last, after the site,
+provider, campaign and token requests, so a sign-in those turn away does not
+spend it; a missing, unknown, used or expired pass goes back to the app as
+`faucet=pass`, with nothing started. Passes last ten minutes and one
+sign-in, at most 10,000 at once, in memory only: a restart forgets them, and
+a pass minted before it is refused. Names sign-ins need none: they enrol
+nobody and pay nothing. `/status` says `sign_in_pass` so the page knows to
+ask for one.
+
 **Welcomes.** With `[faucet] welcome_addr`, the faucet also pays each new web
 wallet `welcome_amount` (₿ 5 by default), asked by the wallet app's server
 (`web/server.js`, see [its captcha](../web/README.md#captcha)) for each wallet

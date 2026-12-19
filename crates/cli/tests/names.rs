@@ -1091,6 +1091,46 @@ async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_d
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// With `[faucet] sign_in_pass`, a campaign sign-in needs a sign-in pass,
+/// and a names sign-in, which enrols nobody and pays nothing, does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_sign_ins_need_no_sign_in_pass() {
+    let Setup {
+        network,
+        browser,
+        clock,
+        dir,
+        ..
+    } = setup_x(
+        "pass",
+        CourierLimits::default().ttl_secs,
+        None,
+        true,
+        X::default(),
+        |section| {
+            section.welcome_addr = Some("127.0.0.1:0".into());
+            section.sign_in_pass = Some(true);
+        },
+    )
+    .await;
+    let kay = wallet(&network, &clock).await;
+    let (tokens, today) = browser.x_requests(&kay, false).await;
+    let response = browser
+        .http
+        .get(format!("{}/login/x", browser.faucet))
+        .query(&[("tokens", tokens), ("first", today.to_string())])
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(location(&response), "https://app.test/?faucet=pass");
+    assert!(!browser.on_record(&kay).await);
+    let back = browser.sign_in(63, "mae").await;
+    assert_eq!(id_of(&back), "63");
+    assert!(!code_of(&back).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// One wallet links two X accounts. Each is bound to a name key of its
 /// own, derived from the wallet's seed and the account's id, so the service
 /// and senders see no key the two share; tips to both arrive, each key

@@ -278,6 +278,51 @@ test("the faucet page opens only a login address for a supported sign-in", async
   }
 });
 
+test("with a sign-in pass the tab waits on the browser check, then opens the login with the pass", async () => {
+  let release;
+  const href = "https://faucet.test/faucet/login/github?tokens=blind";
+  const app = walletPage({ onAsk: async ({ navigate }) => navigate(href, { attempt: "attempt", scope: "scope" }) });
+  app.page.BroadcastChannel = broadcast();
+  const auth = browser("about:blank");
+  auth.document = { documentElement: { style: {} }, body: { style: {} } };
+  app.page.open = () => auth;
+  const errors = [], busy = [], asked = [];
+  const signInPass = async target => { asked.push(target); await new Promise(resolve => { release = resolve; }); return `${target}&pass=one-time`; };
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState() {}, onError: error => errors.push(error), onDisconnected() {}, onBusy: value => busy.push(value), signInPass });
+  try {
+    connection.ask("signin", "github");
+    await tick();
+    // The wallet's `done` has come: the tab is kept, checking.
+    assert.deepEqual(asked, [href]);
+    assert.equal(auth.closed, false);
+    assert.equal(auth.document.body.textContent, "Checking this browser…");
+    assert.equal(auth.location.href, "about:blank");
+    assert.equal(busy.at(-1), true);
+    release(); await tick();
+    assert.equal(auth.location.href, `${href}&pass=one-time`);
+    assert.deepEqual(errors, []);
+  } finally { release?.(); connection.dispose(); app.controller.dispose(); }
+});
+
+test("a browser check that fails closes the sign-in tab and says why", async () => {
+  const app = walletPage({ onAsk: async ({ navigate }) => navigate("https://faucet.test/faucet/login/x?tokens=blind", { attempt: "attempt", scope: "scope" }) });
+  app.page.BroadcastChannel = broadcast();
+  const auth = browser("about:blank");
+  app.page.open = () => auth;
+  const errors = [], busy = [];
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState() {}, onError: error => errors.push(error), onDisconnected() {}, onBusy: value => busy.push(value),
+    signInPass: async () => { throw new Error("Could not check this browser for sign-in. Try again in a minute."); } });
+  try {
+    connection.ask("signin", "x");
+    await tick(); await tick();
+    assert.equal(auth.closed, true);
+    assert.equal(auth.location.href, "about:blank");
+    assert.deepEqual(errors, ["Could not check this browser for sign-in. Try again in a minute."]);
+    assert.equal(busy.at(-1), false);
+    assert.equal(app.page.sessionStorage.getItem("glass_faucet_page_login"), null);
+  } finally { connection.dispose(); app.controller.dispose(); }
+});
+
 test("a sign-in tab closed before its login began is forgotten", async () => {
   let admit;
   const app = walletPage({ onAsk: () => new Promise(resolve => { admit = resolve; }) });

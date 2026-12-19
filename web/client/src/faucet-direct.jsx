@@ -5,6 +5,8 @@ import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
 import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
 import { faucetNamesReturn, faucetOffer } from "./tips.js";
+import { solve } from "./captcha.js";
+import { withSignInPass } from "./sign-in-pass.js";
 
 // Every sign-in has a claim key of its own, random and kept in this browser
 // with the provider it was for. A provider's token requests come from the
@@ -188,7 +190,11 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
           // The sign-in's first claim was made before, here or for another
           // address: nothing is left to retry.
           onAnswer: outcome => { if (outcome === "spent" && login?.issued) saveLogin(null); },
-          navigate: href => {
+          // With the faucet's sign-in pass, where it asks for one
+          // (sign-in-pass.js): a failure stops the sign-in, its message shown.
+          navigate: async asked => {
+            const href = await withSignInPass(asked, { faucet: network.faucet, solve,
+              onChecking: () => { if (live) setNotice({ title: "Checking this browser…", description: "This takes a few seconds, longer after several sign-ins." }); } });
             const provider = new URL(href).pathname.split("/").at(-1);
             saveLogin({ provider, request: candidate, key: using, ...(optIn() ? { launched: true, wallet: network.faucet_wallet_origin ?? location.origin } : {}) });
             location.assign(href);
