@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
-import { FLAGGED_LEVEL, SURGE_LEVEL, SURGE_RATE, challengeLimiter, clientPrefix, createAdmissionHandler } from "../create-handler.js";
+import { CAPS, FLAGGED_LEVEL, MAX_LEVEL, SURGE_LEVEL, SURGE_RATE, challengeLimiter, clientPrefix, createAdmissionHandler } from "../create-handler.js";
 import { compile } from "../ip-intel.js";
 import { createChallenge, solveChallenge } from "altcha-lib";
 import { deriveKey } from "../client/src/argon2-key.js";
@@ -19,15 +19,21 @@ const SMALL = 8;
 // The app server over a stub faucet listener, which answers like the real
 // one: a new payout for a request it has not seen, a pending one after, and
 // its backlog as `queued` (`backlog`, else the welcomes it has taken). It
-// keeps the level each was sent with.
+// keeps the level each was sent with. A request marked `pay`d is one it paid
+// before (redelivering), which its `/welcome-status` names a coin for.
 async function app(t, listener = true, env = {}) {
-  let failNext = false, posts = 0, backlog = null;
-  const seen = new Set(), levels = [];
+  let failNext = false, posts = 0, backlog = null, lookups = 0;
+  const seen = new Set(), levels = [], paidBefore = new Set();
   const faucet = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
     const { request, level } = JSON.parse(body);
+    if (req.url === "/welcome-status") {
+      lookups++;
+      res.writeHead(200); return res.end(JSON.stringify({ payment_coins: paidBefore.has(request) ? ["ab".repeat(32)] : [] }));
+    }
     posts++; levels.push(level);
     if (failNext) { failNext = false; res.writeHead(503); return res.end(); }
+    if (paidBefore.has(request)) { res.writeHead(202); return res.end(JSON.stringify({ queued: 0, payment_status: "redelivering", payment_coins: ["ab".repeat(32)] })); }
     const status = seen.has(request) ? "pending" : "new";
     seen.add(request);
     res.writeHead(202); res.end(JSON.stringify({ queued: backlog ?? seen.size, payment_status: status, payment_coins: [] }));
@@ -58,6 +64,8 @@ async function app(t, listener = true, env = {}) {
   };
   return {
     posts: () => posts,
+    lookups: () => lookups,
+    pay: (request) => { paidBefore.add(request); },
     levels: () => levels,
     fail: () => { failNext = true; },
     backlog: (queued) => { backlog = queued; },
@@ -115,12 +123,12 @@ test("server: concurrent new requests share the one free admission", async t => 
 });
 
 // Was the red-team "one client is let through for every captcha it solves":
-// now each further welcome costs twice the work of the last, and none is
-// refused.
-test("server: one client's welcomes cost doubling work and are never refused", async t => {
+// now each further welcome costs twice the work of the last, up to the
+// address's hourly cap, past which it is refused without a challenge.
+test("server: one client's welcomes cost doubling work up to its hourly cap", async t => {
   const server = await app(t);
   assert.equal((await server.create("free")).welcome, true);
-  for (let level = 1; level <= 7; level++) {
+  for (let level = 1; level < CAPS.address.hour; level++) {
     const challenge = (await server.create(`w${level}`)).challenge;
     assert.equal(challenge.parameters.data.level, level);
     const { solution } = await solved(challenge);
@@ -128,8 +136,9 @@ test("server: one client's welcomes cost doubling work and are never refused", a
     assert.ok(solution.counter >= SMALL * scale && solution.counter <= 2 * SMALL * scale, `level ${level}: ${solution.counter}`);
     assert.equal((await server.create(`w${level}`, { challenge, solution })).welcome, true);
   }
-  assert.equal(server.posts(), 8);
-  assert.deepEqual(server.levels(), [0, 1, 2, 3, 4, 5, 6, 7], "the faucet is sent each welcome's level");
+  assert.deepEqual(await server.create("one-more"), { welcome: false, error: "limit" });
+  assert.equal(server.posts(), CAPS.address.hour);
+  assert.deepEqual(server.levels(), [0, 1, 2], "the faucet is sent each welcome's level");
 });
 
 test("server: a solution made for a level since passed gets a new challenge", async t => {
@@ -161,7 +170,22 @@ test("server: a retry that pays counts like a creation; recovery does not", asyn
   // A request the faucet has not seen is a new payout: it counts.
   assert.deepEqual((await through(server.retry, "fresh")).levels, [1]);
   assert.deepEqual((await through(server.retry, "fresh-2")).levels, [2]);
-  assert.deepEqual((await through(server.create, "b")).levels, [3]);
+  // That is the address's third new welcome this hour: it is at its cap.
+  assert.deepEqual(await server.create("b"), { welcome: false, error: "limit" });
+  // A retry is challenged first, then refused as the new payout it would be.
+  const posts = server.posts();
+  assert.deepEqual((await through(server.retry, "fresh-3")).answer, { welcome: false, error: "limit" });
+  assert.equal(server.posts(), posts);
+  // A welcome this server had the faucet take is still recovered, unasked.
+  const lookups = server.lookups();
+  assert.equal((await through(server.retry, "a")).answer.payment_status, "pending");
+  assert.equal(server.lookups(), lookups, "a request known here needs no lookup");
+  // So is one the faucet paid before (before a restart, say), once it says so.
+  server.pay("paid-before");
+  const recovered = await through(server.retry, "paid-before");
+  assert.deepEqual(recovered.levels, [3]);
+  assert.equal(recovered.answer.payment_status, "redelivering");
+  assert.ok(server.lookups() > lookups);
 });
 
 test("server: a network counts as well as each address in it", async t => {
@@ -173,11 +197,12 @@ test("server: a network counts as well as each address in it", async t => {
   // Likewise addresses of one IPv4 /24.
   for (let i = 1; i <= 8; i++) assert.equal((await server.create(`v4-${i}`, undefined, `192.0.2.${i}`)).welcome, true);
   assert.deepEqual((await through(server.create, "v4-9", "192.0.2.9")).levels, [1]);
-  // A /64's second welcome is its own level 1; the /48's thirteenth is level 2.
+  // A /64's second welcome is its own level 1; the /48's tenth is its
+  // hourly cap, so an eleventh, from a /64 not seen before, is refused.
   assert.deepEqual((await through(server.create, "v6-0-again", "2001:db8:1:0::2")).levels, [1]);
-  assert.deepEqual((await through(server.create, "v6-9", "2001:db8:1:9::1")).levels, [1]);
-  assert.deepEqual((await through(server.create, "v6-10", "2001:db8:1:a::1")).levels, [1]);
-  assert.deepEqual((await through(server.create, "v6-11", "2001:db8:1:b::1")).levels, [2]);
+  assert.equal(CAPS.network.hour, 10);
+  assert.deepEqual(await server.create("v6-9", undefined, "2001:db8:1:9::1"), { welcome: false, error: "limit" });
+  assert.equal((await server.create("other-48-again", undefined, "2001:db8:3::1")).welcome, true);
 });
 
 test("server: a forwarded address counts only from a trusted proxy", async t => {
@@ -228,7 +253,8 @@ test("server: remembered initial admission cannot bypass explicit recovery captc
 test("server: real work per level", async t => {
   const server = await app(t, true, { CAPTCHA_COUNTER: "", CAPTCHA_MEMORY: "" });
   assert.equal((await server.create("free")).welcome, true);
-  for (let level = 1; level <= 4; level++) {
+  // An address's hourly cap is as many levels as one address reaches.
+  for (let level = 1; level < CAPS.address.hour; level++) {
     const start = performance.now();
     assert.deepEqual((await through(server.create, `real-${level}`)).levels, [level]);
     t.diagnostic(`level ${level}: ${((performance.now() - start) / 1000).toFixed(2)} s`);
@@ -236,18 +262,20 @@ test("server: real work per level", async t => {
 });
 
 // A handler with injected verification, faucet and clock, called directly.
-function handler({ solvedOnce = async () => true, now = () => 0, intel, overloaded, answer = { welcome: true, payment_status: "new" } } = {}) {
-  let submissions = 0;
+// `answer` is the faucet's answer, or a function of the request giving it.
+function handler({ welcomeEnabled = true, solvedOnce = async () => true, now = () => 0, intel, overloaded, welcomePaid, welcome, answer = { welcome: true, payment_status: "new" } } = {}) {
+  let submissions = 0, challenges = 0;
   const create = createAdmissionHandler({
-    welcomeEnabled: true,
+    welcomeEnabled,
     solvedOnce,
-    welcome: async () => { submissions++; return answer; },
-    createChallenge: async level => ({ parameters: { data: { level } } }),
+    welcome: welcome ?? (async request => { submissions++; return typeof answer === "function" ? answer(request) : answer; }),
+    createChallenge: async level => { challenges++; return { parameters: { data: { level } } }; },
     now,
     ...(intel ? { intel } : {}),
     ...(overloaded ? { overloaded } : {}),
+    ...(welcomePaid ? { welcomePaid } : {}),
   });
-  const invoke = async (request, extra = {}, address = "127.0.0.1") => {
+  const invoke = async (request, extra = {}, address = "127.0.0.1", retry = false) => {
     const req = Readable.from([JSON.stringify({ request, ...extra })]);
     req.headers = { "content-type": "application/json" };
     req.socket = { remoteAddress: address };
@@ -255,11 +283,13 @@ function handler({ solvedOnce = async () => true, now = () => 0, intel, overload
       writeHead(status) { this.status = status; },
       end(body) { this.body = JSON.parse(body); },
     };
-    await create(req, res);
+    await create(req, res, retry);
     return res.body;
   };
-  return { invoke, submissions: () => submissions };
+  return { invoke, submissions: () => submissions, challenges: () => challenges };
 }
+
+const LIMIT = { welcome: false, error: "limit" };
 
 const atLevel = level => ({ challenge: { parameters: { data: { level } } }, solution: {} });
 
@@ -381,15 +411,22 @@ test("server: sustained new welcomes make even a first welcome cost the surge le
 test("server: a hosting, VPN or Tor address is never free and counts under its operator", async () => {
   // AS 64500 hosts 10.0.0.0/8; everything else is ordinary.
   const intel = address => address.startsWith("10.") ? { flagged: true, asn: 64500 } : { flagged: false, asn: null };
-  const { invoke } = handler({ intel });
+  let time = Date.UTC(2026, 10, 26, 12);
+  const { invoke } = handler({ intel, now: () => time });
   assert.equal((await invoke("home", {}, "192.0.2.1")).welcome, true, "an ordinary address's first is free");
   assert.equal((await invoke("server", {}, "10.0.0.1")).challenge.parameters.data.level, FLAGGED_LEVEL);
   // Each from its own /24 at the same provider: the operator's count rises a
-  // level per two, past the flagged floor once it reaches it.
-  for (let i = 0; i < 12; i++) {
-    assert.equal((await invoke(`farm-${i}`, atLevel(FLAGGED_LEVEL), `10.0.${i}.1`)).welcome, true, `server ${i}`);
+  // level per two, past the flagged floor once it reaches twelve, which its
+  // hourly cap of five lets it reach in the third hour (five, then 4 + 5,
+  // then 8 + 4).
+  let n = 0;
+  for (const [hour, welcomes] of [[0, 5], [1, 5], [2, 4]]) {
+    time = Date.UTC(2026, 10, 26, 12 + hour);
+    for (let i = 0; i < welcomes; i++, n++) {
+      assert.equal((await invoke(`farm-${n}`, atLevel(FLAGGED_LEVEL), `10.0.${n}.1`)).welcome, true, `server ${n}`);
+    }
   }
-  assert.equal((await invoke("farm-12", {}, "10.0.12.1")).challenge.parameters.data.level, FLAGGED_LEVEL + 1);
+  assert.equal((await invoke("farm-next", {}, `10.0.${n}.1`)).challenge.parameters.data.level, FLAGGED_LEVEL + 1);
   assert.equal((await invoke("home-2", {}, "198.51.100.1")).welcome, true, "other operators are untouched");
 });
 
@@ -399,7 +436,15 @@ test("server: the intelligence file flags addresses through the real server", as
   const file = path.join(dir, "ip-intel.txt");
   await writeFile(file, compile({ asnTable: "203.0.113.0\t203.0.113.255\t64500\tZZ\tHOSTING", hostingAsns: new Set([64500]), flagged: [] }));
   const server = await app(t, true, { TRUST_PROXY: "loopback", IP_INTEL_FILE: file });
-  assert.deepEqual((await through(server.create, "rented", "203.0.113.9")).levels, [FLAGGED_LEVEL]);
+  // Its work at that level doubles as at the levels below it.
+  const challenge = (await server.create("rented", undefined, "203.0.113.9")).challenge;
+  assert.equal(challenge.parameters.data.level, FLAGGED_LEVEL);
+  const { solution } = await solved(challenge);
+  const scale = 2 ** (FLAGGED_LEVEL - 1);
+  assert.ok(solution.counter >= SMALL * scale && solution.counter <= 2 * SMALL * scale, `level ${FLAGGED_LEVEL}: ${solution.counter}`);
+  assert.equal((await server.create("rented", { challenge, solution }, "203.0.113.9")).welcome, true);
+  // A flagged address's hourly cap is one.
+  assert.deepEqual(await server.create("rented-2", undefined, "203.0.113.9"), { welcome: false, error: "limit" });
   assert.equal((await server.create("home", undefined, "192.0.2.1")).welcome, true);
 });
 
@@ -451,6 +496,183 @@ test("server: requests the faucet cannot pay count for their client but not towa
   // A thousand of them paid nothing, so a newcomer is still free.
   assert.equal((await invoke("newcomer", {}, "192.0.2.1")).welcome, false);
   assert.equal((await invoke("newcomer-2", {}, "198.51.100.1")).challenge, undefined);
+});
+
+// A solution signed for the top level meets whatever level is asked, so
+// these tests see the caps alone.
+const top = atLevel(MAX_LEVEL);
+const START = Date.UTC(2026, 10, 26, 12);
+const HOURS = h => START + h * 3_600_000;
+
+test("server: an address is paid at most its hourly and daily caps, each window starting again once it ends", async () => {
+  assert.deepEqual(CAPS.address, { hour: 3, day: 10 });
+  let time = START;
+  const { invoke, submissions } = handler({ now: () => time });
+  let n = 0;
+  const next = () => invoke(`w${n++}`, top, "192.0.2.1");
+  // Three an hour, for three hours, and a tenth in the fourth: the day's cap.
+  for (const [hour, welcomes] of [[0, 3], [1, 3], [2, 3], [3, 1]]) {
+    time = HOURS(hour);
+    for (let i = 0; i < welcomes; i++) assert.equal((await next()).payment_status, "new", `hour ${hour}, welcome ${i}`);
+    assert.deepEqual(await next(), LIMIT, `hour ${hour}`);
+  }
+  time = HOURS(23) + 3_599_999;
+  assert.deepEqual(await next(), LIMIT, "the day's cap holds to the end of its day");
+  assert.equal(submissions(), 10);
+  // A day after its first welcome, the address counts from zero again.
+  time = HOURS(24);
+  assert.equal((await next()).payment_status, "new");
+  assert.equal((await invoke("other", top, "192.0.2.2")).payment_status, "new", "another address of the /24 has caps of its own");
+});
+
+test("server: the addresses of one /24 or /48 share their network's caps", async () => {
+  assert.deepEqual(CAPS.network, { hour: 10, day: 30 });
+  let time = START;
+  const { invoke } = handler({ now: () => time });
+  let n = 0;
+  // One welcome an hour from each of ten addresses of 192.0.2.0/24.
+  for (const hour of [0, 1, 2]) {
+    time = HOURS(hour);
+    for (let i = 1; i <= 10; i++) assert.equal((await invoke(`v4-${n++}`, top, `192.0.2.${i}`)).payment_status, "new", `hour ${hour}, address ${i}`);
+    assert.deepEqual(await invoke(`v4-${n++}`, top, "192.0.2.11"), LIMIT, `an eleventh address in hour ${hour}`);
+  }
+  time = HOURS(3);
+  assert.deepEqual(await invoke(`v4-${n++}`, top, "192.0.2.12"), LIMIT, "thirty in a day");
+  assert.equal((await invoke("next-24", top, "192.0.3.1")).payment_status, "new", "the next /24 is untouched");
+  // The /64s of one /48 likewise.
+  for (let i = 0; i < 10; i++) assert.equal((await invoke(`v6-${i}`, top, `2001:db8:1:${i}::1`)).payment_status, "new");
+  assert.deepEqual(await invoke("v6-10", top, "2001:db8:1:a::1"), LIMIT);
+});
+
+test("server: a flagged address and its operator have caps of their own", async () => {
+  assert.deepEqual(CAPS.flaggedAddress, { hour: 1, day: 2 });
+  assert.deepEqual(CAPS.operator, { hour: 5, day: 20 });
+  // AS 64500 hosts 10.0.0.0/8.
+  const intel = address => address.startsWith("10.") ? { flagged: true, asn: 64500 } : { flagged: false, asn: null };
+  let time = START;
+  const { invoke } = handler({ intel, now: () => time });
+  // One address: one an hour, two a day.
+  assert.equal((await invoke("vps-0", top, "10.1.0.1")).payment_status, "new");
+  assert.deepEqual(await invoke("vps-1", top, "10.1.0.1"), LIMIT);
+  time = HOURS(1);
+  assert.equal((await invoke("vps-1", top, "10.1.0.1")).payment_status, "new");
+  time = HOURS(2);
+  assert.deepEqual(await invoke("vps-2", top, "10.1.0.1"), LIMIT, "two a day");
+  // The operator, across addresses of their own /24s: five an hour, and
+  // twenty a day, two of them taken above.
+  let n = 0;
+  const farm = () => invoke(`farm-${n}`, top, `10.2.${n++}.1`);
+  for (const [hour, welcomes] of [[2, 5], [3, 5], [4, 5], [5, 3]]) {
+    time = HOURS(hour);
+    for (let i = 0; i < welcomes; i++) assert.equal((await farm()).payment_status, "new", `hour ${hour}, server ${i}`);
+    assert.deepEqual(await farm(), LIMIT, `hour ${hour}`);
+  }
+  assert.equal((await invoke("home", top, "192.0.2.1")).payment_status, "new", "an ordinary address is untouched");
+});
+
+test("server: a capped client's create is refused before a challenge is made or a solution checked", async () => {
+  let checked = 0;
+  const { invoke, challenges } = handler({ solvedOnce: async () => { checked++; return true; } });
+  for (let i = 0; i < CAPS.address.hour; i++) assert.equal((await invoke(`w${i}`, top)).welcome, true);
+  const before = { checked, challenges: challenges() };
+  assert.deepEqual(await invoke("asks"), LIMIT);
+  assert.deepEqual(await invoke("solved", top), LIMIT);
+  assert.deepEqual({ checked, challenges: challenges() }, before);
+  // A retry is challenged first, and refused once solved if it would be a
+  // new payout (the default lookup knows of no payment).
+  assert.ok((await invoke("retried", {}, "127.0.0.1", true)).challenge);
+  assert.deepEqual(await invoke("retried", top, "127.0.0.1", true), LIMIT);
+});
+
+test("server: refused and non-new welcomes leave the caps as they were; garbage counts", async () => {
+  const answer = request => request.startsWith("empty") ? { welcome: false, error: "empty" }
+    : request.startsWith("full") ? { welcome: false, error: "full" }
+    : request.startsWith("pending") ? { welcome: true, payment_status: "pending" }
+    : request.startsWith("again") ? { welcome: true, payment_status: "redelivering" }
+    : request.startsWith("garbage") ? { welcome: false, error: "request" }
+    : { welcome: true, payment_status: "new" };
+  const { invoke } = handler({ answer });
+  for (const kind of ["empty", "full", "pending", "again"]) {
+    for (let i = 0; i < 5; i++) assert.notDeepEqual(await invoke(`${kind}-${i}`, top), LIMIT);
+  }
+  for (let i = 0; i < CAPS.address.hour; i++) assert.equal((await invoke(`new-${i}`, top)).payment_status, "new", `new ${i}`);
+  assert.deepEqual(await invoke("new-last", top), LIMIT);
+  // A request the faucet cannot pay counts, as it does for the levels.
+  const other = "198.51.100.1";
+  for (let i = 0; i < CAPS.address.hour; i++) assert.deepEqual(await invoke(`garbage-${i}`, top, other), { welcome: false, error: "request" });
+  assert.deepEqual(await invoke("new-other", top, other), LIMIT);
+});
+
+test("server: concurrent solved requests cannot pass a cap", async () => {
+  const verifications = [];
+  let deferred = false;
+  const { invoke, submissions } = handler({
+    solvedOnce: () => deferred ? new Promise(resolve => verifications.push(resolve)) : Promise.resolve(true),
+  });
+  for (let i = 0; i < CAPS.address.hour - 1; i++) assert.equal((await invoke(`w${i}`, top)).welcome, true);
+  // One welcome left under the cap, and eight solutions checked at once.
+  deferred = true;
+  const calls = Array.from({ length: 8 }, (_, i) => invoke(`racing-${i}`, top));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(verifications.length, 8);
+  for (const finish of verifications) finish(true);
+  const answers = await Promise.all(calls);
+  assert.equal(answers.filter(answer => answer.payment_status === "new").length, 1);
+  assert.equal(answers.filter(answer => answer.error === "limit").length, 7);
+  assert.equal(submissions(), CAPS.address.hour);
+});
+
+test("server: a capped client's retry recovers a welcome already taken, and only that", async () => {
+  const lookedUp = [];
+  let faucet = request => request === "paid-before";
+  const seen = new Set();
+  const answer = request => request === "paid-before" ? { welcome: true, payment_status: "redelivering" }
+    : seen.has(request) ? { welcome: true, payment_status: "pending" }
+    : (seen.add(request), { welcome: true, payment_status: "new" });
+  const { invoke, submissions, challenges } = handler({
+    answer, welcomePaid: async request => { lookedUp.push(request); return faucet(request); },
+  });
+  const retry = (request, extra = {}) => invoke(request, extra, "127.0.0.1", true);
+  for (let i = 0; i < CAPS.address.hour; i++) assert.equal((await invoke(`w${i}`, top)).payment_status, "new");
+  // A welcome the faucet took through this server: no lookup, the captcha as
+  // for any retry, and its recovery never counts.
+  assert.ok((await retry("w0")).challenge);
+  assert.equal((await retry("w0", top)).payment_status, "pending");
+  assert.deepEqual(lookedUp, []);
+  // One the server does not know is looked up only once its challenge is
+  // solved. One the faucet says it paid (before a restart, say) recovers.
+  assert.ok((await retry("paid-before")).challenge);
+  assert.deepEqual(lookedUp, []);
+  assert.equal((await retry("paid-before", top)).payment_status, "redelivering");
+  assert.deepEqual(lookedUp, ["paid-before"]);
+  // One it has not paid would be a new payout: refused, and never sent on.
+  const sent = submissions();
+  assert.ok((await retry("never-seen")).challenge);
+  assert.deepEqual(await retry("never-seen", top), LIMIT);
+  assert.deepEqual(lookedUp, ["paid-before", "never-seen"]);
+  assert.equal(submissions(), sent);
+  // An initial request is never looked up: a capped client's is refused.
+  assert.deepEqual(await invoke("paid-before", top), LIMIT);
+  // A faucet that cannot be asked leaves the retry unanswered, not refused.
+  faucet = () => { throw new Error("down"); };
+  assert.deepEqual(await retry("unknown", top), { welcome: false, error: "unavailable" });
+  assert.equal(submissions(), sent);
+  assert.equal(lookedUp.length, 3);
+});
+
+test("server: a repeated initial request from a client now capped gets its first answer", async () => {
+  const { invoke, submissions } = handler();
+  const first = await invoke("w0", top);
+  for (let i = 1; i < CAPS.address.hour; i++) await invoke(`w${i}`, top);
+  assert.deepEqual(await invoke("w3", top), LIMIT);
+  assert.deepEqual(await invoke("w0"), first);
+  assert.equal(submissions(), CAPS.address.hour);
+});
+
+test("server: with no faucet there are no caps, only proof of work", async () => {
+  const { invoke, submissions } = handler({ welcomeEnabled: false, answer: { welcome: false, error: "disabled" } });
+  for (let i = 0; i < CAPS.address.day + 2; i++) assert.notDeepEqual(await invoke(`mint-${i}`, top), LIMIT);
+  assert.equal(submissions(), CAPS.address.day + 2);
 });
 
 test("server: client prefixes", () => {

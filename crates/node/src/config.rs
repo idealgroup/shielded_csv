@@ -511,6 +511,12 @@ pub struct FaucetSection {
     /// days; with `campaign_repeat`, what they may pay in each window.
     /// Unset: whatever the faucet holds.
     pub welcome_budget: Option<u64>,
+    /// How many sigils of their own welcomes may have each day (above 0),
+    /// released evenly through it, with up to 10 at once. Each costs the
+    /// operator a DA fee; welcomes waiting for one go out together on the
+    /// next, or sooner on a claim's sigil. Kept in memory: a restart starts
+    /// with the full burst. Unset: no limit.
+    pub welcome_sigils_per_day: Option<u64>,
     #[serde(default)]
     pub github: ProviderSection,
     #[serde(default)]
@@ -1143,6 +1149,7 @@ mod tests {
         assert!(full.faucet.enrolments_first_day.is_some());
         assert!(full.faucet.enrolments_per_day.is_some());
         assert!(full.faucet.welcome_budget.is_some());
+        assert!(full.faucet.welcome_sigils_per_day.is_some());
         assert_eq!(full.names.enable, Some(true));
         assert!(full.names.data_dir.is_some());
         assert!(full.names.app.is_some());
