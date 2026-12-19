@@ -1582,17 +1582,52 @@ function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, ke
 // One transfer's handoff, among its row's actions: the payment's coin proof,
 // sealed to its payee, as a file. It exists only once the transfer's sigil is
 // on-chain. Until then the action is greyed and a tap or hover says why. The
-// sealed handoff is prepared in advance (the wallet proves it then), so the
-// share call starts within the tap; while it is being prepared, or if the
-// wallet cannot make one, the action is greyed and says so. A payment with
-// no courier reaches its payee through this action (`handOver`); a courier
-// payment's file is the same proof its courier carries, and sharing it does
-// not change how the payment is delivered.
+// sealed handoff is prepared when the row opens (the wallet proves it then).
+// A press not answered within a moment (`PROOF_BUSY_MS`) shows: the action
+// reads "Preparing…", greyed, until that press's hand-out has started or
+// failed, whether it waits for the file or for the wallet turn that hands it
+// out (`shareHandoff`, which queues behind the wallet's other turns). A press on a prepared file calls the
+// share within the tap. A press while the file is being prepared is handed
+// out once, when the file for that payment and wallet view arrives, and is
+// dropped if preparation fails, the row closes, or the payment or wallet
+// changes. The press stays shown until `shareHandoff` settles: once the
+// download has started, or, on a phone or tablet, the share sheet has
+// closed (and, for a payment this file delivers, `handOver`, the payment is
+// marked delivered): a sheet being put up cannot be told apart from one that
+// is open, and a press meanwhile would be refused a second sheet.
+// Presses meanwhile do nothing, so one press never hands the file out twice.
+// A hand-out that fails reads "Failed", as Copy link does, and can be pressed
+// again; the user closing the share sheet is not a failure and shows nothing.
+// The hand-out turn is not `urgent`: urgency (wallet-driver.js,
+// wallet-lock.js) only lets a hidden tab's call take the lock and pass a call
+// standing aside; it does not move a call ahead in a shown tab's line, and a
+// file should not be handed out from a hidden tab. If the wallet cannot make
+// a file, the action is greyed and says so. A payment with no courier
+// reaches its payee through this action (`handOver`); a courier payment's
+// file is the same proof its courier carries, and sharing it does not change
+// how the payment is delivered.
 // It is the wallet's whose history listed the row (`useWalletView`), and a
 // handoff prepared under another view is not shared.
+const PROOF_BUSY_MS = 150;
 function ProofAction({ id, ready, handOver }) {
-  const [handoff, setHandoff] = useState(null);
   const [failed, setFailed] = useState(null);
+  // The press being served (`{ id, handOver, view, started }`), as state for
+  // the label and in a ref that the preparation's result and a second press
+  // read before the row is drawn again; and the press whose hand-out failed.
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  const tap = useRef(null);
+  // The handoff the current preparation produced.
+  const done = useRef(null);
+  // Shown only once the press has waited `PROOF_BUSY_MS`: a hand-out that
+  // starts sooner is its own answer, and a label swapped for a few
+  // milliseconds only makes the row's actions jump.
+  const [slow, setSlow] = useState(null);
+  useEffect(() => {
+    if (!busy) return setSlow(null);
+    const timer = setTimeout(() => setSlow(busy), PROOF_BUSY_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
   const view = useWalletView();
   // The proof is prepared once per wallet the view names (`sameView`'s
   // three fields), whatever object carries them: an open row never proves
@@ -1600,27 +1635,77 @@ function ProofAction({ id, ready, handOver }) {
   const latest = useRef(view);
   latest.current = view;
   const { identity, instance, generation } = view ?? {};
+  const matches = (h, at) => h?.id === id && h.handOver === handOver && sameView(h.view, at);
+  const clear = (t) => {
+    if (tap.current === t) {
+      tap.current = null;
+      setBusy(null);
+    }
+  };
+  const hand = (t, h) => {
+    t.started = true;
+    wallet.shareHandoff(t.view, id, h).then(() => clear(t), () => {
+      if (tap.current === t) {
+        clear(t);
+        setError(t);
+      }
+    });
+  };
   useEffect(() => {
+    tap.current = null;
+    done.current = null;
+    setBusy(null);
+    setError(null);
     const at = latest.current;
     if (!ready || !at) return;
     let active = true;
     setFailed(null);
     wallet.prepareHandoff(at, id, { handOver }).then((prepared) => {
-      if (active) setHandoff(prepared);
+      if (!active) return;
+      done.current = prepared;
+      const t = tap.current;
+      if (t && !t.started) {
+        // Handed out after an await, outside the tap's user activation: a
+        // browser may refuse the share sheet (`NotAllowedError`, Safari),
+        // and `handOverHandoff` then saves the file instead.
+        if (matches(t, at) && matches(prepared, latest.current)) hand(t, prepared);
+        else clear(t);
+      }
     }, () => {
-      if (active) setFailed({ id, view: at });
+      if (!active) return;
+      tap.current = null;
+      setBusy(null);
+      setFailed({ id, view: at });
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      tap.current = null;
+    };
   }, [ready, handOver, id, identity, instance, generation]);
-  const prepared = handoff?.id === id && handoff.handOver === handOver && sameView(handoff.view, view) ? handoff : null;
-  if (ready && prepared) {
-    return <ActivityAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />;
-  }
   if (!ready) return <ProofNotReady />;
   const unavailable = failed?.id === id && sameView(failed.view, view);
-  return unavailable
-    ? <ProofNotReady name="Proof file unavailable" text={handOver ? "This wallet could not make this payment's proof file." : "This payment's proof reaches the payee through its courier, not as a file."} />
-    : <ProofNotReady name="Preparing proof" text="Preparing this payment's proof file…" />;
+  if (unavailable) {
+    return <ProofNotReady name="Proof file unavailable" text={handOver ? "This wallet could not make this payment's proof file." : "This payment's proof reaches the payee through its courier, not as a file."} />;
+  }
+  const press = () => {
+    // A second press before the row is drawn again does nothing.
+    if (matches(tap.current, view)) return;
+    const t = { id, handOver, view, started: false };
+    tap.current = t;
+    setBusy(t);
+    setError(null);
+    if (matches(done.current, view)) hand(t, done.current);
+  };
+  const pending = slow !== null && slow === busy && matches(busy, view);
+  return (
+    <ActivityAction
+      icon={SHARE_ICON}
+      label={pending ? "Preparing…" : matches(error, view) ? "Failed" : "Proof"}
+      name={pending ? "Preparing proof" : "Share handoff"}
+      onClick={press}
+      disabled={pending}
+    />
+  );
 }
 
 function ProofNotReady({ name = "Proof not ready yet", text = "Proof comes once the sigil is on-chain." }) {

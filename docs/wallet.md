@@ -1194,10 +1194,14 @@ advance makes a valid payment invalid. Corrected proofs can credit it on the
 next pull in the same session. A payment to a request without a
 courier goes to a recipient-sealed file or download. The web app publishes
 the payment first and prepares the sealed file for the share action in the
-payment's history row. The CLI also accepts sealed handoff text, for example
-from `deliver <id> -`. A sender can export a sealed handoff for a payment
-the current wallet holds. The web app offers that file for every finalised
-sent payment, courier payments included: `prepare_handoff`
+payment's history row when the row opens; a tap before it is ready hands the
+file out once it is. It opens the share sheet on a phone or tablet and
+downloads the file on a desktop browser. The action shows that it is working
+until the file is handed out, and says so if handing it out fails. The CLI
+also accepts sealed handoff text, for example from `deliver <id> -`. A sender
+can export a sealed handoff for a payment the current wallet holds. The web
+app offers that file for every finalised sent payment, courier payments
+included: `prepare_handoff`
 (`WalletService::detached_handoff_for`) rebuilds the coin proof from the
 keyfile with the network's prover and seals it, so nothing the courier holds
 is needed. A coin carrying a note has no file (`InvalidNote`). Only a
