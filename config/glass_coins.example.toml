@@ -461,6 +461,12 @@ data_dir = ".data/faucet"
 # (with campaign_repeat, in each window); unset: whatever the faucet holds.
 # total should cover this and the claims.
 #welcome_budget = 210000
+# How many sigils of their own welcomes may have a day, each a DA fee for
+# the operator: up to 10 at once, then this many a day, released evenly.
+# While none is to spare welcomes wait in the queue and share the next one,
+# or ride on a claim's sigil. Kept in memory: a restart starts with 10.
+# Unset: no limit, a welcome goes out whenever the wallet can publish.
+#welcome_sigils_per_day = 100
 
 # A login is offered once its client id and secret are set. The secret may
 # come from the environment instead (GLASS_FAUCET_GITHUB_SECRET,

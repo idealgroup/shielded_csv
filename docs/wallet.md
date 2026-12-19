@@ -4894,7 +4894,9 @@ share is refused as if the faucet were empty, though an address already
 paid can still have its proof recovered. So with
 a genesis deposit of at least
 `welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
-welcomes cannot eat into what claims are owed. For a repeating campaign that
+welcomes cannot eat into what claims are owed. What welcomes cost in DA
+fees is bounded apart from this, by `welcome_sigils_per_day` (see
+**Welcomes** below). For a repeating campaign that
 is what one window can pay: a deposit of `n` times it lasts `n` windows, and
 after that claims and welcomes are paid only while what is left lasts.
 Nothing checks either inequality: it is the operator's to set, before the
@@ -5144,6 +5146,20 @@ which welcomes are queued: queueing one reserves its share of
 queued, if a claim leaves less than the queue needs, the queue's order
 decides which are paid first; the rest wait, and are dropped once the
 faucet can pay none.
+Each sigil costs the operator a DA fee on Bitcoin, and with the ledger's
+blocks seconds apart the last payout has nearly always landed when a welcome
+comes, so on an idle faucet each would go out alone on a sigil of its own.
+`welcome_sigils_per_day` bounds those standalone welcome sigils with a token
+bucket: it starts full at a burst of 10 and refills evenly at that many a
+day, never above 10, and each batch paid on a sigil of its own takes one
+token, given back if the batch made no coin. While no token is to spare,
+welcomes wait in the queue, and the next sigil takes all of them (up to 100):
+the bucket's next token (at 100 a day, one about every 14 minutes) or a
+claim's sigil, which is published anyway and takes no token. Unset, a
+standalone batch goes out whenever the wallet can publish. The bucket is in
+memory only, and a restart starts it full. It bounds sigils, not welcomes:
+the queue still holds at most 1,000, and a flood faster than the sigils
+carry it is refused `full` once that many wait.
 The level is all the faucet is told of a client, and it is kept only with the
 queue entry, in memory. A farm spread over many addresses is asked the same
 levels as new users, so the order holds back a client making many wallets
