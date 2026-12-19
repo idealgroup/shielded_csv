@@ -7,7 +7,7 @@ import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { createFaucetActions, createTokenStore, discoverFaucetActions } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore, dailyClaimsOff, discoverFaucetActions } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 import * as faucetAsks from "../client/src/faucet-asks.js";
 
@@ -48,7 +48,7 @@ async function harness({ fetch = async url => response(url.endsWith("/status") ?
       if (name === "react") return require("react");
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
-      if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("get-coins")) return { dailyClaimsOff, discoverFaucetActions };
       if (name.includes("faucet-providers")) return require("../client/src/faucet-providers.js");
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("faucet-asks")) return faucetAsks;
@@ -303,7 +303,7 @@ function outcomeReader() {
       if (name === "react") return React;
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
-      if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("get-coins")) return { dailyClaimsOff, discoverFaucetActions };
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("faucet-asks")) return faucetAsks;
       if (name.includes("press-depth")) return { PressDepth() {} };

@@ -7,7 +7,7 @@ import vm from "node:vm";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
-import { createGetCoinsAction, createFaucetActions, createTokenStore, discoverFaucetActions, inspectFaucetPayment, windowOf } from "../client/src/get-coins.js";
+import { createGetCoinsAction, createFaucetActions, createTokenStore, dailyClaimsOff, discoverFaucetActions, inspectFaucetPayment, windowOf } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 import * as faucetAsks from "../client/src/faucet-asks.js";
 
@@ -257,7 +257,7 @@ function components() {
       if (name === "react") return require("react");
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
-      if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("get-coins")) return { dailyClaimsOff, discoverFaucetActions };
       if (name.includes("faucet-providers")) return require("../client/src/faucet-providers.js");
       if (name.includes("faucet-attempts")) return { faucetAskIsUncertain };
       if (name.includes("faucet-asks")) return faucetAsks;
@@ -278,7 +278,7 @@ const pane = props => renderToStaticMarkup(React.createElement(components().Fauc
 const allButtons = html => (html.match(/<button[^>]*>[^<]*/g) ?? []).map(b => ({ label: b.replace(/<button[^>]*>/, "").replaceAll("&#x27;", "'"), off: /<button[^>]*\sdisabled/.test(b) }));
 const buttons = html => allButtons(html).filter(b => !b.off).map(b => b.label);
 // What the view said before each sign-in had a button of its own.
-const summary = ({ tokens, covered, ...rest }) => rest;
+const summary = ({ tokens, covered, daily, ...rest }) => rest;
 const greyed = html => allButtons(html).filter(b => b.off).map(b => b.label);
 
 test("every sign-in keeps its button, greyed out when there is nothing to press it for", () => {
@@ -304,6 +304,31 @@ test("every sign-in keeps its button, greyed out when there is nothing to press 
   const welcomed = pane({ offers: offers({ welcome: true, providers: ["github"], amounts: { welcome: 5, claim: 230 } }), welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
   assert.deepEqual(buttons(welcomed), ["Ask with GitHub"]);
   assert.deepEqual(greyed(welcomed), ["Welcome coins claimed"]);
+});
+
+test("with daily claims off the pane offers no day's claim and says the faucet pays once", () => {
+  const status = { ...STATUS, daily_claims: false };
+  const off = offers({ providers: ["github", "x"], amounts: { welcome: null, claim: null, first: 800 }, status });
+  const view = extra => ({ claimable: false, first: false, provider: null, enrolled: true, signable: [], tokens: {}, covered: [], daily: false, ...extra });
+  // Both sign-ins used, a day's token kept: nothing to claim, and no
+  // "come back tomorrow".
+  const claimed = pane({ offers: off, claims: view({ covered: ["github", "x"] }) });
+  assert.deepEqual(buttons(claimed), []);
+  assert.deepEqual(greyed(claimed), ["GitHub coins claimed", "X coins claimed"]);
+  assert.match(claimed, /This wallet&#x27;s coins are claimed. The faucet is not paying daily coins now./);
+  assert.doesNotMatch(claimed, /tomorrow/);
+  // A sign-in left: the faucet pays each account once.
+  const signIn = pane({ offers: off, claims: view({ signable: ["x"], covered: ["github"] }) });
+  assert.deepEqual(buttons(signIn), ["Ask with X"]);
+  assert.match(signIn, /Sign in to ask: the faucet pays each account once\./);
+  assert.match(signIn, /B 800/);
+  // Before the kept tokens are read, the status says the same.
+  assert.match(pane({ offers: off }), /Sign in to ask: the faucet pays each account once\./);
+  // A first token kept.
+  const first = pane({ offers: off, claims: view({ claimable: true, first: true, provider: "github", tokens: { github: "first" }, covered: ["github"] }) });
+  assert.deepEqual(buttons(first), ["Claim today's GitHub coins"]);
+  assert.match(first, /Your coins are ready. No sign-in needed./);
+  assert.match(first, /B 800/);
 });
 
 test("a faucet that offers nothing has no button, and a welcomed wallet is told so", () => {
@@ -632,6 +657,57 @@ test("a first token left from an earlier campaign is not offered in the next", a
   assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")), []);
   // The old campaign's own view is unchanged.
   assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20771, WINDOW), { provider: "github", token: "github-0", day: 0 });
+});
+
+// While the faucet pays no daily claims a day's token is not offered or
+// spent, and stays kept for when it pays them again; a first token is.
+test("with daily claims off only a first token is claimable, and day tokens stay kept", async () => {
+  const OFF = { ...STATUS, daily_claims: false };
+  const day = { provider: "github", token: "github-20771", day: 20771 };
+  const app = claims();
+  app.store.save("wallet-1", STATUS.issuer, "github", [{ day: 20771, token: "github-20771" }], 20771, WINDOW);
+  const off = await app.actions.view(OFF, ["github"]);
+  assert.deepEqual(off.tokens, {});
+  assert.deepEqual(summary(off), { claimable: false, first: false, provider: null, enrolled: true, signable: [] });
+  assert.equal(off.daily, false);
+  // A claim makes no request of the faucet and says why.
+  let calls = faucetApi({ status: OFF });
+  await app.actions.claim("github");
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")), []);
+  assert.deepEqual(app.results.at(-1), { title: "Nothing to claim", description: "The faucet is not paying daily coins now.", error: true });
+  assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20771, WINDOW), day);
+  // Back on, the same token is offered and paid.
+  const on = await app.actions.view(STATUS, ["github"]);
+  assert.deepEqual(on.tokens, { github: "day" });
+  assert.equal(on.daily, true);
+  calls = faucetApi();
+  await app.actions.claim("github");
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["github-20771"]);
+  // A first token is claimable with daily claims off.
+  const first = claims();
+  first.store.save("wallet-1", STATUS.issuer, "github", [{ day: 0, token: "github-0" }, { day: 20771, token: "github-20771" }], 20771, WINDOW);
+  const view = await first.actions.view(OFF, ["github"]);
+  assert.deepEqual(view.tokens, { github: "first" });
+  assert.deepEqual(summary(view), { claimable: true, first: true, provider: "github", enrolled: true, signable: [] });
+  calls = faucetApi({ status: OFF });
+  await first.actions.claim("github");
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["github-0"]);
+  assert.equal(first.results.at(-1).title, "Coins on the way");
+});
+
+// A client whose status said daily claims were on, answered `paused`: the
+// token is neither spent nor dropped.
+test("a paused claim keeps its token and says daily coins are paused", async () => {
+  const app = claims();
+  app.store.save("wallet-1", STATUS.issuer, "github", [{ day: 20771, token: "github-20771" }], 20771, WINDOW);
+  const answers = [];
+  const calls = faucetApi({ redeem: () => [403, "paused"] });
+  const paused = claims({ store: app.store, onAnswer: outcome => answers.push(outcome) });
+  await paused.actions.claim("github");
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["github-20771"]);
+  assert.deepEqual(answers, ["paused"]);
+  assert.deepEqual(paused.results.at(-1), { title: "Daily coins are paused", description: "The faucet is not paying daily coins now. Your claim is kept.", error: true });
+  assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20771, WINDOW), { provider: "github", token: "github-20771", day: 20771 });
 });
 
 // A repeating campaign: the window under way ends, and the next begins the
@@ -1193,6 +1269,15 @@ test("the faucet's amounts are reported where it states them", async () => {
   globalThis.fetch = async url => ({ ok: true, json: async () => url.endsWith("/status") ? { providers: [], amount: 230, first_amount: 800 } : { enabled: true } });
   await discoverFaucetActions({ faucet: "/faucet", retry: "/welcome-retry", onProviders() {}, onWelcome() {}, onAmounts: value => amounts.push(value) });
   assert.deepEqual(amounts, [{ welcome: 5, claim: 100, first: null }, { welcome: null, claim: null, first: null }, { welcome: null, claim: 230, first: 800 }]);
+});
+
+test("a faucet paying no daily claims reports no daily amount", async () => {
+  const amounts = [];
+  for (const daily_claims of [false, true, undefined]) {
+    globalThis.fetch = async url => ({ ok: true, json: async () => url.endsWith("/status") ? { providers: [], amount: 230, first_amount: 800, daily_claims } : { enabled: true } });
+    await discoverFaucetActions({ faucet: "/faucet", retry: "/welcome-retry", onProviders() {}, onWelcome() {}, onAmounts: value => amounts.push(value) });
+  }
+  assert.deepEqual(amounts, [{ welcome: null, claim: null, first: 800 }, { welcome: null, claim: 230, first: 800 }, { welcome: null, claim: 230, first: 800 }]);
 });
 
 test("no captcha hides welcome but preserves configured provider claims", async () => {

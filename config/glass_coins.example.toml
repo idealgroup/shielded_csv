@@ -447,6 +447,10 @@ data_dir = ".data/faucet"
 #campaign_repeat = true
 # Paid for an enrolment's first token (default: amount)
 #first_amount = 800
+# Pay day tokens (default true). False refuses them at /redeem as "paused",
+# unspent, while first claims, sign-ins and token issuance go on; switch it
+# with a restart, at any time in a campaign, and back again.
+#daily_claims = false
 # An account must have been made before this date to sign in, by the creation
 # date its provider reports (GitHub created_at, X data.created_at); unset: any
 #created_before = "2026-02-01"

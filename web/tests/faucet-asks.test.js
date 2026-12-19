@@ -13,7 +13,7 @@ import { activityHistory } from "../client/src/activity.js";
 import * as helpers from "../client/src/faucet-asks.js";
 import * as attempts from "../client/src/faucet-attempts.js";
 import * as faucetTab from "../client/src/faucet-tab.js";
-import { createFaucetActions, createTokenStore, windowOf } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore, dailyClaimsOff, windowOf } from "../client/src/get-coins.js";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import { keepRequestHistory } from "../client/src/request-history.js";
@@ -36,7 +36,7 @@ function faucetModule() {
       if (name === "react") return React;
       if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
-      if (name.includes("get-coins")) return { discoverFaucetActions() {} };
+      if (name.includes("get-coins")) return { dailyClaimsOff, discoverFaucetActions() {} };
       if (name.includes("faucet-providers")) return faucetProviders;
       if (name.includes("faucet-attempts")) return attempts;
       if (name.includes("faucet-asks")) return helpers;
@@ -2747,7 +2747,7 @@ test("back from a sign-in the ask goes on: its tokens are fetched and the first 
     assert.ok(!("resume" in storedRows(app.storage)[0]));
     assert.equal(storedRows(app.storage)[0].step, null);
     // Tomorrow's token is kept; GitHub is not offered again meanwhile.
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"], daily: true });
     await app.history(received("claim-coin", 9));
     await app.settle();
     assert.equal(app.state().ask, null, "the payment settles the ask");
@@ -2769,7 +2769,7 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
     // Not a sign-in's refusal: the pane shows why under the sign-in's name.
     assert.notEqual(app.state().ask.refused, true);
     assert.notEqual(storedRows(app.storage)[0].refused, true);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"], daily: true });
     // Claimed again from the pane: the sign-in's own ask, with no sign-in
     // and no navigation, for what a first claim pays.
     answer = [200, "paid"];
@@ -2779,7 +2779,7 @@ test("a claim the faucet could not pay fails the ask and keeps its token to clai
     assert.deepEqual([ask.state, ask.provider, ask.claim, ask.amount], ["queued", "github", true, 800]);
     assert.deepEqual(app.navigations, []);
     assert.equal(attempts.readFaucetAttempt(tabSession), null);
-    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: false, first: false, provider: null, enrolled: true, signable: ["x"], tokens: {}, covered: ["github"], daily: true });
     // Nothing left today: a further claim says so and asks nothing.
     const calls = api.calls.length;
     await app.ask({ claim: true });
@@ -2856,7 +2856,7 @@ test("a sign-in that returns to no ask of this tab's has its tokens fetched to c
     assert.equal(app.state().ask.attempt, newer.attempt);
     assert.equal(app.state().ask.state, "asked", "the newer ask is not claimed for by this sign-in");
     assert.equal(app.state().notice.title, "Signed in");
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"], daily: true });
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/redeem")), [], "nothing is claimed without an ask");
   } finally { await app.close(); }
 });
@@ -2872,7 +2872,7 @@ test("a wallet opened after the page loads then fetches the tokens it has on rec
     await app.activate();
     await app.settle();
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")).map((call) => call.body.tokens), ["ask:github:3", "ask:x:3"]);
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"], daily: true });
   } finally { await app.close(); }
 });
 
@@ -2958,7 +2958,7 @@ test("a sign-in that returns before the faucet's status is known still has its t
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")), []);
     await app.offers(withTokens);
     await app.settle();
-    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
+    assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"], daily: true });
   } finally { await app.close(); }
 });
 

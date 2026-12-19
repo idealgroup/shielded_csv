@@ -497,6 +497,12 @@ pub struct FaucetSection {
     /// What an enrolment's first token pays, on any day of the campaign
     /// (default: `amount`).
     pub first_amount: Option<u64>,
+    /// Whether a day's claim token is paid (default true). False: `/redeem`
+    /// refuses day tokens with `paused` and keeps them unspent; first
+    /// tokens, sign-ins and issuance are unchanged, so it can be turned off
+    /// and on again on a running campaign with a restart, and tokens held
+    /// for later days work again once it is back on.
+    pub daily_claims: Option<bool>,
     /// An account must have been made before this date (`YYYY-MM-DD`), by
     /// its provider's creation date, to sign in. Unset: any account.
     pub created_before: Option<String>,
@@ -1138,6 +1144,7 @@ mod tests {
         assert!(full.faucet.campaign_days.is_some());
         assert!(full.faucet.campaign_repeat.is_some());
         assert!(full.faucet.first_amount.is_some());
+        assert!(full.faucet.daily_claims.is_some());
         assert!(full.faucet.created_before.is_some());
         assert!(full.faucet.enrolment_cap.is_some());
         assert!(full.faucet.enrolments_first_day.is_some());

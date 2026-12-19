@@ -293,6 +293,25 @@ test("direct sign-in preserves the destination and retries redemption after the 
     fifth.window.close();
   }
 
+  // With daily claims off the same key, holding only that day's token,
+  // offers a sign-in, not a claim, and shows what a first claim pays; the
+  // day's token stays kept for when daily claims come back.
+  const paused = open("", async (url, options) => {
+    if (url === `${faucet}/status`) return Response.json({ ...status, today: 101, daily_claims: false });
+    return issue(url, options) ?? assert.fail(url);
+  }, { ...saved, tokens: { issuer: faucet, held: { github: { campaign: 100, key: "day-key", day: 100, tokens: [{ day: 101, token: "day-token" }], first: true } } } });
+  try {
+    const { window } = paused;
+    await waitFor(() => button(window, "Sign in with GitHub"));
+    await delay(50);
+    assert.equal(button(window, "Claim with GitHub"), undefined);
+    assert.ok(button(window, "Sign in with X"));
+    assertPayout(window, 800);
+    assert.match(window.localStorage.getItem(kept(saved.key)), /day-token/);
+  } finally {
+    paused.window.close();
+  }
+
   // On a repeating campaign the next window's date shows once signed in for
   // the window under way, and stays after the day's claim, while later
   // days' tokens are still kept; not before any sign-in.

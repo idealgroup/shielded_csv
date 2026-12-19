@@ -4771,6 +4771,23 @@ days they missed and nothing else. The first token is what the app claims
 straight after the sign-in; it is not tied to that day so that a claim the
 faucet could not pay then (busy, or out of coins) is not lost.
 
+**Pausing daily claims.** `daily_claims = false` in `[faucet]` stops the
+faucet paying day's tokens and nothing else. `POST /redeem` answers a day's
+token `403` `paused` and releases it unspent: nothing is written to
+`spent.json` and no coin is made. First tokens are paid as before, and
+sign-ins, enrolment, token issuance, `POST /tokens` restores, the records
+and the keys are unchanged, so a wallet still gets and keeps its day tokens.
+The switch is read at start, so turning it off or on takes a faucet restart,
+and it can be done at any time in a campaign and undone: once it is back
+on, each day's token is paid on its own day again (the days it was off
+are not made up). `/status` says `daily_claims: false` while it is off, with
+`amount` still the configured daily amount. The web app then offers only a
+first token to claim, keeps day tokens for later, and says the faucet pays
+each account once ([the faucet in the web app](../web/README.md#the-faucet)).
+Changing `amount` or `campaign_days` instead is no substitute: a changed
+`campaign_days` deletes the token secret and enrolment records at the next
+start, so every account could enrol again.
+
 The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
 url` without trailing slashes. When moving its HTTP service, set `issuer` to
 the original name and change only `url` (the OAuth callback base) and `app`
