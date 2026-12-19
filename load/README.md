@@ -223,7 +223,9 @@ the node and the faucet on one host:
 
 `FAUCET=1 WEB=1 load/profile.sh spike` asks how many new wallets a second
 the services take. `WEB=1` runs `web/server.js` (`npm ci` in `web/` first)
-on `18300` with `TRUST_PROXY=loopback`, a fixed `CAPTCHA_HMAC_KEY` and
+on `18300` with `TRUST_PROXY=loopback`, `REQUEST_LIMITS=off` (with `CADDY=1`
+all of k6 is one address, whose request budget would refuse most of the
+load), a fixed `CAPTCHA_HMAC_KEY` and
 `FAUCET_WELCOME_URL` at the faucet's welcome listener. It serves a copy of
 `WEB_DIST` (default `web/dist`, a built app) from the run directory.
 Beside it runs `load/solver.mjs` on `18310` (`SOLVER_THREADS`, 4): it

@@ -908,6 +908,44 @@ enough. The browser still verifies receipt of every returned coin.
 A missing endpoint on an older faucet remains unavailable; inspection never
 falls back to `/welcome` or schedules proof delivery. This additive read-only
 contract changes no signed, keyfile, consensus, or protocol encoding.
+The app server's `POST /welcome-status` also falls under its
+[request budgets](#web-app-request-budgets).
+
+## Web app request budgets
+
+The web wallet's own server (`web/server.js`) serves the app's files and
+answers `POST /create` and `POST /welcome-retry` (wallet admission behind
+proof of work, [web app: Captcha](web/README.md#captcha)), `POST
+/welcome-status` (above), `GET /report`, `POST /report` and `POST
+/report/challenge` ([below](#report-an-issue)), and `GET /metrics` and `POST
+/metrics/<milestone>` ([web app: Metrics](web/README.md#metrics)). Every
+request it receives first takes a token from per-client token buckets
+(`requestBudget` in `web/create-handler.js`), each counted at the client's address (an IPv4
+address or IPv6 `/64`) and its network (an IPv4 `/24` or IPv6 `/48`); a
+request must fit both tiers of every budget that covers it:
+
+| Budget | Covers | Address: burst, refill | Network: burst, refill |
+|---|---|---|---|
+| General | every request | 600, 2/s | 2400, 8/s |
+| Admission | `POST /create`, `POST /welcome-retry`, `POST /welcome-status`, `POST /report`, `POST /report/challenge` | 60, 60/min | 240, 240/min |
+| Milestones | `POST /metrics/<anything>` | 20, 20/hour | 100, 100/hour |
+
+A request that does not fit is answered `429 { "error": "busy", "retry_after":
+s }` with `Retry-After: s`, `s` the whole seconds (at least 1) until it would,
+before its body is read or its handler runs, so a refused milestone post is
+not counted. A page load (a `GET` marked `Sec-Fetch-Dest: document`, or with
+no such mark one that accepts `text/html`) is answered the same `429` and
+`Retry-After` with a short HTML page and `Refresh: s`, so the browser loads
+it again by itself. For a path under `/sdk/` either answer carries
+`Access-Control-Allow-Origin: *`, so a page of another origin can read it.
+A refused request takes no token from any budget; one covered by two budgets takes from each only when both fit. The routes' own limits apply
+after these. The client is the last `X-Forwarded-For` address from a loopback
+peer under `TRUST_PROXY=loopback`, else the connection's address; under
+`TRUST_PROXY=loopback` a loopback peer with no usable forwarded address (a
+process on the host) is not limited. Buckets are kept in memory by keyed hash
+of the prefix, at most 50,000 clients per tier per budget; a client that finds
+a tier full, after buckets refilled to their burst are dropped, is not limited
+at that tier. `REQUEST_LIMITS=off` turns the budgets off.
 
 The app server's `POST /create` (a new wallet's `{ request }`) and `POST
 /welcome-retry` (a saved request, asked again) share one admission exchange
@@ -963,8 +1001,8 @@ Every answer is `Cache-Control: no-store`.
 | Route | Returns |
 |---|---|
 | `GET /report` | `{ "enabled": e, "contact": c }`: whether reports are filed, and whether a contact is kept (`REPORT_CONTACTS_FILE` is set and usable, and reports are on). |
-| `POST /report/challenge` | No body. `200 { "challenge": … }`, an ALTCHA proof-of-work challenge at a fixed level 2, signed under a key of its own (derived from `CAPTCHA_HMAC_KEY` with `report`), so a creation or welcome-status solution is not taken here, nor one of these there. `429 { "error": "busy", "retry_after": s }` with `Retry-After` past the client's share of challenges (as `/create`'s) or while challenge making is backed up; `503 { "error": "unavailable" }` when reports are off. |
-| `POST /report` | `Content-Type: application/json` (else `415`), at most 8 KiB (`413 { "error": "too_large" }` past it). Body `{ "challenge": …, "solution": …, "report": { "id", "what", "steps", "contact", "context" } }`: `id` 22–64 of `[A-Za-z0-9_-]`, required, the submission's (the form draws 128 random bits per draft), never published, since it is the receipt credential (a client never sends a reference: an unknown key); `what` 1–2,000 characters, not blank; `steps` up to 2,000; `contact` up to 200; `context` any of `build` (hex, ≤ 40), `network` (`main`, `staging` or `local`), `screen` (`[a-z-]`, ≤ 40), `user_agent` (printable, no backtick, ≤ 300), `language` (`[A-Za-z0-9-]`, ≤ 35). `200 { "issue": n, "contact": "saved" \| "failed" \| "none" }`, the new issue's number and whether the contact was kept (`none`: none given, or none kept). `challenge` and `solution` may be left out of a send that only asks after its id (the form's Check status): an `id` already filed in the last day (the newest 10,000 kept, in memory) with the same issue and contact gets that first answer again, before any limit or challenge check, without filing; one being filed waits for its answer, as does one whose send arrives while another of it is being verified. A filing GitHub refused is not remembered. One whose outcome is unknown (GitHub not answering, a timeout or a `5xx` after the create was sent) answers `503 { "error": "unknown" }`, keeps its place under the limits and is remembered as unknown, likewise for a day; it is never filed again. A later send of it (no challenge needed) lists the issues the GitHub App's bot opened (`<slug>[bot]`, from `GET /app`) updated since a little before the attempt, labels aside, and one whose body's generated `Reference` row (in the Context table, outside every fenced block of reporter text) holds the id's reference is its issue: `200` then, the contact saved. When none is listed, or GitHub cannot be asked, `503 { "error": "unknown" }` again. Once the id is forgotten (a day, the 10,000 newest, a restart) a send of it is a new submission, which may file a second issue. `400 { "error": "invalid" }` for an `id` filed or being filed with another issue or contact, for any other key at any level, a field of another type or past its limit; a `context` value failing its pattern is dropped, not refused. `400 { "error": "challenge" }` without an unexpired solved report challenge, or with one already spent (each nonce counts once). `429 { "error": "rate_limited" }` with `Retry-After` past a client's 5 reports an hour or 20 a day (`REPORT_HOURLY`, `REPORT_DAILY`, whole numbers ≥ 1; another value falls back to the default with a log line naming it). `503 { "error": "unavailable" }` when reports are off, after 100 issues in the UTC day (`REPORT_DAILY_TOTAL`, ≥ 0; 0 takes none), when GitHub refuses or cannot be reached (a refused report counts against no limit; one of unknown outcome holds its place), or when the store of spent nonces is full. |
+| `POST /report/challenge` | No body. `200 { "challenge": … }`, an ALTCHA proof-of-work challenge at a fixed level 2, signed under a key of its own (derived from `CAPTCHA_HMAC_KEY` with `report`), so a creation or welcome-status solution is not taken here, nor one of these there. `429 { "error": "busy", "retry_after": s }` with `Retry-After` past the client's [request budget](#web-app-request-budgets) or its share of challenges (as `/create`'s) or while challenge making is backed up; `503 { "error": "unavailable" }` when reports are off. |
+| `POST /report` | `Content-Type: application/json` (else `415`), at most 8 KiB (`413 { "error": "too_large" }` past it). Body `{ "challenge": …, "solution": …, "report": { "id", "what", "steps", "contact", "context" } }`: `id` 22–64 of `[A-Za-z0-9_-]`, required, the submission's (the form draws 128 random bits per draft), never published, since it is the receipt credential (a client never sends a reference: an unknown key); `what` 1–2,000 characters, not blank; `steps` up to 2,000; `contact` up to 200; `context` any of `build` (hex, ≤ 40), `network` (`main`, `staging` or `local`), `screen` (`[a-z-]`, ≤ 40), `user_agent` (printable, no backtick, ≤ 300), `language` (`[A-Za-z0-9-]`, ≤ 35). `200 { "issue": n, "contact": "saved" \| "failed" \| "none" }`, the new issue's number and whether the contact was kept (`none`: none given, or none kept). `challenge` and `solution` may be left out of a send that only asks after its id (the form's Check status): an `id` already filed in the last day (the newest 10,000 kept, in memory) with the same issue and contact gets that first answer again, before any of the route's own limits or challenge check (the request budgets still apply), without filing; one being filed waits for its answer, as does one whose send arrives while another of it is being verified. A filing GitHub refused is not remembered. One whose outcome is unknown (GitHub not answering, a timeout or a `5xx` after the create was sent) answers `503 { "error": "unknown" }`, keeps its place under the limits and is remembered as unknown, likewise for a day; it is never filed again. A later send of it (no challenge needed) lists the issues the GitHub App's bot opened (`<slug>[bot]`, from `GET /app`) updated since a little before the attempt, labels aside, and one whose body's generated `Reference` row (in the Context table, outside every fenced block of reporter text) holds the id's reference is its issue: `200` then, the contact saved. When none is listed, or GitHub cannot be asked, `503 { "error": "unknown" }` again. Once the id is forgotten (a day, the 10,000 newest, a restart) a send of it is a new submission, which may file a second issue. `400 { "error": "invalid" }` for an `id` filed or being filed with another issue or contact, for any other key at any level, a field of another type or past its limit; a `context` value failing its pattern is dropped, not refused. `400 { "error": "challenge" }` without an unexpired solved report challenge, or with one already spent (each nonce counts once). `429 { "error": "busy", "retry_after": s }` with `Retry-After` past the client's [request budget](#web-app-request-budgets). `429 { "error": "rate_limited" }` with `Retry-After` past a client's 5 reports an hour or 20 a day (`REPORT_HOURLY`, `REPORT_DAILY`, whole numbers ≥ 1; another value falls back to the default with a log line naming it). `503 { "error": "unavailable" }` when reports are off, after 100 issues in the UTC day (`REPORT_DAILY_TOTAL`, ≥ 0; 0 takes none), when GitHub refuses or cannot be reached (a refused report counts against no limit; one of unknown outcome holds its place), or when the store of spent nonces is full. |
 
 The issue is built by `web/client/src/report-format.js`, which the form's
 review uses too, so the reporter sees exactly what is published: title

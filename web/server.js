@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { isIP } from "node:net";
 import http from "node:http";
 import https from "node:https";
-import { MAX_LEVEL, busy, challengeLimiter, createAdmissionHandler, json } from "./create-handler.js";
+import { MAX_LEVEL, busy, busyAnswer, challengeLimiter, createAdmissionHandler, json, requestBudget } from "./create-handler.js";
 import { watchIntel } from "./ip-intel.js";
 import { createContactStore, createReportHandler, gitHubFromEnv } from "./report-handler.js";
 import fs from "node:fs";
@@ -34,7 +34,8 @@ const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
 
 // Onboarding metrics: how many wallets reached each milestone, per UTC day
 // (`{ "2026-11-05": { "wallet_created": 3 } }`), and nothing else: no
-// address, header or body is read or kept. Saved whole at most once a second
+// address, header or body is kept (the request budgets, below, hold only a
+// keyed hash of the client's prefix, in memory). Saved whole at most once a second
 // after a count, and on SIGTERM or SIGINT, to a temporary file renamed over
 // the last.
 const MILESTONES = ["wallet_created", "first_coin_received", "first_payment_sent", "backup_restored"];
@@ -475,8 +476,25 @@ const handler = async (req, res) => {
   }
 };
 
+// Every request's client takes a token from its budgets (create-handler.js)
+// before any body is read, file looked up or handler run; a spent budget is
+// answered `busy` (a page load with a page that loads itself again), and a
+// refused milestone post is not counted.
+// `REQUEST_LIMITS=off` turns the budgets off.
+const budgetWait = requestBudget({
+  enabled: process.env.REQUEST_LIMITS !== "off",
+  trustProxy: process.env.TRUST_PROXY === "loopback",
+});
+
 async function route(req, res) {
   const requestUrl = new URL(req.url, "http://localhost");
+  const wait = budgetWait(req, requestUrl.pathname);
+  if (wait) {
+    // As on the files themselves (serveStatic) and their 404: without the
+    // header a page of another origin sees a failed request, not a 429.
+    if (requestUrl.pathname.startsWith("/sdk/")) res.setHeader("Access-Control-Allow-Origin", "*");
+    return busyAnswer(req, res, wait);
+  }
   // This hour's and the last hour's admission counts (create-handler.js,
   // `stats`), for the operator's monitor: aggregate, never an address.
   if (req.method === "GET" && requestUrl.pathname === "/metrics/admission") {
