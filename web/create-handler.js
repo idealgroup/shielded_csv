@@ -183,12 +183,13 @@ export function busy(res, seconds) {
 
 // `overloaded` says the server has more challenges waiting to be made than it
 // makes in a couple of seconds: everyone is then told to wait (`busy`) rather
-// than held until their requests time out. `welcomePaid(request)` asks the
-// faucet, read-only, whether it has paid `request` (true or false; it throws
-// when the faucet cannot be asked): a client at its caps may still retry a
-// welcome it was paid, to recover its proof, and is looked up once it has
-// solved the retry's challenge.
-export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, createChallenge, trustProxy = false, now = Date.now, intel = () => ({ flagged: false, asn: null }), overloaded = () => false, welcomePaid = async () => false }) {
+// than held until their requests time out. `welcomeKnown(request)` asks the
+// faucet, read-only, whether it has paid `request` or holds its welcome in
+// its queue (true or false; it throws when the faucet cannot be asked): a
+// client at its caps may still retry a welcome it was paid, to recover its
+// proof, or one still queued, and is looked up once it has solved the
+// retry's challenge.
+export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, createChallenge, trustProxy = false, now = Date.now, intel = () => ({ flagged: false, asn: null }), overloaded = () => false, welcomeKnown = async () => false }) {
   const addressKey = crypto.randomBytes(32);
   const challengeWait = challengeLimiter();
   // Per tier (the address tiers, then the operator's): keyed prefix →
@@ -375,10 +376,10 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
       }
     }
     // A capped client's retry the server does not know, its challenge
-    // solved: a welcome the faucet has paid goes on as a recovery, any other
-    // would be a new payout and is refused.
+    // solved: a welcome the faucet has paid or still has queued goes on as a
+    // recovery, any other would be a new payout and is refused.
     if (unknown) {
-      const known = await welcomePaid(body.request).then(Boolean, () => null);
+      const known = await welcomeKnown(body.request).then(Boolean, () => null);
       if (known === null) return json(res, 200, { welcome: false, error: "unavailable" });
       if (!known) return limited();
       recovering = true;

@@ -605,6 +605,9 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./get-coins.js") return { createFaucetActions, createTokenStore, windowOf, inspectFaucetPayment: async request => {
         if (!faucet?.inspect) throw new Error("Faucet status unavailable");
         return faucet.inspect(request);
+      }, readFaucetStatus: async request => {
+        if (!faucet?.status) throw new Error("Faucet status unavailable");
+        return faucet.status(request);
       } };
       if (name === "./use-request-payments.js") return require("../client/src/use-request-payments.js");
       if (name === "./wallet-metadata.js") return require("../client/src/wallet-metadata.js");
@@ -3737,6 +3740,36 @@ test("real App faucet: Retry says nothing when the faucet tab did not open", asy
     assert.equal(app.faucetPages.length, 1);
     assert.doesNotMatch(app.host.textContent, /Faucet opened in a new tab/);
   } finally { await app.close(); }
+});
+
+// A welcome the faucet says it still has queued may be held to be paid in a
+// batch, so one asked minutes ago still reads Queued and says how long it
+// can take. One the faucet has lost, or cannot say of, and a sign-in's
+// claim, which is not asked about, read No payment yet after three minutes.
+test("real App faucet: a welcome the faucet holds says it can take up to about 15 minutes; others stall after three", async () => {
+  const created = new Date(Date.now() - 5 * 60_000).toISOString();
+  const welcome = (attempt) => ({ ...request("faucet-wallet-a", "", 5), provider: null, attempt });
+  for (const [row, status, state, note] of [
+    [welcome("held-welcome"), async () => ({ payment_coins: [], queued: true }), /Queued/, /Welcomes are paid in batches and can take up to about 15 minutes\. Retry if it does not arrive/],
+    [welcome("lost-welcome"), async () => ({ payment_coins: [], queued: false }), /No payment yet/, /The payment hasn't arrived yet/],
+    [welcome("unchecked-welcome"), null, /No payment yet/, /The payment hasn't arrived yet/],
+    [{ ...request("faucet-wallet-a", "", 100), provider: "github", claim: true, attempt: "late-claim" }, null, /No payment yet/, /The payment hasn't arrived yet/],
+  ]) {
+    // A welcome not held is asked again by itself at once; the faucet still
+    // has it, unpaid, so it stays queued (marked `auto`).
+    const app = await harness({ faucet: { status, submit: async () => ({ payment_status: "pending", payment_coins: [] }) }, seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_requests", JSON.stringify([{ ...row, faucet: true, state: "queued", before: [], created }]));
+    } });
+    try {
+      await app.activate("wallet-a");
+      await app.expand("Asked Faucet");
+      assert.match(app.host.textContent, state, row.attempt);
+      assert.match(app.host.textContent, note, row.attempt);
+      if (state.source === "Queued") assert.doesNotMatch(app.host.textContent, /No payment yet|arrived yet/);
+      assert.ok(app.button("Retry"), row.attempt);
+    } finally { await app.close(); }
+  }
 });
 
 test("real App faucet: a queued sign-in opens the separate faucet page for a later claim without removal", async () => {

@@ -218,6 +218,13 @@ enrolment_cap = 1000
 enrolments_first_day = 300
 enrolments_per_day = 100
 welcome_budget = 210000
+# Bound the DA fees welcomes cost alone: a ledger block is some 420 vB
+# whatever it holds ([publisher] fees, above), so 100 a day is at most some
+# 42,000 vB a day, 42,000 sats at the fee floor. Under load one welcome
+# sigil about every 14 minutes carries everyone waiting. A claim's sigil
+# can carry them sooner, but with daily claims off (above) only first
+# claims publish one.
+welcome_sigils_per_day = 100
 
 [faucet.github]
 client_id = "GITHUB_CLIENT_ID"

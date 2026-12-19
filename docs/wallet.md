@@ -4911,7 +4911,9 @@ share is refused as if the faucet were empty, though an address already
 paid can still have its proof recovered. So with
 a genesis deposit of at least
 `welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
-welcomes cannot eat into what claims are owed. For a repeating campaign that
+welcomes cannot eat into what claims are owed. What welcomes cost in DA
+fees is bounded apart from this, by `welcome_sigils_per_day` (see
+**Welcomes** below). For a repeating campaign that
 is what one window can pay: a deposit of `n` times it lasts `n` windows, and
 after that claims and welcomes are paid only while what is left lasts.
 Nothing checks either inequality: it is the operator's to set, before the
@@ -5178,6 +5180,22 @@ which welcomes are queued: queueing one reserves its share of
 queued, if a claim leaves less than the queue needs, the queue's order
 decides which are paid first; the rest wait, and are dropped once the
 faucet can pay none.
+Each sigil costs the operator a DA fee on Bitcoin, and with the ledger's
+blocks seconds apart the last payout has nearly always landed when a welcome
+comes, so on an idle faucet each would go out alone on a sigil of its own.
+`welcome_sigils_per_day` bounds those standalone welcome sigils with a token
+bucket: it starts full at a burst of 10 and refills evenly at that many a
+day, never above 10, and each batch paid on a sigil of its own takes one
+token, given back if the batch made no coin. While no token is to spare,
+welcomes wait in the queue, and the next sigil takes all of them (up to 100):
+the bucket's next token (at 100 a day, one about every 14 minutes) or a
+claim's sigil, which is published anyway and takes no token (with
+`daily_claims = false`, as on the mainnet demo, only first claims publish
+one, so under load welcomes mostly wait for the bucket). Unset, a
+standalone batch goes out whenever the wallet can publish. The bucket is in
+memory only, and a restart starts it full. It bounds sigils, not welcomes:
+the queue still holds at most 1,000, and a flood faster than the sigils
+carry it is refused `full` once that many wait.
 The level is all the faucet is told of a client, and it is kept only with the
 queue entry, in memory. A farm spread over many addresses is asked the same
 levels as new users, so the order holds back a client making many wallets
@@ -5376,7 +5394,14 @@ wallet never got. Once a wallet has seen its welcome there is no button for
 this. Instead, a welcome ask the faucet took whose payment has not shown
 after three minutes is submitted again once by the wallet itself, through
 that route, and not a second time: a payment that never comes costs one more
-request. A sign-in's ask is not submitted again this way, because its
+request. Shortly before those three minutes are up the wallet first reads
+`/welcome-status` once: if the faucet says the welcome is still `queued`
+and names no coin, it is only waiting for a shared sigil (see **Welcomes**
+above), and the ask is held, its wait twenty minutes from when it was
+asked. Not queued (the faucet lost it, say in a restart), already paid, no
+answer, or an older faucet that does not say: the three minutes stand. What
+the check found is kept in memory only; after a reload the wallet checks
+again. A sign-in's ask is not submitted again this way, because its
 receiver is its own and the welcome route would treat it as a new wallet.
 The one try is spent once it holds the cross-tab submission lock, even if it
 then fails before its ask is saved; a try that finds another tab submitting
@@ -5413,7 +5438,8 @@ signing, keyfile, consensus, or protocol encoding.
 An ask of the faucet does not create an Activity transaction: the web wallet
 keeps it in the browser as an Asked Faucet row (Queued, Recovery requested,
 or Not queued with the reason). A queued ask whose payment has not shown
-after those three minutes, or that the wallet has already asked again by
+after three minutes (twenty for a welcome the faucet holds, and none while
+that check is under way), or that the wallet has already asked again by
 itself, reads No payment yet and says the payment has not arrived, on the
 row and on the Faucet's pane, so a stalled ask does not look like one still
 on its way; Retry stays beside it. With exact targets, `redelivering` keeps the row as Recovery

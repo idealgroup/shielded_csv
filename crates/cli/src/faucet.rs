@@ -80,7 +80,8 @@
 //!
 //! ```text
 //! POST /welcome { request, level }    202 once queued, to be paid welcome_amount
-//! POST /welcome-status { request }    exact existing payout identities; read-only
+//! POST /welcome-status { request }    exact existing payout identities and
+//!                                      whether it is queued; read-only
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
@@ -92,7 +93,19 @@
 //! cannot eat into what claims are owed. It pays at most one welcome per recipient
 //! address (a previous claim's payout to that address also counts), and bounds
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
-//! time the wallet can publish. A claim takes the first slot when present;
+//! time the wallet can publish. Each sigil costs the operator a fee on
+//! Bitcoin, and while the faucet is idle a welcome would go out alone on one
+//! of its own. With `[faucet] welcome_sigils_per_day` the standalone welcome
+//! sigils are bounded by a token bucket (`SigilBucket`): up to
+//! [`WELCOME_SIGIL_BURST`] at once, then that many a day, released evenly.
+//! While none is to spare, welcomes wait in the queue, and the next sigil
+//! carries all of them (up to [`WELCOME_BATCH`]), whether the bucket's next
+//! token or a claim's sigil, which is published anyway and spends none. A
+//! batch that makes no coin gives its token back. The bucket is kept in
+//! memory only, so a restart starts with the full burst. It bounds sigils,
+//! not welcomes: the queue still holds at most [`MAX_WELCOMES`], and a flood
+//! faster than the sigils carry it is refused as full once that many wait.
+//! A claim takes the first slot when present;
 //! the balance reserved for other waiting claims stays available. Welcomes at
 //! lower levels go first, with levels 1 to 3 treated equally. Within each
 //! rank, earlier arrivals go first. A welcome passed over moves up one level, down to 0,
@@ -200,6 +213,11 @@ const MAX_LOGINS: usize = 10_000;
 pub const MAX_WELCOMES: usize = 1_000;
 /// The most welcomes paid on one sigil.
 pub const WELCOME_BATCH: usize = 100;
+/// With `[faucet] welcome_sigils_per_day`, how many standalone welcome
+/// sigils the faucet may publish back to back (`SigilBucket`): enough that
+/// a few wallets made close together are each welcomed at once, while a
+/// steady stream soon waits for the daily rate and shares a sigil.
+pub const WELCOME_SIGIL_BURST: u64 = 10;
 /// Bound optional recovery metadata without ever returning a partial target set.
 const MAX_PAYMENT_COINS: usize = 10_000;
 const COOKIE: &str = "glass_faucet_state";
@@ -625,6 +643,10 @@ pub struct WelcomeTargets {
     /// Missing when the complete target set is too large to report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_coins: Option<Vec<String>>,
+    /// The request's welcome is in the queue now, waiting for a batch
+    /// (or in one being paid). Memory only, as the queue is: false after a
+    /// restart until the request is welcomed again.
+    pub queued: bool,
 }
 
 /// The welcome queue and the addresses the faucet's wallet has paid: its
@@ -701,6 +723,73 @@ impl Drop for ClaimReservation<'_> {
     }
 }
 
+/// One sigil's worth in a [`SigilBucket`]: a token in units of nanoseconds
+/// times sigils per day, so a refill at any whole rate is exact.
+const SIGIL: u128 = 86_400 * 1_000_000_000;
+
+/// The token bucket that bounds the standalone welcome sigils the faucet
+/// publishes, and so the Bitcoin fees welcomes alone cost, under `[faucet]
+/// welcome_sigils_per_day`. It starts full, at [`WELCOME_SIGIL_BURST`]
+/// tokens, and refills evenly at `per_day` tokens a day, never above the
+/// burst. A standalone welcome batch takes one token, and gives it back if
+/// it made no coin; with none, the welcomes stay queued for the next try,
+/// and all those queued meanwhile go out together on the next sigil. A
+/// claim's batch is published anyway and takes none. Kept in memory only:
+/// a restart starts full again.
+#[derive(Debug)]
+struct SigilBucket {
+    per_day: u64,
+    /// The tokens held, in [`SIGIL`]s.
+    held: u128,
+    /// When `held` was last brought up to date (tokio's clock, so tests
+    /// can advance it).
+    at: RecoveryInstant,
+}
+
+impl SigilBucket {
+    fn new(per_day: u64, now: RecoveryInstant) -> Self {
+        Self {
+            per_day,
+            held: Self::full(),
+            at: now,
+        }
+    }
+
+    fn full() -> u128 {
+        u128::from(WELCOME_SIGIL_BURST) * SIGIL
+    }
+
+    /// Add what has accrued since it was last brought up to date.
+    fn refill(&mut self, now: RecoveryInstant) {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos();
+        self.at = self.at.max(now);
+        let accrued = elapsed.saturating_mul(u128::from(self.per_day));
+        self.held = self.held.saturating_add(accrued).min(Self::full());
+    }
+
+    /// Take a token for a standalone welcome sigil, if one is held at `now`.
+    fn take(&mut self, now: RecoveryInstant) -> bool {
+        self.refill(now);
+        let taken = self.held >= SIGIL;
+        if taken {
+            self.held -= SIGIL;
+        }
+        taken
+    }
+
+    /// Give back a token taken for a batch that made no coin.
+    fn give_back(&mut self) {
+        self.held = self.held.saturating_add(SIGIL).min(Self::full());
+    }
+
+    /// The whole tokens held at `now`.
+    #[cfg(test)]
+    fn tokens(&mut self, now: RecoveryInstant) -> u64 {
+        self.refill(now);
+        u64::try_from(self.held / SIGIL).unwrap_or(u64::MAX)
+    }
+}
+
 /// What a welcome is first paid by, the lowest first: the proof-of-work
 /// level the app's server asked for it (`web/create-handler.js`), with
 /// levels 1 to 3 counted as one. Each batch that passes it over moves it up
@@ -769,7 +858,10 @@ impl Welcomes {
             coins.sort_unstable();
             Some(coins)
         };
-        WelcomeTargets { payment_coins }
+        WelcomeTargets {
+            payment_coins,
+            queued: self.queued.contains(&address),
+        }
     }
 
     fn receipt(
@@ -948,6 +1040,9 @@ pub struct Faucet {
     /// then counts against the new window, never adding to its budget if
     /// it fails.
     welcome_settled: AtomicU64,
+    /// With `welcome_sigils_per_day`, what bounds the standalone welcome
+    /// sigils published ([`SigilBucket`]); `None`, no bound.
+    welcome_sigils: Option<std::sync::Mutex<SigilBucket>>,
     welcomed_file: FileStorage,
     /// Welcomes queued, to be paid `welcome_amount` each by
     /// [`Self::pay_welcomes`], which `welcomed` wakes, and the addresses
@@ -1834,6 +1929,10 @@ impl Faucet {
             welcome_amount.0 > 0,
             "[faucet] welcome_amount must be above 0"
         );
+        anyhow::ensure!(
+            section.welcome_sigils_per_day != Some(0),
+            "[faucet] welcome_sigils_per_day must be above 0"
+        );
         let logins: Vec<_> = providers.iter().map(|p| p.name).collect();
         println!(
             "faucet: balance {}, {} a claim, logins {}, {}",
@@ -1892,6 +1991,9 @@ impl Faucet {
             welcome_budget: section.welcome_budget,
             welcome_spent: AtomicU64::new(welcome_spent),
             welcome_settled: AtomicU64::new(welcome_spent),
+            welcome_sigils: section.welcome_sigils_per_day.map(|per_day| {
+                std::sync::Mutex::new(SigilBucket::new(per_day, RecoveryInstant::now()))
+            }),
             welcomed_file,
             welcomes: std::sync::Mutex::new(welcomes),
             welcomed: Notify::new(),
@@ -2857,7 +2959,9 @@ impl Faucet {
     /// Pay a standalone welcome batch, up to [`WELCOME_BATCH`] on one sigil and no
     /// more than the faucet holds or today's share of `welcome_budget` has
     /// room for, unless the last payout is still landing or a claim waits to
-    /// pay. A claim can include eligible welcomes in its own batch. Those paid
+    /// pay, or, with `welcome_sigils_per_day`, no standalone welcome sigil
+    /// is to spare (`SigilBucket`). A claim can include eligible welcomes
+    /// in its own batch, spending no sigil of that budget. Those paid
     /// leave the queue, as do those that made no coin (the payment failed
     /// before any coin was made), and all of them once the faucet cannot pay
     /// one (claims took what they had reserved).
@@ -2922,6 +3026,15 @@ impl Faucet {
             }
             let slots = WELCOME_BATCH - usize::from(claim.is_some());
             let (batch, before) = guard.take_batch(slots.min(affordable).min(room));
+            // A standalone batch publishes a sigil of its own, under the
+            // sigil budget; one on a claim's sigil costs nothing more.
+            if claim.is_none()
+                && !batch.is_empty()
+                && let Some(bucket) = &self.welcome_sigils
+                && !bucket.lock().unwrap().take(RecoveryInstant::now())
+            {
+                return Ok(());
+            }
             let recipients = batch
                 .into_iter()
                 .map(|to| Recipient {
@@ -2953,6 +3066,7 @@ impl Faucet {
         let counted = self.welcome_spent.load(Ordering::Relaxed);
         if let Err(e) = self.save_welcomed(counted.saturating_add(batch)).await {
             eprintln!("faucet: could not record what welcomes pay; {count} welcomes wait: {e}");
+            self.give_back_sigil(claim.is_none());
             return self.pay_claim_alone(wallet, claim).await;
         }
         self.welcome_spent
@@ -2981,8 +3095,10 @@ impl Faucet {
             self.note_balance(wallet);
         }
         if !coins_made {
-            // No coin was made: give the batch back. If that cannot be
-            // written the count stays too high, which only pays less.
+            // No coin was made: give the batch back, and the sigil it took.
+            // If that cannot be written the count stays too high, which
+            // only pays less.
+            self.give_back_sigil(claim.is_none());
             self.welcome_spent.store(counted, Ordering::Relaxed);
             self.welcome_settled.store(counted, Ordering::Relaxed);
             if let Err(e) = self.save_welcomed(counted).await {
@@ -3003,6 +3119,14 @@ impl Faucet {
             return self.pay_claim_alone(wallet, claim).await;
         }
         result.map(|_| ())
+    }
+
+    /// Give back the token a `standalone` welcome batch took from the sigil
+    /// budget, when it made no coin; a claim's batch took none.
+    fn give_back_sigil(&self, standalone: bool) {
+        if standalone && let Some(bucket) = &self.welcome_sigils {
+            bucket.lock().unwrap().give_back();
+        }
     }
 
     async fn pay_claim_alone(
@@ -5026,6 +5150,16 @@ mod tests {
     /// whose wallet has paid one welcome request, its coin not yet final.
     /// A faucet on a network no service answers, holding one welcome.
     async fn offline_faucet(dir: &std::path::Path) -> (Faucet, Network) {
+        offline_faucet_with(dir, None, 5).await
+    }
+
+    /// [`offline_faucet`], with `welcome_sigils_per_day` and `funds` of the
+    /// test's own issuance.
+    async fn offline_faucet_with(
+        dir: &std::path::Path,
+        welcome_sigils_per_day: Option<u64>,
+        funds: u64,
+    ) -> (Faucet, Network) {
         use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
         let _ = std::fs::remove_dir_all(dir);
         let network = Network {
@@ -5050,17 +5184,283 @@ mod tests {
             app: Some("https://app.test/".into()),
             data_dir: Some(dir.to_owned()),
             welcome_addr: Some("127.0.0.1:0".into()),
+            welcome_sigils_per_day,
             ..Default::default()
         };
         let prover = NetworkProver::new(&network.consensus, None).unwrap();
         let faucet = Faucet::open(network.clone(), prover.clone(), &section, None)
             .await
             .unwrap();
-        // Funds for the one welcome: the test's own unbacked issuance, not
-        // the faucet's, which a genesis deposit funds.
-        faucet.wallet.lock().await.mint(Value(5)).await.unwrap();
-        faucet.balance.store(5, Ordering::SeqCst);
+        // Funds for the welcomes (by default one): the test's own unbacked
+        // issuance, not the faucet's, which a genesis deposit funds.
+        faucet.wallet.lock().await.mint(Value(funds)).await.unwrap();
+        faucet.balance.store(funds, Ordering::SeqCst);
         (faucet, network)
+    }
+
+    /// Payment requests of a wallet of its own, `count` of them, each paying
+    /// a fresh address.
+    async fn requests_of(network: Network, count: usize) -> Vec<PaymentRequest> {
+        use glass_wallet::storage::MemoryStorage;
+        let (mut recipient, _) = WalletService::create(
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        let mut requests = Vec::new();
+        for _ in 0..count {
+            requests.push(recipient.new_request(None, None).await.unwrap());
+        }
+        requests
+    }
+
+    /// The tokens the faucet's sigil budget holds now.
+    fn sigils_held(faucet: &Faucet) -> u64 {
+        faucet
+            .welcome_sigils
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .tokens(RecoveryInstant::now())
+    }
+
+    /// Spend every token the faucet's sigil budget holds.
+    fn spend_sigils(faucet: &Faucet) {
+        let mut bucket = faucet.welcome_sigils.as_ref().unwrap().lock().unwrap();
+        while bucket.take(RecoveryInstant::now()) {}
+    }
+
+    /// The distinct sigils the faucet's payouts so far are on.
+    async fn payout_sigils(faucet: &Faucet) -> usize {
+        let wallet = faucet.wallet.lock().await;
+        let sigils: HashSet<_> = wallet
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Sent)
+            .map(|t| t.nullifier)
+            .collect();
+        sigils.len()
+    }
+
+    /// Standalone welcome sigils: a burst of them at once, then one each
+    /// `DAY / per_day`, never more than the burst held, and one given back
+    /// is held again.
+    #[test]
+    fn the_sigil_bucket_refills_evenly_up_to_its_burst() {
+        let start = RecoveryInstant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        // 100 a day: one every 864 seconds.
+        let mut bucket = SigilBucket::new(100, start);
+        assert_eq!(bucket.tokens(start), WELCOME_SIGIL_BURST);
+        for _ in 0..WELCOME_SIGIL_BURST {
+            assert!(bucket.take(start));
+        }
+        assert!(!bucket.take(start));
+        assert!(!bucket.take(at(863)));
+        assert!(bucket.take(at(864)));
+        assert!(!bucket.take(at(864)));
+        // What accrues between whole tokens is kept: 1.5 then 0.5 more.
+        assert!(bucket.take(at(864 + 1296)));
+        assert!(!bucket.take(at(864 + 1296)));
+        assert!(bucket.take(at(864 + 1728)));
+        // A token given back is held again, never above the burst.
+        bucket.give_back();
+        assert_eq!(bucket.tokens(at(864 + 1728)), 1);
+        // A long idle time fills it to the burst and no further.
+        let later = at(864 + 1728 + 30 * DAY);
+        assert_eq!(bucket.tokens(later), WELCOME_SIGIL_BURST);
+        bucket.give_back();
+        assert_eq!(bucket.tokens(later), WELCOME_SIGIL_BURST);
+        for _ in 0..WELCOME_SIGIL_BURST {
+            assert!(bucket.take(later));
+        }
+        assert!(!bucket.take(later));
+        // A clock read out of order adds nothing.
+        assert!(!bucket.take(start));
+        assert!(!bucket.take(later));
+        // One a day: one each day.
+        let mut daily = SigilBucket::new(1, start);
+        while daily.take(start) {}
+        assert!(!daily.take(at(DAY - 1)));
+        assert!(daily.take(at(DAY)));
+    }
+
+    /// Without `welcome_sigils_per_day` welcomes have no sigil budget: a
+    /// welcome is paid on a sigil of its own as soon as it comes.
+    #[tokio::test]
+    async fn without_a_sigil_budget_a_welcome_is_paid_at_once() {
+        let dir = std::env::temp_dir().join(format!("glass-sigils-unset-{}", std::process::id()));
+        let (faucet, network) = offline_faucet(&dir).await;
+        assert!(faucet.welcome_sigils.is_none());
+        let [to] = <[_; 1]>::try_from(requests_of(network, 1).await).unwrap();
+        faucet
+            .queue_welcome_receipt(&to.encode().unwrap(), 0)
+            .unwrap();
+        faucet.pay_welcomes().await;
+        let welcomes = faucet.welcomes.lock().unwrap();
+        assert!(welcomes.queue.is_empty());
+        assert_eq!(welcomes.paid, HashSet::from([to.mailbox().0]));
+        drop(welcomes);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the sigil budget spent, welcomes wait in the queue; once a
+    /// token has accrued (a day over the rate), every welcome queued
+    /// meanwhile goes out on the one sigil.
+    #[tokio::test(start_paused = true)]
+    async fn welcomes_wait_for_a_sigil_and_then_share_one() {
+        let dir = std::env::temp_dir().join(format!("glass-sigils-wait-{}", std::process::id()));
+        let (faucet, network) = offline_faucet_with(&dir, Some(100), 15).await;
+        // The burst is there at the start: ten standalone sigils at once.
+        assert_eq!(sigils_held(&faucet), WELCOME_SIGIL_BURST);
+        spend_sigils(&faucet);
+        let requests = requests_of(network, 3).await;
+        for to in &requests {
+            faucet
+                .queue_welcome_receipt(&to.encode().unwrap(), 0)
+                .unwrap();
+        }
+        faucet.pay_welcomes().await;
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 3);
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 0);
+        assert_eq!(payout_sigils(&faucet).await, 0);
+        // A second short of the next token: still waiting.
+        let every = Duration::from_secs(DAY / 100);
+        tokio::time::advance(every - Duration::from_secs(1)).await;
+        faucet.pay_welcomes().await;
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 3);
+        // The token accrues: all three on one sigil, which spends it.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        faucet.pay_welcomes().await;
+        {
+            let welcomes = faucet.welcomes.lock().unwrap();
+            assert!(welcomes.queue.is_empty());
+            let paid: HashSet<_> = requests.iter().map(|to| to.mailbox().0).collect();
+            assert_eq!(welcomes.paid, paid);
+        }
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 15);
+        assert_eq!(payout_sigils(&faucet).await, 1);
+        assert_eq!(sigils_held(&faucet), 0);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A claim's sigil is published anyway: welcomes waiting for the sigil
+    /// budget go out on it, spending none of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_claims_sigil_carries_waiting_welcomes_without_spending_the_budget() {
+        let dir = std::env::temp_dir().join(format!("glass-sigils-claim-{}", std::process::id()));
+        let (faucet, network) = offline_faucet_with(&dir, Some(100), 20).await;
+        spend_sigils(&faucet);
+        let requests = requests_of(network, 3).await;
+        for to in &requests[..2] {
+            faucet
+                .queue_welcome_receipt(&to.encode().unwrap(), 0)
+                .unwrap();
+        }
+        let claim = Recipient {
+            to: requests[2].clone(),
+            amount: Some(Value(10)),
+            destination: None,
+            tell_sender: false,
+            intent: None,
+            attach_card: None,
+            expect: None,
+            require_unpaid: false,
+            listed: None,
+            note: None,
+        };
+        {
+            let mut wallet = faucet.wallet.lock().await;
+            // Made, though no publisher takes its sigil.
+            let _ = faucet
+                .pay_batch(&mut wallet, faucet.clock.today(), Some(claim))
+                .await;
+        }
+        {
+            let welcomes = faucet.welcomes.lock().unwrap();
+            assert!(welcomes.queue.is_empty());
+            let paid: HashSet<_> = requests.iter().map(|to| to.mailbox().0).collect();
+            assert_eq!(welcomes.paid, paid);
+        }
+        assert_eq!(payout_sigils(&faucet).await, 1);
+        assert_eq!(sigils_held(&faucet), 0);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The burst pays welcomes that come one by one each in a batch of its
+    /// own, a sigil each on a network that lands them (this offline wallet
+    /// keeps them for one), until it is spent; the next waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_burst_pays_welcomes_at_once_and_the_next_waits() {
+        let dir = std::env::temp_dir().join(format!("glass-sigils-burst-{}", std::process::id()));
+        let burst = WELCOME_SIGIL_BURST as usize;
+        let (faucet, network) = offline_faucet_with(&dir, Some(100), 5 * (burst as u64 + 1)).await;
+        let requests = requests_of(network, burst + 1).await;
+        for (n, to) in requests.iter().enumerate() {
+            faucet
+                .queue_welcome_receipt(&to.encode().unwrap(), 0)
+                .unwrap();
+            let made = faucet.wallet.lock().await.history().len();
+            faucet.pay_welcomes().await;
+            let paid = faucet.wallet.lock().await.history().len() - made;
+            let queued = faucet.welcomes.lock().unwrap().queue.len();
+            if n < burst {
+                assert_eq!((paid, queued), (1, 0), "welcome {n}");
+            } else {
+                assert_eq!((paid, queued), (0, 1), "welcome {n}");
+            }
+        }
+        assert_eq!(sigils_held(&faucet), 0);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A standalone welcome batch that makes no coin (here: a request the
+    /// wallet refuses to pay) gives its token back.
+    #[tokio::test(start_paused = true)]
+    async fn a_welcome_batch_that_makes_no_coin_gives_its_sigil_back() {
+        use glass_wallet::storage::MemoryStorage;
+        let dir = std::env::temp_dir().join(format!("glass-sigils-back-{}", std::process::id()));
+        let (faucet, network) = offline_faucet_with(&dir, Some(100), 10).await;
+        let (mut recipient, _) = WalletService::create(
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        // It asks another amount than a welcome's.
+        let refused = recipient.new_request(Some(Value(7)), None).await.unwrap();
+        faucet
+            .welcomes
+            .lock()
+            .unwrap()
+            .queue
+            .push_back((0, 0, refused));
+        faucet.pay_welcomes().await;
+        assert!(faucet.wallet.lock().await.history().is_empty());
+        assert_eq!(sigils_held(&faucet), WELCOME_SIGIL_BURST);
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 0);
+        // So does one that cannot record what it pays.
+        let to = recipient.new_request(None, None).await.unwrap();
+        faucet
+            .queue_welcome_receipt(&to.encode().unwrap(), 0)
+            .unwrap();
+        let welcomed = dir.join("wallet").join("welcomed.json");
+        let _ = std::fs::remove_file(&welcomed);
+        std::fs::create_dir_all(&welcomed).unwrap();
+        faucet.pay_welcomes().await;
+        assert!(faucet.wallet.lock().await.history().is_empty());
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 1);
+        assert_eq!(sigils_held(&faucet), WELCOME_SIGIL_BURST);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
@@ -5128,6 +5528,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn welcome_status_says_whether_a_welcome_is_queued() {
+        use glass_wallet::storage::MemoryStorage;
+        let dir = std::env::temp_dir().join(format!("glass-welcome-queued-{}", std::process::id()));
+        let (faucet, network) = offline_faucet(&dir).await;
+        faucet.balance.store(15, Ordering::SeqCst);
+        let (mut recipient, _) = WalletService::create(
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        let unknown = recipient.new_request(None, None).await.unwrap();
+        let unknown = unknown.encode().unwrap();
+        let to = recipient.new_request(None, None).await.unwrap();
+        let to = to.encode().unwrap();
+        let none = WelcomeTargets {
+            payment_coins: Some(Vec::new()),
+            queued: false,
+        };
+        assert_eq!(faucet.welcome_targets(&to), Ok(none.clone()));
+        faucet.queue_welcome_receipt(&to, 0).unwrap();
+        assert_eq!(
+            faucet.welcome_targets(&to),
+            Ok(WelcomeTargets {
+                payment_coins: Some(Vec::new()),
+                queued: true,
+            }),
+            "a welcome waiting for a batch reads as queued"
+        );
+        assert_eq!(faucet.welcome_targets(&unknown), Ok(none.clone()));
+        faucet.pay_welcomes().await;
+        let paid = faucet.welcome_targets(&to).unwrap();
+        assert!(!paid.queued, "a paid welcome is no longer queued");
+        assert_eq!(paid.payment_coins.map(|coins| coins.len()), Some(1));
+        assert_eq!(faucet.welcome_targets(&unknown), Ok(none));
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_request_under_another_key_does_not_reach_a_paid_welcome() {
         use glass_core::resource::id::PrivateKey;
         use rand::SeedableRng;
@@ -5141,7 +5582,8 @@ mod tests {
         assert_eq!(
             faucet.welcome_targets(&impostor),
             Ok(WelcomeTargets {
-                payment_coins: Some(Vec::new())
+                payment_coins: Some(Vec::new()),
+                queued: false,
             }),
             "another key's request must not read the paid welcome's coins"
         );

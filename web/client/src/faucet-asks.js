@@ -11,12 +11,58 @@ function paymentIds(transfer) {
 // held up, or its proof never reached this wallet.
 export const STALLED = 3 * 60_000;
 
-// Whether a queued ask has waited long enough to say so: past [`STALLED`],
-// or already asked again by the wallet itself (`auto`), after which nothing
-// more happens unless someone retries.
+// How long a held welcome ask waits, from when it was asked. The faucet may
+// hold welcomes to pay them together on one sigil, bounded by its
+// `welcome_sigils_per_day` (docs/wallet.md, Welcomes): at mainnet's 100 a
+// day the next comes about every 14 minutes once the burst is spent.
+export const WELCOME_STALLED = 20 * 60_000;
+
+// How long before a welcome ask's [`STALLED`] the wallet asks the faucet
+// whether it still has the welcome queued (use-faucet-asks.js), so the
+// answer is usually in before the ask would read as stalled.
+export const WELCOME_CHECK_AHEAD = 30_000;
+
+// What the wallet found when it asked the faucet about a queued welcome
+// ask, by the ask: "checking" while it asks, "held" when the faucet has the
+// welcome queued and has not paid it, "checked" otherwise (lost, paid, or
+// no answer). In memory only: nothing about it is stored, and after a
+// reload the wallet asks again.
+const welcomeChecks = new Map();
+const checkListeners = new Set();
+const checkKey = (ask) => JSON.stringify([ask?.attempt ?? null, ask?.request ?? null, ask?.created ?? null]);
+
+export const faucetAskCheck = (ask) => welcomeChecks.get(checkKey(ask)) ?? null;
+
+export function noteFaucetAskCheck(ask, state) {
+  welcomeChecks.set(checkKey(ask), state);
+  for (const listener of [...checkListeners]) listener();
+}
+
+// Hear each change of what [`faucetAskCheck`] says; returns the unsubscribe.
+export function subscribeFaucetAskChecks(listener) {
+  checkListeners.add(listener);
+  return () => checkListeners.delete(listener);
+}
+
+// Whether `ask` is a welcome the faucet says it holds in its queue.
+export const faucetAskHeld = (ask) => !ask?.provider && faucetAskCheck(ask) === "held";
+
+// How long `ask` waits before it is stalled: [`WELCOME_STALLED`] for a
+// welcome the faucet holds or is being asked about, else [`STALLED`] (a
+// welcome found lost or paid, one not asked about, a sign-in's ask, a
+// claim).
+export function faucetAskWait(ask) {
+  if (ask?.provider) return STALLED;
+  const check = faucetAskCheck(ask);
+  return check === "held" || check === "checking" ? WELCOME_STALLED : STALLED;
+}
+
+// Whether a queued ask has waited long enough to say so: past its wait
+// ([`faucetAskWait`]), or already asked again by the wallet itself
+// (`auto`), after which nothing more happens unless someone retries.
 export function faucetAskStalled(ask, now = Date.now()) {
   if (ask?.state !== "queued") return false;
-  return Boolean(ask.auto) || now - Date.parse(ask.created) >= STALLED;
+  return Boolean(ask.auto) || now - Date.parse(ask.created) >= faucetAskWait(ask);
 }
 
 export function faucetPaymentIds(transfers, address) {

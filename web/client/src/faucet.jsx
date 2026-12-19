@@ -13,10 +13,10 @@
 // so the pane offers sign-in again once it starts. While the faucet pays no
 // daily claims (`daily_claims` false), only a first token is offered and the
 // pane says the faucet pays each account once.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
 import { dailyClaimsOff, discoverFaucetActions } from "./get-coins.js";
-import { STALLED, faucetAskStalled } from "./faucet-asks.js";
+import { faucetAskStalled, faucetAskWait, subscribeFaucetAskChecks } from "./faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { formatBtc } from "./shell.jsx";
@@ -86,12 +86,18 @@ export function renewsOn(status) {
 // What the claim on offer pays: more for a sign-in's first.
 export const claimAmount = (offers, claims) => (claims?.first ? offers.amounts.first ?? offers.amounts.claim : offers.amounts.claim);
 
-// Render again when the next queued ask among `asks` becomes stalled, so
-// its wording changes without waiting for some other update.
+// Render again when the next queued ask among `asks` becomes stalled, or
+// when the wallet learns whether the faucet holds a welcome
+// (`faucetAskCheck`), so its wording changes without waiting for some
+// other update.
 export function useFaucetStalled(asks) {
   const [, tick] = useState(0);
+  // Before paint, and before the wallet's own check starts (a layout effect
+  // of the app around this), so the answer is heard and a check under way
+  // never shows the ask as stalled first.
+  useLayoutEffect(() => subscribeFaucetAskChecks(() => tick((count) => count + 1)), []);
   const due = asks.filter((entry) => entry.state === "queued" && !faucetAskStalled(entry))
-    .map((entry) => Date.parse(entry.created) + STALLED).filter(Number.isFinite);
+    .map((entry) => Date.parse(entry.created) + faucetAskWait(entry)).filter(Number.isFinite);
   const next = due.length ? Math.min(...due) : null;
   useEffect(() => {
     if (next === null) return;

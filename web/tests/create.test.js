@@ -20,20 +20,22 @@ const SMALL = 8;
 // one: a new payout for a request it has not seen, a pending one after, and
 // its backlog as `queued` (`backlog`, else the welcomes it has taken). It
 // keeps the level each was sent with. A request marked `pay`d is one it paid
-// before (redelivering), which its `/welcome-status` names a coin for.
+// before (redelivering), which its `/welcome-status` names a coin for; one
+// marked `queue`d it holds unpaid in its queue, which it says is `queued`.
 async function app(t, listener = true, env = {}) {
   let failNext = false, posts = 0, backlog = null, lookups = 0;
-  const seen = new Set(), levels = [], paidBefore = new Set();
+  const seen = new Set(), levels = [], paidBefore = new Set(), queuedBefore = new Set();
   const faucet = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
     const { request, level } = JSON.parse(body);
     if (req.url === "/welcome-status") {
       lookups++;
-      res.writeHead(200); return res.end(JSON.stringify({ payment_coins: paidBefore.has(request) ? ["ab".repeat(32)] : [] }));
+      res.writeHead(200); return res.end(JSON.stringify({ payment_coins: paidBefore.has(request) ? ["ab".repeat(32)] : [], queued: queuedBefore.has(request) }));
     }
     posts++; levels.push(level);
     if (failNext) { failNext = false; res.writeHead(503); return res.end(); }
     if (paidBefore.has(request)) { res.writeHead(202); return res.end(JSON.stringify({ queued: 0, payment_status: "redelivering", payment_coins: ["ab".repeat(32)] })); }
+    if (queuedBefore.has(request)) { res.writeHead(202); return res.end(JSON.stringify({ queued: 1, payment_status: "pending", payment_coins: [] })); }
     const status = seen.has(request) ? "pending" : "new";
     seen.add(request);
     res.writeHead(202); res.end(JSON.stringify({ queued: backlog ?? seen.size, payment_status: status, payment_coins: [] }));
@@ -66,6 +68,7 @@ async function app(t, listener = true, env = {}) {
     posts: () => posts,
     lookups: () => lookups,
     pay: (request) => { paidBefore.add(request); },
+    queue: (request) => { queuedBefore.add(request); },
     levels: () => levels,
     fail: () => { failNext = true; },
     backlog: (queued) => { backlog = queued; },
@@ -186,6 +189,12 @@ test("server: a retry that pays counts like a creation; recovery does not", asyn
   assert.deepEqual(recovered.levels, [3]);
   assert.equal(recovered.answer.payment_status, "redelivering");
   assert.ok(server.lookups() > lookups);
+  // And one the faucet still has queued, unpaid (taken before a restart of
+  // this server, say): a recovery too, not a new payout refused.
+  server.queue("queued-before");
+  const waiting = await through(server.retry, "queued-before");
+  assert.deepEqual(waiting.levels, [3]);
+  assert.equal(waiting.answer.payment_status, "pending");
 });
 
 test("server: a network counts as well as each address in it", async t => {
@@ -263,7 +272,7 @@ test("server: real work per level", async t => {
 
 // A handler with injected verification, faucet and clock, called directly.
 // `answer` is the faucet's answer, or a function of the request giving it.
-function handler({ welcomeEnabled = true, solvedOnce = async () => true, now = () => 0, intel, overloaded, welcomePaid, welcome, answer = { welcome: true, payment_status: "new" } } = {}) {
+function handler({ welcomeEnabled = true, solvedOnce = async () => true, now = () => 0, intel, overloaded, welcomeKnown, welcome, answer = { welcome: true, payment_status: "new" } } = {}) {
   let submissions = 0, challenges = 0;
   const create = createAdmissionHandler({
     welcomeEnabled,
@@ -273,7 +282,7 @@ function handler({ welcomeEnabled = true, solvedOnce = async () => true, now = (
     now,
     ...(intel ? { intel } : {}),
     ...(overloaded ? { overloaded } : {}),
-    ...(welcomePaid ? { welcomePaid } : {}),
+    ...(welcomeKnown ? { welcomeKnown } : {}),
   });
   const invoke = async (request, extra = {}, address = "127.0.0.1", retry = false) => {
     const req = Readable.from([JSON.stringify({ request, ...extra })]);
@@ -630,7 +639,7 @@ test("server: a capped client's retry recovers a welcome already taken, and only
     : seen.has(request) ? { welcome: true, payment_status: "pending" }
     : (seen.add(request), { welcome: true, payment_status: "new" });
   const { invoke, submissions, challenges } = handler({
-    answer, welcomePaid: async request => { lookedUp.push(request); return faucet(request); },
+    answer, welcomeKnown: async request => { lookedUp.push(request); return faucet(request); },
   });
   const retry = (request, extra = {}) => invoke(request, extra, "127.0.0.1", true);
   for (let i = 0; i < CAPS.address.hour; i++) assert.equal((await invoke(`w${i}`, top)).payment_status, "new");

@@ -33,8 +33,11 @@ export async function busyRetry(ask) {
 // Reading exact sender history neither admits another payment nor asks for
 // proof redelivery. The public proxy requires its own captcha; inject the
 // existing worker solver so this helper does not depend on browser setup.
-// An older server can lack this additive endpoint.
-export async function inspectFaucetPayment(request, url = "/welcome-status", solveChallenge) {
+// An older server can lack this additive endpoint. The answer: the exact
+// coins paid (`payment_coins`, left out when unknown or malformed) and,
+// where the faucet says so, whether the welcome is `queued` now (an older
+// faucet does not).
+export async function readFaucetStatus(request, url = "/welcome-status", solveChallenge) {
   const lookup = async (solved) => {
     const { res, answer } = await busyRetry(async () => {
       const res = await fetch(url, {
@@ -53,6 +56,13 @@ export async function inspectFaucetPayment(request, url = "/welcome-status", sol
     if (answer?.challenge) throw new Error("Could not verify the faucet lookup challenge. Retry welcome to reconcile its proof.");
   }
   const { payment_coins } = faucetReceipt(answer);
+  return { ...(payment_coins ? { payment_coins } : {}), ...(typeof answer?.queued === "boolean" ? { queued: answer.queued } : {}) };
+}
+
+// The exact coins paid to `request`, through [`readFaucetStatus`]; throws
+// when the faucet names none.
+export async function inspectFaucetPayment(request, url = "/welcome-status", solveChallenge) {
+  const { payment_coins } = await readFaucetStatus(request, url, solveChallenge);
   if (!payment_coins?.length) throw new Error("The faucet did not identify this payment. Retry welcome to reconcile its proof.");
   return payment_coins;
 }
