@@ -245,9 +245,12 @@ impl Nodes {
 /// The first of the mock provider's accounts too new for the faucet.
 const YOUNG: u64 = 9_000;
 
+/// The mock provider's account whose user info it refuses (403).
+const REFUSED: u64 = 7_403;
+
 /// A mock OAuth provider: `/authorize` signs in whoever `user` names at
 /// once, `/token` checks the PKCE verifier against the challenge, and
-/// `/user` answers GitHub's way.
+/// `/user` answers GitHub's way, refusing [`REFUSED`]'s.
 #[derive(Clone, Default)]
 struct Provider {
     /// Code → (user, PKCE challenge).
@@ -309,10 +312,13 @@ fn provider_router(provider: Provider) -> Router {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap();
                 let user = user.parse::<u64>().unwrap();
+                if user == REFUSED {
+                    return (StatusCode::FORBIDDEN, Json(serde_json::json!({"title": "Forbidden"}))).into_response();
+                }
                 // Accounts from YOUNG on were made after today; the rest
                 // long ago.
                 let created = if user >= YOUNG { "2999-01-01T00:00:00Z" } else { "2020-01-01T00:00:00Z" };
-                Json(serde_json::json!({"id": user, "created_at": created, "login": "someone"}))
+                Json(serde_json::json!({"id": user, "created_at": created, "login": "someone"})).into_response()
             }),
         )
         .with_state(provider)
@@ -628,7 +634,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"]})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "last_verified": null}}}})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -1211,6 +1217,113 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
             .await
             .is_err()
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// `/status` counts how sign-ins ended at each provider since the faucet
+/// started: verified when the provider gave the account, whatever the
+/// campaign answers; failed when its user info was refused; denied when the
+/// user turned it away. A callback with no login on record counts nothing.
+#[tokio::test]
+async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-sign-ins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        campaign_start: Some(date(today())),
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+        },
+        ..Default::default()
+    };
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), PROVER, &section, None)
+            .await
+            .unwrap(),
+    );
+    let router = glass_cli::faucet::router(faucet);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        faucet: url,
+    };
+    let sign_ins = |status: serde_json::Value| status["sign_ins"].clone();
+
+    // Nothing yet, for the one provider configured.
+    let status = sign_ins(browser.status().await);
+    let since = status["since"].as_u64().unwrap();
+    assert!(since >= started, "{since} < {started}");
+    assert_eq!(
+        status["providers"],
+        serde_json::json!({
+            "github": {"verified": 0, "failed": 0, "denied": 0, "last_verified": null}
+        })
+    );
+
+    // Verified, then verified again for an account the campaign has
+    // already enrolled: both are the provider's word on the account.
+    let first = wallet(&nodes.network).await;
+    assert_eq!(
+        browser.join(&first, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let second = wallet(&nodes.network).await;
+    assert_eq!(
+        browser.join(&second, 1).await,
+        "https://app.test/?faucet=claimed"
+    );
+    // The provider refuses the user info: failed.
+    let third = wallet(&nodes.network).await;
+    assert_eq!(
+        browser.join(&third, REFUSED).await,
+        "https://app.test/?faucet=failed"
+    );
+    // The user turns the provider away: denied, which is no failure.
+    let asked = browser.requests(&third).await;
+    let (cookie, callback) = browser.sign_in(&asked, 2).await;
+    let state = callback.split("state=").nth(1).unwrap();
+    let denied = format!(
+        "{}/callback/github?error=access_denied&state={state}",
+        browser.faucet
+    );
+    assert_eq!(
+        browser.finish(&denied, &cookie).await,
+        "https://app.test/?faucet=denied"
+    );
+    // Its record is used, so the same callback again counts nothing.
+    assert_eq!(
+        browser.finish(&denied, &cookie).await,
+        "https://app.test/?faucet=expired"
+    );
+
+    let status = sign_ins(browser.status().await);
+    assert_eq!(status["since"], since);
+    let github = &status["providers"]["github"];
+    assert_eq!(github["verified"], 2);
+    assert_eq!(github["failed"], 1);
+    assert_eq!(github["denied"], 1);
+    let last = github["last_verified"].as_u64().unwrap();
+    assert!(last >= since, "{last} < {since}");
+    assert_eq!(status["providers"].as_object().unwrap().len(), 1);
+
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
