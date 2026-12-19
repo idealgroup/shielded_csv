@@ -271,6 +271,24 @@ async function welcome(request, level) {
   }
 }
 
+// Whether the faucet has paid `request` (create-handler.js asks, for a retry
+// from a client at its welcome caps): its read-only `/welcome-status` names
+// a coin paid to the request's mailbox, or leaves the list out as too long
+// to give. An empty list is no payment, or one queued and not yet paid,
+// which this cannot tell apart; a request the faucet cannot pay is none.
+// Throws when the faucet cannot be asked.
+async function welcomePaid(request) {
+  const res = await fetch(welcomeStatusUrl(), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request }), signal: AbortSignal.timeout(5000),
+  });
+  const value = await res.json().catch(() => null);
+  if (res.status === 400 && value?.error === "request") return false;
+  if (!res.ok || typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("unavailable");
+  const coins = value.payment_coins;
+  return coins === undefined || (Array.isArray(coins) && coins.length > 0);
+}
+
 // Each inspection needs fresh proof of work, bound to this request. This
 // does not authenticate wallet ownership or touch free creates, admission,
 // or proof delivery. JSON POST avoids requests in URLs; no CORS preflight
@@ -317,11 +335,13 @@ async function welcomeStatus(req, res) {
 // may be made, `welcome` whether the faucet queued its welcome, else
 // `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
 // `/welcome-retry` uses the same exchange, always requiring a challenge
-// rather than consuming a free creation.
+// rather than consuming a free creation. A client at its welcome caps is
+// answered `{ welcome: false, error: "limit" }` instead.
 const create = createAdmissionHandler({
   welcomeEnabled: Boolean(WELCOME_URL),
   solvedOnce,
   welcome,
+  welcomePaid,
   createChallenge: (level) => captchaChallenge(CAPTCHA_KEY, { level }, level),
   trustProxy: process.env.TRUST_PROXY === "loopback",
   overloaded,

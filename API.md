@@ -879,6 +879,30 @@ A missing endpoint on an older faucet remains unavailable; inspection never
 falls back to `/welcome` or schedules proof delivery. This additive read-only
 contract changes no signed, keyfile, consensus, or protocol encoding.
 
+The app server's `POST /create` (a new wallet's `{ request }`) and `POST
+/welcome-retry` (a saved request, asked again) share one admission exchange
+([web app: Captcha](web/README.md#captcha)): `200 { "challenge": … }` to solve
+and send back as `{ challenge, solution, request }`; `200 { "welcome": true,
+"payment_status", "payment_coins" }` once the faucet took the welcome; `200 {
+"welcome": false, "error" }` when it was refused, `error` one of `request`,
+`empty`, `full` and `unavailable` (the faucet's) or `limit` (the app
+server's own: the client, by address, network or, for a hosting, VPN or Tor
+address, operator, is at its hourly or daily cap of new welcomes; `/create`
+answers it before any challenge is made or checked); `429 { "error": "busy",
+"retry_after" }` past the client's share of challenges; `415` for any other
+body than JSON; `400 { "welcome": false, "error": "request" }` for a retry
+with no request. `GET /welcome-retry` answers `{ "enabled" }`, whether there
+is a faucet. A capped client's `/welcome-retry` is given the challenge
+all the same, and recovers the proof of a request the faucet already took:
+one this server had it accept in the current or previous UTC day, or one
+`/welcome-status` says it paid, looked up once the challenge is solved. Any
+other is then answered `limit`, or `unavailable` when the faucet cannot be
+asked. A repeated initial `/create` request gets its first
+answer, caps or not. Without a faucet there are no caps: `/create` answers an
+admitted request `{ "welcome": false, "error": "disabled" }`, the browser
+mints the wallet's coins, and `/welcome-retry` answers `503 { "welcome": false,
+"error": "disabled" }`.
+
 ## Report an issue
 
 The web wallet's own server (`web/server.js`, the wallet's origin) takes
