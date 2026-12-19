@@ -394,7 +394,11 @@ config:
 
   Blocks reach the DA layer afterwards in **batches**
   (`crates/core/src/ledger/batch.rs`). The flush loop checks every
-  `[publisher] interval` seconds (five in the shipped configs). It packs consecutive unposted
+  `[publisher] interval` seconds (five in the shipped demo and staging
+  configs; 300 on mainnet, where each batch pays some 200 vB of commit and
+  reveal in real bitcoin and Bitcoin blocks are about ten minutes apart, so
+  a shorter interval buys no earlier confirmation). Sequencing and
+  preconfirmation do not wait on it. It packs consecutive unposted
   blocks into as many batches as needed, each at most 360,000 bytes. One
   flush sends those batches in ordinal order while earlier batches can still
   be awaiting confirmation. A lost batch is posted again byte for byte.
