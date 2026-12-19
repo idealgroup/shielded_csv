@@ -69,6 +69,10 @@ class Fake:
         self.tg_drip_refusal = False  # a 401 whose body comes a byte every 0.1 s
         # The faucet's /status (/f/status): what the digest counts.
         self.welcomed, self.welcome_amount, self.enrolled, self.campaign = 20, 2, 5, 100
+        # Its sign_ins: provider -> (verified, failed, denied); None: a faucet
+        # released before them, which gives none.
+        self.sign_ins = None
+        self.sign_ins_since = 1000
 
     def set_blocks(self, states):
         """states[i] is ledger block i + first's state."""
@@ -156,9 +160,15 @@ def handler(fake):
                                          'sequencing': fake.sequencing,
                                          'publication': fake.publication()})
             if path == '/f/status':
-                return self.answer(200, {'amount': 230, 'welcome_amount': fake.welcome_amount,
-                                         'welcomed': fake.welcomed, 'enrolled': fake.enrolled,
-                                         'campaign': {'start': fake.campaign, 'days': 7}})
+                status = {'amount': 230, 'welcome_amount': fake.welcome_amount,
+                          'welcomed': fake.welcomed, 'enrolled': fake.enrolled,
+                          'campaign': {'start': fake.campaign, 'days': 7}}
+                if fake.sign_ins is not None:
+                    status['sign_ins'] = {'since': fake.sign_ins_since, 'providers': {
+                        name: {'verified': verified, 'failed': failed, 'denied': denied,
+                               'last_verified': fake.sign_ins_since if verified else None}
+                        for name, (verified, failed, denied) in fake.sign_ins.items()}}
+                return self.answer(200, status)
             if path == '/x/pending':
                 return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
                                          'in_flight': None, 'additional_in_flight': [],
@@ -1327,10 +1337,13 @@ class MainnetMonitor(unittest.TestCase):
         self.assertNotIn('TOPIC_ID', result.stderr)
 
     def digest_due(self, seconds=3600):
-        """Move the digest's window back, as if `seconds` had passed."""
+        """Move the digest's window back, and the readings of the faucet's
+        sign-in counters with it, as if `seconds` had passed."""
         path = self.state / 'state.json'
         state = json.loads(path.read_text())
         state['digest']['since'] -= seconds
+        for sample in state['sign_ins']:
+            sample[0] -= seconds
         path.write_text(json.dumps(state))
 
     def test_digest_counts_wallets_sign_ins_blocks_and_spend(self):
@@ -1345,7 +1358,7 @@ class MainnetMonitor(unittest.TestCase):
         self.digest_due()
         text = self.sent()
         self.assertIn('[test net] DIGEST past 60 min: 4 new wallets (14 in all); '
-                      '3 GitHub/X sign-ins (8 this campaign); 2 ledger blocks (5 in all); '
+                      '3 enrolled by GitHub/X sign-in (8 this campaign); 2 ledger blocks (5 in all); '
                       'publisher spent 15,000 sats and received 500,000 (15,000 spent since ', text)
         self.assertIn('; balance 2,485,000 sats, about 6.9 days at the rate of the last 1 h', text)
         self.assertIsNone(self.sent(), 'the next window has just begun')
@@ -1353,7 +1366,7 @@ class MainnetMonitor(unittest.TestCase):
         self.fake.enrolled, self.fake.campaign = 2, 107
         self.digest_due()
         text = self.sent()
-        self.assertIn('0 new wallets (14 in all); GitHub/X sign-ins: 2 this campaign; '
+        self.assertIn('0 new wallets (14 in all); enrolled by GitHub/X sign-in: 2 this campaign; '
                       '0 ledger blocks (5 in all); publisher spent 0 sats (15,000 spent since ', text)
         self.assertIn('about 13.8 days at the rate of the last 2 h', text)
 
@@ -1411,6 +1424,147 @@ class MainnetMonitor(unittest.TestCase):
         text = self.sent()
         self.assertIn('ALERT endpoint', text)
         self.assertIn('DIGEST past 60 min', text)
+
+    def age_sign_ins(self, seconds):
+        """Move the readings of the faucet's sign-in counters back, as if
+        `seconds` had passed since each."""
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        for sample in state['sign_ins']:
+            sample[0] -= seconds
+        path.write_text(json.dumps(state))
+
+    def test_failing_sign_ins_alert_stay_through_a_quiet_window_and_resolve(self):
+        self.fake.sign_ins = {'github': (0, 0, 0), 'x': (0, 0, 0)}
+        first = self.run_monitor()
+        self.assertIn('skip sign-in x: not judged this run: no two readings', first.stdout)
+        self.assertEqual(self.fake.posts, [])
+        # Two failures are not enough, whoever else signed in.
+        self.fake.sign_ins = {'github': (0, 0, 0), 'x': (0, 2, 0)}
+        self.assertIsNone(self.sent())
+        # Five failures against one verified, in the window.
+        self.fake.sign_ins = {'github': (4, 0, 0), 'x': (1, 5, 0)}
+        self.assertEqual(self.sent(), '[test net] ALERT sign-in x: X sign-in failing: '
+                                      '5 failed, 1 verified in the last 60 min')
+        # No sign-in at all for an hour (night): the alert stands.
+        self.age_sign_ins(7200)
+        self.run_monitor()
+        quiet = self.run_monitor()
+        self.assertIn('skip sign-in x: not judged this run: no X sign-in in the last 60 min', quiet.stdout)
+        self.assertIn('ok   sign-in github', quiet.stdout)
+        self.assertEqual(len(self.fake.posts), 1)
+        # Failures with none verified keep it failing.
+        self.fake.sign_ins = {'github': (4, 0, 0), 'x': (1, 6, 0)}
+        self.assertIn('FAIL sign-in x: X sign-in failing: 1 failed, 0 verified', self.run_monitor().stdout)
+        self.assertEqual(len(self.fake.posts), 1, 'no reminder before MONITOR_REPEAT_SECONDS')
+        # A verified sign-in in a window the rule no longer holds in.
+        self.age_sign_ins(7200)
+        self.run_monitor()
+        self.fake.sign_ins = {'github': (4, 0, 0), 'x': (3, 6, 0)}
+        self.assertIn('[test net] RESOLVED sign-in x (failing since ', self.sent())
+
+    def test_sign_ins_failing_less_than_the_rule_never_alert(self):
+        self.fake.sign_ins = {'x': (0, 0, 0)}
+        self.run_monitor()
+        # As many verified as failed, and any number cancelled.
+        self.fake.sign_ins = {'x': (3, 3, 40)}
+        result = self.run_monitor()
+        self.assertIn('ok   sign-in x', result.stdout)
+        self.assertEqual(self.fake.posts, [])
+        # Fewer failures than the minimum, none verified.
+        self.fake.sign_ins = {'x': (3, 3, 40)}
+        self.age_sign_ins(7200)
+        self.run_monitor()
+        self.fake.sign_ins = {'x': (3, 5, 40)}
+        self.assertIn('ok   sign-in x', self.run_monitor().stdout)
+        self.assertEqual(self.fake.posts, [])
+        # The minimum is a setting.
+        self.assertEqual(self.sent(MONITOR_SIGN_IN_MIN_FAILURES='2'),
+                         '[test net] ALERT sign-in x: X sign-in failing: '
+                         '2 failed, 0 verified in the last 60 min')
+
+    def test_a_faucet_restart_counts_from_its_new_start(self):
+        self.fake.sign_ins = {'x': (10, 40, 0)}
+        self.run_monitor()
+        # Restarted since the last reading: its counters start again, and
+        # what it counted since is all new. No count goes negative.
+        self.fake.sign_ins_since = int(time.time())
+        self.fake.sign_ins = {'x': (0, 1, 0)}
+        self.assertIn('ok   sign-in x', self.run_monitor().stdout)
+        self.fake.sign_ins = {'x': (0, 3, 0)}
+        self.assertEqual(self.sent(), '[test net] ALERT sign-in x: X sign-in failing: '
+                                      '3 failed, 0 verified in the last 60 min')
+        # A start before the last reading cannot be told apart from a
+        # reading of another process: the interval is left out. So is one
+        # whose counters went down within the same process.
+        self.fake.sign_ins_since -= 1000
+        self.fake.sign_ins = {'x': (5, 50, 0)}
+        self.run_monitor()
+        self.fake.sign_ins = {'x': (5, 10, 0)}
+        result = self.run_monitor()
+        self.assertIn('FAIL sign-in x: X sign-in failing: 3 failed, 0 verified', result.stdout)
+
+    def test_a_faucet_without_sign_ins_or_with_them_malformed_is_not_judged(self):
+        # An older faucet: no sign-in check, and no reading kept.
+        result = self.run_monitor()
+        self.assertNotIn('sign-in', result.stdout)
+        self.assertEqual(json.loads((self.state / 'state.json').read_text())['sign_ins'], [])
+        self.fake.sign_ins = {'x': (0, 0, 0)}
+        self.run_monitor()
+        self.fake.sign_ins = {'x': (0, 4, 0)}
+        self.assertIn('ALERT sign-in x', self.sent())
+        # Gone again, malformed, or the faucet down: the alert stands.
+        self.fake.sign_ins = None
+        self.assertIn('skip sign-in x: not judged this run: the faucet does not report its sign-ins',
+                      self.run_monitor().stdout)
+        for malformed in [{'since': 1000, 'providers': {'x': {'verified': -1, 'failed': 0, 'denied': 0}}},
+                          {'since': 'yesterday', 'providers': {}},
+                          {'since': 1000, 'providers': {'x': {'verified': True, 'failed': 0, 'denied': 0}}},
+                          {'since': 1000, 'providers': {'X Corp': {'verified': 0, 'failed': 0, 'denied': 0}}},
+                          {'since': 1000, 'providers': []}, []]:
+            self.fake.raw['/f/status'] = {'amount': 230, 'sign_ins': malformed}
+            self.assertIn('skip sign-in x: not judged this run: the faucet\'s sign_ins is in the wrong shape',
+                          self.run_monitor().stdout)
+        del self.fake.raw['/f/status']
+        self.fake.down.add('f')
+        self.assertIn("skip sign-in x: not judged this run: the faucet's /status could not be read: HTTP 500",
+                      self.run_monitor().stdout)
+        self.assertEqual(len(self.fake.posts), 1, 'nothing resolved')
+        self.fake.down.clear()
+        # A state file without the readings, or with them in the wrong
+        # shape, loads with none.
+        path = self.state / 'state.json'
+        for kept in ['junk', [[1, 2, {'x': [1, 2]}]], None]:
+            state = json.loads(path.read_text())
+            if kept is None:
+                del state['sign_ins']
+            else:
+                state['sign_ins'] = kept
+            path.write_text(json.dumps(state))
+            self.fake.sign_ins = {'x': (0, 4, 0)}
+            self.run_monitor()
+            self.assertEqual(len(json.loads(path.read_text())['sign_ins']), 1)
+        # Turned off: the check is dropped without a message.
+        self.run_monitor(MONITOR_SIGN_IN_WINDOW_SECONDS='0')
+        state = json.loads(path.read_text())
+        self.assertNotIn('sign-in x', state['checks'])
+        self.assertEqual(state['sign_ins'], [])
+        self.assertEqual(len(self.fake.posts), 1)
+
+    def test_digest_gives_each_providers_sign_ins(self):
+        self.fake.sign_ins = {'github': (1, 0, 0), 'x': (5, 1, 2)}
+        self.assertIsNone(self.sent())
+        self.fake.sign_ins = {'github': (3, 0, 0), 'x': (25, 6, 4)}
+        self.assertIsNone(self.sent(), '5 failed against 20 verified is no alert')
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('0 enrolled by GitHub/X sign-in (5 this campaign); GitHub sign-ins: 2 verified, 0 failed, 0 cancelled; '
+                      'X sign-ins: 20 verified, 5 failed, 2 cancelled; ', text)
+        # The next digest counts from where this one ended.
+        self.fake.sign_ins = {'github': (3, 0, 0), 'x': (26, 6, 4)}
+        self.digest_due()
+        self.assertIn('GitHub sign-ins: 0 verified, 0 failed, 0 cancelled; '
+                      'X sign-ins: 1 verified, 0 failed, 0 cancelled; ', self.sent())
 
     def test_telegram_settings_are_checked(self):
         both = self.run_monitor('--test-alert', code=2, **self.telegram(MONITOR_WEBHOOK_URL=f'{self.base}/hook/{SECRET}'))

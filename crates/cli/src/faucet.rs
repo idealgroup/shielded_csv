@@ -101,7 +101,7 @@
 
 pub mod tokens;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -867,6 +867,8 @@ pub struct Faucet {
     names_origin: Option<String>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
+    /// How sign-ins at `providers` have ended since the faucet started.
+    sign_ins: SignIns,
     /// The day an account must have been made before to sign in, and that
     /// date as the config gives it.
     cutoff: Option<(u32, String)>,
@@ -1144,6 +1146,64 @@ struct StatusBody {
     enrolled: Option<u64>,
     /// A request for any amount that pays the faucet.
     request: String,
+    /// How sign-ins have fared at each provider since the faucet started.
+    sign_ins: SignInsStatus,
+}
+
+/// How sign-ins have ended at one provider, counted at the callback of
+/// both a campaign's and a names service's sign-in.
+#[derive(Clone, Copy, Default, Serialize)]
+struct SignInCount {
+    /// The provider verified the account, whatever the campaign or names
+    /// service then answered.
+    verified: u64,
+    /// The code exchange or the user-info lookup failed.
+    failed: u64,
+    /// The provider sent the user back without a code: cancelled there.
+    denied: u64,
+    /// When the latest `verified` was, in Unix seconds.
+    last_verified: Option<u64>,
+}
+
+/// Sign-ins by provider, kept in memory only, so that a monitor reading
+/// `/status` sees a provider failing: they start at zero when the faucet
+/// does, at `since`.
+struct SignIns {
+    since: u64,
+    counts: std::sync::Mutex<BTreeMap<&'static str, SignInCount>>,
+}
+
+impl SignIns {
+    fn new(providers: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            since: now(),
+            counts: std::sync::Mutex::new(
+                providers
+                    .into_iter()
+                    .map(|name| (name, SignInCount::default()))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn count(&self, provider: &'static str, count: impl FnOnce(&mut SignInCount)) {
+        count(self.counts.lock().unwrap().entry(provider).or_default());
+    }
+
+    fn status(&self) -> SignInsStatus {
+        SignInsStatus {
+            since: self.since,
+            providers: self.counts.lock().unwrap().clone(),
+        }
+    }
+}
+
+/// What `/status` says of sign-ins: [`SignIns`] as it stands.
+#[derive(Serialize)]
+struct SignInsStatus {
+    /// When counting started, in Unix seconds: the faucet's start.
+    since: u64,
+    providers: BTreeMap<&'static str, SignInCount>,
 }
 
 /// Wait from the end of the last pass, so slow uploads never accumulate
@@ -1751,6 +1811,7 @@ impl Faucet {
             issuer_name: issuer_name.to_owned(),
             names_origin: glass_wallet::names::service_origin(url),
             logins: Default::default(),
+            sign_ins: SignIns::new(providers.iter().map(|p| p.name)),
             providers,
             cutoff,
             // The token and user-info calls follow no redirect, as the
@@ -2149,13 +2210,13 @@ impl Faucet {
         verifier: PkceCodeVerifier,
         query: CallbackQuery,
     ) -> (NamesOutcome, Option<crate::names::SignedIn>) {
-        let (None, Some(code)) = (query.error, query.code) else {
+        let Some(code) = self.callback_code(provider, query) else {
             return (NamesOutcome::Denied, None);
         };
         let Some(names) = &self.names else {
             return (NamesOutcome::Expired, None);
         };
-        let account = match self.account(provider, code, verifier).await {
+        let account = match self.verify(provider, code, verifier).await {
             Ok(account) => account,
             Err(e) => {
                 eprintln!("names: {} login failed: {e:#}", provider.name);
@@ -2203,10 +2264,10 @@ impl Faucet {
         first: u32,
         names: bool,
     ) -> (Outcome, Option<crate::names::SignedIn>) {
-        let (None, Some(code)) = (query.error, query.code) else {
+        let Some(code) = self.callback_code(provider, query) else {
             return (Outcome::Denied, None);
         };
-        let account = match self.account(provider, code, verifier).await {
+        let account = match self.verify(provider, code, verifier).await {
             Ok(account) => account,
             Err(e) => {
                 eprintln!("faucet: {} login failed: {e:#}", provider.name);
@@ -2333,6 +2394,35 @@ impl Faucet {
                 Outcome::Failed
             }
         }
+    }
+
+    /// The code a login's callback brings, or `None` when `provider` sent
+    /// the user back without one (cancelled there), counted as denied.
+    fn callback_code(&self, provider: &Provider, query: CallbackQuery) -> Option<String> {
+        let (None, Some(code)) = (query.error, query.code) else {
+            self.sign_ins
+                .count(provider.name, |count| count.denied += 1);
+            return None;
+        };
+        Some(code)
+    }
+
+    /// [`Self::account`], counted as verified or failed.
+    async fn verify(
+        &self,
+        provider: &Provider,
+        code: String,
+        verifier: PkceCodeVerifier,
+    ) -> anyhow::Result<Account> {
+        let account = self.account(provider, code, verifier).await;
+        self.sign_ins.count(provider.name, |count| match &account {
+            Ok(_) => {
+                count.verified += 1;
+                count.last_verified = Some(now());
+            }
+            Err(_) => count.failed += 1,
+        });
+        account
     }
 
     /// The signed-in account: the code exchanged for a token, which reads
@@ -3328,6 +3418,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         welcomed: faucet.welcome_settled.load(Ordering::Relaxed),
         enrolled,
         request: faucet.request.clone(),
+        sign_ins: faucet.sign_ins.status(),
     })
 }
 
