@@ -2646,7 +2646,7 @@ faucet sign-in with X that a wallet launched (`names=1`) takes the same
 steps as soon as X has verified the account, whatever the campaign then
 answers: it is recorded once, by `Names::signed_in`, whose code is held back until the
 campaign answers (`Names::release`). One the campaign declines (claimed
-already, full, closed, a young account) has its code withdrawn but still
+already, full, closed, a young or inactive account) has its code withdrawn but still
 suspends the stale bindings, and its outcome is the same whether or not the
 suspension could be saved. One the campaign admits gets its code only if it
 is still current: a newer sign-in for the same account or handle, recorded
@@ -5031,9 +5031,23 @@ away before anything is put on record (`?faucet=young&before=`); a provider
 answer without a date fails the sign-in. A fixed date, unlike a minimum
 age, cannot be met by waiting: an account made once the campaign is known
 is never paid. It does not stop someone who already holds many older
-accounts, or buys them. The faucet has no other measure of an account, and
-it offers only providers whose user info carries the date. The date is used
-for this check and kept nowhere.
+accounts, or buys them. The faucet offers only providers whose user info
+carries the date. The date is used for this check and kept nowhere.
+
+**Account activity.** With `min_followers` or `min_posts` in `[faucet.x]`,
+an X account that has passed the age check must also show at least that
+many followers and posts in X's user info (`public_metrics`, asked for in
+the same lookup, under the same scopes), or it is turned away before
+anything is put on record (`?faucet=inactive`, which gives no numbers); an
+answer without a count that a set minimum needs fails the sign-in. This
+turns away old but empty accounts, held or bought in bulk, at the cost of
+also refusing real accounts that never post; someone willing to grow each
+account's followers and posts still gets through, so the thresholds are a
+cost, not a proof of a person, and are tuned in the config. GitHub's user
+info has no count of posts, so its activity is not measured: either key
+under `[faucet.github]` is a configuration error. Like the cutoff, the
+minimums apply to campaign sign-ins only, not to names sign-ins, and the
+counts are used for this check and kept nowhere.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

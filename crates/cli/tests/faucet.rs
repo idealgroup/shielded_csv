@@ -599,6 +599,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -911,6 +912,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -988,6 +990,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -2178,6 +2181,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -2565,6 +2569,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -2816,6 +2821,7 @@ async fn serving(
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });

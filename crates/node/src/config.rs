@@ -610,6 +610,12 @@ pub struct ProviderSection {
     pub token_url: Option<String>,
     /// User-info endpoint override: where the account's id is read.
     pub userinfo_url: Option<String>,
+    /// The fewest followers an account must have, by its provider's user
+    /// info, for a campaign sign-in. Unset: no minimum. X only.
+    pub min_followers: Option<u64>,
+    /// The fewest posts an account must have made, by its provider's user
+    /// info, for a campaign sign-in. Unset: no minimum. X only.
+    pub min_posts: Option<u64>,
 }
 
 impl Config {

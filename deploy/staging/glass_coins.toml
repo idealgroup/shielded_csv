@@ -240,6 +240,11 @@ client_id = "Ov23liS3PUk5wdSQwoOT"
 
 [faucet.x]
 client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
+# Minimums of 0 turn no account away, but have the faucet read X's follower
+# and post counts on every campaign sign-in, which then fails if X stops
+# sending either: staging shows it before a deployment with real minimums.
+min_followers = 0
+min_posts = 0
 
 # Tips to X handles (docs/wallet.md, Names and tips): the faucet serves the
 # names service under /names on its own address, which Caddy proxies at
