@@ -244,6 +244,9 @@ impl Nodes {
 
 /// The first of the mock provider's accounts too new for the faucet.
 const YOUNG: u64 = 9_000;
+/// The mock provider's account whose user info it refuses, with an error
+/// body.
+const FORBIDDEN: u64 = 8_999;
 
 /// A mock OAuth provider: `/authorize` signs in whoever `user` names at
 /// once, `/token` checks the PKCE verifier against the challenge, and
@@ -309,10 +312,14 @@ fn provider_router(provider: Provider) -> Router {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap();
                 let user = user.parse::<u64>().unwrap();
+                if user == FORBIDDEN {
+                    let body = serde_json::json!({"title": "Forbidden", "detail": "line one\nline two"});
+                    return (StatusCode::FORBIDDEN, Json(body)).into_response();
+                }
                 // Accounts from YOUNG on were made after today; the rest
                 // long ago.
                 let created = if user >= YOUNG { "2999-01-01T00:00:00Z" } else { "2020-01-01T00:00:00Z" };
-                Json(serde_json::json!({"id": user, "created_at": created, "login": "someone"}))
+                Json(serde_json::json!({"id": user, "created_at": created, "login": "someone"})).into_response()
             }),
         )
         .with_state(provider)
@@ -388,17 +395,37 @@ impl Browser {
 
     /// As [`Self::sign_in`], with the login `provider`.
     async fn sign_in_with(&self, provider: &str, tokens: &str, user: u64) -> (String, String) {
-        let response = self
-            .http
+        self.sign_in_passing(provider, tokens, None, user).await
+    }
+
+    /// The faucet's answer to a login started with `provider` for `tokens`,
+    /// naming the sign-in pass `pass`, if any.
+    async fn start(&self, provider: &str, tokens: &str, pass: Option<&str>) -> reqwest::Response {
+        let mut query = vec![
+            ("tokens", tokens.to_owned()),
+            ("first", self.keys().await.1.to_string()),
+        ];
+        if let Some(pass) = pass {
+            query.push(("pass", pass.to_owned()));
+        }
+        self.http
             .get(format!("{}/login/{provider}", self.faucet))
-            .query(&[
-                ("tokens", tokens),
-                ("first", &self.keys().await.1.to_string()),
-            ])
+            .query(&query)
             .header("sec-fetch-site", "same-origin")
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// As [`Self::sign_in_with`], naming the sign-in pass `pass`, if any.
+    async fn sign_in_passing(
+        &self,
+        provider: &str,
+        tokens: &str,
+        pass: Option<&str>,
+        user: u64,
+    ) -> (String, String) {
+        let response = self.start(provider, tokens, pass).await;
         let authorize = location(&response);
         let cookie = response.headers()[header::SET_COOKIE]
             .to_str()
@@ -592,6 +619,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -628,7 +656,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"]})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "sign_in_pass": false, "request": status["request"]})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -657,6 +685,13 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     assert_eq!(
         browser.join(&alice, YOUNG).await,
         "https://app.test/?faucet=young&before=2025-01-01"
+    );
+    assert!(browser.tokens(&alice).await.is_none());
+    // A provider that refuses the user info fails the sign-in (its status
+    // and error body go to the log), with nothing put on record.
+    assert_eq!(
+        browser.join(&alice, FORBIDDEN).await,
+        "https://app.test/?faucet=failed"
     );
     assert!(browser.tokens(&alice).await.is_none());
 
@@ -897,6 +932,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -974,6 +1010,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1061,6 +1098,140 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
             .is_err()
     );
     std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A sign-in pass from the welcome listener.
+async fn sign_in_pass(welcomes: &str) -> serde_json::Value {
+    let response = reqwest::Client::new()
+        .post(format!("{welcomes}/sign-in-pass"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    response.json::<serde_json::Value>().await.unwrap()["pass"].clone()
+}
+
+/// With `[faucet] sign_in_pass`, a campaign sign-in starts only with a
+/// one-time pass the welcome listener minted (which the wallet app's server
+/// asks for once a client has done its proof of work): one named by no
+/// login, an unknown one or one already spent goes back as `pass`, with
+/// nothing started. A login another check turns away leaves its pass
+/// unspent. Without the setting, the listener mints none and logins need
+/// none; and the setting needs the listener.
+#[tokio::test]
+async fn campaign_sign_ins_need_a_one_time_pass_with_sign_in_pass() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-pass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let section = |name: &str, pass: bool| {
+        campaign(FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.join(name)),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            sign_in_pass: Some(pass),
+            github: ProviderSection {
+                client_id: Some("faucet".into()),
+                client_secret: Some("shh".into()),
+                auth_url: Some(format!("{provider}/authorize")),
+                token_url: Some(format!("{provider}/token")),
+                userinfo_url: Some(format!("{provider}/user")),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    // Served at its own `url`, where the provider sends the browser back.
+    let serve = |section: FaucetSection| {
+        let network = nodes.network.clone();
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let section = FaucetSection {
+                url: Some(url.clone()),
+                ..section
+            };
+            let faucet = Arc::new(Faucet::open(network, PROVER, &section, None).await.unwrap());
+            let router = glass_cli::faucet::router(faucet.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let browser = Browser {
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                faucet: url,
+            };
+            let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet)).await;
+            (browser, welcomes)
+        }
+    };
+
+    // The setting needs the listener that mints the passes.
+    let unreachable = FaucetSection {
+        welcome_addr: None,
+        ..section("unreachable", true)
+    };
+    let refused = Faucet::open(nodes.network.clone(), PROVER, &unreachable, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("sign_in_pass needs welcome_addr"),
+        "{refused}"
+    );
+
+    let (browser, welcomes) = serve(section("gated", true)).await;
+    assert_eq!(browser.status().await["sign_in_pass"], true);
+    let alice = wallet(&nodes.network).await;
+    let tokens = browser.requests(&alice).await;
+    // No pass, or one never minted: back to the app, no login started.
+    for pass in [None, Some("made-up")] {
+        let response = browser.start("github", &tokens, pass).await;
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(location(&response), "https://app.test/?faucet=pass");
+    }
+    assert!(browser.tokens(&alice).await.is_none());
+
+    // A login turned away for its requests does not spend its pass.
+    let pass = sign_in_pass(&welcomes).await;
+    let pass = pass.as_str().unwrap();
+    assert!(pass.len() >= 20);
+    let response = browser.start("github", "00", Some(pass)).await;
+    assert_eq!(location(&response), "https://app.test/?faucet=request");
+    // With the pass, the login starts and enrols the account.
+    let (cookie, callback) = browser
+        .sign_in_passing("github", &tokens, Some(pass), 1)
+        .await;
+    assert_eq!(
+        browser.finish(&callback, &cookie).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    assert!(browser.tokens(&alice).await.is_some());
+    // The same pass again is spent.
+    let bob = wallet(&nodes.network).await;
+    let response = browser
+        .start("github", &browser.requests(&bob).await, Some(pass))
+        .await;
+    assert_eq!(location(&response), "https://app.test/?faucet=pass");
+    // Each pass is its own.
+    let other = sign_in_pass(&welcomes).await;
+    assert_ne!(other.as_str().unwrap(), pass);
+
+    // Without the setting: no pass is minted, and none is needed.
+    let (browser, welcomes) = serve(section("open", false)).await;
+    assert_eq!(browser.status().await["sign_in_pass"], false);
+    assert!(sign_in_pass(&welcomes).await.is_null());
+    let carol = wallet(&nodes.network).await;
+    assert_eq!(
+        browser.join(&carol, 3).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
@@ -2164,6 +2335,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -2551,6 +2723,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -2802,6 +2975,7 @@ async fn serving(
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });

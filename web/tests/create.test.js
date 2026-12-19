@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
-import { FLAGGED_LEVEL, SURGE_LEVEL, SURGE_RATE, challengeLimiter, clientPrefix, createAdmissionHandler } from "../create-handler.js";
+import { FLAGGED_LEVEL, MAX_LEVEL, SURGE_LEVEL, SURGE_RATE, challengeLimiter, clientPrefix, createAdmissionHandler, createSignInPassHandler } from "../create-handler.js";
 import { compile } from "../ip-intel.js";
 import { createChallenge, solveChallenge } from "altcha-lib";
 import { deriveKey } from "../client/src/argon2-key.js";
@@ -19,12 +19,18 @@ const SMALL = 8;
 // The app server over a stub faucet listener, which answers like the real
 // one: a new payout for a request it has not seen, a pending one after, and
 // its backlog as `queued` (`backlog`, else the welcomes it has taken). It
-// keeps the level each was sent with.
+// keeps the level each was sent with. Its `/sign-in-pass` mints a pass, or,
+// as `passes` sets, answers that none is needed ("none") or fails ("down").
 async function app(t, listener = true, env = {}) {
-  let failNext = false, posts = 0, backlog = null;
+  let failNext = false, posts = 0, backlog = null, passMode = "mint", minted = 0;
   const seen = new Set(), levels = [];
   const faucet = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
+    if (req.url === "/sign-in-pass") {
+      if (passMode === "down") { res.writeHead(503); return res.end(); }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ pass: passMode === "none" ? null : `pass-${++minted}-${"x".repeat(20)}` }));
+    }
     const { request, level } = JSON.parse(body);
     posts++; levels.push(level);
     if (failNext) { failNext = false; res.writeHead(503); return res.end(); }
@@ -50,10 +56,10 @@ async function app(t, listener = true, env = {}) {
     let output = ""; child.stdout.on("data", chunk => { output += chunk; const match = output.match(/localhost:(\d+)/); if (match) resolve(`http://127.0.0.1:${match[1]}`); });
     child.once("exit", code => reject(new Error(`server exited ${code}`))); child.stderr.on("data", () => {});
   });
-  const post = async (route, request, extra = {}, from) => {
+  const post = async (route, request, extra = {}, from, status = 200) => {
     const headers = { "Content-Type": "application/json", ...(from ? { "X-Forwarded-For": from } : {}) };
     const res = await fetch(`${url}${route}`, { method: "POST", headers, body: JSON.stringify({ request, ...extra }) });
-    assert.equal(res.status, 200);
+    assert.equal(res.status, status);
     return res.json();
   };
   return {
@@ -61,7 +67,11 @@ async function app(t, listener = true, env = {}) {
     levels: () => levels,
     fail: () => { failNext = true; },
     backlog: (queued) => { backlog = queued; },
+    passes: (mode) => { passMode = mode; },
+    minted: () => minted,
     create: (request, extra, from) => post("/create", request, extra, from),
+    // A sign-in pass's exchange; `request` is ignored there.
+    signIn: (request, extra, from, status) => post("/sign-in-pass", request, extra, from, status),
     retry: (request, extra, from) => post("/welcome-retry", request, extra, from),
   };
 }
@@ -461,4 +471,100 @@ test("server: client prefixes", () => {
   assert.equal(clientPrefix("2001:db8:1:2:3::4", narrow), "2001:db8:1:2::/64");
   assert.equal(clientPrefix("2001:db8:1:2:3::4", wide), "2001:db8:1::/48");
   assert.equal(clientPrefix("2001:db8::1%eth0", wide), "2001:db8:0::/48");
+});
+
+// Sign-in passes: the same ladder as wallet creations, with counts of their own.
+
+test("server: sign-in passes climb a ladder of their own, apart from wallet creations", async t => {
+  const server = await app(t, true, { TRUST_PROXY: "loopback" });
+  // A wallet made first does not raise what a first sign-in costs.
+  assert.equal((await server.create("wallet", undefined, "192.0.2.1")).welcome, true);
+  const first = await server.signIn(undefined, undefined, "192.0.2.1");
+  assert.match(first.pass, /^pass-1-/);
+  assert.equal(first.challenge, undefined);
+  // Each further one from the address costs a level more, and is given.
+  for (let level = 1; level <= 3; level++) {
+    const { answer, levels } = await through(server.signIn, undefined, "192.0.2.1");
+    assert.deepEqual(levels, [level]);
+    assert.match(answer.pass, /^pass-/);
+  }
+  assert.equal(server.minted(), 4);
+  // Nor do sign-ins raise what a wallet costs: the address's second wallet
+  // is its level 1.
+  assert.deepEqual((await through(server.create, "wallet-2", "192.0.2.1")).levels, [1]);
+  // Another network's first sign-in is free.
+  assert.ok((await server.signIn(undefined, undefined, "198.51.100.1")).pass);
+});
+
+test("server: a solution is spent only on the purpose it was made for", async t => {
+  const server = await app(t);
+  assert.ok((await server.create("free")).welcome);
+  assert.ok((await server.signIn()).pass);
+  // A wallet's challenge solved is no sign-in's solution, nor the reverse.
+  const forCreate = await solved((await server.create("b")).challenge);
+  const forSignIn = await solved((await server.signIn()).challenge);
+  assert.equal(forSignIn.challenge.parameters.data.purpose, "sign-in");
+  assert.ok((await server.signIn(undefined, forCreate)).challenge, "a creation's solution gets a sign-in challenge");
+  assert.ok((await server.create("b", forSignIn)).challenge, "a sign-in's solution gets a creation challenge");
+  assert.equal(server.minted(), 1);
+  // Each where it belongs, once.
+  assert.ok((await server.signIn(undefined, forSignIn)).pass);
+  assert.ok((await server.signIn(undefined, forSignIn)).challenge, "a solution is spent once");
+  assert.equal((await server.create("b", forCreate)).welcome, true);
+});
+
+test("server: no faucet, or one asking for no pass, gives a null pass; an unreachable one an error", async t => {
+  const none = await app(t, false);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await none.signIn(), { pass: null }, "no faucet: no work, no pass");
+  const server = await app(t);
+  server.passes("none");
+  for (let i = 0; i < 3; i++) assert.deepEqual(await server.signIn(), { pass: null }, "a null pass counts nothing");
+  server.passes("down");
+  assert.deepEqual(await server.signIn(undefined, undefined, undefined, 503), { error: "unavailable" });
+  server.passes("mint");
+  assert.ok((await server.signIn()).pass, "a failure counted nothing: the first is still free");
+  assert.ok((await server.signIn()).challenge);
+});
+
+// The sign-in pass handler with injected verification, faucet and clock.
+function passHandler({ solvedOnce = async () => true, now = () => 0, intel, grant = async () => "a-pass" } = {}) {
+  const signIn = createSignInPassHandler({
+    enabled: true, solvedOnce, grant, now,
+    createChallenge: async level => ({ parameters: { data: { level, purpose: "sign-in" } } }),
+    ...(intel ? { intel } : {}),
+  });
+  return async (extra = {}, address = "127.0.0.1") => {
+    const req = Readable.from([JSON.stringify(extra)]);
+    req.headers = { "content-type": "application/json" };
+    req.socket = { remoteAddress: address };
+    const res = { writeHead(status) { this.status = status; }, end(body) { this.body = JSON.parse(body); } };
+    await signIn(req, res);
+    return res.body;
+  };
+}
+
+test("server: a hosting, VPN or Tor address's sign-ins are never free and count under its operator", async () => {
+  const intel = address => address.startsWith("10.") ? { flagged: true, asn: 64500 } : { flagged: false, asn: null };
+  const invoke = passHandler({ intel });
+  assert.equal((await invoke({}, "192.0.2.1")).pass, "a-pass");
+  assert.equal((await invoke({}, "10.0.0.1")).challenge.parameters.data.level, FLAGGED_LEVEL);
+  assert.ok((await invoke(atLevel(FLAGGED_LEVEL - 1), "10.0.0.1")).challenge, "less than the floor is not enough");
+  for (let i = 0; i < 12; i++) assert.equal((await invoke(atLevel(FLAGGED_LEVEL), `10.0.${i}.1`)).pass, "a-pass", `server ${i}`);
+  assert.equal((await invoke({}, "10.0.12.1")).challenge.parameters.data.level, FLAGGED_LEVEL + 1);
+});
+
+test("server: a sign-in pass's level stops at the most and falls by one an hour", async () => {
+  let time = Date.UTC(2026, 11, 18, 12);
+  const invoke = passHandler({ now: () => time });
+  assert.equal((await invoke()).pass, "a-pass");
+  for (let level = 1; level <= MAX_LEVEL + 2; level++) {
+    const asked = (await invoke()).challenge.parameters.data.level;
+    assert.equal(asked, Math.min(level, MAX_LEVEL));
+    assert.equal((await invoke(atLevel(asked))).pass, "a-pass");
+  }
+  const before = (await invoke()).challenge.parameters.data.level;
+  time += 3_600_000 * 4;
+  assert.ok((await invoke()).challenge.parameters.data.level <= before);
+  time += 3_600_000 * 20;
+  assert.equal((await invoke()).pass, "a-pass");
 });

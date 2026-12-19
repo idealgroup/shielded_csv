@@ -5,6 +5,8 @@ import { FaucetPane, readFaucetOutcome } from "./faucet.jsx";
 import { DirectFaucet } from "./faucet-direct.jsx";
 import { FAUCET_PROVIDERS, faucetHasOwnOrigin, isFaucetProvider } from "./faucet-providers.js";
 import { connectFaucetPage, relayFaucetCallback } from "./faucet-tab.js";
+import { solve } from "./captcha.js";
+import { withSignInPass } from "./sign-in-pass.js";
 import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
 import { faucetNamesReturn, faucetOffer } from "./tips.js";
 import { timeAgo } from "./time-ago.js";
@@ -72,6 +74,10 @@ function FaucetPage() {
       walletOrigin: network.faucet_wallet_origin,
       onState: (value) => { setState(value); setStatus(null); },
       onError: setError, onBusy: setBusy,
+      // The sign-in pass, asked of this page's own origin (sign-in-pass.js).
+      signInPass: href => withSignInPass(href, { faucet: network.faucet, solve,
+        onChecking: () => setStatus("Checking this browser before sign-in…") })
+        .finally(() => setStatus(null)),
       onNames: (hash) => {
         // Offered only for a code the faucet's own names service issued,
         // the one this page is configured with: the wallet sends the code

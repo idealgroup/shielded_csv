@@ -422,6 +422,12 @@ data_dir = ".data/faucet"
 # for each wallet its captcha lets be made. Unset: no welcomes. A faucet with
 # welcomes needs no login provider.
 #welcome_addr = "127.0.0.1:8141"
+# Start a campaign sign-in only with a one-time pass (GET /login/<provider>?..&pass=),
+# which the wallet app's server asks welcome_addr for (POST /sign-in-pass) once
+# the browser has done the proof of work it asks of each sign-in from its
+# address, network or hosting provider (web/README.md, "Sign-in passes").
+# Needs welcome_addr. Default false: no pass.
+#sign_in_pass = true
 # Paid per welcome (default 5: ₿ 5)
 #welcome_amount = 5
 

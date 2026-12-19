@@ -188,6 +188,9 @@ class StagingSite(unittest.TestCase):
             self.assertIn(prefix, body)
         self.assertRegex(body, r'respond "Not found" 404')
         self.assertNotIn(':9541', body, 'the unchallenged welcome listener must stay private')
+        # The page asks the app server for a sign-in pass on its own origin.
+        self.assertRegex(body, r'@pass \{\s*method POST\s*path /sign-in-pass\s*\}\s*handle @pass \{\s*reverse_proxy 127\.0\.0\.1:9550\s*\}')
+        self.assertRegex(CONFIG, r'(?m)^sign_in_pass = true$')
         for service in ['publisher', 'vrpc', 'archive', 'validator', 'courier', 'bridge']:
             self.assertNotIn('handle_path /' + service + '/', body)
 

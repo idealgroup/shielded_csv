@@ -176,8 +176,12 @@ export function createFaucetTab({ url, faucet, scope = null, host = window, getS
 // same-origin BroadcastChannel so provider opener isolation cannot break the
 // wallet connection. Its result is retained until the wallet saves it.
 // `onNames` hears a names sign-in a sign-in tab's return carried (the
-// fragment, `relayFaucetCallback`), for the page's opt-in.
-export function connectFaucetPage({ host = window, faucet = "/faucet", walletOrigin = host.location.origin, onState, onError, onDisconnected, onBusy = () => {}, onNames = () => {} }) {
+// fragment, `relayFaucetCallback`), for the page's opt-in. `signInPass`, given
+// a login address the page accepted, resolves to the address to open, with
+// the faucet's sign-in pass added where it asks for one (sign-in-pass.js),
+// while the tab says the browser is being checked; it throws to stop the
+// sign-in, its message shown.
+export function connectFaucetPage({ host = window, faucet = "/faucet", walletOrigin = host.location.origin, onState, onError, onDisconnected, onBusy = () => {}, onNames = () => {}, signInPass = null }) {
   const params = new URLSearchParams(host.location.hash.slice(1));
   const session = params.get("session");
   const wallet = params.get("wallet");
@@ -242,8 +246,19 @@ export function connectFaucetPage({ host = window, faucet = "/faucet", walletOri
       if (href.origin !== api.origin || !isFaucetProvider(provider)) {
         auth.tab?.close(); clearAuth(); onError("This sign-in is not hosted at the faucet page."); return;
       }
+      // Started before any pass is asked for: the wallet's `done` follows at
+      // once, and must not close the tab meanwhile.
       auth.started = true;
-      auth.tab?.location.replace(href.href);
+      if (!signInPass) { auth.tab?.location.replace(href.href); return; }
+      const asked = auth;
+      try { if (asked.tab) asked.tab.document.body.textContent = "Checking this browser…"; } catch {}
+      signInPass(href.href).then((target) => {
+        if (auth === asked) asked.tab?.location.replace(target);
+      }, (error) => {
+        if (auth !== asked) return;
+        asked.tab?.close(); clearAuth(); onBusy(false);
+        onError(error?.message || "Could not start sign-in. Try again.");
+      });
     }
     if (data.type === "returned" && auth?.id === data.id) {
       channel?.postMessage({ type: "saved", id: data.id });

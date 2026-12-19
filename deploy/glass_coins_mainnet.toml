@@ -198,6 +198,10 @@ courier = "https://DEPLOY_HOST/courier"
 # Only sealed payments for this exact public courier use its local listener.
 local_delivery = true
 welcome_addr = "127.0.0.3:9541"
+# A campaign sign-in starts only with a one-time pass the wallet app's
+# server asks welcome_addr for, once the browser has done the proof of work
+# it asks of each sign-in from its address, network or hosting provider.
+sign_in_pass = true
 welcome_amount = 2
 amount = 230
 first_amount = 800
@@ -216,6 +220,11 @@ client_id = "GITHUB_CLIENT_ID"
 
 [faucet.x]
 client_id = "X_CLIENT_ID"
+# A campaign sign-in's X account must show at least this many followers
+# and posts (X's public_metrics): tunable thresholds that turn away empty
+# accounts made in bulk. Names sign-ins are not held to them.
+min_followers = 10
+min_posts = 5
 
 [names]
 enable = true

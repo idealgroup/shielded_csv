@@ -254,7 +254,9 @@ const OUTCOMES = {
   closed: "The faucet is not taking sign-ins now",
   expired: "The sign-in expired",
   denied: "Sign-in cancelled",
+  inactive: "This account has too little activity to join. Sign in with an account you actively use",
   request: "The faucet could not take this wallet's sign-in",
+  pass: "The browser check for this sign-in expired or was already used. Choose the sign-in again",
   failed: "The sign-in failed",
 };
 

@@ -474,6 +474,11 @@ pub struct FaucetSection {
     pub welcome_addr: Option<String>,
     /// What each welcome pays.
     pub welcome_amount: Option<u64>,
+    /// Start a campaign sign-in only with a one-time sign-in pass, which the
+    /// wallet app's server asks for on `welcome_addr` once a client has done
+    /// the proof of work it asks (`POST /sign-in-pass`). Needs
+    /// `welcome_addr`. Default false: no pass.
+    pub sign_in_pass: Option<bool>,
     /// The courier a claim's payment request must name, where the faucet
     /// delivers; defaults to the wallet's courier.
     pub courier: Option<String>,
@@ -610,6 +615,12 @@ pub struct ProviderSection {
     pub token_url: Option<String>,
     /// User-info endpoint override: where the account's id is read.
     pub userinfo_url: Option<String>,
+    /// The fewest followers an account must have, by its provider's user
+    /// info, for a campaign sign-in. Unset: no minimum. X only.
+    pub min_followers: Option<u64>,
+    /// The fewest posts an account must have made, by its provider's user
+    /// info, for a campaign sign-in. Unset: no minimum. X only.
+    pub min_posts: Option<u64>,
 }
 
 impl Config {

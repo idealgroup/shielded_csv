@@ -154,9 +154,27 @@ class PublicWallet(unittest.TestCase):
                          allocation + amount("welcome_budget"))
         for name in ["github", "x"]:
             self.assertEqual(node_config.setting(config, "faucet." + name, "client_id"), "public-" + name)
+        # Campaign sign-ins with X need some activity; GitHub's is not measured.
+        self.assertEqual(node_config.integer(config, "faucet.x", "min_followers"), 10)
+        self.assertEqual(node_config.integer(config, "faucet.x", "min_posts"), 5)
+        for key in ["min_followers", "min_posts"]:
+            self.assertIsNone(node_config.setting(config, "faucet.github", key))
         self.assertEqual(node_config.setting(config, "names", "profiles"), "https://x.com")
         self.assertEqual(node_config.setting(config, "names", "app"), "https://wallet.example/")
         self.assertEqual(node_config.setting(config, "faucet", "issuer"), "https://wallet.example/faucet")
+
+    def test_campaign_sign_ins_take_a_pass_from_the_faucet_pages_own_origin(self):
+        self.build()
+        # The faucet mints passes on its welcome listener, for the app server.
+        self.assertIs(node_config.boolean(self.config, "faucet", "sign_in_pass"), True)
+        self.assertIs(node_config.boolean(STAGING, "faucet", "sign_in_pass"), True)
+        self.assertIsNotNone(node_config.setting(self.config, "faucet", "welcome_addr"))
+        # The faucet page's host routes POST /sign-in-pass, and only that, to
+        # the app server; the listener itself stays private.
+        host = ENV["MAINNET_FAUCET_HOST"]
+        faucet_site = self.site.split("\n" + host + " {", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(faucet_site, r"@pass \{\s*method POST\s*path /sign-in-pass\s*\}\s*handle @pass \{\s*reverse_proxy 127\.0\.0\.3:9550\s*\}")
+        self.assertNotIn("9541", faucet_site)
 
     def test_rejects_bad_origins_and_shared_staging_inputs(self):
         for key, value in [

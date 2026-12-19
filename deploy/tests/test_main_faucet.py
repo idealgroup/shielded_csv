@@ -58,6 +58,11 @@ class MainFaucet(unittest.TestCase):
                 self.assertIn('handle_path /faucet/*', caddy, 'wallet-origin welcome API remains available')
                 self.assertIn('reverse_proxy 127.0.0.1:8140', caddy)
                 self.assertNotIn('127.0.0.1:8141', caddy, 'the unchallenged welcome listener stays private')
+                # Sign-in passes stay off on the main demo; its faucet host
+                # routes the page's pass requests should they be turned on.
+                self.assertNotRegex(config, r'(?m)^sign_in_pass = true$')
+                if enabled == 'true':
+                    self.assertRegex(caddy, r'@pass \{\s*method POST\s*path /sign-in-pass\s*\}\s*handle @pass \{\s*reverse_proxy 127\.0\.0\.1:3000\s*\}')
                 self.assertEqual('https://faucet.shieldedcsv.com {' in caddy, enabled == 'true')
                 self.assertNotIn('https://FAUCET_HOST', caddy)
                 self.assertNotIn('FAUCET_APP_URL', config)
