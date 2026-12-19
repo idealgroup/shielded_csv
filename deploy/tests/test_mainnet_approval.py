@@ -16,8 +16,8 @@ class JobSelection(unittest.TestCase):
                 gate = re.search(r'^    if: >-\n((?:      .*\n)+)', workflow, re.M)[1]
                 clauses = [s.strip() for s in gate.split('&&')]
                 self.assertEqual(clauses, [
-                    'github.event.repository.private == true', "github.repository_id == '1179041667'",
-                    "github.ref == 'refs/heads/main'", "github.run_attempt == '1'",
+                    "github.repository_id == '1179041667'", "github.ref == 'refs/heads/main'",
+                    "github.run_attempt == '1'",
                     "vars.MAINNET_OPERATOR_ID != ''", "github.actor_id == vars.MAINNET_OPERATOR_ID",
                 ])
                 events = workflow.split('\non:\n')[1].split('\npermissions:')[0]

@@ -1,8 +1,9 @@
 # Public Bitcoin mainnet launch
 
 Build and deploy are separate manual dispatches on a frozen `main` in the
-original private repository (ID `1179041667`, renamed
-`idealgroup/archive_shielded_csv` at freeze). The build publishes an
+original repository (ID `1179041667`, `idealgroup/shielded_csv`), which
+has been public since launch. The workflows identify it by that numeric
+ID, never by name or visibility. The build publishes an
 artifact for offline review. Installation requires a second dispatch and
 a one-use host approval for the exact reviewed bytes. **Launch is on hold
 pending operator authorization and infrastructure verification.**
@@ -22,10 +23,10 @@ issuance. Operators must accept and bound that risk independently.
 1. Land the coordinated version-1 format reset before freezing the reviewed
    full commit on protected `main`. Both workflows enforce the consensus,
    wallet keyfile, ledger sidecar, publisher index, bridge and Lightning
-   format baseline before proceeding. Keep the original
-   repository private through launch and afterward. Only the separate,
-   one-commit source repository is eligible for manual publication after
-   launch. Confirm the release builder and Environment settings below,
+   format baseline before proceeding. The repository is public, so
+   [each run's logs and artifact are readable outside the team](#what-a-public-repository-exposes);
+   who may release is unchanged. Confirm the release builder and
+   Environment settings below,
    host receiver version, validator state, budgets and independent host
    admin access. These are operator decisions. A passing build grants no
    authority to install, sign, spend or publish.
@@ -110,14 +111,13 @@ select the deployed `https://<wallet>/sdk/` source explicitly.
 
 ## Environment and host
 
-Use the original private repository's numeric ID and the solo operator's
+Use the original repository's numeric ID and the solo operator's
 numeric GitHub user ID. The build and deploy jobs check the repository, dispatch actor,
 `refs/heads/main` and first attempt before requesting a runner. Protect
 `main`, release workflow code and repository settings against unauthorized
 changes. In the `bitcoin-mainnet` Environment choose **Selected branches
 and tags**, allow the branch `main` only, and add no tag pattern. Store
-the SSH credential only in that Environment. GitHub Team supports this
-branch rule on private repositories. Finish the offline review before issuing the deploy dispatch. [Environment protection rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+the SSH credential only in that Environment. Finish the offline review before issuing the deploy dispatch. [Environment protection rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
 
 The build runs on a fresh standard GitHub-hosted `ubuntu-24.04` x64 VM.
 Before checkout it checks the hosting environment, OS and architecture.
@@ -126,18 +126,20 @@ Rust from `rust-toolchain.toml` with its WASM target, Nix 2.35.6 and
 Node 22.23.5. Both start without an Actions dependency cache.
 [Hosted build tool setup](../../.github/actions/mainnet-build-tools/action.yml)
 
-The private Team allocation for that label is 2 vCPUs, 8 GB RAM and
-14 GB SSD. Private builds consume included Actions minutes. Keep the
-organization's **$0 spending cap** in force and verify sufficient included
-minutes and artifact storage before authorizing a build. If the standard
-runner lacks capacity or quota, keep launch on hold. [Standard hosted
-runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+GitHub allocates that label 4 vCPUs, 16 GB RAM and 14 GB SSD in a public
+repository, and does not bill standard hosted runners there. The
+repository was private, with 2 vCPUs and 8 GB RAM, when the launch builds
+and the capacity rehearsal ran, so their measurements come from the smaller
+runner and have not been repeated on the larger one. Keep the organization's
+**$0 spending cap** in force. If the standard runner lacks capacity, keep
+the release on hold. [Standard hosted runner
+specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
 
 Before accepting a production build, require a successful
 [build-only capacity rehearsal](../../.github/workflows/mainnet-build-fit.yml)
 on the reviewed main revision, with the same `accelerated_x86` setting.
 Run it after the rehearsal workflow is on the default branch. Only the
-configured operator may dispatch it from main in the original private
+configured operator may dispatch it from main in the original
 repository. The rehearsal uses synthetic public values and the
 release toolchain to
 compile the native CLI and both WASM modules, build the wallet and SDK,
@@ -156,7 +158,7 @@ unverified. Repeat the rehearsal when a toolchain, runner image or build
 profile change calls the previous measurement into question.
 
 Run the read-only settings check as the solo operator before a release and
-after the freeze rename. It compares the private repository ID, your
+after any repository rename. It compares the repository ID, your
 authenticated user ID and the configured `MAINNET_OPERATOR_ID`, and checks
 the Environment's main-only branch policy. It needs read access to
 repository metadata, Actions variables and the Environment. Keep this
@@ -164,7 +166,7 @@ operator access outside both workflows. The production build has no deploy
 Environment. Installation runs in a separate fresh hosted VM.
 
 ```sh
-python3 deploy/mainnet/check-release-settings.py idealgroup/archive_shielded_csv
+python3 deploy/mainnet/check-release-settings.py idealgroup/shielded_csv
 ```
 
 | Setting | Meaning |
@@ -181,6 +183,37 @@ python3 deploy/mainnet/check-release-settings.py idealgroup/archive_shielded_csv
 
 Keep operator administration separate from Actions. Supply independent
 credentials for mainnet, staging and demo.
+
+### What a public repository exposes
+
+Anyone can read the logs and summary of every build, rehearsal and deploy
+run, and anyone signed in to GitHub can download the build artifact during
+its one day of retention.
+The workflows are written for that:
+
+- The build and the rehearsal use no secret. The artifact holds the native
+  binary, the web app and SDK, the rendered node configuration and Caddy
+  site, service units and install scripts, all built from this repository
+  and from repository variables.
+- Repository and Environment variables appear in logs and in the release:
+  the wallet, faucet and SSH host names, the pinned SSH host key, the
+  OAuth client IDs, the validator's public service key and
+  `MAINNET_MONITOR_SOURCE_IPS`. None is a credential. Never put a secret in
+  a variable.
+- The only secret is `MAINNET_DEPLOY_SSH_KEY`, in the `bitcoin-mainnet`
+  Environment. The deploy job writes it to a mode-0700 directory and never
+  prints it. The key reaches a forced command that installs only a release
+  the host has approved.
+
+Reading a run grants no way to start one. All three workflows run on
+`workflow_dispatch` alone, which needs write access to this repository. A
+pull request from a fork cannot dispatch them, and a workflow in a fork
+has another repository ID, no `MAINNET_OPERATOR_ID` and no access to this
+Environment or its secret. A branch here other than `main` fails the job
+condition. Someone with write access could dispatch a branch whose copy
+of a workflow drops that condition, which is why the secret sits behind
+the Environment's branch policy and the deploy accepts only a build run
+from `main`: such a run reaches no credential and installs nothing.
 
 ### Provision the publisher credential on the host
 

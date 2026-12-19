@@ -12,7 +12,7 @@ VARIABLE = f"{REPO}/actions/variables/MAINNET_OPERATOR_ID"
 ENVIRONMENT = f"{REPO}/environments/bitcoin-mainnet"
 BRANCHES = f"{ENVIRONMENT}/deployment-branch-policies"
 RESPONSES = {
-    REPO: {"id": 1179041667, "private": True, "fork": False, "full_name": REPO[6:]},
+    REPO: {"id": 1179041667, "private": False, "fork": False, "full_name": REPO[6:]},
     "user": {"id": 42},
     VARIABLE: {"value": "42"},
     ENVIRONMENT: {"deployment_branch_policy": {"custom_branch_policies": True,
@@ -26,12 +26,12 @@ class ReleaseSettings(unittest.TestCase):
         with patch.dict(VERIFY.__globals__, {"get": responses.__getitem__}):
             VERIFY(REPO[6:])
 
-    def test_private_team_branch_only_environment(self):
+    def test_public_original_repository_and_branch_only_environment(self):
         self.check(RESPONSES)
 
     def test_refuse_wrong_repository_operator_or_environment(self):
         for endpoint, change in (
-            (REPO, {"id": 9}), (REPO, {"private": False}), (REPO, {"fork": True}),
+            (REPO, {"id": 9}), (REPO, {"fork": True}),
             (VARIABLE, {"value": ""}), (VARIABLE, {"value": "401"}),
             (ENVIRONMENT, {"deployment_branch_policy": None}),
             (BRANCHES, {"total_count": 2}),

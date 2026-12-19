@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the private release repository, solo operator and deployment branch policy."""
+"""Verify the release repository, solo operator and deployment branch policy."""
 
 import argparse
 import json
@@ -18,8 +18,8 @@ def require(condition, message):
 
 def verify(repository):
     repo = get(f"repos/{repository}")
-    require(repo["id"] == 1179041667 and repo["private"] is True and repo["fork"] is False,
-            "expected the original private launch repository")
+    require(repo["id"] == 1179041667 and repo["fork"] is False,
+            "expected the original launch repository")
     base = f"repos/{repo['full_name']}"
     operator = get("user")["id"]
     configured = get(f"{base}/actions/variables/MAINNET_OPERATOR_ID")["value"]
@@ -44,4 +44,4 @@ if __name__ == "__main__":
         verify(parser.parse_args().repository)
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         sys.exit(f"Release settings check failed: {exc}")
-    print("Confirmed the original private repository, dispatch operator and main-only deployment policy.")
+    print("Confirmed the original repository, dispatch operator and main-only deployment policy.")
