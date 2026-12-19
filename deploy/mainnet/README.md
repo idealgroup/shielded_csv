@@ -62,7 +62,7 @@ issuance. Operators must accept and bound that risk independently.
    [provider activation](#deferred-withdrawals).
 
 The launch uses marker `5c08`, its own fixed nonce, validator sequencing
-and 2-second blocks. Witness carriage, the 2–20 sat/vB fee range, target
+and 2-second blocks. Witness carriage, the 1–20 sat/vB fee range, target
 of three blocks and bump after three blocks are deliberate, as is the
 300-second flush interval: batches are posted at most every five minutes,
 since each pays a fixed commit-and-reveal overhead and Bitcoin blocks are
