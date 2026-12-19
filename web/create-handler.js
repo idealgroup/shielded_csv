@@ -208,6 +208,62 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
   // at least. A capped client's retry of a known request is a recovery.
   let requests = { day: "", map: new Map(), taken: new Set() };
   let takenBefore = new Set();
+  // Admission counts for the operator's monitor (`stats()`, served as
+  // `GET /metrics/admission`): the current and the previous whole clock hour
+  // (UTC), in memory only, so a restart starts them at zero. Each hour holds
+  // its `requests`, `welcomed`, `refused` and `challenged`, and `top`, the
+  // most requests one network (an IPv4 /24 or IPv6 /48) made in it. The
+  // current hour's requests per network are counted by keyed hash in
+  // `networks`, at most MAX_CLIENTS of them (past that, new networks share
+  // one count), and dropped when the hour ends: only the busiest network's
+  // share leaves the handler, never which network it is.
+  const started = now();
+  const blankHour = () => ({ requests: 0, welcomed: 0, refused: 0, challenged: 0, top: 0 });
+  const hourOf = (time) => Math.floor(time / HOUR) * HOUR;
+  let hours = { at: hourOf(started), current: blankHour(), previous: blankHour() };
+  let networks = new Map();
+
+  // Move the counts on to the hour `time` falls in: the hour just ended
+  // becomes the previous one, and one longer gone is an empty hour.
+  function roll(time) {
+    const at = hourOf(time);
+    if (at === hours.at) return;
+    hours = { at, current: blankHour(), previous: at - hours.at === HOUR ? hours.current : blankHour() };
+    networks = new Map();
+  }
+
+  function tally(kind) {
+    roll(now());
+    hours.current[kind] += 1;
+  }
+
+  function tallyRequest(address) {
+    roll(now());
+    const hour = hours.current;
+    hour.requests += 1;
+    let key = crypto.createHmac("sha256", addressKey).update(clientPrefix(address, TIERS[1])).digest("base64");
+    if (!networks.has(key) && networks.size >= MAX_CLIENTS) key = "overflow";
+    const count = (networks.get(key) ?? 0) + 1;
+    networks.set(key, count);
+    hour.top = Math.max(hour.top, count);
+  }
+
+  // `{ hour, current, previous }`: `hour` the current hour's start, and per
+  // hour `since`, the later of its start and this handler's (a `since` after
+  // its start means the server was not counting all of it; the previous
+  // hour's at or after `hour`, none of it), the four counts, and
+  // `top_network_share`, the busiest network's fraction of the requests
+  // (two decimals; 0 with none). Times are ISO 8601 in UTC.
+  function stats() {
+    roll(now());
+    const iso = (time) => new Date(time).toISOString();
+    const view = ({ top, ...counts }, start) => ({
+      since: iso(Math.max(start, started)),
+      ...counts,
+      top_network_share: counts.requests ? Math.round((top / counts.requests) * 100) / 100 : 0,
+    });
+    return { hour: iso(hours.at), current: view(hours.current, hours.at), previous: view(hours.previous, hours.at - HOUR) };
+  }
 
   function current(tier, key, time) {
     const entry = key && counts[tier].get(key);
@@ -309,7 +365,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     });
   }
 
-  return async function create(req, res, retry = false) {
+  async function create(req, res, retry = false) {
     // A JSON body needs a CORS preflight, which this server never grants, so
     // another site cannot spend a visitor's admissions.
     if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
@@ -334,8 +390,12 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     // A repeated initial request gets its first answer, caps or not.
     if (admitted()) return replay();
     const address = clientAddress(req, trustProxy);
+    tallyRequest(address);
     const keys = keysOf(address, intel(address), now());
-    const limited = () => json(res, 200, { welcome: false, error: "limit" });
+    const limited = () => {
+      tally("refused");
+      return json(res, 200, { welcome: false, error: "limit" });
+    };
     // A client at its caps is refused before any challenge is made or
     // checked. Its retry is not refused at once: it may be for a welcome
     // the faucet already took, whose recovery (`pending`, `redelivering`)
@@ -372,6 +432,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
         const challenge = await createChallenge(required(keys, retry, now()));
         // Never challenge an initial request admitted meanwhile.
         if (admitted()) return replay();
+        tally("challenged");
         return json(res, 200, { challenge });
       }
     }
@@ -412,6 +473,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     // without work.
     // Only new payouts make the rate the surge watches.
     if (welcomeEnabled && answer.payment_status === "new") {
+      tally("welcomed");
       if (paid.push(now()) > SURGE_RATE) paid.shift();
     } else if (welcomeEnabled && answer.error !== "request") {
       add(keys, -1, now());
@@ -419,5 +481,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     }
     if (requestHash && answer.welcome === true && requests.taken.size < MAX_REQUESTS) requests.taken.add(requestHash);
     json(res, 200, answer);
-  };
+  }
+  create.stats = stats;
+  return create;
 }

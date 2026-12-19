@@ -905,6 +905,22 @@ admitted request `{ "welcome": false, "error": "disabled" }`, the browser
 mints the wallet's coins, and `/welcome-retry` answers `503 { "welcome": false,
 "error": "disabled" }`.
 
+The app server's `GET /metrics/admission` answers that exchange's counts for
+the current and the previous whole clock hour (UTC), `Cache-Control:
+no-store`: `200 { "hour", "current": { "since", "requests", "welcomed",
+"refused", "challenged", "top_network_share" }, "previous": { … } }`. `hour`
+is the current hour's start and each `since` the later of its hour's start
+and the server's start (ISO 8601, UTC): the counts are in memory only and
+start at zero with the server, so a `since` after its hour's start marks an
+hour only partly counted. `requests` counts the `/create` and
+`/welcome-retry` requests that reached the client's caps and levels,
+`welcomed` the new welcomes the faucet queued, `refused` the `limit`
+answers, `challenged` the challenges handed out, and `top_network_share`
+the fraction of `requests` from the busiest one IPv4 /24 or IPv6 /48 (two
+decimals, 0 with none). The answer is aggregate and public: the share says
+one network is busy, never which, and no address, prefix or hash of one is
+in it ([web app: Metrics](web/README.md#metrics)).
+
 ## Report an issue
 
 The web wallet's own server (`web/server.js`, the wallet's origin) takes

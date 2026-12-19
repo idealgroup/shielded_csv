@@ -65,6 +65,7 @@ async function app(t, listener = true, env = {}) {
     return res.json();
   };
   return {
+    url,
     posts: () => posts,
     lookups: () => lookups,
     pay: (request) => { paidBefore.add(request); },
@@ -295,7 +296,7 @@ function handler({ welcomeEnabled = true, solvedOnce = async () => true, now = (
     await create(req, res, retry);
     return res.body;
   };
-  return { invoke, submissions: () => submissions, challenges: () => challenges };
+  return { invoke, submissions: () => submissions, challenges: () => challenges, stats: () => create.stats() };
 }
 
 const LIMIT = { welcome: false, error: "limit" };
@@ -682,6 +683,85 @@ test("server: with no faucet there are no caps, only proof of work", async () =>
   const { invoke, submissions } = handler({ welcomeEnabled: false, answer: { welcome: false, error: "disabled" } });
   for (let i = 0; i < CAPS.address.day + 2; i++) assert.notDeepEqual(await invoke(`mint-${i}`, top), LIMIT);
   assert.equal(submissions(), CAPS.address.day + 2);
+});
+
+// Every string in `value`, with the key it is under.
+const strings = (value, key = null) => typeof value === "string" ? [[key, value]]
+  : value && typeof value === "object" ? Object.entries(value).flatMap(([k, v]) => strings(v, k)) : [];
+
+const ISO = time => new Date(time).toISOString();
+const ZERO = { requests: 0, welcomed: 0, refused: 0, challenged: 0, top_network_share: 0 };
+
+test("server: admission stats count each kind in the hour", async () => {
+  let time = START + 30 * 60_000;
+  const { invoke, stats } = handler({ now: () => time });
+  assert.equal((await invoke("a")).welcome, true);
+  assert.ok((await invoke("b")).challenge);
+  assert.equal((await invoke("b", top)).welcome, true);
+  assert.equal((await invoke("c", top)).welcome, true);
+  assert.deepEqual(await invoke("d"), LIMIT);
+  // A replayed initial request is not counted again; nor is a bad body.
+  assert.equal((await invoke("a")).welcome, true);
+  assert.deepEqual(stats(), {
+    hour: ISO(START),
+    current: { since: ISO(time), requests: 5, welcomed: 3, refused: 1, challenged: 1, top_network_share: 1 },
+    // Started within this hour: none of the previous hour was counted.
+    previous: { since: ISO(time), ...ZERO },
+  });
+});
+
+test("server: admission stats roll over each hour", async () => {
+  let time = START + 30 * 60_000;
+  const started = time;
+  const { invoke, stats } = handler({ now: () => time });
+  await invoke("a");
+  await invoke("b");
+  time = HOURS(1) + 60_000;
+  assert.deepEqual(stats(), {
+    hour: ISO(HOURS(1)),
+    current: { since: ISO(HOURS(1)), ...ZERO },
+    previous: { since: ISO(started), requests: 2, welcomed: 1, refused: 0, challenged: 1, top_network_share: 1 },
+  });
+  await invoke("c", {}, "198.51.100.1");
+  time = HOURS(2);
+  assert.deepEqual(stats().previous, { since: ISO(HOURS(1)), requests: 1, welcomed: 1, refused: 0, challenged: 0, top_network_share: 1 });
+  // An hour with nothing in it is an empty previous hour, counted whole.
+  time = HOURS(4);
+  assert.deepEqual(stats(), { hour: ISO(HOURS(4)), current: { since: ISO(HOURS(4)), ...ZERO }, previous: { since: ISO(HOURS(3)), ...ZERO } });
+});
+
+test("server: admission stats give the busiest network's share, and nothing that names it", async () => {
+  let time = START;
+  const { invoke, stats } = handler({ now: () => time });
+  // Six requests from addresses of one /24, four from four others.
+  for (let i = 1; i <= 6; i++) await invoke(`farm-${i}`, top, `192.0.2.${i}`);
+  for (let i = 1; i <= 4; i++) await invoke(`home-${i}`, top, `198.51.${100 + i}.1`);
+  const answer = stats();
+  assert.equal(answer.current.requests, 10);
+  assert.equal(answer.current.top_network_share, 0.6);
+  // Only the hour and the two `since` are strings: no key, hash, prefix or address.
+  assert.deepEqual(strings(answer).map(([key]) => key).sort(), ["hour", "since", "since"]);
+  assert.ok(!JSON.stringify(answer).includes("192.0.2"));
+  // Rounded to two decimals.
+  const thirds = handler({ now: () => time });
+  for (const from of ["192.0.2.1", "198.51.100.1", "203.0.113.1"]) await thirds.invoke(from, top, from);
+  assert.equal(thirds.stats().current.top_network_share, 0.33);
+});
+
+test("server: GET /metrics/admission serves the counts beside /metrics", async t => {
+  const server = await app(t);
+  assert.equal((await server.create("a")).welcome, true);
+  assert.ok((await server.create("b")).challenge);
+  const res = await fetch(`${server.url}/metrics/admission`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const answer = await res.json();
+  assert.deepEqual(Object.keys(answer).sort(), ["current", "hour", "previous"]);
+  assert.equal(answer.hour, ISO(Math.floor(Date.parse(answer.current.since) / 3_600_000) * 3_600_000));
+  assert.deepEqual({ ...answer.current, since: undefined }, { since: undefined, requests: 2, welcomed: 1, refused: 0, challenged: 1, top_network_share: 1 });
+  // The milestone routes are as they were.
+  assert.deepEqual(await (await fetch(`${server.url}/metrics`)).json(), {});
+  assert.equal((await fetch(`${server.url}/metrics/admission`, { method: "POST" })).status, 404);
 });
 
 test("server: client prefixes", () => {

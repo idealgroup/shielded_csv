@@ -477,6 +477,12 @@ const handler = async (req, res) => {
 
 async function route(req, res) {
   const requestUrl = new URL(req.url, "http://localhost");
+  // This hour's and the last hour's admission counts (create-handler.js,
+  // `stats`), for the operator's monitor: aggregate, never an address.
+  if (req.method === "GET" && requestUrl.pathname === "/metrics/admission") {
+    res.setHeader("Cache-Control", "no-store");
+    return json(res, 200, create.stats());
+  }
   if (req.method === "GET" && requestUrl.pathname === "/metrics") return json(res, 200, metrics);
   if (req.method === "POST" && requestUrl.pathname.startsWith("/metrics/")) {
     const milestone = requestUrl.pathname.slice("/metrics/".length);
