@@ -244,6 +244,9 @@ impl Nodes {
 
 /// The first of the mock provider's accounts too new for the faucet.
 const YOUNG: u64 = 9_000;
+/// The mock provider's account whose user info it refuses, with an error
+/// body.
+const FORBIDDEN: u64 = 8_999;
 
 /// The mock provider's account whose user info it refuses (403).
 const REFUSED: u64 = 7_403;
@@ -312,8 +315,9 @@ fn provider_router(provider: Provider) -> Router {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap();
                 let user = user.parse::<u64>().unwrap();
-                if user == REFUSED {
-                    return (StatusCode::FORBIDDEN, Json(serde_json::json!({"title": "Forbidden"}))).into_response();
+                if user == REFUSED || user == FORBIDDEN {
+                    let body = serde_json::json!({"title": "Forbidden", "detail": "line one\nline two"});
+                    return (StatusCode::FORBIDDEN, Json(body)).into_response();
                 }
                 // Accounts from YOUNG on were made after today; the rest
                 // long ago.
@@ -663,6 +667,13 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     assert_eq!(
         browser.join(&alice, YOUNG).await,
         "https://app.test/?faucet=young&before=2025-01-01"
+    );
+    assert!(browser.tokens(&alice).await.is_none());
+    // A provider that refuses the user info fails the sign-in (its status
+    // and error body go to the log), with nothing put on record.
+    assert_eq!(
+        browser.join(&alice, FORBIDDEN).await,
+        "https://app.test/?faucet=failed"
     );
     assert!(browser.tokens(&alice).await.is_none());
 

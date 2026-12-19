@@ -2440,17 +2440,23 @@ impl Faucet {
             .request_async(&self.http)
             .await
             .context("exchanging the code")?;
-        let info: serde_json::Value = self
+        let response = self
             .http
             .get(&provider.userinfo_url)
             .bearer_auth(token.access_token().secret())
             .header(header::ACCEPT, "application/json")
             .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .context("reading the user info")?;
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            // The provider's own error text says why it refused (an
+            // account's state, a missing scope); it never holds the token.
+            anyhow::bail!(
+                "the user info answered {status}: {}",
+                error_excerpt(response).await
+            );
+        }
+        let info: serde_json::Value = response.json().await.context("reading the user info")?;
         let id = match info.pointer(provider.user_id) {
             Some(serde_json::Value::String(id)) => id.clone(),
             Some(serde_json::Value::Number(id)) => id.to_string(),
@@ -3265,6 +3271,44 @@ impl Faucet {
     }
 }
 
+/// How much of a failed response's body [`error_excerpt`] reads.
+const ERROR_BODY_READ: usize = 4096;
+/// How many characters of it [`excerpt`] keeps.
+const ERROR_EXCERPT: usize = 300;
+
+/// The start of a failed `response`'s body, for one log line: at most
+/// about [`ERROR_BODY_READ`] bytes are read, however long the body is.
+async fn error_excerpt(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < ERROR_BODY_READ {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    body.truncate(ERROR_BODY_READ);
+    excerpt(&body)
+}
+
+/// `body` as text fit for one log line: control characters (newlines
+/// among them) and runs of whitespace become one space, so it can neither
+/// break the line nor forge another, and at most [`ERROR_EXCERPT`]
+/// characters are kept, `…` marking a cut.
+fn excerpt(body: &[u8]) -> String {
+    let text: String = String::from_utf8_lossy(body)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.is_empty() {
+        return "no body".into();
+    }
+    match words.char_indices().nth(ERROR_EXCERPT) {
+        Some((cut, _)) => format!("{}…", &words[..cut]),
+        None => words,
+    }
+}
+
 /// The provider `section` configures, if its client id is set.
 fn provider(
     defaults: &Defaults,
@@ -3671,6 +3715,32 @@ mod tests {
         file.courier.enable = Some(true);
         file.faucet.courier = Some("https://wallet.example/other".into());
         assert!(local_delivery(&file).is_err());
+    }
+
+    #[test]
+    fn a_failed_user_info_body_is_logged_as_one_short_line() {
+        assert_eq!(
+            excerpt(br#"{"title":"Forbidden","detail":"suspended"}"#),
+            r#"{"title":"Forbidden","detail":"suspended"}"#
+        );
+        // Newlines, other control characters and runs of whitespace become
+        // one space: no second line, real or forged.
+        assert_eq!(
+            excerpt(b"denied\r\nfaucet: x login ok\x1b[0m\t\x00 end\x7f"),
+            "denied faucet: x login ok [0m end"
+        );
+        assert_eq!(excerpt("a\u{85}b\u{2028}c".as_bytes()), "a b c");
+        assert_eq!(excerpt(b""), "no body");
+        assert_eq!(excerpt(b" \n\t "), "no body");
+        assert_eq!(excerpt(b"\xff\xfeok"), "\u{fffd}\u{fffd}ok");
+        // At most ERROR_EXCERPT characters, cut on a character boundary.
+        let long = "é".repeat(ERROR_EXCERPT + 50);
+        let cut = excerpt(long.as_bytes());
+        assert_eq!(cut, format!("{}…", "é".repeat(ERROR_EXCERPT)));
+        assert_eq!(
+            excerpt("é".repeat(ERROR_EXCERPT).as_bytes()),
+            "é".repeat(ERROR_EXCERPT)
+        );
     }
 
     #[test]
