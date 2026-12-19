@@ -460,6 +460,23 @@ finish, or the wallet could not go on with it), has no other place, so it is
 shown under its sign-in's name with "Not queued:" and the reason, as a
 welcome's refusal is under "Welcome".
 
+**Daily claims off.** A faucet whose `/status` has `daily_claims: false`
+([pausing daily claims](../docs/wallet.md#faucet)) pays first tokens only; a
+status without the field pays day tokens as before. The app then offers only
+a kept first token to claim (`view` in `client/src/get-coins.js` leaves day
+tokens out of `claims.tokens` and `claimable`, and says `daily: false`), and
+shows no daily amount (`amounts.claim` is null). Day tokens stay in the
+browser's store, so they can be claimed once the faucet pays them again. The
+pane says "Sign in to ask: the faucet pays each account once." while a
+sign-in is open, "Your coins are ready. No sign-in needed." for a first
+token, and "This wallet's coins are claimed. The faucet is not paying daily
+coins now." once it has none, with a used sign-in's button greyed out as
+"GitHub coins claimed". The faucet page offers "Sign in with GitHub" for a
+key holding only day tokens. A claim with nothing first to spend asks the
+faucet nothing ("Nothing to claim"), and one the faucet answers `paused`
+(the status read was older) keeps its token and says "Daily coins are
+paused".
+
 
 If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0 and is paid the faucet's `welcome_amount` (₿ 2 on the demo) as it is made where there is also a [captcha](#captcha) (the welcome). The faucet is a contact, and asking it is an ask like any other (`client/src/faucet.jsx`, with the ask lifecycle in `client/src/use-faucet-asks.js` and reconciliation in `client/src/faucet-asks.js`). In Request's contacts mode it is a row of its own, first while it has something to pay ("Pays ₿ 2 to each new wallet", from the amounts its `/status` states) and last once it has not ("Welcomed yesterday"). Its Request opens the separate page in a new tab, with no amount pad or message since what it pays is fixed: the amount, one line saying where the ask stands, and, while there is something to ask, Ask Faucet for the welcome and one "Ask with GitHub" button per configured sign-in. Once a welcome has been observed the pane has no button for it: there is nothing more to ask, and no separate button to recover a proof. Ask Faucet already recovers one, since the faucet answers a wallet it has paid by delivering that payment's proof again, which is what a wallet restored elsewhere needs. And a welcome ask the faucet took whose payment has not shown in Activity after three minutes (`STALLED` in `use-faucet-asks.js`) is asked again once by the wallet itself, through the same retry route, keeping its amount (a sign-in's ask is left to its own Retry, since its receiver is its own); the ask that replaces it is marked `auto` and is not asked again by itself. A recovery under way, however it began, offers Retry recovery. What it offers is discovered in the background and rechecked on reconnect or return to the page: sign-ins work without a captcha endpoint, a failed welcome capability check does not hide them, and a transient status failure keeps the sign-ins already known. Welcome availability does not depend on faucet balance or queue capacity, since an already-paid address may need proof recovery even when the faucet is empty.
 

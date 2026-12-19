@@ -60,8 +60,9 @@ export async function inspectFaucetPayment(request, url = "/welcome-status", sol
 // Discover login and welcome support independently. A missing captcha endpoint
 // must not hide configured login providers, and a status failure must not gate
 // idempotent welcome recovery on balance or queue capacity. `onAmounts` hears
-// what the faucet says it pays, `{ welcome, claim, first }`, where it says,
-// and `onFaucet` its whole status, which the claim tokens are read from.
+// what the faucet says it pays, `{ welcome, claim, first }`, where it says
+// (`claim` null while it pays no daily claims), and `onFaucet` its whole
+// status, which the claim tokens are read from.
 export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome, onAmounts = () => {}, onFaucet = () => {} }) {
   await Promise.all([
     (async () => {
@@ -72,7 +73,7 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
         const status = await res.json();
         onProviders(Array.isArray(status?.providers) ? [...new Set(status.providers.filter(isFaucetProvider))] : []);
         const amount = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
-        onAmounts({ welcome: amount(status?.welcome_amount), claim: amount(status?.amount), first: amount(status?.first_amount) });
+        onAmounts({ welcome: amount(status?.welcome_amount), claim: dailyClaimsOff(status) ? null : amount(status?.amount), first: amount(status?.first_amount) });
         onFaucet(status);
       } catch { onProvidersError(); }
     })(),
@@ -88,6 +89,11 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
 
 // The day the faucet lists its first tokens' key under.
 export const FIRST = 0;
+
+// Whether the faucet's `status` says it pays no day's tokens now: first
+// claims and sign-ins go on, and day tokens are kept for when it pays them
+// again. A faucet that does not say pays them.
+export const dailyClaimsOff = status => status?.daily_claims === false;
 
 // The claim tokens this browser holds (docs/wallet.md, Faucet). The faucet
 // pays claims during a campaign of a fixed run of days: a sign-in with a
@@ -230,6 +236,9 @@ const REDEEMED = {
   busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
   failed: { title: "Could not get coins", description: "The payment failed. Try again.", error: true },
   first: { title: "Already claimed", description: "This sign-in's first claim was made already. If that was not to this address, nothing was paid here.", error: true },
+  // A day's token while the faucet pays no daily claims, to a client whose
+  // status said it did: the token is not spent, and is kept.
+  paused: { title: "Daily coins are paused", description: "The faucet is not paying daily coins now. Your claim is kept.", error: true },
 };
 
 // Whether a faucet's `status` offers sign-in claims at all: an issuer, a
@@ -319,6 +328,14 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     }
     return true;
   };
+  // The token to claim with today, as `store.today` gives it, of `provider`
+  // if one is named; none for a day's token while the faucet pays no daily
+  // claims. A first token comes before a day's, so a day's means no first
+  // is kept. Day tokens stay kept, for when daily claims come back.
+  const claimable = (owner, status, window, provider = null) => {
+    const kept = store.today(owner, status.issuer, status.today, window, provider);
+    return dailyClaimsOff(status) && kept && kept.day !== FIRST ? null : kept;
+  };
   // Spend a token of `provider`, if one for today is kept, on this wallet's
   // request. `again` is a claim taken up a second time, after a page that
   // was making it went away: the first try may have paid, or be paying
@@ -329,7 +346,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
   // already is no payment here.
   const redeem = async (owner, status, provider, { again = false, first = false } = {}) => {
     const window = windowOf(status);
-    const kept = store.today(owner, status.issuer, status.today, window, provider);
+    const kept = claimable(owner, status, window, provider);
     // What is taken up again is the sign-in's own claim, its first token.
     // With that spent already the claim was made, and a later day's token
     // that happens to be kept is not spent in its place: that is another
@@ -337,6 +354,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     const held = (again || first) && kept?.day !== FIRST ? null : kept;
     if (!held && again) { await onPaid(); return onResult(REDEEMED.paid); }
     if (!held && first) { await onAnswer("spent"); return onResult(REDEEMED.first); }
+    if (!held && dailyClaimsOff(status)) return onResult({ title: "Nothing to claim", description: "The faucet is not paying daily coins now.", error: true });
     if (!held) return onResult({ title: "Nothing to claim today", description: "Choose a sign-in from the Faucet.", error: true });
     const res = await post(`${base()}/redeem`, { token: held.token, request: await request() });
     const outcome = (await res.json().catch(() => null))?.outcome;
@@ -353,7 +371,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     if (!tokens || !store || typeof status?.issuer !== "string") return { claimable: false, first: false, provider: null, signable: providers, tokens: {}, covered: [] };
     const owner = await tokens.owner(status);
     const campaign = windowOf(status);
-    const held = campaign === null ? null : store.today(owner, status.issuer, status.today, campaign);
+    const held = campaign === null ? null : claimable(owner, status, campaign);
     return {
       claimable: Boolean(held),
       // Whether the claim on offer is the sign-in's first, which pays more,
@@ -364,7 +382,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
       // the sign-ins this wallet has used for the campaign: every sign-in
       // has a button of its own, which says where it stands.
       tokens: campaign === null ? {} : Object.fromEntries(providers
-        .map(provider => [provider, store.today(owner, status.issuer, status.today, campaign, provider)])
+        .map(provider => [provider, claimable(owner, status, campaign, provider)])
         .filter(([, kept]) => kept).map(([provider, kept]) => [provider, kept.day === FIRST ? "first" : "day"])),
       covered: campaign === null ? [] : providers.filter(provider => store.covers(owner, status.issuer, provider, campaign)),
       // Whether this wallet signed in for the campaign under way.
@@ -373,6 +391,8 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
       // with a provider already used for it.
       signable: campaign === null || status.places === 0 ? []
         : providers.filter(provider => !store.covers(owner, status.issuer, provider, campaign)),
+      // Whether the faucet pays a day's token now.
+      daily: !dailyClaimsOff(status),
     };
   };
   const run = async operation => {

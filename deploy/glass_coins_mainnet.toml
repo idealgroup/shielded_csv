@@ -199,6 +199,14 @@ courier = "https://DEPLOY_HOST/courier"
 local_delivery = true
 welcome_addr = "127.0.0.3:9541"
 welcome_amount = 2
+# Daily claims are off: first claims and sign-ins go on, day tokens are
+# refused unspent ("paused"), and records and keys are untouched. Removing
+# this line and restarting the faucet pays each day's token on its own day
+# again; the days it was off are not made up. Do not change amount,
+# campaign_days or the keys instead: changing campaign_days deletes the token
+# secret and enrolment records at the next start, so every account could
+# enrol again.
+daily_claims = false
 amount = 230
 first_amount = 800
 campaign_start = "2026-12-18"

@@ -17,11 +17,15 @@
 //! after the sign-in, paid `amount` on its day. The tokens are issued blind
 //! ([`tokens`]), so the faucet cannot tell which login a claim is, and a
 //! claim redeems a token with no sign-in. The limit is on the login, the
-//! provider and the account's id there, not on the wallet paid.
+//! provider and the account's id there, not on the wallet paid. With
+//! `[faucet] daily_claims = false`, day tokens are refused as `paused` and
+//! kept unspent while first tokens, sign-ins and issuance go on, so daily
+//! claims can be stopped and resumed on a running campaign with a restart.
 //!
 //! ```text
-//! GET /status                         { amount, first_amount, balance, providers, issuer,
-//!                                       today, campaign, token_keys, places, request, .. }
+//! GET /status                         { amount, first_amount, daily_claims, balance,
+//!                                       providers, issuer, today, campaign, token_keys,
+//!                                       places, request, .. }
 //! GET /login/{provider}?tokens=T&first=D  to the provider's login, with PKCE and a state
 //! GET /callback/{provider}?code&state the provider's answer: put the token requests T, of
 //!                                     a sign-in on day D, on record for the account, back
@@ -442,6 +446,8 @@ pub enum Redeemed {
     Request,
     /// The faucet holds less than a claim.
     Empty,
+    /// A day's token while daily claims are off: the token is not spent.
+    Paused,
     /// The last payout did not land in time.
     Busy,
     /// The network failed, or the token could not be put on record:
@@ -458,6 +464,7 @@ impl Redeemed {
             Redeemed::Token => "token",
             Redeemed::Request => "request",
             Redeemed::Empty => "empty",
+            Redeemed::Paused => "paused",
             Redeemed::Busy => "busy",
             Redeemed::Failed => "failed",
         }
@@ -470,6 +477,7 @@ impl Redeemed {
             Redeemed::Token | Redeemed::Request => StatusCode::BAD_REQUEST,
             Redeemed::Empty | Redeemed::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Redeemed::Failed => StatusCode::BAD_GATEWAY,
+            Redeemed::Paused => StatusCode::FORBIDDEN,
         }
     }
 }
@@ -868,6 +876,8 @@ pub struct Faucet {
     /// What a day's token pays, and what an enrolment's first token pays.
     amount: Value,
     first_amount: Value,
+    /// Whether a day's token is paid; first tokens are paid either way.
+    daily_claims: bool,
     /// What welcomes may pay in all, and what they have paid, kept in
     /// `welcomed`.
     welcome_budget: Option<u64>,
@@ -1112,6 +1122,9 @@ struct StatusBody {
     campaign: Option<CampaignStatus>,
     /// What an enrolment's first token pays.
     first_amount: u64,
+    /// False when day tokens are not being paid (`/redeem` answers
+    /// `paused`); `amount` still gives the configured daily amount.
+    daily_claims: bool,
     /// The keys tokens are signed with: the first tokens' under day 0, then
     /// one for each day a daily token can be for. Empty with no campaign.
     token_keys: Vec<DayKey>,
@@ -1751,6 +1764,7 @@ impl Faucet {
             network_id,
             amount,
             first_amount,
+            daily_claims: section.daily_claims.unwrap_or(true),
             welcome_budget: section.welcome_budget,
             welcome_spent: AtomicU64::new(welcome_spent),
             welcome_settled: AtomicU64::new(welcome_spent),
@@ -2374,7 +2388,9 @@ impl Faucet {
 
     /// Spend `token` on a claim paying `request`: a first token pays
     /// `first_amount` on any day of the campaign, a day's token `amount` on
-    /// its day. The token is held in memory first, so two at once pay once;
+    /// its day, unless daily claims are off, when a day's token is
+    /// [`Redeemed::Paused`] and released unspent, with nothing written and
+    /// no coin made. The token is held in memory first, so two at once pay once;
     /// written out as being paid before its coin is made, so a restart
     /// between the two does not pay it again; and recorded as spent once
     /// the coin is made, or released if none was.
@@ -2401,6 +2417,10 @@ impl Faucet {
             Err(Rejected::Spent) => return Redeemed::Spent,
             Err(Rejected::Paying) => return Redeemed::Pending,
         };
+        if kind == Kind::Day && !self.daily_claims {
+            redeemer.release(&nonce);
+            return Redeemed::Paused;
+        }
         let amount = match kind {
             Kind::First => self.first_amount,
             Kind::Day => self.amount,
@@ -3293,6 +3313,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
             repeat,
         }),
         first_amount: faucet.first_amount.0,
+        daily_claims: faucet.daily_claims,
         token_keys,
         places,
         created_before: faucet.cutoff.as_ref().map(|(_, date)| date.clone()),

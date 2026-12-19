@@ -10,10 +10,12 @@
 // each day left (get-coins.js), and back from it the app fetches them and
 // claims the first at once (use-faucet-asks.js). On a later day the pane
 // offers Claim today's coins, with no sign-in. A new window has new keys,
-// so the pane offers sign-in again once it starts.
+// so the pane offers sign-in again once it starts. While the faucet pays no
+// daily claims (`daily_claims` false), only a first token is offered and the
+// pane says the faucet pays each account once.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
-import { discoverFaucetActions } from "./get-coins.js";
+import { dailyClaimsOff, discoverFaucetActions } from "./get-coins.js";
 import { STALLED, faucetAskStalled } from "./faucet-asks.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { FAUCET_PROVIDERS } from "./faucet-providers.js";
@@ -117,6 +119,9 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   const canWelcome = offers.welcome && !welcomed;
   const claimable = Boolean(claims?.claimable);
   const signIns = signable(offers, claims);
+  // The faucet pays no day's tokens now: as the kept tokens were read, or,
+  // before they are, as its status says.
+  const dailyOff = claims?.daily === false || (claims?.daily === undefined && dailyClaimsOff(offers.status));
   // Every sign-in keeps its button, greyed out when there is nothing to
   // press it for: its coins are claimed for today, or the faucet is not
   // taking sign-ins. One with coins to claim reads Claim instead of Ask.
@@ -126,7 +131,7 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
     const name = FAUCET_PROVIDERS[provider];
     if (tokens[provider]) return { provider, label: renderActions ? `Claim with ${name}` : `Claim today's ${name} coins`, onClick: address => onClaim(provider, address) };
     if (signIns.includes(provider)) return { provider, label: renderActions ? `Sign in with ${name}` : `Ask with ${name}`, onClick: address => onSignIn(provider, address) };
-    return { provider, label: claims?.covered?.includes(provider) ? `${name} coins claimed today` : `Ask with ${name}`, off: true };
+    return { provider, label: claims?.covered?.includes(provider) ? `${name} coins claimed${dailyOff ? "" : " today"}` : `Ask with ${name}`, off: true };
   });
   // A claim whose sign-in is not known still has its button.
   const namelessClaim = claimable && !Object.keys(tokens).length;
@@ -182,15 +187,17 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
     : canWelcome
       ? "The faucet pays each new wallet once."
       : claimable
-        ? "Today's coins are ready. No sign-in needed."
+        ? `${dailyOff ? "Your" : "Today's"} coins are ready. No sign-in needed.`
       : signIns.length
         ? (renews
           ? "Sign in to claim coins."
-          : "Sign in to ask: the faucet pays each account once a day while its campaign runs.")
+          : dailyOff ? "Sign in to ask: the faucet pays each account once."
+            : "Sign in to ask: the faucet pays each account once a day while its campaign runs.")
       : offers.providers.length && claims && !claims.enrolled
         ? "The faucet is not taking sign-ins now."
       : offers.providers.length
-        ? "Today's coins are claimed. Come back tomorrow."
+        ? (dailyOff ? "This wallet's coins are claimed. The faucet is not paying daily coins now."
+          : "Today's coins are claimed. Come back tomorrow.")
         : welcomed
           ? `Welcomed ${welcomedAgo}, nothing more to ask`
           : "The faucet has nothing to pay right now.";

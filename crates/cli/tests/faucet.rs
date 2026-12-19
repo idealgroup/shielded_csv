@@ -628,7 +628,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"]})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"]})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -950,6 +950,157 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
         "https://app.test/?faucet=later"
     );
     assert!(browser.tokens(&carol).await.is_none());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// With daily claims off, a first token is still paid and day tokens are
+/// still issued, but a day's token is refused as `paused` and kept unspent:
+/// once daily claims are back on, after a restart, it is paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_claims_off_pays_first_tokens_and_keeps_day_tokens_for_later() {
+    let utc_hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 86_400
+        / 3_600;
+    // The sign-in is made on a campaign day that starts at 23:00 UTC, so
+    // that it is still yesterday's and today's token is among its own; at
+    // 23:00 UTC that day has begun too, and there is no such sign-in.
+    if utc_hour == 23 {
+        eprintln!("skipped: no sign-in on yesterday's campaign day at 23:00 UTC");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("glass-faucet-paused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 10_000).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let section = |url: &str, hour: u8, daily_claims: bool| {
+        campaign(FaucetSection {
+            url: Some(url.into()),
+            // Each start serves on a port of its own: the tokens' issuer
+            // stays.
+            issuer: Some("https://faucet.test/".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.join("faucet")),
+            amount: Some(230),
+            first_amount: Some(800),
+            campaign_start_hour_utc: Some(hour),
+            daily_claims: Some(daily_claims),
+            github: ProviderSection {
+                client_id: Some("faucet".into()),
+                client_secret: Some("shh".into()),
+                auth_url: Some(format!("{provider}/authorize")),
+                token_url: Some(format!("{provider}/token")),
+                userinfo_url: Some(format!("{provider}/user")),
+            },
+            ..Default::default()
+        })
+    };
+    let network = nodes.network.clone();
+    let serve = |hour: u8, daily_claims: bool| {
+        let (network, section) = (network.clone(), &section);
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let faucet = Arc::new(
+                Faucet::open(
+                    network,
+                    PROVER,
+                    &section(&url, hour, daily_claims),
+                    Some(deposit),
+                )
+                .await
+                .unwrap(),
+            );
+            let router = glass_cli::faucet::router(faucet.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let browser = Browser {
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                faucet: url,
+            };
+            (faucet, browser, server)
+        }
+    };
+    // Stopped, and its files unlocked, as in a restart.
+    async fn stop(faucet: Arc<Faucet>, browser: Browser, server: tokio::task::JoinHandle<()>) {
+        server.abort();
+        let _ = server.await;
+        drop(browser);
+        let stopped = async {
+            while Arc::strong_count(&faucet) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("the faucet is stopped");
+    }
+
+    // Alice signs in on the campaign's first day, yesterday's, and is
+    // issued her first token and one for each day after, today's among
+    // them. Turning daily claims off issues the same.
+    let (faucet, browser, server) = serve(23, false).await;
+    let status = browser.status().await;
+    assert_eq!(status["today"], today() - 1);
+    assert_eq!(status["daily_claims"], false);
+    let mut alice = wallet(&nodes.network).await;
+    let to = request(&mut alice).await;
+    assert_eq!(
+        browser.join(&alice, 1).await,
+        "https://app.test/?faucet=issued&provider=github"
+    );
+    let first = browser.token(&alice, FIRST).await;
+    let todays = browser.token(&alice, today()).await;
+    stop(faucet, browser, server).await;
+
+    // Today, with daily claims still off: the faucet says so, with the same
+    // keys and amounts as with them on. The first token is paid; today's
+    // is refused as paused and not used up, so the refusal repeats.
+    let (faucet, browser, server) = serve(0, false).await;
+    let off = browser.status().await;
+    assert_eq!(off["today"], today());
+    assert_eq!(off["daily_claims"], false);
+    assert_eq!(
+        (off["amount"].as_u64(), off["first_amount"].as_u64()),
+        (Some(230), Some(800))
+    );
+    assert_eq!(
+        browser.redeem(&first, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            browser.redeem(&todays, &to).await,
+            (StatusCode::FORBIDDEN, "paused".into())
+        );
+    }
+    assert_eq!(spent(&dir), 1);
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    stop(faucet, browser, server).await;
+
+    // Back on after a restart: the same keys, and today's token is paid.
+    let (faucet, browser, server) = serve(0, true).await;
+    let on = browser.status().await;
+    assert_eq!(on["daily_claims"], true);
+    assert_eq!(on["token_keys"], off["token_keys"]);
+    assert_eq!(on["amount"], off["amount"]);
+    assert_eq!(
+        browser.redeem(&todays, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    assert_eq!(spent(&dir), 2);
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.balance(), Value(800 + 230));
+    stop(faucet, browser, server).await;
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
