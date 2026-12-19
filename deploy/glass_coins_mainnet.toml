@@ -89,19 +89,24 @@ data_dir = "/var/lib/glasscoins/node-mainnet/publisher"
 address_file = "/run/glasscoins-node-mainnet/publisher-address"
 # Fees, in sat/vB. A batch costs about its rate times a quarter of its bytes
 # (it is witness data) plus some 200 vB of commit and reveal: a full
-# 360,000-byte batch is some 90,000 vB, 180,000 sats at the floor and
-# 1,800,000 at the cap. The floor keeps a batch above the minimum relay
-# rate whatever the estimate says. The cap bounds what one batch, or a bump
-# of one, can cost when the mempool is busy: at 20 a full batch costs some
-# 0.018 BTC, so a small balance on the DA key survives a busy spell. Above
-# the cap the publisher waits, while the validator keeps sequencing and
-# preconfirming: only posting to L1, and what waits on it, is delayed.
+# 360,000-byte batch is some 90,000 vB, 90,000 sats at the floor and
+# 1,800,000 at the cap. The floor is the minimum relay rate, so a batch pays
+# the three-block estimate when that is higher and never less than relays
+# (the node's mempool minimum binds too). A higher floor pays more than the
+# estimate asks whenever the mempool is quiet: each ledger block carries
+# 1,673 bytes of validator signature, some 420 vB, whatever it holds, so
+# the rate is most of what a quiet network costs. The cap bounds what one
+# batch, or a bump of one, can cost when the mempool is busy: at 20 a full
+# batch costs some 0.018 BTC, so a small balance on the DA key survives a
+# busy spell. Above the cap the publisher waits, while the validator keeps
+# sequencing and preconfirming: only posting to L1, and what waits on it, is
+# delayed.
 # A three-block target asks for confirmation within about half an hour, and
 # a reveal still pending three blocks after it entered the mempool (the
 # estimate was too low, or the mempool rose) is replaced by one paying at
 # least half again as much, which lifts its commit with it; three blocks
 # leaves the estimate time to be right before paying more.
-fee_floor = 2
+fee_floor = 1
 fee_cap = 20
 fee_target_blocks = 3
 fee_bump_blocks = 3

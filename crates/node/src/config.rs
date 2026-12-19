@@ -863,7 +863,7 @@ mod tests {
         assert!(config.bitcoind.cookie.is_some());
         assert!(config.bitcoind.user.is_none() && config.bitcoind.password.is_none());
         assert!(config.bitcoind.rescan_since.is_none());
-        assert_eq!(config.publisher.fee_floor, Some(2.0));
+        assert_eq!(config.publisher.fee_floor, Some(1.0));
         assert_eq!(config.publisher.fee_cap, Some(20.0));
         assert_eq!(config.publisher.fee_target_blocks, Some(3));
         assert_eq!(config.publisher.fee_bump_blocks, Some(3));
