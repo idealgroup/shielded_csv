@@ -1023,7 +1023,8 @@ test("real App: Request shows no address until the wallet stored here is verifie
   const app = await harness({ initiallyActive: "wallet-a" });
   // What the Request screen offers to copy: the address on show, if any.
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1070,7 +1071,8 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     metadata.setItem("glass_shown_request", JSON.stringify(selected.request));
   } });
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1195,7 +1197,8 @@ test("real App: a Copy that waited for the wallet's lock is dropped once the cod
 test("real App: a request on screen is replaced once another tab removes or replaces the wallet", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1228,7 +1231,8 @@ test("real App: a request on screen is replaced once another tab removes or repl
 test("real App: clearing the amount and message shows the held request only for the wallet stored now", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1254,7 +1258,8 @@ test("real App: clearing the amount and message shows the held request only for 
 test("real App: an address on show is taken off as another tab changes the wallet, before queued reads settle", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1291,7 +1296,8 @@ test("real App: a request held from before is not shown again once the stored ke
 test("real App: a change of wallet during Request's first check starts that check again", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   const offered = async () => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };
@@ -1336,7 +1342,8 @@ test("real App: a saved request on show is taken off once the stored keyfile doe
 
 test("real App: a request made on the pad leaves no other wallet's request on screen behind it", async () => {
   const offered = async (app) => {
-    if (app.button("Copy link").disabled) return null;
+    // Unverified: no Copy link at all while the check is pending, a disabled one after.
+    if (app.button("Copy link")?.disabled ?? true) return null;
     await app.click("Copy link");
     return app.copied.at(-1);
   };

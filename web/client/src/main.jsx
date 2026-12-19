@@ -1008,6 +1008,15 @@ function ReadingRequest() {
   return useWalletBusy() ? "Waiting for the wallet in another tab…" : "Reading request…";
 }
 
+// What Request says under the code's placeholder while it has no request to
+// show yet: the wallet stored here is still being checked, which waits for
+// a wallet just created to open (seconds, where its proof is made in the
+// browser). Without it the card is a grey shield over a disabled Copy link,
+// and reads as broken.
+function GettingRequest() {
+  return useWalletBusy() ? "Waiting for the wallet in another tab…" : "Getting your request…";
+}
+
 // Onboarding
 
 function randomToken(bytes) {
@@ -2477,8 +2486,9 @@ function undecideSendDraft(saved) {
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
 // The code shares or copies the request. Older requests can carry a saved message.
 // `cover` (the address book) takes the code's place; `ask` (Ask for a chosen
-// contact) sits beside Copy link under it.
-function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask, canShare, copied, onHandOut, onCopy }) {
+// contact) sits beside Copy link under it. `waiting`: no request can show
+// yet, and a line says so in Copy link's place.
+function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask, canShare, copied, waiting = false, onHandOut, onCopy }) {
   // A card fading out keeps the request it last rendered: no code to scan.
   const uri = useIsPresent() ? current : "";
   const box = useBox();
@@ -2490,14 +2500,16 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask,
         <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
           disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16} min={QR_MIN}
           keypad={pad}>
-          {editor || (
+          {editor || (waiting && !uri ? (
+            <span role="status" className="font-medium"><GettingRequest /></span>
+          ) : (
             <>
               <TextAction icon={copied ? CHECK_ICON : COPY_ICON} onClick={onCopy} disabled={!uri}>
                 {copied ? "Copied" : "Copy link"}
               </TextAction>
               {ask}
             </>
-          )}
+          ))}
         </QrPanel>
       )}
       {memo && <p data-wallet-keyboard-secondary={cover ? "" : undefined}
@@ -5922,7 +5934,7 @@ function AskBlank({ label, open, onOpen, clear, children }) {
 // number pad while the amount is being entered; the address book while a
 // contact is being chosen. The frame's × steps back: from the pad or the
 // address book to the card, and from the card it closes Request.
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contact = null, onCreate, onRetire = async () => {}, onReveal = async () => {}, onShow, actions, onAsk, viewRef, closeRef }) {
+export function RequestPanel({ request, shown, checked = null, pending = false, book, price, balance = null, header, contact = null, onCreate, onRetire = async () => {}, onReveal = async () => {}, onShow, actions, onAsk, viewRef, closeRef }) {
   const present = useIsPresent();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -6203,6 +6215,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
             uri={uri}
             canShare={canShare}
             copied={status === "copied"}
+            waiting={pending}
             onCopy={copyCurrent}
             onHandOut={handOutCode}
             cover={view === "book" ? addressBook : null}
@@ -12044,6 +12057,7 @@ export function App() {
                     <RequestPanel
                       request={requestCheck ? request : ""}
                       checked={requestCheck}
+                      pending={!requestCheck}
                       balance={balance}
                       shown={(displaySelectedRequest && requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                       book={book}

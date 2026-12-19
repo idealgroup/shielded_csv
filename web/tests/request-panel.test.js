@@ -28,7 +28,7 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, contact = null, introductions = [] } = {}) {
+async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, contact = null, introductions = [], pending = false } = {}) {
   const copied = [];
   const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
@@ -105,7 +105,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
     const [entry, setEntry] = React.useState(shown);
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
-      request: "any-amount", shown: entry, book, price,
+      request: pending ? "" : "any-amount", pending, shown: entry, book, price,
       header, foot, onFoot() {}, actions: {}, contact: contact && (contact === true ? alice : contact), closeRef,
       onAsk: async (...args) => { asked.push(args); },
       onRetire: async (request) => { retired.push(request); },
@@ -169,6 +169,20 @@ test("real RequestPanel: the single Request action opens a QR with Copy disabled
     await app.click("Copy link");
     assert.match(app.copied[0], /saved-draft/);
   } finally { gate.resolve(); await app.close(); }
+});
+
+test("real RequestPanel: while the stored wallet is still being checked, a status stands in Copy link's place", async () => {
+  const app = await harness({ shown: null, pending: true });
+  try {
+    assert.equal(app.host.querySelector('[role="status"]')?.textContent, "Getting your request…");
+    assert.equal(app.button("Copy link"), undefined, "no dead Copy link while there is nothing to copy");
+    assert.ok(app.button("Add amount"), "the amount can still be entered");
+  } finally { await app.close(); }
+  const checked = await harness({ shown: null });
+  try {
+    assert.equal(checked.host.querySelector('[role="status"]'), null);
+    assert.equal(checked.button("Copy link").disabled, false);
+  } finally { await checked.close(); }
 });
 
 test("real RequestPanel: Show QR keeps the tappable amount inside the card, with no currency toggle", async () => {
