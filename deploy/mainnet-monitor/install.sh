@@ -209,7 +209,7 @@ except module["ConfigError"] as error:
     sys.exit(f"Invalid monitor configuration: {error}")
 if not config["explorer"] or any("MAINNET_HOST" in url for url in
                                  [config["explorer"], config["metrics"], config["faucet"],
-                                  *config["health_urls"]]):
+                                  config["admission"], *config["health_urls"]]):
     sys.exit("Set the public wallet hostname (MAINNET_WALLET_HOST) in /etc/glass-mainnet-monitor/monitor.env.")
 optional = set(os.environ.get("MONITOR_OPTIONAL_CHECKS", "").split())
 unknown = optional - {"endpoints", "metrics"}

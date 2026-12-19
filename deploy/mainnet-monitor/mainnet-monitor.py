@@ -6,7 +6,10 @@ One run checks the node once and exits; a systemd timer runs it every few
 minutes (glass-mainnet-monitor.timer). It holds no key: it reads the node's
 public endpoints and the mainnet host's read-only Bitcoin metrics (what its
 own bitcoind reports), and sends alerts through a Telegram bot or to an
-incoming webhook. Every MONITOR_DIGEST_SECONDS it also sends a DIGEST: new
+incoming webhook. It also watches for welcome coins being farmed, from the
+wallet server's hourly admission counts and the faucet's /status (see
+check_admission() and check_welcome_rate()). Every MONITOR_DIGEST_SECONDS it
+also sends a DIGEST: new
 wallets, enrolments and how sign-ins ended at each provider (from the
 faucet's /status), ledger blocks, and what the publisher spent (see track()).
 Every host, URL and address comes from the environment (monitor.env.example
@@ -43,6 +46,7 @@ token: neither is ever printed, logged or put in an error message.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import hashlib
 import http.client
@@ -165,6 +169,14 @@ def load_config(need_sink):
         "metrics": os.environ.get("MONITOR_METRICS_URL", "").strip(),
         # The faucet's base URL, whose /status gives the digest its counts.
         "faucet": os.environ.get("MONITOR_FAUCET_URL", "").strip().rstrip("/"),
+        # The wallet server's hourly admission counts (/metrics/admission)
+        # and the thresholds of the welcome checks (see check_admission()
+        # and check_welcome_rate()); a threshold of 0 turns its check off.
+        "admission": os.environ.get("MONITOR_ADMISSION_URL", "").strip(),
+        "welcome_refused_max": env_int("MONITOR_WELCOME_REFUSED_MAX", 20),
+        "welcome_share_percent": env_int("MONITOR_WELCOME_NETWORK_SHARE_PERCENT", 50),
+        "welcome_min_requests": env_int("MONITOR_WELCOME_NETWORK_MIN_REQUESTS", 30),
+        "welcomes_per_hour_max": env_int("MONITOR_WELCOMES_PER_HOUR_MAX", 60),
         # How often the digest is sent; 0: never.
         "digest_seconds": env_int("MONITOR_DIGEST_SECONDS", 3600),
         "min_balance": env_int("MONITOR_MIN_BALANCE_SATS", 1_000_000),
@@ -214,7 +226,8 @@ def load_config(need_sink):
             ("MONITOR_HEALTH_URLS", config["health_urls"], False),
             ("MONITOR_EXPLORER_URL", [config["explorer"]] if config["explorer"] else [], True),
             ("MONITOR_FAUCET_URL", [config["faucet"]] if config["faucet"] else [], True),
-            ("MONITOR_METRICS_URL", [config["metrics"]] if config["metrics"] else [], False)]:
+            ("MONITOR_METRICS_URL", [config["metrics"]] if config["metrics"] else [], False),
+            ("MONITOR_ADMISSION_URL", [config["admission"]] if config["admission"] else [], False)]:
         for url in urls:
             if not url_valid(url, base):
                 raise ConfigError(f"{setting}: {url!r} is not an http or https URL with a host "
@@ -609,7 +622,10 @@ def empty_state():
             "digest": None,
             # Readings of the faucet's sign-in counters, oldest first (see
             # check_sign_ins()).
-            "sign_ins": []}
+            "sign_ins": [],
+            # Readings of the faucet's `welcomed`, [time, welcomed], oldest
+            # first (see check_welcome_rate()).
+            "welcomes": []}
 
 
 DIGEST_COUNTS = ("since", "started", "spent", "funded", "spent_total", "funded_total")
@@ -677,6 +693,9 @@ def load_state(path):
         state["digest"] = None
     if not valid_sign_in_samples(state["sign_ins"]):
         state["sign_ins"] = []
+    # Kept as the unconfirmed record is: pairs of counts.
+    if not valid_history(state["welcomes"]):
+        state["welcomes"] = []
     hold = state["hold"]
     state["hold"] = {key: hold[key] if isinstance(hold, dict) and is_count(hold.get(key)) else None
                      for key in ("height",)}
@@ -1170,6 +1189,172 @@ def check_sign_ins(config, state, faucet, now, results):
         results.setdefault(key, None)
 
 
+# --- Welcomes ---------------------------------------------------------------
+# Whether welcome coins are being farmed. The wallet server counts, per
+# whole clock hour, the welcome requests it took, refused at a client's caps
+# and welcomed, and how much of them its busiest network made
+# (/metrics/admission, web/README.md#metrics); the faucet's /status says how
+# much it has paid in welcomes. Neither names an address: the alerts say
+# what was seen, not who.
+
+# The welcome rate check's window, in seconds.
+WELCOME_WINDOW = 3600
+ADMISSION_KEYS = ("admission", "welcome caps", "welcome network")
+ADMISSION_COUNTS = ("requests", "welcomed", "refused", "challenged")
+ISO_TIME = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d{1,3})?Z")
+
+
+def iso_seconds(text):
+    """Unix seconds of an ISO 8601 UTC time as JavaScript's toISOString()
+    writes it, or None for anything else."""
+    match = ISO_TIME.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        return None
+    parts = [int(part) for part in match.groups()[:6]]
+    try:
+        whole = calendar.timegm(time.struct_time((*parts, 0, 0, 0)))
+        # Only a real date and time: timegm would carry a 61st minute on.
+        if time.gmtime(whole)[:6] != tuple(parts):
+            return None
+    except (OverflowError, ValueError):
+        return None
+    return whole + float(match.group(7) or 0)
+
+
+def valid_hour_counts(counts):
+    share = counts.get("top_network_share") if isinstance(counts, dict) else None
+    return (isinstance(counts, dict) and iso_seconds(counts.get("since")) is not None
+            and all(is_count(counts.get(key)) for key in ADMISSION_COUNTS)
+            and isinstance(share, (int, float)) and not isinstance(share, bool) and 0 <= share <= 1)
+
+
+def valid_admission(answer):
+    """Whether `answer` is /metrics/admission's: `hour`, the start of a
+    whole hour, and `current` and `previous`, each with its `since`, its
+    four counts and `top_network_share` (0 to 1), the previous hour's
+    `since` not before that hour's start."""
+    if not isinstance(answer, dict):
+        return False
+    hour = iso_seconds(answer.get("hour"))
+    return (hour is not None and hour % 3600 == 0
+            and valid_hour_counts(answer.get("current")) and valid_hour_counts(answer.get("previous"))
+            and iso_seconds(answer["previous"]["since"]) >= hour - 3600)
+
+
+def admission_on(config, key):
+    """Whether the admission check `key` runs: each needs
+    MONITOR_ADMISSION_URL, and `welcome caps` and `welcome network` their
+    threshold too."""
+    threshold = {"welcome caps": "welcome_refused_max",
+                 "welcome network": "welcome_share_percent"}.get(key)
+    return bool(config["admission"]) and (threshold is None or config[threshold] > 0)
+
+
+def welcome_rate_on(config):
+    """Whether the welcome rate check runs: it needs the faucet and a
+    threshold."""
+    return bool(config["faucet"]) and config["welcomes_per_hour_max"] > 0
+
+
+def check_admission(config, results):
+    """The last whole hour's admission counts (the answer's `previous`):
+    `welcome caps` fails with MONITOR_WELCOME_REFUSED_MAX or more requests
+    refused at their per-client caps; `welcome network` fails when the
+    busiest network made MONITOR_WELCOME_NETWORK_SHARE_PERCENT or more of
+    at least MONITOR_WELCOME_NETWORK_MIN_REQUESTS requests. An hour the
+    server did not count whole (it started within it) judges neither. An
+    answer that cannot be read, or is in the wrong shape, fails `admission`
+    and judges neither. Without MONITOR_ADMISSION_URL none of them runs, and
+    with a threshold of 0 its check does not (see watched())."""
+    url = config["admission"]
+    if not url:
+        return
+    try:
+        answer = fetch_json(url, config)
+    except BudgetSpent as error:
+        skip(results, ADMISSION_KEYS, str(error))
+        return
+    except FetchError as error:
+        results["admission"] = f"wallet server admission counts {url} unreachable: {error}"
+        return
+    if not valid_admission(answer):
+        results["admission"] = f"wallet server admission counts {url} answered in the wrong shape"
+        return
+    results["admission"] = None
+    hour = iso_seconds(answer["hour"])
+    previous = answer["previous"]
+    start = hour - 3600
+    if iso_seconds(previous["since"]) != start:
+        skip(results, ["welcome caps", "welcome network"],
+             "the wallet server started within the last hour, which it did not count whole")
+        return
+    period = time.strftime("%H:%M", time.gmtime(start)) + "-" + time.strftime("%H:%M UTC", time.gmtime(hour))
+    requests, refused = previous["requests"], previous["refused"]
+    limit = config["welcome_refused_max"]
+    if admission_on(config, "welcome caps"):
+        results["welcome caps"] = None if refused < limit else (
+            f"the wallet server refused {refused} welcome requests at their per-client caps in the "
+            f"hour {period} ({requests} requests, {previous['welcomed']} new welcomes; alert at {limit}): "
+            "some address, network or hosting operator keeps asking past its caps. The caps and the "
+            "faucet's welcome sigil budget already limit what it is paid; the server keeps no address "
+            "to name it by.")
+    share = round(previous["top_network_share"] * 100)
+    percent, least = config["welcome_share_percent"], config["welcome_min_requests"]
+    if admission_on(config, "welcome network"):
+        results["welcome network"] = None if requests < least or share < percent else (
+            f"{share}% of the {requests} welcome requests in the hour {period} came from one network "
+            f"(an IPv4 /24 or IPv6 /48; alert at {percent}% of {least} or more), with "
+            f"{previous['welcomed']} new welcomes and {refused} refused at the caps: one network is "
+            "farming welcomes. Its per-network caps and the faucet's welcome sigil budget already limit "
+            "what it is paid; the server keeps no address to name it by.")
+
+
+def check_welcome_rate(config, state, faucet, now, results):
+    """`welcome rate` fails when the faucet paid MONITOR_WELCOMES_PER_HOUR_MAX
+    or more new welcomes within the last hour: `welcomed` over
+    `welcome_amount` in this run's /status (`faucet`, fetch_faucet()), grown
+    since the oldest reading within the hour (`welcomes` in the state, one
+    reading a run, kept two hours), so up to a run's interval of the hour is
+    not seen and nothing older is counted. A farm spread over many addresses
+    stays under every client's caps; this sees it. While the readings do not
+    reach back past the hour (the first hour, or after a gap), or the faucet
+    cannot be read or does not give the counts, it is not judged; a
+    `welcomed` that went down (a new network) starts the readings again.
+    Without MONITOR_FAUCET_URL, or with the threshold 0, it does not run
+    (see watched())."""
+    key = "welcome rate"
+    limit = config["welcomes_per_hour_max"]
+    if not welcome_rate_on(config):
+        state["welcomes"] = []
+        return
+    counts = faucet_counts(faucet)
+    if counts is None or "error" in counts:
+        results[key] = Skipped(f"the faucet's /status could not be read: {(counts or {}).get('error', '')[:120]}")
+        return
+    welcomed, amount = counts["welcomed"], counts["welcome_amount"]
+    if welcomed is None or not amount:
+        results[key] = Skipped("the faucet does not report its welcomes")
+        return
+    readings = state["welcomes"]
+    if readings and welcomed < readings[-1][1]:
+        readings.clear()
+    readings.append([now, welcomed])
+    readings[:] = [reading for reading in readings if reading[0] >= now - 2 * WELCOME_WINDOW]
+    # Counted from the oldest reading within the hour, once the readings
+    # reach back past it: the welcomes paid since are all within the hour.
+    if readings[0][0] >= now - WELCOME_WINDOW:
+        results[key] = Skipped("no reading of the faucet's welcomes from an hour ago yet")
+        return
+    base = next(reading for reading in readings if reading[0] >= now - WELCOME_WINDOW)
+    paid, seconds = (welcomed - base[1]) // amount, now - base[0]
+    results[key] = None if paid < limit else (
+        f"the faucet paid {paid} new welcomes in the last {seconds // 60} min (alert at {limit} "
+        "in an hour): more than usual, as from a farm spread over many addresses, which "
+        "per-client caps do not see. The faucet's welcome sigil budget already bounds the sigils "
+        "welcomes publish; the wallet server's admission counts show whether the caps are "
+        "refusing it too.")
+
+
 def run_checks(config, state, now):
     """The checks' results, and what the digest reads from the same
     answers: `balance`, the DA balance (confirmed and unconfirmed) when
@@ -1181,6 +1366,8 @@ def run_checks(config, state, now):
     check_explorer(config, state, tip, now, results, observed)
     observed["faucet"] = fetch_faucet(config)
     check_sign_ins(config, state, observed["faucet"], now, results)
+    check_admission(config, results)
+    check_welcome_rate(config, state, observed["faucet"], now, results)
     return results, observed
 
 
@@ -1331,11 +1518,16 @@ def digest_text(digest, observed, faucet, now, sign_ins=({}, set())):
 
 def watched(config, key):
     """Whether the check `key` is still configured: an endpoint of
-    MONITOR_HEALTH_URLS, or a sign-in check while it runs."""
+    MONITOR_HEALTH_URLS, or a sign-in, admission or welcome rate check
+    while it runs."""
     if key.startswith("endpoint "):
         return key[len("endpoint "):] in config["health_urls"]
     if key.startswith("sign-in "):
         return sign_ins_on(config)
+    if key in ADMISSION_KEYS:
+        return admission_on(config, key)
+    if key == "welcome rate":
+        return welcome_rate_on(config)
     return True
 
 
@@ -1345,8 +1537,8 @@ def transitions(config, state, results, now):
     message is {"kind", "key", "text"}. A Skipped check changes nothing."""
     messages = []
     checks = state["checks"]
-    # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in check
-    # turned off, is no longer watched.
+    # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in, admission
+    # or welcome rate check turned off, is no longer watched.
     for key in [key for key in checks if not watched(config, key)]:
         del checks[key]
     for key, failure in sorted(results.items()):
