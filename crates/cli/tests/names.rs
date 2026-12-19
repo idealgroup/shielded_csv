@@ -207,6 +207,9 @@ impl Nodes {
 struct X {
     /// Code → (user, PKCE challenge).
     codes: Arc<StdMutex<HashMap<String, (String, String)>>>,
+    /// Account id → (followers, posts), its `public_metrics`; an account
+    /// not here has none in its user info.
+    metrics: Arc<StdMutex<HashMap<String, (u64, u64)>>>,
 }
 
 #[derive(Deserialize)]
@@ -262,16 +265,25 @@ fn x_router(x: X) -> Router {
         )
         .route(
             "/user",
-            get(|headers: HeaderMap| async move {
+            get(|State(x): State<X>, headers: HeaderMap| async move {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap();
                 let (id, handle) = user.split_once(':').unwrap();
-                Json(serde_json::json!({"data": {
+                let mut data = serde_json::json!({
                     "id": id,
                     "username": handle,
                     "name": format!("{handle} (id {id})"),
                     "created_at": "2020-01-01T00:00:00Z"
-                }}))
+                });
+                if let Some((followers, posts)) = x.metrics.lock().unwrap().get(id) {
+                    data["public_metrics"] = serde_json::json!({
+                        "followers_count": followers,
+                        "following_count": 0,
+                        "tweet_count": posts,
+                        "listed_count": 0
+                    });
+                }
+                Json(serde_json::json!({ "data": data }))
             }),
         )
         .with_state(x)
@@ -360,16 +372,14 @@ impl Browser {
         self.sign_in_from("same-site", id, handle).await
     }
 
-    /// Sign in to the faucet's campaign with X as `id`, now `handle`, for
-    /// `wallet`'s token requests, the visit launched by a wallet when
-    /// `launched` (`names=1`): where the faucet sends the browser back to.
-    async fn faucet_sign_in(
+    /// The token requests, in hex, `wallet` makes of the faucet's campaign
+    /// for an X sign-in today, or with `published`, as a wallet asks for
+    /// its tokens, for every key published; and today.
+    async fn x_requests(
         &self,
         wallet: &WalletService<NetworkProver>,
-        id: u64,
-        handle: &str,
-        launched: bool,
-    ) -> String {
+        published: bool,
+    ) -> (String, u32) {
         let status: serde_json::Value = self
             .http
             .get(format!("{}/status", self.faucet))
@@ -385,7 +395,7 @@ impl Browser {
             serde_json::from_value(status["token_keys"].clone()).unwrap();
         let days: Vec<_> = days
             .into_iter()
-            .filter(|key| key.day == 0 || key.day > today)
+            .filter(|key| published || key.day == 0 || key.day > today)
             .collect();
         let tokens = hex::encode(
             glass_wallet::faucet_tokens::requests(
@@ -396,6 +406,55 @@ impl Browser {
             )
             .unwrap(),
         );
+        (tokens, today)
+    }
+
+    /// Whether the faucet holds `wallet`'s X token requests on record:
+    /// `POST /tokens` answers them.
+    async fn on_record(&self, wallet: &WalletService<NetworkProver>) -> bool {
+        let (tokens, _) = self.x_requests(wallet, true).await;
+        let response = self
+            .http
+            .post(format!("{}/tokens", self.faucet))
+            .json(&serde_json::json!({ "tokens": tokens }))
+            .send()
+            .await
+            .unwrap();
+        match response.status() {
+            StatusCode::OK => true,
+            StatusCode::NOT_FOUND => false,
+            status => panic!("POST /tokens answered {status}"),
+        }
+    }
+
+    /// How X sign-ins have ended, by the faucet's `/status`, without
+    /// `last_verified`.
+    async fn x_sign_ins(&self) -> serde_json::Value {
+        let status: serde_json::Value = self
+            .http
+            .get(format!("{}/status", self.faucet))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut x = status["sign_ins"]["providers"]["x"].clone();
+        x.as_object_mut().unwrap().remove("last_verified");
+        x
+    }
+
+    /// Sign in to the faucet's campaign with X as `id`, now `handle`, for
+    /// `wallet`'s token requests, the visit launched by a wallet when
+    /// `launched` (`names=1`): where the faucet sends the browser back to.
+    async fn faucet_sign_in(
+        &self,
+        wallet: &WalletService<NetworkProver>,
+        id: u64,
+        handle: &str,
+        launched: bool,
+    ) -> String {
+        let (tokens, today) = self.x_requests(wallet, false).await;
         let mut query = vec![("tokens", tokens), ("first", today.to_string())];
         if launched {
             query.push(("names", "1".into()));
@@ -656,6 +715,7 @@ fn faucet_section(url: &str, dir: &std::path::Path, x: &str, campaign: bool) -> 
             auth_url: Some(format!("{x}/authorize")),
             token_url: Some(format!("{x}/token")),
             userinfo_url: Some(format!("{x}/user")),
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -663,14 +723,28 @@ fn faucet_section(url: &str, dir: &std::path::Path, x: &str, campaign: bool) -> 
 
 /// [`setup_with`], with a faucet campaign under way when `campaign`.
 async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool) -> Setup {
+    setup_x(name, ttl_secs, app, campaign, X::default(), |_| {}).await
+}
+
+/// [`setup_full`], signing in at the mock `x`, with the faucet's section
+/// changed by `change`.
+async fn setup_x(
+    name: &str,
+    ttl_secs: u64,
+    app: Option<&str>,
+    campaign: bool,
+    x: X,
+    change: impl FnOnce(&mut FaucetSection),
+) -> Setup {
     let dir = std::env::temp_dir().join(format!("glass-names-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir, ttl_secs).await;
-    let x = spawn_router(x_router(X::default())).await;
+    let x = spawn_router(x_router(x)).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     // Without a campaign, the names service runs on its own.
-    let section = faucet_section(&url, &dir, &x, campaign);
+    let mut section = faucet_section(&url, &dir, &x, campaign);
+    change(&mut section);
     let names_section = NamesSection {
         enable: Some(true),
         data_dir: Some(dir.join("names")),
@@ -959,6 +1033,88 @@ async fn a_faucet_sign_in_a_wallet_launched_also_gets_a_names_code() {
     let hal = wallet(&network, &clock).await;
     let back = browser.faucet_sign_in(&hal, 54, "hal", true).await;
     assert_eq!(fragment(&back), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With `min_followers` and `min_posts` under `[faucet.x]`, a campaign
+/// sign-in's account must show that many followers and posts in X's user
+/// info. One with fewer is turned away (`inactive`) with nothing put on
+/// record, and enrols once it has enough; user info without the counts
+/// fails the sign-in. A names sign-in is not held to them. `/status`
+/// counts each turned away as `inactive` and `verified`, and each without
+/// the counts as `failed`, not `verified`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_do_not() {
+    let x = X::default();
+    let Setup {
+        network,
+        browser,
+        clock,
+        dir,
+        ..
+    } = setup_x(
+        "activity",
+        CourierLimits::default().ttl_secs,
+        None,
+        true,
+        x.clone(),
+        |section| {
+            section.x.min_followers = Some(10);
+            section.x.min_posts = Some(5);
+        },
+    )
+    .await;
+    let active = |id: &str, followers: u64, posts: u64| {
+        x.metrics
+            .lock()
+            .unwrap()
+            .insert(id.into(), (followers, posts));
+    };
+    let counted = |verified: u64, failed: u64, inactive: u64| serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive});
+    assert_eq!(browser.x_sign_ins().await, counted(0, 0, 0));
+    let kay = wallet(&network, &clock).await;
+    // Too few posts, then too few followers: turned away, nothing on
+    // record, and a launched sign-in gets no names code.
+    for (followers, posts) in [(10, 4), (9, 5), (0, 0)] {
+        active("61", followers, posts);
+        for launched in [false, true] {
+            assert_eq!(
+                browser.faucet_sign_in(&kay, 61, "kay", launched).await,
+                "https://app.test/?faucet=inactive"
+            );
+        }
+        assert!(!browser.on_record(&kay).await);
+    }
+    // X verified each account it turned away.
+    assert_eq!(browser.x_sign_ins().await, counted(6, 0, 6));
+    // X's answer without the counts fails the sign-in, counted as failed
+    // and not as verified.
+    x.metrics.lock().unwrap().remove("61");
+    assert_eq!(
+        browser.faucet_sign_in(&kay, 61, "kay", false).await,
+        "https://app.test/?faucet=failed"
+    );
+    assert!(!browser.on_record(&kay).await);
+    assert_eq!(browser.x_sign_ins().await, counted(6, 1, 6));
+    // At the minimums the same account enrols, and above them another.
+    active("61", 10, 5);
+    assert_eq!(
+        browser.faucet_sign_in(&kay, 61, "kay", false).await,
+        "https://app.test/?faucet=issued&provider=x"
+    );
+    assert!(browser.on_record(&kay).await);
+    active("62", 5_000, 20_000);
+    let lou = wallet(&network, &clock).await;
+    assert_eq!(
+        browser.faucet_sign_in(&lou, 62, "lou", false).await,
+        "https://app.test/?faucet=issued&provider=x"
+    );
+    // A names sign-in for an account with no counts at all goes through,
+    // counted as verified.
+    let back = browser.sign_in(63, "mae").await;
+    assert_eq!(id_of(&back), "63");
+    assert!(!code_of(&back).is_empty());
+    assert_eq!(browser.x_sign_ins().await, counted(9, 1, 6));
     let _ = std::fs::remove_dir_all(dir);
 }
 

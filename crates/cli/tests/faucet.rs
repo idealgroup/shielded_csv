@@ -602,6 +602,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -638,7 +639,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "last_verified": null}}}})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "last_verified": null}}}})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -914,6 +915,7 @@ async fn the_first_token_pays_more_and_places_open_by_the_day() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -1012,6 +1014,7 @@ async fn daily_claims_off_pays_first_tokens_and_keeps_day_tokens_for_later() {
                 auth_url: Some(format!("{provider}/authorize")),
                 token_url: Some(format!("{provider}/token")),
                 userinfo_url: Some(format!("{provider}/user")),
+                ..Default::default()
             },
             ..Default::default()
         })
@@ -1142,6 +1145,7 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1255,6 +1259,7 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1285,7 +1290,7 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     assert_eq!(
         status["providers"],
         serde_json::json!({
-            "github": {"verified": 0, "failed": 0, "denied": 0, "last_verified": null}
+            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "last_verified": null}
         })
     );
 
@@ -2439,6 +2444,7 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -2826,6 +2832,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -3077,6 +3084,7 @@ async fn serving(
             auth_url: Some(format!("{provider}/authorize")),
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
+            ..Default::default()
         },
         ..Default::default()
     });

@@ -42,7 +42,13 @@
 //! another browser than the one that started the login is refused (login
 //! CSRF). With `[faucet] created_before`, an account must have been made
 //! before that date, by the creation date its provider reports, so an
-//! account made for the campaign is not paid. Enrolment can be limited
+//! account made for the campaign is not paid. With `min_followers` or
+//! `min_posts` in `[faucet.x]`, an account must also show that many
+//! followers and posts in X's user info, checked once it has passed the
+//! age cutoff, so an empty account made in bulk is turned away
+//! (`inactive`, counted in `/status`); user info without a count a set
+//! minimum needs fails the sign-in, counted as failed rather than verified.
+//! GitHub's activity is not measured. Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
 //! bounds what the campaign can pay. When the campaign is over the token
 //! secret and the records of who enrolled are deleted. When a repeating
@@ -229,6 +235,12 @@ struct Defaults {
     handle: &'static str,
     /// Where it holds the account's display name.
     display_name: &'static str,
+    /// Where it holds how many followers the account has, if it says:
+    /// what `min_followers` is checked against.
+    followers: Option<&'static str>,
+    /// Where it holds how many posts the account has made, if it says:
+    /// what `min_posts` is checked against.
+    posts: Option<&'static str>,
     /// X takes a confidential client's credentials only in a Basic header;
     /// GitHub only in the body.
     auth_type: AuthType,
@@ -247,6 +259,10 @@ const PROVIDERS: [Defaults; 2] = [
         created: "/created_at",
         handle: "/login",
         display_name: "/name",
+        // GitHub's user info has no count of posts; its activity is not
+        // measured.
+        followers: None,
+        posts: None,
         auth_type: AuthType::RequestBody,
         // GitHub otherwise passes a browser signed in to an account that
         // already authorised the app straight back with that account, so
@@ -257,12 +273,14 @@ const PROVIDERS: [Defaults; 2] = [
         name: "x",
         auth_url: "https://x.com/i/oauth2/authorize",
         token_url: "https://api.x.com/2/oauth2/token",
-        userinfo_url: "https://api.x.com/2/users/me?user.fields=created_at",
+        userinfo_url: "https://api.x.com/2/users/me?user.fields=created_at,public_metrics",
         scopes: &["users.read", "tweet.read"],
         user_id: "/data/id",
         created: "/data/created_at",
         handle: "/data/username",
         display_name: "/data/name",
+        followers: Some("/data/public_metrics/followers_count"),
+        posts: Some("/data/public_metrics/tweet_count"),
         auth_type: AuthType::BasicAuth,
         // X's authorization page documents no account-picker parameter.
         authorize_params: &[],
@@ -281,6 +299,20 @@ struct Provider {
     created: &'static str,
     handle: &'static str,
     display_name: &'static str,
+    /// The followers a campaign sign-in's account must have, if a minimum
+    /// is set.
+    min_followers: Option<Minimum>,
+    /// The posts a campaign sign-in's account must have made, if a
+    /// minimum is set.
+    min_posts: Option<Minimum>,
+}
+
+/// A count a provider's user info must show at least `least` of, at the
+/// JSON pointer `at`.
+#[derive(Debug, Clone, Copy)]
+struct Minimum {
+    at: &'static str,
+    least: u64,
 }
 
 impl Provider {
@@ -299,6 +331,24 @@ impl Provider {
         }
         request.url()
     }
+
+    /// Whether `account` shows the activity this provider's minimums ask
+    /// of a campaign sign-in (true with none set), or, as `Err`, the count
+    /// a set minimum needs that its user info lacks, and where it was
+    /// looked for.
+    fn active(&self, account: &Account) -> Result<bool, (&'static str, &'static str)> {
+        let activity = [
+            ("follower count", self.min_followers, account.followers),
+            ("post count", self.min_posts, account.posts),
+        ];
+        let mut active = true;
+        for (what, minimum, count) in activity {
+            let Some(minimum) = minimum else { continue };
+            let count = count.ok_or((what, minimum.at))?;
+            active &= count >= minimum.least;
+        }
+        Ok(active)
+    }
 }
 
 /// A signed-in account, as its provider describes it.
@@ -311,6 +361,10 @@ struct Account {
     handle: Option<String>,
     /// Its display name, if the provider said.
     name: Option<String>,
+    /// How many followers it has, if the provider said.
+    followers: Option<u64>,
+    /// How many posts it has made, if the provider said.
+    posts: Option<u64>,
 }
 
 /// A login under way, by its `state`.
@@ -406,6 +460,9 @@ pub enum Outcome {
     Denied,
     /// The account was made on or after the faucet's cutoff date.
     Young,
+    /// The account has fewer followers or posts than the provider's
+    /// `min_followers` or `min_posts`.
+    Inactive,
     /// Not token requests for a sign-in today.
     Request,
     /// The provider failed, or the record could not be written.
@@ -423,6 +480,7 @@ impl Outcome {
             Outcome::Expired => "expired",
             Outcome::Denied => "denied",
             Outcome::Young => "young",
+            Outcome::Inactive => "inactive",
             Outcome::Request => "request",
             Outcome::Failed => "failed",
         }
@@ -1157,10 +1215,15 @@ struct SignInCount {
     /// The provider verified the account, whatever the campaign or names
     /// service then answered.
     verified: u64,
-    /// The code exchange or the user-info lookup failed.
+    /// The code exchange or the user-info lookup failed, or, for a
+    /// campaign's sign-in, the user info lacked a count one of the
+    /// provider's activity minimums needs.
     failed: u64,
     /// The provider sent the user back without a code: cancelled there.
     denied: u64,
+    /// Campaign sign-ins turned away for too little activity
+    /// (`inactive`); each is also `verified`.
+    inactive: u64,
     /// When the latest `verified` was, in Unix seconds.
     last_verified: Option<u64>,
 }
@@ -2216,7 +2279,9 @@ impl Faucet {
         let Some(names) = &self.names else {
             return (NamesOutcome::Expired, None);
         };
-        let account = match self.verify(provider, code, verifier).await {
+        let account = self.account(provider, code, verifier).await;
+        self.count_sign_in(provider, account.is_ok());
+        let account = match account {
             Ok(account) => account,
             Err(e) => {
                 eprintln!("names: {} login failed: {e:#}", provider.name);
@@ -2267,22 +2332,45 @@ impl Faucet {
         let Some(code) = self.callback_code(provider, query) else {
             return (Outcome::Denied, None);
         };
-        let account = match self.verify(provider, code, verifier).await {
+        let account = self.account(provider, code, verifier).await;
+        // The campaign's activity minimums read counts from the user info:
+        // without one a set minimum needs, the provider has not given what
+        // the sign-in needs, so it fails and counts as failed, not verified.
+        let active = match &account {
+            Ok(account) => provider
+                .active(account)
+                .inspect_err(|(what, at)| {
+                    eprintln!(
+                        "faucet: the {} user info has no {what} at {at}",
+                        provider.name
+                    )
+                })
+                .ok(),
+            Err(_) => None,
+        };
+        self.count_sign_in(provider, active.is_some());
+        let account = match account {
             Ok(account) => account,
             Err(e) => {
                 eprintln!("faucet: {} login failed: {e:#}", provider.name);
                 return (Outcome::Failed, None);
             }
         };
-        self.finish_faucet_for(provider, account, requests, first, names)
+        let Some(active) = active else {
+            return (Outcome::Failed, None);
+        };
+        self.finish_faucet_for(provider, account, active, requests, first, names)
             .await
     }
 
-    /// [`Self::finish_faucet`] once `provider` has verified `account`.
+    /// [`Self::finish_faucet`] once `provider` has verified `account`,
+    /// `active` if it shows the activity the provider's minimums ask
+    /// ([`Provider::active`]).
     async fn finish_faucet_for(
         &self,
         provider: &Provider,
         account: Account,
+        active: bool,
         requests: &[u8],
         first: u32,
         names: bool,
@@ -2308,7 +2396,7 @@ impl Faucet {
             _ => None,
         };
         let outcome = self
-            .admit_account(provider, &account, requests, first)
+            .admit_account(provider, &account, active, requests, first)
             .await;
         let signed_in = match (service, signed_in) {
             (Some(service), Some(signed_in)) => {
@@ -2320,11 +2408,16 @@ impl Faucet {
     }
 
     /// The campaign's answer to a sign-in `provider` verified for
-    /// `account`: too young for the campaign's cutoff, or [`Self::admit`].
+    /// `account`: too young for the campaign's cutoff; then, past it, too
+    /// little activity for the provider's minimums (not `active`), counted
+    /// as `inactive`; or [`Self::admit`]. Nothing is put on record for an
+    /// account turned away, and user info without a creation date the
+    /// cutoff needs fails the sign-in.
     async fn admit_account(
         &self,
         provider: &Provider,
         account: &Account,
+        active: bool,
         requests: &[u8],
         first: u32,
     ) -> Outcome {
@@ -2339,6 +2432,11 @@ impl Faucet {
             if created >= *cutoff {
                 return Outcome::Young;
             }
+        }
+        if !active {
+            self.sign_ins
+                .count(provider.name, |count| count.inactive += 1);
+            return Outcome::Inactive;
         }
         self.admit(provider.name, &account.id, requests, first)
             .await
@@ -2407,22 +2505,16 @@ impl Faucet {
         Some(code)
     }
 
-    /// [`Self::account`], counted as verified or failed.
-    async fn verify(
-        &self,
-        provider: &Provider,
-        code: String,
-        verifier: PkceCodeVerifier,
-    ) -> anyhow::Result<Account> {
-        let account = self.account(provider, code, verifier).await;
-        self.sign_ins.count(provider.name, |count| match &account {
-            Ok(_) => {
+    /// Count a sign-in whose callback brought a code: `verified` when the
+    /// provider gave an account with all the sign-in needs, else failed.
+    fn count_sign_in(&self, provider: &Provider, verified: bool) {
+        self.sign_ins.count(provider.name, |count| match verified {
+            true => {
                 count.verified += 1;
                 count.last_verified = Some(now());
             }
-            Err(_) => count.failed += 1,
+            false => count.failed += 1,
         });
-        account
     }
 
     /// The signed-in account: the code exchanged for a token, which reads
@@ -2474,11 +2566,17 @@ impl Faucet {
             .pointer(provider.display_name)
             .and_then(|name| name.as_str())
             .map(str::to_owned);
+        let count = |minimum: Option<Minimum>| {
+            info.pointer(minimum?.at)
+                .and_then(serde_json::Value::as_u64)
+        };
         Ok(Account {
             id,
             created,
             handle,
             name,
+            followers: count(provider.min_followers),
+            posts: count(provider.min_posts),
         })
     }
 
@@ -3316,6 +3414,16 @@ fn provider(
     url: &str,
 ) -> anyhow::Result<Option<Provider>> {
     let name = defaults.name;
+    let minimum = |key: &str, at: Option<&'static str>, least: Option<u64>| match (at, least) {
+        (_, None) => Ok(None),
+        (Some(at), Some(least)) => Ok(Some(Minimum { at, least })),
+        (None, Some(_)) => Err(anyhow::anyhow!(
+            "[faucet.{name}] {key} is not supported: the faucet does not read that count from \
+             {name}'s user info"
+        )),
+    };
+    let min_followers = minimum("min_followers", defaults.followers, section.min_followers)?;
+    let min_posts = minimum("min_posts", defaults.posts, section.min_posts)?;
     let Some(id) = section.client_id.clone() else {
         return Ok(None);
     };
@@ -3348,6 +3456,8 @@ fn provider(
         created: defaults.created,
         handle: defaults.handle,
         display_name: defaults.display_name,
+        min_followers,
+        min_posts,
     }))
 }
 
@@ -3741,6 +3851,60 @@ mod tests {
             excerpt("é".repeat(ERROR_EXCERPT).as_bytes()),
             "é".repeat(ERROR_EXCERPT)
         );
+    }
+
+    #[test]
+    fn activity_minimums_are_read_for_x_and_refused_for_github() {
+        let section = ProviderSection {
+            client_id: Some("id".into()),
+            client_secret: Some("shh".into()),
+            min_followers: Some(10),
+            min_posts: Some(5),
+            ..Default::default()
+        };
+        let defaults = |name: &str| PROVIDERS.iter().find(|d| d.name == name).unwrap();
+        let x = provider(defaults("x"), &section, "https://faucet.test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            x.userinfo_url
+                .ends_with("user.fields=created_at,public_metrics")
+        );
+        let (followers, posts) = (x.min_followers.unwrap(), x.min_posts.unwrap());
+        assert_eq!(
+            (followers.at, followers.least, posts.at, posts.least),
+            (
+                "/data/public_metrics/followers_count",
+                10,
+                "/data/public_metrics/tweet_count",
+                5
+            )
+        );
+        // Unset, nothing is required.
+        let plain = ProviderSection {
+            min_followers: None,
+            min_posts: None,
+            ..section
+        };
+        let x = provider(defaults("x"), &plain, "https://faucet.test")
+            .unwrap()
+            .unwrap();
+        assert!(x.min_followers.is_none() && x.min_posts.is_none());
+        // GitHub's counts are not read: a minimum for it is a configuration
+        // error, also without a client id.
+        for (followers, posts) in [(Some(1), None), (None, Some(1))] {
+            let github = ProviderSection {
+                client_id: None,
+                min_followers: followers,
+                min_posts: posts,
+                ..Default::default()
+            };
+            let error = provider(defaults("github"), &github, "https://faucet.test")
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.starts_with("[faucet.github] min_"), "{error}");
+        }
     }
 
     #[test]
@@ -4365,6 +4529,8 @@ mod tests {
             created: Some(0),
             handle: Some("h".into()),
             name: Some(format!("account {id}")),
+            followers: None,
+            posts: None,
         };
 
         // Account 1's sign-in, verified by X, waits for the campaign's
@@ -4372,7 +4538,7 @@ mod tests {
         let today = tokens::day_of(now());
         let live = faucet.live(today).await.unwrap();
         let recording = live.issuer.hold().await;
-        let older = faucet.finish_faucet_for(x, account("1"), b"requests", today, true);
+        let older = faucet.finish_faucet_for(x, account("1"), true, b"requests", today, true);
         let mut older = std::pin::pin!(older);
         let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(older.as_mut().poll(cx)));
         assert!(polled.await.is_pending());
