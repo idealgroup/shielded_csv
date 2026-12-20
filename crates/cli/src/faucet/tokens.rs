@@ -353,6 +353,11 @@ impl Issued {
             .any(|enrolled| enrolled.start == start && enrolled.requests == hash)
     }
 
+    /// Whether the account behind `nullifier` is enrolled.
+    pub fn enrolled_as(&self, nullifier: &str) -> bool {
+        self.accounts.contains_key(nullifier)
+    }
+
     /// How many accounts are enrolled.
     pub fn len(&self) -> usize {
         self.accounts.len()
@@ -440,6 +445,11 @@ impl Issuer {
     #[cfg(test)]
     pub(super) async fn hold(&self) -> tokio::sync::MutexGuard<'_, Issued> {
         self.issued.lock().await
+    }
+
+    /// Whether the account behind `nullifier` is enrolled.
+    pub async fn enrolled_as(&self, nullifier: &str) -> bool {
+        self.issued.lock().await.enrolled_as(nullifier)
     }
 
     /// How many accounts are enrolled.

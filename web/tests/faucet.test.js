@@ -331,3 +331,18 @@ test("an account turned away for too little activity is told so, with no thresho
   // An outcome the page does not know reads as a failed sign-in.
   assert.equal(readFaucetOutcome("?faucet=unknown").note, "The sign-in failed");
 });
+
+test("a GitHub account turned away for too little activity is told what counts", () => {
+  const readFaucetOutcome = outcomeReader();
+  const github = "This GitHub account shows too little public activity: the faucet counts repositories, issues, "
+    + "pull requests and reviews, not commits. Sign in with an account you actively use";
+  assert.deepEqual({ ...readFaucetOutcome("?faucet=inactive&provider=github") }, {
+    state: "failed",
+    note: github,
+    refused: true,
+  });
+  // X, or no provider (a faucet released before it said), keeps X's text.
+  const x = "This account has too little activity to join. Sign in with an account you actively use";
+  assert.equal(readFaucetOutcome("?faucet=inactive&provider=x").note, x);
+  assert.equal(readFaucetOutcome("?faucet=inactive").note, x);
+});

@@ -5046,8 +5046,10 @@ minutes.
 **Account age.** With `[faucet] created_before`, an account must have been
 made before that date to sign in. The faucet reads the date the provider
 reports, as a UTC day, and turns an account made on or after the cutoff
-away before anything is put on record (`?faucet=young&before=`); a provider
-answer without a date fails the sign-in. A fixed date, unlike a minimum
+away before anything is put on record (`?faucet=young&before=`), which the
+faucet's `/status` counts by provider as `young` (and `verified`), in memory
+only, with no handle or id, so an operator sees how many sign-ins the
+cutoff turns away; a provider answer without a date fails the sign-in. A fixed date, unlike a minimum
 age, cannot be met by waiting: an account made once the campaign is known
 is never paid. It does not stop someone who already holds many older
 accounts, or buys them. The faucet offers only providers whose user info
@@ -5057,19 +5059,47 @@ carries the date. The date is used for this check and kept nowhere.
 an X account that has passed the age check must also show at least that
 many followers and posts in X's user info (`public_metrics`, asked for in
 the same lookup, under the same scopes), or it is turned away before
-anything is put on record (`?faucet=inactive`, which gives no numbers); an
-answer without a count that a set minimum needs fails the sign-in, whatever
-the account's age. The faucet's `/status` counts a sign-in turned away as
-`inactive` (and `verified`: X worked) and one without a needed count as
-`failed`, not `verified`, so the monitor sees X stop sending the counts. This
-turns away old but empty accounts, held or bought in bulk, at the cost of
-also refusing real accounts that never post; someone willing to grow each
-account's followers and posts still gets through, so the thresholds are a
-cost, not a proof of a person, and are tuned in the config. GitHub's user
-info has no count of posts, so its activity is not measured: either key
-under `[faucet.github]` is a configuration error. Like the cutoff, the
-minimums apply to campaign sign-ins only, not to names sign-ins, and the
-counts are used for this check and kept nowhere.
+anything is put on record (`?faucet=inactive&provider=x`, which gives no
+numbers); an answer without a count that a set minimum needs fails the
+sign-in, whatever the account's age. The faucet's `/status` counts a
+sign-in turned away as `inactive` (and `verified`: X worked) and one without
+a needed count as `failed`, not `verified`, so the monitor sees X stop
+sending the counts. This turns away old but empty accounts, held or bought
+in bulk, at the cost of also refusing real accounts that never post;
+someone willing to grow each account's followers and posts still gets
+through, so the thresholds are a cost, not a proof of a person, and are
+tuned in the config.
+
+GitHub's user info has no such counts. With `min_prior_contributions` in
+`[faucet.github]`, which needs `[faucet] created_before`, a GitHub account
+that has passed the age check must show at least that many contributions
+dated before the cutoff, or it is turned away the same way
+(`?faucet=inactive&provider=github`, for the page's wording, which names
+no date or numbers). The faucet counts them with one GraphQL query to GitHub, made
+with the user's own token right after the user info (the OAuth scopes stay
+empty, so only public activity is seen): `contributionsCollection`s of the
+signed-in `viewer` from the day the account was made to the end of the day
+before the cutoff, each spanning at most 365 days since GitHub refuses a
+span of more than a year, summing the repositories created, issues opened,
+pull requests opened and pull request reviews given. Commits never count:
+GitHub dates a commit by its author date, which whoever makes it can set to
+any day, so a farmer could push backdated commits to an empty account
+today; the four counted kinds are dated by GitHub when they happen. The
+query is made only when its answer can matter, so not for an account too
+young or without a creation date (the cutoff answers those), not when no
+campaign window is open for the sign-in, and not for an account already
+enrolled, which is not checked again. A refusal, an answer with `errors` or
+one missing a count fails the sign-in, counted as `failed`, not `verified`,
+and logged with a bounded excerpt. The token is dropped once the query is
+answered and never kept or logged. This turns away aged but empty accounts,
+the kind bought to pass the cutoff, at the cost of refusing real accounts
+whose only public activity is commits or private work; an account that
+did open an issue or a repository before the cutoff passes, so it is a
+cost on farming, not a proof of a person. `min_followers` or `min_posts`
+under `[faucet.github]`, and `min_prior_contributions` under `[faucet.x]`
+or without `created_before`, are configuration errors. Like the cutoff,
+the minimums apply to campaign sign-ins only, not to names sign-ins, and
+the counts are used for this check and kept nowhere.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

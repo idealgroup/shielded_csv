@@ -628,6 +628,14 @@ pub struct ProviderSection {
     /// The fewest posts an account must have made, by its provider's user
     /// info, for a campaign sign-in. Unset: no minimum. X only.
     pub min_posts: Option<u64>,
+    /// The fewest contributions an account must show dated before
+    /// `[faucet] created_before`, counting only repositories created,
+    /// issues and pull requests opened and pull request reviews given, for
+    /// a campaign sign-in. Unset: no minimum. GitHub only, and needs
+    /// `created_before`.
+    pub min_prior_contributions: Option<u64>,
+    /// GraphQL endpoint override: where those contributions are counted.
+    pub graphql_url: Option<String>,
 }
 
 impl Config {

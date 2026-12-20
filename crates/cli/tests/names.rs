@@ -1070,7 +1070,7 @@ async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_d
             .unwrap()
             .insert(id.into(), (followers, posts));
     };
-    let counted = |verified: u64, failed: u64, inactive: u64| serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive});
+    let counted = |verified: u64, failed: u64, inactive: u64| serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive, "young": 0});
     assert_eq!(browser.x_sign_ins().await, counted(0, 0, 0));
     let kay = wallet(&network, &clock).await;
     // Too few posts, then too few followers: turned away, nothing on
@@ -1080,7 +1080,7 @@ async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_d
         for launched in [false, true] {
             assert_eq!(
                 browser.faucet_sign_in(&kay, 61, "kay", launched).await,
-                "https://app.test/?faucet=inactive"
+                "https://app.test/?faucet=inactive&provider=x"
             );
         }
         assert!(!browser.on_record(&kay).await);
