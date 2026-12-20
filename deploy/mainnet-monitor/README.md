@@ -9,6 +9,8 @@ host's read-only Bitcoin metrics, which that host serves to the staging host's
 address alone ([Bitcoin metrics](#bitcoin-metrics)). A systemd timer runs it every 5 minutes
 (`glass-mainnet-monitor.timer`), each run a one-shot under a fresh dynamic user
 that can write only its state directory (`glass-mainnet-monitor.service`).
+Each run also records what it read in a history, from which it draws a
+[metrics page](#metrics-page) the staging site serves at `/mainnet-metrics/`.
 Python 3.10 or later, standard library only. No host, URL or address is in the
 script or the units: [`monitor.env.example`](monitor.env.example) lists every
 setting.
@@ -93,7 +95,9 @@ checks changing during one outage (the example configuration watches 18). A `MON
 host, a bot token that is not one, or both sinks set is a configuration
 error (exit 2), reported without the secret's value. The state file
 (`/var/lib/glass-mainnet-monitor/state.json`) is replaced atomically; delete it
-to start afresh.
+to start afresh. The same directory holds the [metrics page](#metrics-page)'s
+history (`history.jsonl`) and the page itself (`page/`), which the state file
+neither holds nor depends on.
 
 ## Digest
 
@@ -129,6 +133,215 @@ found:
   digest, not from the network's start, and only from readings of a current
   bitcoind. The days left divide the balance by the spend of up to the last
   24 hours.
+
+## Metrics page
+
+After each run (not `--dry-run`, `--test-alert` or `--find-telegram-chat`),
+the monitor appends one line to `history.jsonl` in its state directory
+(`/var/lib/glass-mainnet-monitor`, mode 0700): one JSON object with what the
+run read, as read. Counters are kept as the services give them, not as
+differences, so every rate is derived when the page is drawn. A row has
+whichever of these the run could read and found valid:
+
+| Field | From |
+| --- | --- |
+| `t` | the run's time (Unix seconds) |
+| `balance`, `tip` | the Bitcoin metrics: the DA balance, confirmed plus unconfirmed, while bitcoind is current; the tip height |
+| `shielded_blocks`, `scanned_height`, `newest`, `open`, `queued` | the explorer's `/status`, its `publication` summary and `/pending`'s `queued_count` |
+| `welcomed`, `welcome_amount`, `enrolled`, `places`, `campaign` | the faucet's `/status` (`campaign` is the campaign's `start`) |
+| `sign_ins` | the faucet's `sign_ins`: `{since, providers: {name: [verified, failed, denied, inactive]}}`, `inactive` left out where the faucet gives none |
+| `admission` | the wallet server's last whole hour (`/metrics/admission`'s `previous`): `since`, `requests`, `welcomed`, `refused`, `challenged`, `top_network_share`, and the answer's `hour` (both in Unix seconds) |
+| `wallets` | the wallet server's onboarding counts per UTC day (`MONITOR_WALLET_METRICS_URL`, [`GET /metrics`](../../web/README.md#metrics)): every day on the first row of a UTC day and on the first after a row without them, else the newest two days; the page takes each day's counts from the newest row that has them |
+| `checks` | every check's result this run: `ok`, `skip`, or the failure's text, without the alert threshold a welcome check's text names (`alert at …`): the page is public, and the thresholds say how many welcomes go unnoticed |
+| `backfilled`, `digest`, `faucet` | only on [back-filled](#back-fill) rows |
+
+Reading the wallet counts is not a check: a failed read prints a line and
+leaves `wallets` out. The history never holds the webhook's URL, the bot's
+token, the group's id, the queued messages or any client's address, and the
+failure texts hold no secret either. A row is appended in a single write
+(`O_APPEND`, mode 0600), after the run's sends, so it never delays an alert;
+a failure to append is printed and changes nothing else. A torn line (a run
+stopped midway) is skipped when read, and the next row starts on a line of
+its own.
+
+The run then reads the whole history and writes `page/index.html` and
+`page/metrics.csv`, each through a temporary file renamed into place, within
+the run's budget: with less than 20 seconds of it left after the sends the
+page is not rendered that run (a line says so), and rendering stops 2
+seconds before the budget's end. A rendering failure is printed and never
+changes the run's exit status.
+
+- `index.html` is one self-contained file (no script, style, font or image
+  from anywhere else, and no request of any kind) titled *Shielded CSV
+  mainnet metrics*, marked `noindex`, in light and dark, readable on a
+  phone. Its header gives the newest readings and the last run's time, with
+  a note when that run is more than 15 minutes old. A range selector (24 h,
+  7 d, 30 d, all) sets every chart: the publisher's balance; sats spent per
+  hour (the [digest](#digest)'s rule: a drop is spent, a rise of 50,000 sats
+  or more is funding, a smaller rise comes off the hour's spend) and spent
+  since the history began; ledger blocks in all and per hour; blocks
+  awaiting L1 confirmation and sigils queued; enrolments and places left
+  today; welcomes paid in all and per hour, and welcome sigils per hour
+  (known only from a back-filled [faucet journal](#back-fill), blank
+  elsewhere); each provider's sign-ins per hour
+  (verified, failed, cancelled, turned away for low activity, counted
+  between readings as the `sign-in` check counts them, so a faucet restart
+  hides sign-ins but never invents any); the wallet server's admission
+  counts per whole hour and its busiest network's share; wallets per UTC
+  day (created, first coin received, first payment sent, backup restored);
+  and a health strip, a row a check and a cell a run, ok, failed or not
+  judged, the failure's text on hover (a cell stands for several runs when
+  the range is long: failed if any failed). Times are US Central Time. The
+  thresholds the checks alert at are not shown. The page draws every run of
+  the newest 7 days and one point an hour before that (each series' last
+  reading, each hour's worst check result), and the rates are hourly sums,
+  so a year of history makes a page of about 1.5 MB.
+- `metrics.csv` has a line a run, in this order: `time` (ISO 8601 UTC), `t`
+  (Unix seconds), `backfilled`, `balance`, `tip`, `shielded_blocks`,
+  `scanned_height`, `newest`, `open`, `queued`, `welcomed`,
+  `welcome_amount`, `welcomes` (welcomes paid in all), `enrolled`, `places`,
+  `campaign`, `sign_ins_since` (ISO 8601), then `verified`, `failed`,
+  `denied` and `inactive` for `github` and for `x` (`github_verified` …
+  `x_inactive`), `other_sign_ins` (any other provider,
+  `name:verified/failed/denied/inactive` joined by `;`), `admission_hour`,
+  `admission_since` (ISO 8601), `admission_requests`, `admission_welcomed`,
+  `admission_refused`, `admission_challenged`,
+  `admission_top_network_share`, `digest_seconds`, `digest_spent`,
+  `digest_funded`, `digest_sign_ins` (back-filled digests),
+  `faucet_welcomes`, `faucet_welcome_sigils`, `faucet_github_failed`,
+  `faucet_x_failed` and `faucet_other_failed` (any other provider,
+  `name:failed` joined by `;`) (a back-filled faucet journal's hour, the one
+  ending at `time`), `wallet_day`
+  (the run's UTC day) and that day's `wallet_created`,
+  `first_coin_received`, `first_payment_sent` and `backup_restored` as known
+  by then, and `failing`, how many checks failed, and `failing_checks`,
+  their keys joined by `;`. A blank field is a reading the row does not
+  have. The page links it as a download.
+
+Everything on the page is already public or on chain: the node's public
+endpoints, the faucet's and the wallet server's public counts, and the
+publisher's balance, which anyone can read off its address. The cost is one
+more GET a run (the wallet counts) and the history's size: a row is about
+1.2 KB (5 health endpoints, every key, the newest two days of wallet
+counts), so about 125 MB a year at one run in 5 minutes; `metrics.csv` grows
+about 22 MB a year. Reading a year of it to render takes about 11 seconds
+on a laptop.
+
+The state directory is private, so the unit's `ExecStopPost` copies the
+page out after every run, whatever its exit status:
+[`publish-page.py`](publish-page.py), run as root, copies `index.html` and
+`metrics.csv` from `/var/lib/private/glass-mainnet-monitor/page` (the state
+directory's real path under `DynamicUser`) to
+`/var/lib/glass-mainnet-metrics-page` (mode 0755, the files 0644, root's),
+each through a temporary file renamed into place. The source is writable by
+the unprivileged run, so it follows no link (neither the directory nor a
+file may be one), copies only regular files of at most 32 MiB, and refuses
+anything else. Its exit status is ignored (`-`): a failed copy neither marks
+a run failed nor hides a failed one, and it runs after the run's alerts are
+sent. The staging site ([`site.caddy`](../staging/site.caddy)) serves that
+directory on the wallet host at `/mainnet-metrics/` (`/mainnet-metrics`
+redirects there) with `Cache-Control: no-cache`, so a reload shows the
+newest run, and `X-Robots-Tag: noindex`, as for every route of that host.
+
+To start afresh, delete `history.jsonl` (and `page/`, or wait for the next
+run to draw the empty history).
+
+### Back-fill
+
+`mainnet-monitor.py --backfill` writes history rows for the time before
+recording began, from files given on the command line alone (it reads no
+setting and asks no service), as JSON lines on stdout, each with
+`backfilled` naming its source. Rows of one time from several sources become
+one. Each source is optional:
+
+- `--journal FILE`: `journalctl -u glass-mainnet-monitor -o json > FILE`.
+  One row a run (lines grouped by the unit's invocation), at its first
+  line's time, with `checks` rebuilt from its `ok`, `FAIL` and `skip`
+  lines. The journal holds the check results and nothing else: no reading.
+- `--state FILE --heights FILE`: a copy of `state.json`, whose `unconfirmed`
+  record is `[Bitcoin height, newest ordinal]` entries, and the times of
+  those heights (a JSON object `{"height": unix_time}` or lines of `height
+  unix_time`, for example from `bitcoin-cli getblockheader`), which make
+  rows `{t, newest, scanned_height}` for each height they date. Without
+  `--heights` the state is skipped; its digest record holds only totals,
+  from which nothing is back-filled.
+- `--digests FILE`: a Telegram Desktop export of the alert group
+  (`result.json`), or lines of `<time> <message>`, the time in Unix seconds
+  or ISO 8601 UTC (`2026-12-19T10:00:00Z`); a line without a time is
+  refused. Each `DIGEST` makes a row at its time with the totals it gives
+  (`welcomes` in all, `enrolled`, `shielded_blocks`, `balance`) and its
+  period's own figures under `digest` (`seconds`, `spent`, `funded`, and
+  `sign_ins` per provider), which the page counts for that period in place
+  of differences.
+- `--faucet-journal FILE`:
+  `journalctl -u glass-mainnet-faucet -o json > FILE`. One row a whole UTC
+  clock hour, at the hour's end, for every hour from the journal's first
+  line's to its last's (an hour without a matching line is zeros: the
+  journal shows nothing happened in it; nothing outside that span is
+  given), with that hour's figures under `faucet`: `seconds` (3600),
+  `welcomes`, the payees of the welcome batches the faucet paid (the N of
+  each `faucet: welcomed N on one sigil` line it prints once a batch is
+  paid; a claim paid on the same sigil is not counted), `sigils`, how many
+  such lines, and `failed`, the failed sign-ins per provider (`github` and
+  `x` always, any other the journal names). `failed` counts the same
+  sign-ins as the faucet's `/status` `failed` counter: a campaign sign-in
+  whose user info could not be read (`faucet: <provider> login failed`) or
+  lacks a count the activity minimums need (`faucet: the <provider> user
+  info has no follower count|post count`), and a names-service sign-in
+  whose user info could not be read (`names: <provider> login failed`),
+  which shares that counter. Only the provider and the count are kept:
+  no cause or other text from a line reaches a row. The journal gives
+  welcomes paid and failed sign-ins only: welcome requests, refusals at
+  the caps and challenges, and verified, cancelled or turned-away
+  sign-ins, are not in it, and nothing can back-fill them. Its counts are
+  its own and need not match the faucet's `/status` totals: those are
+  units paid over the current welcome amount, settled batches only, and a
+  batch whose coins were made but whose publication then failed is in them
+  under another line. So the page never adds the journal's counts to those
+  totals or takes one from the other: welcomes in all comes from the totals
+  alone. The journal keeps what its retention
+  allows; the first and last hours count only the part of them it holds.
+
+Each hour of a per-hour chart takes its figures from one source, so no
+stretch of time is counted twice:
+
+- Welcomes per hour: recorded runs, then the faucet journal, then digests.
+  What grew between two recorded runs always counts. A journal hour counts
+  unless a stretch between two recorded runs touches it. Growth between two
+  readings of which one is back-filled (a digest's total) counts, in the
+  hour of the later reading as before, unless its stretch touches a journal
+  hour. The journal goes before digests because it dates each batch to the
+  second, where a digest's growth lands whole in one hour.
+- Welcome sigils per hour come from the faucet journal alone.
+- Failed sign-ins per hour: a provider's journal count fills an hour that
+  no stretch between two recorded readings and no digest period with that
+  provider's counts touches; its verified, cancelled and turned-away counts
+  stay unknown there (gaps, not zeros).
+
+The wallet server's admission counts cannot be back-filled: it keeps two
+hours of them. Its wallet counts need none: the first row holds every day.
+The faucet's welcome requests, refusals and challenges cannot be either: no
+log line says them.
+
+To merge, stop the timer so no run appends meanwhile, and give the history:
+
+```sh
+sudo systemctl stop glass-mainnet-monitor.timer
+sudo journalctl -u glass-mainnet-monitor -o json > /root/journal.json
+# The faucet runs on the mainnet host: export its journal there and copy it here.
+#   sudo journalctl -u glass-mainnet-faucet -o json > /root/faucet-journal.json
+sudo python3 /opt/glass-mainnet-monitor/mainnet-monitor.py --backfill \
+  --journal /root/journal.json --digests /root/result.json \
+  --faucet-journal /root/faucet-journal.json \
+  --merge /var/lib/private/glass-mainnet-monitor/history.jsonl
+sudo systemctl start glass-mainnet-monitor.timer
+```
+
+`--merge` rewrites the history through a temporary file with the original's
+owner and mode 0600: rows in time order, back-filled rows only before the
+first recorded one and never at a time already there, so recorded rows win
+and merging twice adds nothing. Lines that are not valid rows are dropped.
+The next run draws them.
 
 ## Limitations
 
@@ -185,7 +398,9 @@ The monitor appends `/status` and `/pending` to that base.
 only the staging host. `MONITOR_FAUCET_URL` is the faucet's public base,
 `https://<wallet>/faucet`, whose `/status` the sign-in check, the `welcome rate`
 check and the digest read. `MONITOR_ADMISSION_URL` is the wallet server's own
-`https://<wallet>/metrics/admission`, public like its `/metrics`.
+`https://<wallet>/metrics/admission`, public like its `/metrics`, which
+`MONITOR_WALLET_METRICS_URL` (`https://<wallet>/metrics`) reads for the
+[metrics page](#metrics-page).
 
 The `validator` and `unconfirmed` checks need a node whose `/status` carries
 `publication` (added with this monitor). The monitor timer can run before that
@@ -213,8 +428,8 @@ release predates them, or this host's address is not in
 Changes to this directory or the [monitor workflow](../../.github/workflows/deploy-mainnet-monitor.yml)
 deploy the monitor to the staging host on push to `main`. The job uses the
 existing `staging` Environment and its pinned SSH settings. It installs the
-Python script and the monitor service and timer, then enables and starts the
-timer. Wallet and node releases have their own workflows. Dispatch **Deploy
+Python script, the metrics page's publish step (`publish-page.py`) and the
+monitor service and timer, then enables and starts the timer. Wallet and node releases have their own workflows. Dispatch **Deploy
 the mainnet monitor** on `main` to retry a deployment.
 
 Each deploy writes `/etc/glass-mainnet-monitor/monitor.env` from
@@ -283,13 +498,13 @@ Each check's settings must be present: `MONITOR_HEALTH_URLS` (the endpoint
 checks) and `MONITOR_METRICS_URL` (the `bitcoind`, `balance` and `scan lag`
 checks). To run without one, name it in `MONITOR_OPTIONAL_CHECKS` in
 the example (`endpoints`, `metrics`), so a missing line cannot turn a
-check off unnoticed. Every health, explorer, metrics, faucet and admission URL must be http or
+check off unnoticed. Every health, explorer, metrics, faucet, admission and wallet metrics URL must be http or
 https with a host and a numeric port, the explorer's and faucet's with no query or
 fragment, and the run's budget must fit the unit's timeout: the check
 refuses any value the running service could not use.
 
-A release is the script, both units, the settings the deploy sends, and
-whether the timer is enabled and running. Deploy records the previous release whole (a copy of each
+A release is the script, the publish step (`publish-page.py`), both units,
+the settings the deploy sends, and whether the timer is enabled and running. Deploy records the previous release whole (a copy of each
 installed file and the timer's two states) before it changes anything,
 stops the timer while it swaps the files (a timer that will not stop, or a
 deploy cancelled while stopping it, ends the deploy before any file changes

@@ -1,11 +1,14 @@
 """Run the mainnet monitor against local fakes of the mainnet host's Bitcoin
 metrics, the explorer, the health endpoints, the webhook and Telegram's Bot
 API; nothing leaves this host."""
+import calendar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -19,6 +22,7 @@ from deploy_test_support import ROOT
 
 MONITOR = ROOT / 'deploy/mainnet-monitor'
 SCRIPT = MONITOR / 'mainnet-monitor.py'
+PUBLISH = MONITOR / 'publish-page.py'
 UNITS = [MONITOR / 'glass-mainnet-monitor.service', MONITOR / 'glass-mainnet-monitor.timer']
 SECRET = 'hook-s3cr3t-7f2c9a'
 TOKEN = '123456789:tg-s3cr3t_7f2c9a'
@@ -80,6 +84,12 @@ class Fake:
         self.admission = {'requests': 40, 'welcomed': 12, 'refused': 2, 'challenged': 20,
                           'top_network_share': 0.2}
         self.admission_started = None
+        # The wallet server's onboarding counts (/w/metrics), and how often
+        # they were asked for.
+        self.wallet_metrics = {'2026-12-18': {'wallet_created': 4, 'first_coin_received': 3},
+                               '2026-12-19': {'wallet_created': 9, 'first_coin_received': 8,
+                                              'first_payment_sent': 2, 'backup_restored': 1}}
+        self.wallet_metrics_requests = 0
 
     def admission_answer(self):
         def iso(seconds):
@@ -189,6 +199,9 @@ def handler(fake):
                 return self.answer(200, status)
             if path == '/w/metrics/admission':
                 return self.answer(200, fake.admission_answer())
+            if path == '/w/metrics':
+                fake.wallet_metrics_requests += 1
+                return self.answer(200, fake.wallet_metrics)
             if path == '/x/pending':
                 return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
                                          'in_flight': None, 'additional_in_flight': [],
@@ -1839,6 +1852,318 @@ class MainnetMonitor(unittest.TestCase):
         chat = self.run_monitor(code=2, **self.telegram(MONITOR_TELEGRAM_CHAT_ID='group'))
         self.assertIn('is not a chat id', chat.stderr)
 
+    # --- History and metrics page --------------------------------------------
+
+    def recorded(self):
+        path = self.state / 'history.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_a_run_appends_one_row_and_renders_the_page(self):
+        self.fake.sign_ins = {'github': (2, 1, 0), 'x': (5, 0, 1, 1)}
+        self.fake.queued = 2
+        env = {'MONITOR_WALLET_METRICS_URL': f'{self.base}/w/metrics'}
+        self.run_monitor(**env)
+        rows = self.recorded()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertLessEqual(abs(row['t'] - time.time()), 60)
+        for key, value in {'balance': 2_000_000, 'tip': 100, 'shielded_blocks': 3, 'scanned_height': 100,
+                           'newest': 3, 'open': 0, 'queued': 2, 'welcomed': 20, 'welcome_amount': 2,
+                           'enrolled': 5, 'campaign': 100}.items():
+            self.assertEqual(row[key], value, key)
+        self.assertEqual(row['sign_ins'], {'since': 1000, 'providers': {'github': [2, 1, 0],
+                                                                         'x': [5, 0, 1, 1]}})
+        admission = row['admission']
+        self.assertEqual(admission['hour'] % 3600, 0)
+        self.assertEqual(admission['since'], admission['hour'] - 3600)
+        self.assertEqual({key: admission[key] for key in self.fake.admission}, self.fake.admission)
+        self.assertEqual(row['wallets'], self.fake.wallet_metrics, 'the first row has every day')
+        self.assertEqual(row['checks']['bitcoind'], 'ok')
+        self.assertEqual(row['checks']['welcome rate'], 'skip')
+        self.assertEqual(row['checks'][f'endpoint {self.base}/h1/health'], 'ok')
+        self.assertNotIn('backfilled', row)
+        # A second run: one more row, its wallets the newest two days; a
+        # failing check's row holds its text.
+        self.fake.wallet_metrics['2026-12-20'] = {'wallet_created': 1}
+        self.fake.down.add('/h2/health')
+        self.run_monitor(**env)
+        rows = self.recorded()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(rows[1]['wallets']), ['2026-12-19', '2026-12-20'])
+        self.assertIn('did not answer 2xx', rows[1]['checks'][f'endpoint {self.base}/h2/health'])
+        page = self.state / 'page'
+        html = (page / 'index.html').read_text()
+        self.assertIn('<title>Shielded CSV mainnet metrics</title>', html)
+        self.assertIn('<meta name="robots" content="noindex">', html)
+        lines = (page / 'metrics.csv').read_text().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[2].split(',')[-2:], ['1', f'endpoint {self.base}/h2/health'])
+        self.assertEqual(self.fake.wallet_metrics_requests, 2, 'one read a run')
+
+    def test_the_history_and_the_page_hold_no_secret(self):
+        self.fake.sign_ins = {'x': (1, 0, 0)}
+        self.fake.hook_status = 500  # queued messages stay in the state, never in the history
+        self.fake.down.add('/h1/health')
+        self.run_monitor(code=1)
+        self.fake.tg_ok = False
+        self.run_monitor(code=1, **self.telegram())
+        files = [self.state / 'history.jsonl', self.state / 'page/index.html', self.state / 'page/metrics.csv']
+        self.assertEqual(len(self.recorded()), 2, 'an undelivered alert still records the run')
+        for path in files:
+            text = path.read_text()
+            for secret in [SECRET, TOKEN, TOKEN.split(':')[1], GROUP, 'ALERT']:
+                self.assertNotIn(secret, text, f'{path.name} holds {secret}')
+
+    def test_a_dry_run_records_and_renders_nothing(self):
+        self.run_monitor('--dry-run')
+        self.assertFalse((self.state / 'history.jsonl').exists())
+        self.assertFalse((self.state / 'page').exists())
+        self.run_monitor('--test-alert')
+        self.assertFalse((self.state / 'history.jsonl').exists())
+
+    def test_a_history_or_page_that_cannot_be_written_changes_no_exit_status(self):
+        self.state.mkdir(parents=True)
+        (self.state / 'page').write_text('not a directory')
+        result = self.run_monitor()
+        self.assertIn('metrics page not rendered: FileExistsError', result.stderr)
+        self.assertEqual(len(self.recorded()), 1)
+        (self.state / 'history.jsonl').unlink()
+        (self.state / 'history.jsonl').mkdir()
+        self.fake.down.add('/h1/health')
+        result = self.run_monitor()
+        self.assertIn('history not appended', result.stderr)
+        self.assertEqual(len(self.fake.posts), 1, 'the alert went out all the same')
+        # A failed send still exits 1, whatever the page does.
+        self.fake.hook_status = 500
+        self.fake.down.add('/h2/health')
+        self.run_monitor(code=1)
+
+    def test_too_little_time_left_skips_the_page_only(self):
+        # A webhook that takes most of the budget: the row is appended, the
+        # page is not rendered.
+        self.fake.down.add('/h1/health')
+        self.fake.hook_hang = threading.Event()
+        threading.Timer(15, self.fake.hook_hang.set).start()
+        result = self.run_monitor(MONITOR_RUN_SECONDS='30', MONITOR_TIMEOUT_SECONDS='20', code=1)
+        self.assertIn('metrics page not rendered: only', result.stderr)
+        self.assertEqual(len(self.recorded()), 1)
+        self.assertFalse((self.state / 'page/index.html').exists())
+
+    def test_a_torn_last_line_is_skipped_and_the_next_row_starts_its_own(self):
+        self.run_monitor()
+        path = self.state / 'history.jsonl'
+        with open(path, 'a') as file:
+            file.write('{"t": 5, "balance": 12')
+        self.run_monitor()
+        lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[1], '{"t": 5, "balance": 12')
+        self.assertGreater(json.loads(lines[2])['t'], 5)
+        csv_lines = (self.state / 'page/metrics.csv').read_text().splitlines()
+        self.assertEqual(len(csv_lines), 3, 'the header and the two whole rows')
+
+    def test_wallet_metrics_are_kept_only_when_valid_and_never_alert(self):
+        env = {'MONITOR_WALLET_METRICS_URL': f'{self.base}/w/metrics'}
+        for answer in [{'2026-12-19': {'wallet_created': -1}}, {'2026-12-19': {'logged_in': 1}},
+                       {'2026-02-30': {'wallet_created': 1}}, {'yesterday': {}}, [1, 2]]:
+            with self.subTest(answer=answer):
+                self.fake.wallet_metrics = answer
+                result = self.run_monitor(**env)
+                self.assertIn('wallet metrics not recorded: the answer is in the wrong shape', result.stderr)
+                self.assertNotIn('wallets', self.recorded()[-1])
+        self.fake.down.add('/w/metrics')
+        result = self.run_monitor(**env)
+        self.assertIn('wallet metrics not recorded: HTTP 500', result.stderr)
+        self.assertEqual(self.fake.posts, [], 'no alert')
+        self.assertNotIn('wallets', self.recorded()[-1])
+        requests = self.fake.wallet_metrics_requests
+        self.run_monitor()
+        self.assertEqual(self.fake.wallet_metrics_requests, requests, 'not asked without the setting')
+        self.run_monitor('--dry-run', MONITOR_WALLET_METRICS_URL='file:///etc/passwd', code=2)
+
+    def test_backfill_from_the_journal_rebuilds_each_runs_checks(self):
+        self.fake.down.add('/h1/health')
+        first = self.run_monitor().stdout.splitlines()
+        self.fake.down.clear()
+        second = self.run_monitor().stdout.splitlines()
+        journal = Path(self.state) / 'journal.json'
+        entries = [{'__REALTIME_TIMESTAMP': str((1_797_000_000 + i) * 1_000_000), 'MESSAGE': 'Starting the monitor',
+                    '_SYSTEMD_INVOCATION_ID': 'a' * 32} for i in range(1)]
+        entries += [{'__REALTIME_TIMESTAMP': str((1_797_000_001 + i) * 1_000_000), 'MESSAGE': line,
+                     '_SYSTEMD_INVOCATION_ID': 'a' * 32} for i, line in enumerate(first)]
+        entries += [{'__REALTIME_TIMESTAMP': str((1_797_000_300 + i) * 1_000_000),
+                     'MESSAGE': list(line.encode()), 'INVOCATION_ID': 'b' * 32} for i, line in enumerate(second)]
+        journal.write_text(''.join(json.dumps(entry) + '\n' for entry in entries) + '{"torn')
+        result = self.run_monitor('--backfill', '--journal', str(journal))
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row['t'] for row in rows], [1_797_000_000, 1_797_000_300])
+        self.assertEqual({row['backfilled'] for row in rows}, {'journal'})
+        recorded = self.recorded()
+        for row, run in zip(rows, recorded):
+            self.assertEqual(row['checks'], run['checks'])
+        self.assertTrue(rows[0]['checks'][f'endpoint {self.base}/h1/health'].startswith(
+            f'{self.base}/h1/health did not answer 2xx'))
+
+    def test_backfill_from_digests_parses_what_the_digest_says(self):
+        self.fake.sign_ins = {'github': (1, 0, 0), 'x': (2, 1, 0, 0)}
+        self.run_monitor()
+        self.fake.confirmed = 1_990_000
+        self.fake.sign_ins = {'github': (4, 0, 1), 'x': (1_202, 5, 2, 3)}
+        self.fake.welcomed, self.fake.enrolled = 2_028, 8
+        self.digest_due()
+        text = self.sent()
+        self.assertIn('X sign-ins: 1,200 verified, 4 failed, 2 cancelled, 3 turned away for low activity', text)
+        digests = self.state / 'digests.txt'
+        digests.write_text(f'1797000000 {text}\n\n2026-12-19T10:00Z [test net] DIGEST past 60 min: '
+                           'faucet counts unknown (HTTP 500); ledger blocks: 3 in all; publisher spent 0 sats '
+                           '(0 spent since 2026-12-18 20:40 UTC); its balance is unknown\n'
+                           '1797000100 [test net] ALERT bitcoind: something\n')
+        rows = [json.loads(line) for line in
+                self.run_monitor('--backfill', '--digests', str(digests)).stdout.splitlines()]
+        self.assertEqual(len(rows), 2)
+        first = next(row for row in rows if row['t'] == 1_797_000_000)
+        self.assertEqual({key: first[key] for key in ('welcomes', 'enrolled', 'shielded_blocks', 'balance')},
+                         {'welcomes': 1_014, 'enrolled': 8, 'shielded_blocks': 3, 'balance': 1_990_000})
+        self.assertEqual(first['digest'], {'seconds': 3600, 'spent': 10_000, 'sign_ins': {
+            'github': [3, 0, 1], 'x': [1_200, 4, 2, 3]}})
+        self.assertEqual(first['backfilled'], 'digest')
+        second = next(row for row in rows if row['t'] != 1_797_000_000)
+        self.assertEqual(second['t'], calendar.timegm((2026, 12, 19, 10, 0, 0)))
+        self.assertEqual(second['shielded_blocks'], 3)
+        self.assertNotIn('balance', second)
+        # A Telegram export of the same message: its text split into entities.
+        export = self.state / 'result.json'
+        cut = text.index('DIGEST') + 20
+        export.write_text(json.dumps({'messages': [
+            {'id': 1, 'type': 'message', 'date_unixtime': '1797000000',
+             'text': [text[:cut], {'type': 'bold', 'text': text[cut:cut + 5]}, text[cut + 5:]]},
+            {'id': 2, 'type': 'service', 'date_unixtime': '1797000050', 'text': ''}]}))
+        rows = [json.loads(line) for line in
+                self.run_monitor('--backfill', '--digests', str(export)).stdout.splitlines()]
+        self.assertEqual(rows, [first])
+        # A plain line without a time is refused.
+        digests.write_text(text + '\n')
+        result = self.run_monitor('--backfill', '--digests', str(digests), code=1)
+        self.assertIn('line 1: no time at its start', result.stderr)
+
+    def test_backfill_from_the_state_needs_block_times(self):
+        self.state.mkdir(parents=True)
+        state = self.state / 'copy.json'
+        state.write_text(json.dumps({'version': 6, 'history': [[100, 3], [101, 5], [102, 7]],
+                                     'digest': {'since': 1}}))
+        result = self.run_monitor('--backfill', '--state', str(state))
+        self.assertEqual(result.stdout, '')
+        self.assertIn('only --heights dates', result.stderr)
+        self.assertIn('holds only totals', result.stderr)
+        heights = self.state / 'heights.txt'
+        heights.write_text('100 1797000000\n102 1797001200\n')
+        rows = [json.loads(line) for line in
+                self.run_monitor('--backfill', '--state', str(state), '--heights', str(heights)).stdout.splitlines()]
+        self.assertEqual(rows, [
+            {'t': 1_797_000_000, 'newest': 3, 'scanned_height': 100, 'backfilled': 'state'},
+            {'t': 1_797_001_200, 'newest': 7, 'scanned_height': 102, 'backfilled': 'state'}])
+        heights.write_text(json.dumps({'101': 1_797_000_600}))
+        rows = [json.loads(line) for line in
+                self.run_monitor('--backfill', '--state', str(state), '--heights', str(heights)).stdout.splitlines()]
+        self.assertEqual([row['newest'] for row in rows], [5])
+        self.run_monitor('--journal', str(state), code=2)
+        self.run_monitor('--backfill', code=2)
+
+    def test_backfill_merges_before_the_first_recorded_row_only(self):
+        self.run_monitor()
+        recorded = self.recorded()[0]
+        heights = self.state / 'heights.txt'
+        heights.write_text(f"100 {recorded['t'] - 600}\n101 {recorded['t']}\n102 {recorded['t'] + 1}\n")
+        state = self.state / 'copy.json'
+        state.write_text(json.dumps({'history': [[100, 1], [101, 2], [102, 3]]}))
+        history = self.state / 'history.jsonl'
+        mode = history.stat().st_mode & 0o777
+        result = self.run_monitor('--backfill', '--state', str(state), '--heights', str(heights),
+                                  '--merge', str(history))
+        self.assertIn('merged 1 of 3 rows', result.stderr)
+        rows = self.recorded()
+        self.assertEqual([row['t'] for row in rows], [recorded['t'] - 600, recorded['t']])
+        self.assertEqual(rows[1], recorded, 'the recorded row wins')
+        self.assertEqual(history.stat().st_mode & 0o777, mode)
+        # Merging again adds nothing, and runs append after the merge.
+        self.assertIn('merged 0 of 3 rows', self.run_monitor(
+            '--backfill', '--state', str(state), '--heights', str(heights), '--merge', str(history)).stderr)
+        self.run_monitor()
+        self.assertEqual(len(self.recorded()), 3)
+        self.assertEqual(self.recorded()[0]['backfilled'], 'state')
+
+    def test_backfill_from_the_faucet_journal_counts_each_hour_and_keeps_no_cause(self):
+        # Hours before the runs below record their rows.
+        hour = int(time.time()) // 3600 * 3600 - 10 * 3600
+        cause = 'CAUSE-7f2c9a token=abc at https://api.x.com/2/users/me'
+
+        def entry(t, message):
+            return json.dumps({'__REALTIME_TIMESTAMP': str(t * 1_000_000), 'MESSAGE': message,
+                               '_SYSTEMD_UNIT': 'glass-mainnet-faucet.service'})
+        lines = [
+            entry(hour + 1_500, 'faucet: listening on 127.0.0.1:8090'),
+            # Many welcomes on one sigil, then a batch of one.
+            entry(hour + 1_600, 'faucet: welcomed 24 on one sigil'),
+            entry(hour + 1_700, 'faucet: welcomed 1 on one sigil'),
+            entry(hour + 1_800, f'faucet: x login failed: {cause}'),
+            entry(hour + 1_801, f'faucet: github login failed: {cause}'),
+            # The names service's failures share the faucet's counter.
+            entry(hour + 1_802, f'names: x login failed: {cause}'),
+            entry(hour + 1_803, 'faucet: the x user info has no follower count at /data/public_metrics'),
+            # Counted verified by the faucet: not a failure.
+            entry(hour + 1_804, 'faucet: the x user info has no creation date at /data/created_at'),
+            entry(hour + 1_805, f'faucet: 3 welcomes not paid: {cause}'),
+            # Lines that are not a journal entry, or have no message.
+            '{"__REALTIME_TIMESTAMP": "1797', '[1, 2]',
+            json.dumps({'__REALTIME_TIMESTAMP': str((hour + 1_806) * 1_000_000), 'MESSAGE': 7}),
+            # Nothing in the next hour; a non-UTF-8 message in the one after.
+            json.dumps({'__REALTIME_TIMESTAMP': str((hour + 2 * 3600 + 5) * 1_000_000),
+                        'MESSAGE': list(b'faucet: welcomed 2 on one sigil')}),
+            entry(hour + 2 * 3600 + 6, 'faucet: welcomed 3 on one sigil\n'),
+        ]
+        self.state.mkdir(parents=True)
+        journal = self.state / 'faucet.json'
+        journal.write_text('\n'.join(lines) + '\n{"torn')
+        result = self.run_monitor('--backfill', '--faucet-journal', str(journal))
+        self.assertIn('3 hours', result.stderr)
+        self.assertNotIn('CAUSE', result.stdout)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+
+        def faucet(welcomes, sigils, github, x):
+            return {'seconds': 3600, 'welcomes': welcomes, 'sigils': sigils, 'failed': {'github': github, 'x': x}}
+        self.assertEqual(rows, [
+            {'t': hour + 3600, 'backfilled': 'faucet', 'faucet': faucet(25, 2, 1, 3)},
+            {'t': hour + 2 * 3600, 'backfilled': 'faucet', 'faucet': faucet(0, 0, 0, 0)},
+            {'t': hour + 3 * 3600, 'backfilled': 'faucet', 'faucet': faucet(5, 2, 0, 0)}])
+        # Merged before the first recorded row, once; the page and the CSV
+        # carry the figures and nothing of a cause.
+        self.run_monitor()
+        history = self.state / 'history.jsonl'
+        self.assertIn('merged 3 of 3 rows', self.run_monitor(
+            '--backfill', '--faucet-journal', str(journal), '--merge', str(history)).stderr)
+        self.assertIn('merged 0 of 3 rows', self.run_monitor(
+            '--backfill', '--faucet-journal', str(journal), '--merge', str(history)).stderr)
+        self.run_monitor()
+        self.assertEqual([row.get('backfilled') for row in self.recorded()], ['faucet'] * 3 + [None, None])
+        page = self.state / 'page'
+        html = (page / 'index.html').read_text()
+        metrics = (page / 'metrics.csv').read_text()
+        self.assertNotIn('CAUSE', history.read_text() + html + metrics)
+        self.assertIn('"welcome_sigils":[2,0,2', html)
+        lines = metrics.splitlines()
+        header = lines[0].split(',')
+        first = dict(zip(header, lines[1].split(',')))
+        self.assertEqual({key: first[key] for key in ('backfilled', 'faucet_welcomes', 'faucet_welcome_sigils',
+                                                      'faucet_github_failed', 'faucet_x_failed',
+                                                      'faucet_other_failed')},
+                         {'backfilled': 'faucet', 'faucet_welcomes': '25', 'faucet_welcome_sigils': '2',
+                          'faucet_github_failed': '1', 'faucet_x_failed': '3', 'faucet_other_failed': ''})
+        self.assertEqual(dict(zip(header, lines[-1].split(',')))['faucet_welcomes'], '')
+        # A journal without a single valid line gives nothing.
+        journal.write_text('{"torn\n')
+        self.assertEqual(self.run_monitor('--backfill', '--faucet-journal', str(journal)).stdout, '')
+        self.run_monitor('--faucet-journal', str(journal), code=2)
+
 
 class MainnetMonitorFiles(unittest.TestCase):
     def test_no_host_url_or_address_is_built_in(self):
@@ -1874,6 +2199,302 @@ class MainnetMonitorFiles(unittest.TestCase):
         for setting in sink:
             self.assertNotIn(f'{setting}=', example)
 
+
+
+def load_monitor():
+    spec = importlib.util.spec_from_file_location('mainnet_monitor', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class MetricsPage(unittest.TestCase):
+    """The history's derivations and the page, from the script's own
+    functions."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.monitor = load_monitor()
+
+    def build(self, rows, fine_from=0):
+        data = self.monitor.PageData(fine_from)
+        for row in rows:
+            data.add(row)
+        return data.data(rows[-1]['t'])
+
+    def hourly(self, data, key):
+        return dict(zip(data['hourly']['t'], data['hourly'][key]))
+
+    def test_spend_and_funding_follow_the_digest_rule(self):
+        hour = 1_797_001_200 - 1_797_001_200 % 3600
+        balances = [1_000_000, 990_000, 990_500, 1_100_500, 1_090_500]
+        rows = [{'t': hour + 300 * i, 'balance': balance} for i, balance in enumerate(balances)]
+        # A row without a balance (bitcoind not current) breaks nothing.
+        rows.insert(2, {'t': rows[1]['t'] + 1})
+        data = self.build(rows)
+        # 10,000 spent, 500 given back, 110,000 funded, 10,000 spent.
+        self.assertEqual(self.hourly(data, 'spent')[hour], 19_500)
+        self.assertEqual(self.hourly(data, 'funded')[hour], 110_000)
+        self.assertEqual([v for v in data['levels']['spent_total'] if v is not None],
+                         [0, 10_000, 9_500, 9_500, 19_500])
+        # A back-filled digest gives its period's spend itself; the balance
+        # difference across it is not counted again.
+        later = rows[-1]['t'] + 7200
+        rows += [{'t': later, 'balance': 1_000_000, 'backfilled': 'digest',
+                  'digest': {'seconds': 3600, 'spent': 4_000, 'funded': 0}},
+                 {'t': later + 300, 'balance': 999_000}]
+        data = self.build(rows)
+        spent = self.hourly(data, 'spent')
+        self.assertEqual(spent[(later - 1800) // 3600 * 3600], 4_000)
+        self.assertEqual(spent[(later + 300) // 3600 * 3600], 1_000)
+        self.assertEqual(data['levels']['spent_total'][-1], 19_500 + 4_000 + 1_000)
+
+    def test_sign_ins_are_counted_as_the_check_counts_them(self):
+        t = 1_797_000_000 - 1_797_000_000 % 3600
+
+        def row(offset, since, verified, failed):
+            return {'t': t + offset, 'sign_ins': {'since': since, 'providers': {'x': [verified, failed, 0]}}}
+        rows = [row(0, 100, 10, 1), row(300, 100, 12, 2),
+                # Restarted after the last reading: every count is new.
+                row(600, t + 400, 1, 1),
+                # A since before the last reading, or a counter that went
+                # down: the interval is left out.
+                row(900, 50, 40, 40), row(1200, 50, 30, 41), row(1500, 50, 31, 41)]
+        data = self.build(rows)
+        x = data['hourly']['providers']['x']
+        self.assertEqual(x['label'], 'X')
+        self.assertEqual((x['verified'][0], x['failed'][0], x['denied'][0], x['inactive'][0]), (2 + 1 + 1, 1 + 1, 0, None))
+        # Back-filled digests give their period's counts.
+        rows.append({'t': t + 7200, 'backfilled': 'digest',
+                     'digest': {'seconds': 3600, 'spent': 0, 'sign_ins': {'x': [5, 1, 2, 3]}}})
+        x = self.build(rows)['hourly']['providers']['x']
+        self.assertEqual([x[key][1] for key in ('verified', 'failed', 'denied', 'inactive')], [5, 1, 2, 3])
+
+    def test_welcomes_and_failed_sign_ins_take_one_source_an_hour(self):
+        h = [1_797_001_200 - 1_797_001_200 % 3600 + 3600 * i for i in range(6)]
+
+        def faucet(hour, welcomes, sigils, x):
+            return {'t': hour + 3600, 'backfilled': 'faucet',
+                    'faucet': {'seconds': 3600, 'welcomes': welcomes, 'sigils': sigils,
+                               'failed': {'github': 0, 'x': x}}}
+
+        def digest(t, welcomes, sign_ins):
+            return {'t': t, 'backfilled': 'digest', 'welcomes': welcomes,
+                    'digest': {'seconds': 3600, 'spent': 0, 'sign_ins': sign_ins}}
+
+        def recorded(t, welcomes, x):
+            return {'t': t, 'welcomed': welcomes * 2, 'welcome_amount': 2,
+                    'sign_ins': {'since': h[0], 'providers': {'x': [0, x, 0, 0]}}}
+        rows = [
+            # Digests' totals grow 10 -> 15 -> 17, across hours the journal
+            # gives: that growth is the journal's to count.
+            digest(h[0] + 1800, 10, {'x': [1, 1, 0]}),
+            digest(h[1] + 1800, 15, {'github': [1, 0, 0]}),
+            faucet(h[1], 4, 3, 2),
+            digest(h[2] + 1800, 17, {}),
+            faucet(h[2], 2, 1, 0),
+            # The first recorded runs: 17 -> 20 touches journal hour 2, so
+            # it is left out; 20 -> 23 is the recorded runs' own.
+            recorded(h[3] + 600, 20, 0), recorded(h[3] + 900, 22, 1), recorded(h[3] + 1200, 23, 3),
+            # A journal hour recorded runs touch is theirs, not the journal's.
+            faucet(h[3], 9, 4, 5),
+            recorded(h[4] + 300, 24, 3),
+            # A new network: the total goes down, which counts nothing.
+            recorded(h[5] + 300, 2, 3),
+        ]
+        data = self.build(rows)
+        hourly = data['hourly']
+        self.assertEqual(hourly['t'], h)
+        self.assertEqual(hourly['welcomes'], [None, 4, 2, 3, 1, None])
+        self.assertEqual(hourly['welcome_sigils'], [None, 3, 1, 4, None, None],
+                         'known from the journal alone, blank elsewhere')
+        # Welcomes in all come from the totals alone.
+        self.assertEqual([v for v in data['levels']['welcomes'] if v is not None], [10, 15, 17, 20, 22, 23, 24, 2])
+        x, github = hourly['providers']['x'], hourly['providers']['github']
+        # Hour 0: the digest's; hour 1: the journal's failures alone (the
+        # digest of hour 0 does not touch it for X); hour 3: the recorded
+        # runs', not the journal's 5.
+        self.assertEqual(x['failed'][:4], [1, 2, 0, 3])
+        self.assertEqual(x['verified'][:4], [1, None, None, 0])
+        self.assertEqual(x['denied'][1:3], [None, None])
+        # The GitHub digest touches hours 0 and 1: its counts stand there.
+        self.assertEqual(github['verified'][:3], [None, 1, None])
+        self.assertEqual(github['failed'][:4], [None, 0, 0, 0])
+        for series in [hourly['welcomes'], hourly['welcome_sigils'], *[p[f] for p in (x, github) for f in
+                                                                       self.monitor.SIGN_IN_FIELDS]]:
+            self.assertTrue(all(v is None or v >= 0 for v in series))
+        # Two rows for one journal hour (merging keeps one of a time) count once.
+        self.assertEqual(self.build([faucet(h[1], 4, 3, 2), faucet(h[1], 9, 9, 9)])['hourly']['welcomes'], [4])
+
+    def test_old_rows_become_one_point_an_hour_and_the_page_is_safe(self):
+        hour = 1_797_001_200 - 1_797_001_200 % 3600
+        rows = [{'t': hour + 300 * i, 'shielded_blocks': i,
+                 'checks': {'bitcoind': 'ok' if i != 3 else '</script><b>failed</b>', 'balance': 'skip'}}
+                for i in range(24)]
+        data = self.build(rows, fine_from=hour + 3600)
+        self.assertEqual(data['levels']['t'][:2], [hour, hour + 3600])
+        self.assertEqual(data['levels']['shielded_blocks'][0], 11, 'the hour\'s last reading')
+        self.assertEqual(len(data['levels']['t']), 13)
+        self.assertEqual(data['health']['codes']['bitcoind'][0], 'f', 'the hour failed once')
+        self.assertEqual(data['health']['codes']['balance'], 's' * 13)
+        self.assertEqual(self.hourly(data, 'blocks'), {hour: 11, hour + 3600: 12})
+        html = self.monitor.page_html(data)
+        self.assertNotIn('</script><b>', html)
+        self.assertEqual(html.count('</script>'), 2)
+        # Nothing is loaded from anywhere: no external script, style, font or image.
+        self.assertIsNone(re.search(r'<(?:script|link|img|iframe)[^>]*\b(?:src|href)=', html))
+        self.assertNotIn('url(', html)
+        self.assertNotIn('@import', html)
+        self.assertNotIn('fetch(', html)
+
+    def test_wallet_counts_keep_every_day_then_the_newest_two(self):
+        wallets = {f'2026-12-{day}': {'wallet_created': day} for day in range(10, 20)}
+        observed = {'wallets': wallets}
+        first = self.monitor.history_row(1_797_000_000, {}, observed)
+        self.assertEqual(first['wallets'], wallets)
+        second = self.monitor.history_row(1_797_000_300, {}, observed, first)
+        self.assertEqual(sorted(second['wallets']), ['2026-12-18', '2026-12-19'])
+        # A new UTC day, or a row before without them, carries every day again.
+        third = self.monitor.history_row(1_797_000_300 + 86400, {}, observed, second)
+        self.assertEqual(third['wallets'], wallets)
+        self.assertEqual(self.monitor.history_row(1_797_000_600, {}, observed, {'t': 1_797_000_300})['wallets'],
+                         wallets)
+        data = self.build([second, {'t': 1_797_000_400, 'wallets': {'2026-12-19': {'wallet_created': 50}}}])
+        self.assertEqual(data['wallets']['wallet_created'], [18, 50])
+
+    def test_recorded_failures_name_no_alert_threshold(self):
+        strip = self.monitor.without_threshold
+        caps = strip('the wallet server refused 34 welcome requests at their per-client caps in the hour '
+                     '09:00-10:00 UTC (140 requests, 61 new welcomes; alert at 20): some address keeps asking.')
+        self.assertEqual(caps, 'the wallet server refused 34 welcome requests at their per-client caps in the '
+                               'hour 09:00-10:00 UTC (140 requests, 61 new welcomes): some address keeps asking.')
+        network = strip('62% of the 140 welcome requests came from one network (an IPv4 /24 or IPv6 /48; '
+                        'alert at 50% of 30 or more), with 61 new welcomes')
+        self.assertEqual(network, '62% of the 140 welcome requests came from one network (an IPv4 /24 or '
+                                  'IPv6 /48), with 61 new welcomes')
+        rate = strip('the faucet paid 75 new welcomes in the last 60 min (alert at 60 in an hour): more than usual')
+        self.assertEqual(rate, 'the faucet paid 75 new welcomes in the last 60 min: more than usual')
+        self.assertEqual(strip('explorer unreachable: HTTP 502'), 'explorer unreachable: HTTP 502')
+        row = self.monitor.history_row(1_797_000_000, {'welcome caps': caps.replace('welcomes)', 'welcomes; alert at 20)')},
+                                       {})
+        self.assertNotIn('alert at', row['checks']['welcome caps'])
+
+    def test_csv_columns_are_stable_and_rows_partial(self):
+        monitor = self.monitor
+        row = {'t': 1_797_000_000, 'backfilled': 'digest', 'welcomes': 7, 'balance': 5,
+               'sign_ins': {'since': 1_796_990_000, 'providers': {'github': [1, 2, 3], 'x': [4, 5, 6, 7],
+                                                                  'gitlab': [1, 0, 0]}},
+               'digest': {'seconds': 3600, 'spent': 9}, 'checks': {'b': 'ok', 'a': 'boom', 'c': 'boom'}}
+        fields = dict(zip(monitor.CSV_COLUMNS, monitor.csv_fields(row, {'wallet_created': 3})))
+        self.assertEqual(len(monitor.csv_fields(row, None)), len(monitor.CSV_COLUMNS))
+        self.assertEqual(fields['time'], '2026-12-11T14:40:00Z')
+        self.assertEqual((fields['balance'], fields['tip'], fields['welcomes']), (5, '', 7))
+        self.assertEqual((fields['github_inactive'], fields['x_inactive']), ('', 7))
+        self.assertEqual(fields['other_sign_ins'], 'gitlab:1/0/0')
+        self.assertEqual((fields['digest_spent'], fields['wallet_created'], fields['backup_restored']), (9, 3, ''))
+        self.assertEqual((fields['failing'], fields['failing_checks']), (2, 'a;c'))
+        self.assertEqual({key: fields[key] for key in fields if key.startswith('faucet_')},
+                         dict.fromkeys(('faucet_welcomes', 'faucet_welcome_sigils', 'faucet_github_failed',
+                                        'faucet_x_failed', 'faucet_other_failed'), ''))
+        # A faucet-journal row: its hour's figures after the digest's columns.
+        columns = list(monitor.CSV_COLUMNS)
+        self.assertEqual(columns[columns.index('digest_sign_ins') + 1:columns.index('wallet_day')],
+                         ['faucet_welcomes', 'faucet_welcome_sigils', 'faucet_github_failed', 'faucet_x_failed',
+                          'faucet_other_failed'])
+        row = {'t': 1_797_000_000, 'backfilled': 'faucet', 'faucet': {
+            'seconds': 3600, 'welcomes': 24, 'sigils': 7, 'failed': {'github': 0, 'x': 2, 'gitlab': 1}}}
+        fields = dict(zip(monitor.CSV_COLUMNS, monitor.csv_fields(row, None)))
+        self.assertEqual([fields[key] for key in columns if key.startswith('faucet_')], [24, 7, 0, 2, 'gitlab:1'])
+        self.assertEqual((fields['welcomes'], fields['x_failed'], fields['digest_seconds']), ('', '', ''))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is not installed')
+    def test_the_page_script_runs_with_a_minimal_dom(self):
+        hour = 1_797_001_200 - 1_797_001_200 % 3600
+        rows = [{'t': hour + 300 * i, 'balance': 1_000_000 - i * 100, 'shielded_blocks': i, 'open': i % 3,
+                 'welcomed': i * 2, 'welcome_amount': 2,
+                 'sign_ins': {'since': 5, 'providers': {'x': [i, 0, 0, 0]}},
+                 'admission': {'hour': hour, 'since': hour - 3600, 'requests': 3, 'welcomed': 1, 'refused': 0,
+                               'challenged': 1, 'top_network_share': 0.5},
+                 'wallets': {'2026-12-19': {'wallet_created': i}},
+                 'checks': {'bitcoind': 'ok' if i % 5 else 'down'}} for i in range(30)]
+        # A back-filled faucet-journal hour before them draws the welcome sigils.
+        rows.insert(0, {'t': hour, 'backfilled': 'faucet', 'faucet': {
+            'seconds': 3600, 'welcomes': 3, 'sigils': 2, 'failed': {'github': 1, 'x': 0}}})
+        html = self.monitor.page_html(self.build(rows))
+        script = html.split('<script>', 1)[1].split('</script>', 1)[0]
+        blob = html.split('id="data">', 1)[1].split('</script>', 1)[0]
+        stub = DOM_STUB.replace('BLOB', json.dumps(blob))
+        result = subprocess.run(['node', '-e', stub + script + '\nconsole.log("svg " + count());'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r'svg [1-9]')
+
+    def test_publish_copies_regular_files_and_refuses_anything_else(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, served = root / 'page', root / 'served'
+
+            def publish(directory=source, code=0):
+                result = subprocess.run([sys.executable, str(PUBLISH), str(directory), str(served)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual([path.name for path in served.iterdir() if path.name.startswith('.')], [])
+                return result.stderr
+
+            publish()  # no page rendered yet
+            self.assertEqual(list(served.iterdir()), [])
+            self.assertEqual(served.stat().st_mode & 0o777, 0o755)
+            source.mkdir()
+            (source / 'index.html').write_text('<p>page</p>')
+            secret = root / 'secret'
+            secret.write_text('root only')
+            (source / 'metrics.csv').symlink_to(secret)
+            self.assertIn('metrics.csv: not opened', publish(code=1))
+            self.assertEqual((served / 'index.html').read_text(), '<p>page</p>')
+            self.assertEqual((served / 'index.html').stat().st_mode & 0o777, 0o644)
+            self.assertFalse((served / 'metrics.csv').exists())
+            (source / 'metrics.csv').unlink()
+            (source / 'metrics.csv').write_text('time,t\n')
+            (source / 'index.html').write_text('<p>newer</p>')
+            publish()
+            self.assertEqual((served / 'index.html').read_text(), '<p>newer</p>')
+            self.assertEqual((served / 'metrics.csv').read_text(), 'time,t\n')
+            # A pipe, a file too large and a linked page directory are refused.
+            (source / 'metrics.csv').unlink()
+            os.mkfifo(source / 'metrics.csv')
+            self.assertIn('metrics.csv: not a regular file', publish(code=1))
+            (source / 'metrics.csv').unlink()
+            with open(source / 'metrics.csv', 'wb') as file:
+                file.truncate(32 * 1024 * 1024 + 1)
+            self.assertIn('larger than', publish(code=1))
+            self.assertEqual((served / 'metrics.csv').read_text(), 'time,t\n', 'the last good copy stays')
+            link = root / 'link'
+            link.symlink_to(source)
+            self.assertIn('not a directory to publish from', publish(link, code=1))
+
+
+
+# Enough of a DOM for the page's script to run under Node: it records the
+# markup each element is given.
+DOM_STUB = r'''
+let made = [];
+function element(tag) {
+  const el = {tag, children: [], style: {}, attributes: {}, clientWidth: 600, offsetWidth: 100, hidden: false,
+    textContent: "", _html: "",
+    set innerHTML(v) { this._html = v; }, get innerHTML() { return this._html; },
+    appendChild(c) { this.children.push(c); return c; }, append(...c) { this.children.push(...c); },
+    setAttribute(k, v) { this.attributes[k] = v; }, querySelectorAll() { return []; },
+    querySelector() { return element("x"); }, remove() {},
+    getBoundingClientRect() { return {left: 0, width: 600}; },
+    get lastChild() { return element("div"); }, get firstChild() { return element("svg"); }};
+  made.push(el);
+  return el;
+}
+const nodes = {data: Object.assign(element("script"), {textContent: BLOB})};
+globalThis.document = {getElementById: id => nodes[id] || (nodes[id] = element(id)), createElement: element};
+globalThis.window = {addEventListener() {}};
+function count() { return made.filter(el => el._html.includes("<svg")).length; }
+'''
 
 
 if __name__ == '__main__':

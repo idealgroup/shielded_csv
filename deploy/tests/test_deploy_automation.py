@@ -481,7 +481,7 @@ class MonitorDeployment(unittest.TestCase):
         script = workflow_step('Install the monitor on staging', Path(self.workflow).name)
         package = re.search(r'(?m)^scp .* deploy/mainnet-monitor/\{([^}]+)\}', script)
         self.assertIsNotNone(package, script)
-        self.assertCountEqual(package[1].split(','), ['install.sh', 'mainnet-monitor.py', *self.units])
+        self.assertCountEqual(package[1].split(','), ['install.sh', 'mainnet-monitor.py', 'publish-page.py', *self.units])
 
     def prepare_installer(self):
         temporary = tempfile.TemporaryDirectory()
@@ -510,7 +510,7 @@ class MonitorDeployment(unittest.TestCase):
         self.installed_monitor.write_text('previous monitor')
         for name in self.units:
             (self.installed_units / name).write_text(f'previous {name}')
-        for name in (self.installed_monitor.name, *self.units):
+        for name in (self.installed_monitor.name, 'publish-page.py', *self.units):
             (self.stage / name).write_bytes((self.monitor / name).read_bytes())
 
         self.installer = self.stage / 'install.sh'
@@ -639,6 +639,8 @@ else:
         self.assert_no_leftovers()
         self.assertEqual(self.installed_monitor.read_bytes(),
                          (self.stage / self.installed_monitor.name).read_bytes())
+        self.assertEqual((self.installed_monitor.parent / 'publish-page.py').read_bytes(),
+                         (self.monitor / 'publish-page.py').read_bytes())
         for name in self.units:
             self.assertEqual((self.installed_units / name).read_bytes(), (self.stage / name).read_bytes())
         self.assert_config_preserved(result)

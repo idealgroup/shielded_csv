@@ -18,6 +18,16 @@ UMask=0077
 EnvironmentFile=/etc/glass-mainnet-monitor/monitor.env
 EnvironmentFile=/etc/glass-mainnet-monitor/webhook.env
 ExecStart=/usr/bin/python3 /opt/glass-mainnet-monitor/mainnet-monitor.py
+# After every run, whatever its exit status, copy the metrics page it
+# rendered out of the private state directory for Caddy to serve (README.md,
+# Metrics page). "+" runs it as root outside the sandbox below, which it
+# needs to write /var/lib/glass-mainnet-metrics-page; it trusts nothing in
+# the source, which the run can write: it follows no link and copies only
+# regular files. "-" ignores its exit status, so a failed copy can neither
+# mark a good run failed nor hide a failed one: the unit's result stays the
+# run's own. It runs once the run's alerts are sent, so it cannot delay or
+# undo their delivery.
+ExecStopPost=-+/usr/bin/python3 /opt/glass-mainnet-monitor/publish-page.py /var/lib/private/glass-mainnet-monitor/page /var/lib/glass-mainnet-metrics-page
 # A run ends within MONITOR_RUN_SECONDS (default 180), which must stay 5 s below
 # this (UNIT_TIMEOUT_SECONDS in the script), and saves its state and sends its
 # alerts inside that budget. This stops a run that hangs anyway before the
