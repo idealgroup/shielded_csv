@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 18 Dec 2026*
+*Last revised: 19 Dec 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -243,9 +243,8 @@ exactly the amount on each attempt); if Lightning keeps failing it returns
 the coin to the refund request. The sender trusts the service with the coins
 in between, and calls the payment made only when the preimage the service
 reports hashes to the invoice's payment hash. Nothing about Lightning is
-committed on the ledger: implementation consensus version 22 removed the
-Lightning withdrawal destination that version 12 had added, and its hash
-domain `0x12` is retired. This retains the implementation's unbacked demo
+committed on the ledger. The former Lightning withdrawal commitment's
+hash domain `0x12` is retired. This retains the implementation's unbacked demo
 issuance. Mock uses stub recursive proofs. Deployments using MORPS check its proof statements under their configured family key. The implementation is unaudited and suitable only for test funds.
 
 ### Notation guide
@@ -665,7 +664,7 @@ A window of depth $D_W$ holds at most $4^{D_W}-2$ keys. A block holds at most $4
 #### Parameters
 
 * **Sequencing mode**: L1 sequencing or validator sequencing (see [L2 blocks and sequencing](#l2-blocks-and-sequencing)), fixed per deployment as a consensus parameter.
-* **Protocol version**: A number naming the consensus rules and encodings a deployment runs. A change to either takes a new version.
+* **Protocol version**: The publication baseline is version 1. This number identifies the consensus rules and encodings a deployment runs. A change to either takes a new version.
 * **DA identifier** $\mathsf{daId}$: On Bitcoin, the **DA marker** is a configured hex string encoding a whole-byte txid prefix. A transaction is a candidate for a published sigil bundle or validator batch only if its txid, in standard display byte order, starts with the decoded prefix. An empty marker matches every txid. A matching transaction must still carry a publication that passes the consensus checks for its sequencing mode.
 
   For network identity derivation, encode the marker as its configured UTF-8 text preceded by its byte length as a 32-bit little-endian integer. For example, `5c05` and `5C05` match the same txids and derive different network identities.
