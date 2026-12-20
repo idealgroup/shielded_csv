@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 
-# Keep both CI jobs together and replace superseded runs of the same PR/ref.
+# Keep the CI jobs together and replace superseded runs of the same PR/ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -39,13 +39,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-
-      - name: Deployment staging regressions
-        run: python3 -m unittest discover -s deploy/tests
-
       - name: Test
         run: cargo test --locked
 
@@ -53,6 +46,21 @@ jobs:
       - name: Report disk use
         if: always()
         run: df -h / && du -sh target
+
+  # The deployment scripts' regressions need Python and Node.js but nothing
+  # from the Rust build, so they run beside the Rust tests, not before them.
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Deployment staging regressions
+        run: python3 -m unittest discover -s deploy/tests
 
   # The web app ships the browser wallet built from this commit, so a change
   # that breaks either the wasm build or the bundle fails here, not at deploy.

@@ -21,7 +21,8 @@ missing proof system; preserve that distinction in code, tests, and explanations
 - The first Cargo run needs registry access unless dependencies are cached.
 - Deployment regressions (`python3 -m unittest discover -s deploy/tests`) need
   Python 3, Node.js 22 and loopback sockets; they need no npm install or
-  external service. CI provisions Node before running this suite.
+  external service, and nothing from the Rust build. CI runs this suite in
+  its own job, which provisions Node first.
 
 ```sh
 cargo build --locked
@@ -31,7 +32,9 @@ cargo test --locked
 ```
 
 The [CI checks](.github/workflows/ci.yml) run on separate standard
-GitHub-hosted Ubuntu 24.04 runners. The web job installs Nix for the pinned
+GitHub-hosted Ubuntu 24.04 runners, one job each: `check` (formatting,
+Clippy and the Rust tests), `deploy` (the deployment regressions) and `web`
+(the browser wallet, web app and SDK). The web job installs Nix for the pinned
 WASM toolchain. GitHub does not charge for standard hosted runners on a
 public repository, and CI has no self-hosted fallback. The check job builds
 with line-table debug info only: with full debug info the linker crashed on

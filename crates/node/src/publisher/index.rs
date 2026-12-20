@@ -158,10 +158,16 @@ impl Index {
         event: &Event<H>,
         roots: &impl AnchorRoots,
     ) -> io::Result<()> {
+        // Each count is looked up once: the sigils of an event share few
+        // anchors, and a logged block's root is read by decoding the whole
+        // block. Neither the index nor `roots` changes during the call.
+        let found = std::cell::RefCell::new(std::collections::HashMap::new());
         let roots = |n: u64| {
-            (n.checked_sub(1).and_then(|ordinal| self.block(ordinal)))
-                .map(|block| block.root)
-                .or_else(|| roots.root_at(n))
+            *found.borrow_mut().entry(n).or_insert_with(|| {
+                (n.checked_sub(1).and_then(|ordinal| self.block(ordinal)))
+                    .map(|block| block.root)
+                    .or_else(|| roots.root_at(n))
+            })
         };
         let refusal = match event {
             Event::Sequenced { block } => (hex::decode(block).ok())
