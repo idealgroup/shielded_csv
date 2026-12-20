@@ -1128,6 +1128,9 @@ gate uses the [stand-in for X](../deploy/staging/x-standin.mjs) served under
 `/x-standin/`, so a withdrawal can be tried without posting to X. The
 faucet also serves the [names service](#tips-to-x-handles) under
 `https://<faucet host>/faucet/names`.
+The wallet host also serves the mainnet monitor's
+[metrics page](../deploy/mainnet-monitor/README.md#metrics-page), which the
+monitor on this host renders, under `/mainnet-metrics/`.
 
 A normal staging upgrade carries forward the installed marker, nonce, scan
 start height and genesis recipient. It checks that the candidate binary

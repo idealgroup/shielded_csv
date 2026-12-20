@@ -23,6 +23,14 @@ lists them; README.md says what each check means). Python 3.10+, stdlib only.
     mainnet-monitor.py --find-telegram-chat
                                     print the id of the one group the
                                     Telegram bot's recent updates show it in
+    mainnet-monitor.py --backfill [--journal F] [--state F --heights F]
+                       [--digests F] [--faucet-journal F] [--merge HISTORY]
+                                    history rows for the time before
+                                    recording began, from those files alone
+
+After each real run it appends one row of what it read to history.jsonl in
+its state directory and renders page/index.html, a self-contained page of
+charts, and page/metrics.csv from the whole history (see record_run()).
 
 Exit status: 0 when every message due was delivered (checks may still be
 failing), 1 when the sink did not take them (they stay queued in the
@@ -48,6 +56,8 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import csv
+import functools
 import hashlib
 import http.client
 import json
@@ -173,6 +183,9 @@ def load_config(need_sink):
         # and the thresholds of the welcome checks (see check_admission()
         # and check_welcome_rate()); a threshold of 0 turns its check off.
         "admission": os.environ.get("MONITOR_ADMISSION_URL", "").strip(),
+        # The wallet server's onboarding counts per UTC day (GET /metrics),
+        # kept in the history for the metrics page only: no check reads it.
+        "wallet_metrics": os.environ.get("MONITOR_WALLET_METRICS_URL", "").strip(),
         "welcome_refused_max": env_int("MONITOR_WELCOME_REFUSED_MAX", 20),
         "welcome_share_percent": env_int("MONITOR_WELCOME_NETWORK_SHARE_PERCENT", 50),
         "welcome_min_requests": env_int("MONITOR_WELCOME_NETWORK_MIN_REQUESTS", 30),
@@ -227,7 +240,9 @@ def load_config(need_sink):
             ("MONITOR_EXPLORER_URL", [config["explorer"]] if config["explorer"] else [], True),
             ("MONITOR_FAUCET_URL", [config["faucet"]] if config["faucet"] else [], True),
             ("MONITOR_METRICS_URL", [config["metrics"]] if config["metrics"] else [], False),
-            ("MONITOR_ADMISSION_URL", [config["admission"]] if config["admission"] else [], False)]:
+            ("MONITOR_ADMISSION_URL", [config["admission"]] if config["admission"] else [], False),
+            ("MONITOR_WALLET_METRICS_URL", [config["wallet_metrics"]] if config["wallet_metrics"] else [],
+             False)]:
         for url in urls:
             if not url_valid(url, base):
                 raise ConfigError(f"{setting}: {url!r} is not an http or https URL with a host "
@@ -799,6 +814,8 @@ def check_bitcoind(config, now, results, observed):
         results["bitcoind"] = f"bitcoind reports chain {metrics['chain']!r}, not 'main'"
         skip(results, ["balance", "scan lag"], "bitcoind is not on mainnet")
         return None
+    # For the history: mainnet's tip as bitcoind reports it, current or not.
+    observed["tip"] = blocks
     problems = []
     if metrics["initial_block_download"]:
         problems.append("is still in its initial block download")
@@ -897,6 +914,8 @@ def check_explorer(config, state, tip, now, results, observed):
         return
     if is_count(status.get("shielded_blocks")):
         observed["blocks"] = status["shielded_blocks"]
+    if is_count(status.get("scanned_height")):
+        observed["scanned"] = status["scanned_height"]
 
     # 5. Scan lag: how far the node's scan is behind its bitcoind's tip.
     if tip is not None:
@@ -926,6 +945,7 @@ def check_explorer(config, state, tip, now, results, observed):
         skip(results, ["validator", "unconfirmed"], "/status has no valid publication summary")
         return
     newest = publication["newest"]
+    observed["publication"] = {"newest": newest, "open": publication["open"]}
     # The node's newest ordinal going down means its ledger started again
     # (a new network): the record of when blocks appeared is another
     # ledger's. The explorer is the operator's own node, so its answers are
@@ -954,6 +974,8 @@ def check_explorer(config, state, tip, now, results, observed):
         results["explorer"] = str(error)
         return
     queued = pending.get("queued_count") if isinstance(pending, dict) else None
+    if is_count(queued):
+        observed["queued"] = queued
     if not is_count(queued):
         results["explorer"] = unexpected
     elif queued > 0:
@@ -1256,7 +1278,7 @@ def welcome_rate_on(config):
     return bool(config["faucet"]) and config["welcomes_per_hour_max"] > 0
 
 
-def check_admission(config, results):
+def check_admission(config, results, observed):
     """The last whole hour's admission counts (the answer's `previous`):
     `welcome caps` fails with MONITOR_WELCOME_REFUSED_MAX or more requests
     refused at their per-client caps; `welcome network` fails when the
@@ -1265,7 +1287,8 @@ def check_admission(config, results):
     server did not count whole (it started within it) judges neither. An
     answer that cannot be read, or is in the wrong shape, fails `admission`
     and judges neither. Without MONITOR_ADMISSION_URL none of them runs, and
-    with a threshold of 0 its check does not (see watched())."""
+    with a threshold of 0 its check does not (see watched()). A valid answer
+    goes to `observed["admission"]` for the history."""
     url = config["admission"]
     if not url:
         return
@@ -1281,6 +1304,7 @@ def check_admission(config, results):
         results["admission"] = f"wallet server admission counts {url} answered in the wrong shape"
         return
     results["admission"] = None
+    observed["admission"] = answer
     hour = iso_seconds(answer["hour"])
     previous = answer["previous"]
     start = hour - 3600
@@ -1356,18 +1380,22 @@ def check_welcome_rate(config, state, faucet, now, results):
 
 
 def run_checks(config, state, now):
-    """The checks' results, and what the digest reads from the same
-    answers: `balance`, the DA balance (confirmed and unconfirmed) when
-    bitcoind is current, `blocks`, the ledger blocks /status lists, and
-    `faucet`, the faucet's /status (fetch_faucet())."""
+    """The checks' results, and what the digest and the history read from
+    the same answers: `balance`, the DA balance (confirmed and unconfirmed)
+    when bitcoind is current, `blocks`, the ledger blocks /status lists, and
+    `faucet`, the faucet's /status (fetch_faucet()); for the history alone,
+    `tip`, `scanned`, `publication`, `queued` and `admission` when read and
+    valid, and `wallets`, the wallet server's onboarding counts
+    (fetch_wallet_metrics())."""
     results, observed = {}, {}
     check_endpoints(config, results)
     tip = check_bitcoind(config, now, results, observed)
     check_explorer(config, state, tip, now, results, observed)
     observed["faucet"] = fetch_faucet(config)
     check_sign_ins(config, state, observed["faucet"], now, results)
-    check_admission(config, results)
+    check_admission(config, results, observed)
     check_welcome_rate(config, state, observed["faucet"], now, results)
+    observed["wallets"] = fetch_wallet_metrics(config)
     return results, observed
 
 
@@ -1511,6 +1539,1513 @@ def digest_text(digest, observed, faucet, now, sign_ins=({}, set())):
     parts.append(spend)
     minutes = round((now - digest["since"]) / 60)
     return f"DIGEST past {minutes} min: " + "; ".join(parts)
+
+
+# --- History and metrics page -------------------------------------------------
+# After each real run the monitor appends one row to history.jsonl in its
+# state directory: what it read, as read (counters, not their differences,
+# so every rate is derived when the page is drawn), and each check's result.
+# From the whole history it then renders page/index.html, one self-contained
+# page of charts, and page/metrics.csv, one line a run. The unit's
+# ExecStopPost copies both where the web server can read them
+# (publish-page.py). Neither the history nor the page holds a secret: no sink
+# setting, no queued message and no client address, only readings of public
+# endpoints and of balances on chain, and failure texts, which never hold a
+# secret either.
+
+HISTORY_FILE = "history.jsonl"
+PAGE_DIR = "page"
+# A run renders the page only with this much of its budget left after the
+# sends, and stops rendering RENDER_RESERVE_SECONDS before the budget's end.
+RENDER_MIN_SECONDS = 20
+RENDER_RESERVE_SECONDS = 2
+# The page draws every run of the newest week and one point an hour before
+# it, so a year of history (about 105,000 rows) stays a page of about 2 MB.
+FINE_SECONDS = 7 * 86400
+HOUR = 3600
+# The page says so when the newest run is older than this.
+STALE_SECONDS = 15 * 60
+# How much of the history's end is read to find its last row.
+TAIL_BYTES = 1024 * 1024
+# The hourly series span at most this far back from the newest row.
+MAX_HOURLY_SECONDS = 5 * 366 * 86400
+# The wallet server's onboarding milestones (web/README.md, Metrics).
+WALLET_MILESTONES = ("wallet_created", "first_coin_received", "first_payment_sent", "backup_restored")
+MAX_WALLET_DAYS = 20_000
+DAY = re.compile(r"\d{4}-\d\d-\d\d")
+# The level series the page draws, read off each row (spent_total derived).
+LEVELS = ("balance", "tip", "shielded_blocks", "scanned_height", "newest", "open", "queued",
+          "welcomes", "enrolled", "places", "spent_total")
+ROW_COUNTS = ("balance", "tip", "shielded_blocks", "scanned_height", "newest", "open", "queued",
+              "enrolled", "places")
+SIGN_IN_FIELDS = ("verified", "failed", "denied", "inactive")
+# The providers metrics.csv gives columns of their own; others share one.
+CSV_PROVIDERS = ("github", "x")
+CSV_COLUMNS = (
+    "time", "t", "backfilled", "balance", "tip", "shielded_blocks", "scanned_height", "newest", "open",
+    "queued", "welcomed", "welcome_amount", "welcomes", "enrolled", "places", "campaign", "sign_ins_since",
+    *[f"{provider}_{field}" for provider in CSV_PROVIDERS for field in SIGN_IN_FIELDS], "other_sign_ins",
+    "admission_hour", "admission_since", *[f"admission_{key}" for key in ADMISSION_COUNTS],
+    "admission_top_network_share", "digest_seconds", "digest_spent", "digest_funded", "digest_sign_ins",
+    "faucet_welcomes", "faucet_welcome_sigils", *[f"faucet_{provider}_failed" for provider in CSV_PROVIDERS],
+    "faucet_other_failed", "wallet_day", *WALLET_MILESTONES, "failing", "failing_checks")
+# How a check's result shows in the health strip, and which wins when one
+# cell stands for several runs: a failure, then a judgement, then a skip.
+CODE_RANK = {"s": 0, "o": 1, "f": 2}
+
+
+def utc_day(seconds):
+    return time.strftime("%Y-%m-%d", time.gmtime(seconds))
+
+
+def iso_utc(seconds):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+@functools.lru_cache(maxsize=4096)
+def valid_day(text):
+    if not (isinstance(text, str) and DAY.fullmatch(text)):
+        return False
+    try:
+        time.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def valid_wallet_counts(counts):
+    return isinstance(counts, dict) and all(
+        name in WALLET_MILESTONES and is_count(value) for name, value in counts.items())
+
+
+def valid_wallet_metrics(answer):
+    """Whether `answer` is the wallet server's GET /metrics: {"YYYY-MM-DD":
+    {milestone: count}}, UTC days, the four milestones only."""
+    return (isinstance(answer, dict) and len(answer) <= MAX_WALLET_DAYS
+            and all(valid_day(day) and valid_wallet_counts(counts) for day, counts in answer.items()))
+
+
+def fetch_wallet_metrics(config):
+    """The wallet server's onboarding counts per UTC day, read once a run for
+    the history, or None: not configured, not read, or in the wrong shape.
+    No check depends on them, so a failed read alerts nothing."""
+    if not config["wallet_metrics"]:
+        return None
+    try:
+        answer = fetch_json(config["wallet_metrics"], config)
+    except FetchError as error:
+        print(f"wallet metrics not recorded: {error}", file=sys.stderr)
+        return None
+    if not valid_wallet_metrics(answer):
+        print("wallet metrics not recorded: the answer is in the wrong shape", file=sys.stderr)
+        return None
+    return answer
+
+
+def reading(row, key):
+    value = row.get(key)
+    return value if is_count(value) else None
+
+
+def valid_row(row):
+    return isinstance(row, dict) and is_count(row.get("t"))
+
+
+def row_welcomes(row):
+    """The welcomes a row says were paid in all: `welcomed` over
+    `welcome_amount` as the faucet gives them, or a back-filled count."""
+    welcomed, amount = reading(row, "welcomed"), reading(row, "welcome_amount")
+    if welcomed is not None and amount:
+        return welcomed // amount
+    return reading(row, "welcomes")
+
+
+def valid_admission_entry(entry):
+    share = entry.get("top_network_share") if isinstance(entry, dict) else None
+    return (isinstance(entry, dict) and is_count(entry.get("since"))
+            and all(is_count(entry.get(key)) for key in ADMISSION_COUNTS)
+            and isinstance(share, (int, float)) and not isinstance(share, bool) and 0 <= share <= 1)
+
+
+def valid_digest_entry(entry):
+    """A back-filled digest's figures for its period: {seconds, spent,
+    funded?, sign_ins?}."""
+    return (isinstance(entry, dict) and is_count(entry.get("seconds")) and is_count(entry.get("spent"))
+            and ("funded" not in entry or is_count(entry["funded"]))
+            and ("sign_ins" not in entry or valid_sign_in_counts(entry["sign_ins"])))
+
+
+def valid_faucet_entry(entry):
+    """A faucet-journal row's figures for its hour (faucet_journal_rows()):
+    {seconds, welcomes, sigils, failed: {provider: count}}."""
+    failed = entry.get("failed") if isinstance(entry, dict) else None
+    return (isinstance(entry, dict) and all(is_count(entry.get(key)) for key in ("seconds", "welcomes", "sigils"))
+            and isinstance(failed, dict) and all(
+                isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and is_count(count)
+                for name, count in failed.items()))
+
+
+def row_sign_ins(row):
+    """A row's sign-in reading as check_sign_ins() keeps one, [t, since,
+    counts], or None."""
+    sign_ins = row.get("sign_ins")
+    if (isinstance(sign_ins, dict) and is_count(sign_ins.get("since"))
+            and valid_sign_in_counts(sign_ins.get("providers"))):
+        return [row["t"], sign_ins["since"], sign_ins["providers"]]
+    return None
+
+
+def without_threshold(failure):
+    """A failure's text without the threshold its check alerts at (the
+    welcome checks name theirs, as `alert at N`): the page is public, and
+    whoever farms welcomes should not read there how many go unnoticed.
+    Alerts keep the whole text."""
+    failure = re.sub(r" \(alert at [^()]*\)", "", failure)
+    return re.sub(r"; alert at [^()]*(?=\))", "", failure)
+
+
+def history_row(now, results, observed, last=None):
+    """This run's history row: what it read, as read, and each check's
+    result ("ok", "skip", or the failure's text, less any alert threshold
+    it names: without_threshold()). Wallet counts are the
+    whole map on the first row of a UTC day and on the first after a row
+    without them, else its newest two days: the page takes each day's count
+    from the newest row that has it. `last` is the history's last row."""
+    row = {"t": now}
+    for key, value in [("balance", observed.get("balance")), ("tip", observed.get("tip")),
+                       ("shielded_blocks", observed.get("blocks")),
+                       ("scanned_height", observed.get("scanned")), ("queued", observed.get("queued"))]:
+        if is_count(value):
+            row[key] = value
+    publication = observed.get("publication")
+    if publication:
+        row["newest"], row["open"] = publication["newest"], publication["open"]
+    faucet = observed.get("faucet")
+    if isinstance(faucet, dict) and "error" not in faucet:
+        for key, value in faucet_counts(faucet).items():
+            if value is not None:
+                row[key] = value
+        if is_count(faucet.get("places")):
+            row["places"] = faucet["places"]
+        sign_ins = faucet_sign_ins(faucet)
+        if sign_ins:
+            row["sign_ins"] = {"since": sign_ins[0], "providers": sign_ins[1]}
+    admission = observed.get("admission")
+    if admission is not None:
+        previous = admission["previous"]
+        row["admission"] = {"hour": int(iso_seconds(admission["hour"])),
+                            "since": int(iso_seconds(previous["since"])),
+                            **{key: previous[key] for key in ADMISSION_COUNTS},
+                            "top_network_share": previous["top_network_share"]}
+    wallets = observed.get("wallets")
+    if wallets:
+        days = sorted(wallets)
+        whole = (last is None or not isinstance(last.get("wallets"), dict)
+                 or utc_day(last["t"]) != utc_day(now))
+        row["wallets"] = {day: wallets[day] for day in (days if whole else days[-2:])}
+    row["checks"] = {key: "skip" if isinstance(failure, Skipped)
+                     else without_threshold(failure) if failure else "ok"
+                     for key, failure in sorted(results.items())}
+    return row
+
+
+def append_history(path, row):
+    """Append `row` as one line, in a single write with O_APPEND, so a run
+    stopped midway leaves at most one torn line, which readers skip. A torn
+    line left by an earlier run gets a line break first, so it cannot run
+    into this row."""
+    line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            line = b"\n" + line
+        if os.write(fd, line) != len(line):
+            raise OSError("the row was written in part")
+    finally:
+        os.close(fd)
+
+
+def parse_row(line):
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return row if valid_row(row) else None
+
+
+def history_rows(path, deadline=None):
+    """The history's rows in file order; a torn or invalid line is skipped.
+    TimeoutError once `deadline` (time.monotonic()) has passed."""
+    try:
+        file = open(path, "rb")
+    except FileNotFoundError:
+        return
+    with file:
+        for number, line in enumerate(file):
+            if deadline is not None and number % 512 == 0 and time.monotonic() > deadline:
+                raise TimeoutError("the run's time budget ran out")
+            row = parse_row(line)
+            if row is not None:
+                yield row
+
+
+def read_last_row(path):
+    """The history's last valid row, or None."""
+    try:
+        with open(path, "rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            file.seek(max(0, size - TAIL_BYTES))
+            tail = file.read()
+    except FileNotFoundError:
+        return None
+    for line in reversed(tail.split(b"\n")):
+        row = parse_row(line)
+        if row is not None:
+            return row
+    return None
+
+
+class PageData:
+    """The page's data, built from the history's rows, oldest first, in one
+    pass that keeps only compact series: a level point per run from
+    `fine_from` on, one an hour (each series' last reading in it) before;
+    hourly sums of what was spent, funded, sequenced, welcomed and signed
+    in; the admission counts of each whole hour; and the wallet counts of
+    each UTC day.
+
+    Spend follows track(): a drop in the balance is spent, a rise of
+    FUNDING_MIN_SATS or more is funding, and a smaller rise comes off the
+    spend (the hour's, and the running total's, never below 0). Sign-ins
+    are counted between consecutive readings by sign_in_totals(), so a
+    faucet restart is handled as the sign-in check handles it. Blocks and
+    welcomes are what grew between readings; one that went down (a new
+    network) adds nothing. A back-filled digest gives its period's spend and
+    sign-ins itself, and the balance difference across it is not counted
+    again. A row earlier than the one before it is left out.
+
+    The faucet journal's hours (faucet_journal_rows()) count only where
+    nothing better does, so no stretch of time is counted twice:
+
+    - Welcomes per hour: recorded runs first, then the faucet journal, then
+      digests. What grew between two recorded runs always counts; a journal
+      hour counts unless such a stretch between two recorded runs touches
+      it; growth between readings of which one is back-filled (a digest's
+      total) counts unless its stretch touches a journal hour. The journal
+      dates each batch to the second, where a digest's growth lands whole in
+      the hour of the digest that ends it, so the journal goes first.
+    - Welcome sigils per hour come from the journal alone.
+    - Failed sign-ins per hour: a provider's journal count fills an hour
+      that no stretch between two recorded readings or digest period of
+      that provider touches; its other outcomes stay unknown there.
+
+    The journal's counts are never added to or compared with the faucet's
+    /status totals, so the two never make a false jump in welcomes in all,
+    which comes from the totals alone."""
+
+    def __init__(self, fine_from):
+        self.fine_from = fine_from
+        self.points = []        # [t, {level: value}, {check: code}, {check: failure}]
+        self.hours = {}         # hour start -> {spent, funded, blocks, welcomes, sign_ins}
+        self.admission = {}     # the hour's since -> [requests, welcomed, refused, challenged, share]
+        self.wallets = {}       # UTC day -> {milestone: count}
+        self.current = {}       # level -> [value, t] of its newest reading
+        self.last = None
+        self.rows = 0
+        self.balance = self.blocks = self.welcomes = self.sample = None
+        self.welcomes_recorded = False   # whether the newest welcome total was a recorded run's
+        self.recorded_welcomes = set()   # hours a stretch between two recorded welcome totals touches
+        self.welcome_spans = []          # [from, to, grown] between totals of which one is back-filled
+        self.sign_in_cover = set()       # (hour, provider) a recorded or digest sign-in count touches
+        self.faucet = {}                 # hour start -> a faucet-journal row's figures
+        self.spent_total = 0
+
+    def hour(self, t):
+        return self.hours.setdefault(t - t % HOUR, {})
+
+    @staticmethod
+    def touched(start, end):
+        """The starts of the hours from `start`'s to `end`'s, both included:
+        every hour the stretch (start, end] touches, and the one a count
+        across it lands in."""
+        start = max(start, end - MAX_HOURLY_SECONDS)
+        return range(start - start % HOUR, end - end % HOUR + HOUR, HOUR)
+
+    def add_sign_ins(self, bucket, name, counts):
+        entry = bucket.setdefault("sign_ins", {}).setdefault(name, [0, 0, 0, None])
+        for i in range(3):
+            entry[i] += counts[i]
+        if len(counts) > 3 and counts[3] is not None:
+            entry[3] = (entry[3] or 0) + counts[3]
+
+    def add(self, row):
+        """Take one row; False when it is left out (earlier than the last)."""
+        t = row["t"]
+        if self.last is not None and t < self.last["t"]:
+            return False
+        self.last, self.rows = row, self.rows + 1
+        levels = {key: row[key] for key in ROW_COUNTS if is_count(row.get(key))}
+        welcomes = row_welcomes(row)
+        if welcomes is not None:
+            levels["welcomes"] = welcomes
+
+        digest = row.get("digest") if valid_digest_entry(row.get("digest")) else None
+        balance = levels.get("balance")
+        if digest is not None:
+            bucket = self.hour(t - digest["seconds"] // 2)
+            bucket["spent"] = bucket.get("spent", 0) + digest["spent"]
+            bucket["funded"] = bucket.get("funded", 0) + digest.get("funded", 0)
+            self.spent_total += digest["spent"]
+            for name, counts in digest.get("sign_ins", {}).items():
+                self.add_sign_ins(bucket, name, counts)
+                self.sign_in_cover.update((hour, name) for hour in self.touched(t - digest["seconds"], t))
+        elif balance is not None and self.balance is not None:
+            change = balance - self.balance
+            bucket = self.hour(t)
+            bucket.setdefault("spent", 0)
+            bucket.setdefault("funded", 0)
+            if change >= FUNDING_MIN_SATS:
+                bucket["funded"] += change
+            else:
+                bucket["spent"] -= change
+                self.spent_total = max(self.spent_total - change, 0)
+        if balance is not None:
+            self.balance = balance
+        if balance is not None or digest is not None:
+            levels["spent_total"] = self.spent_total
+
+        blocks = levels.get("shielded_blocks")
+        if blocks is not None:
+            if self.blocks is not None and blocks >= self.blocks:
+                bucket = self.hour(t)
+                bucket["blocks"] = bucket.get("blocks", 0) + blocks - self.blocks
+            self.blocks = blocks
+        welcomes = levels.get("welcomes")
+        if welcomes is not None:
+            recorded = "backfilled" not in row
+            if self.welcomes is not None:
+                before = self.current["welcomes"][1]
+                grown = welcomes - self.welcomes if welcomes >= self.welcomes else None
+                if recorded and self.welcomes_recorded:
+                    self.recorded_welcomes.update(self.touched(before, t))
+                    if grown is not None:
+                        bucket = self.hour(t)
+                        bucket["welcomes"] = bucket.get("welcomes", 0) + grown
+                elif grown is not None:
+                    self.hour(t)
+                    self.welcome_spans.append([before, t, grown])
+            self.welcomes, self.welcomes_recorded = welcomes, recorded
+
+        faucet = row.get("faucet")
+        if valid_faucet_entry(faucet):
+            start = t - faucet["seconds"] // 2
+            start -= start % HOUR
+            self.hour(start)
+            self.faucet.setdefault(start, faucet)
+
+        sample = row_sign_ins(row)
+        if sample is not None:
+            if self.sample is not None:
+                totals, covered = sign_in_totals([self.sample, sample], self.sample[0])
+                for name in covered:
+                    self.add_sign_ins(self.hour(t), name, totals[name])
+                    self.sign_in_cover.update((hour, name) for hour in self.touched(self.sample[0], t))
+            self.sample = sample
+
+        admission = row.get("admission")
+        if valid_admission_entry(admission):
+            self.admission[admission["since"]] = (
+                [admission[key] for key in ADMISSION_COUNTS] + [admission["top_network_share"]])
+        wallets = row.get("wallets")
+        if isinstance(wallets, dict):
+            for day, counts in wallets.items():
+                if valid_day(day) and valid_wallet_counts(counts):
+                    self.wallets[day] = counts
+        for key, value in levels.items():
+            self.current[key] = [value, t]
+
+        checks = row.get("checks") if isinstance(row.get("checks"), dict) else {}
+        codes, failures = {}, {}
+        for key, result in checks.items():
+            if not isinstance(key, str) or not isinstance(result, str):
+                continue
+            codes[key] = {"ok": "o", "skip": "s"}.get(result, "f")
+            if codes[key] == "f":
+                failures[key] = result[:500]
+        start = t - t % HOUR
+        if t < self.fine_from and self.points and self.points[-1][0] == start:
+            point = self.points[-1]
+            point[1].update(levels)
+            for key, code in codes.items():
+                if CODE_RANK[code] > CODE_RANK.get(point[2].get(key), -1):
+                    point[2][key] = code
+            for key, failure in failures.items():
+                point[3].setdefault(key, failure)
+        else:
+            self.points.append([t if t >= self.fine_from else start, levels, codes, failures])
+        return True
+
+    def data(self, generated):
+        """The page's data as one JSON-ready object (see the page's script)."""
+        points = self.points
+        levels = {"t": [point[0] for point in points]}
+        for key in LEVELS:
+            levels[key] = [point[1].get(key) for point in points]
+
+        texts, index, codes, fails = [], {}, {}, {}
+        for key in sorted({key for point in points for key in point[2]}):
+            codes[key] = "".join(point[2].get(key, "-") for point in points)
+            fails[key] = []
+            for i, point in enumerate(points):
+                failure = point[3].get(key)
+                if failure is not None:
+                    if failure not in index:
+                        index[failure] = len(texts)
+                        texts.append(failure)
+                    fails[key].append([i, index[failure]])
+
+        hourly = {"t": [], "providers": {}}
+        if self.hours:
+            last = max(self.hours)
+            first = max(min(self.hours), last - MAX_HOURLY_SECONDS // HOUR * HOUR)
+            hours = list(range(first, last + HOUR, HOUR))
+            buckets = [self.hours.get(hour, {}) for hour in hours]
+            hourly["t"] = hours
+            for key in ("spent", "funded", "blocks"):
+                hourly[key] = [None if bucket.get(key) is None else max(bucket[key], 0) for bucket in buckets]
+            # Welcomes per hour by the class docstring's precedence.
+            welcomes = {hour: bucket["welcomes"] for hour, bucket in self.hours.items() if "welcomes" in bucket}
+            for hour, entry in self.faucet.items():
+                if hour not in self.recorded_welcomes:
+                    welcomes[hour] = welcomes.get(hour, 0) + entry["welcomes"]
+            for start, end, grown in self.welcome_spans:
+                if not any(hour in self.faucet for hour in self.touched(start, end)):
+                    welcomes[end - end % HOUR] = welcomes.get(end - end % HOUR, 0) + grown
+            hourly["welcomes"] = [None if welcomes.get(hour) is None else max(welcomes[hour], 0) for hour in hours]
+            hourly["welcome_sigils"] = [self.faucet[hour]["sigils"] if hour in self.faucet else None
+                                        for hour in hours]
+
+            def journal_failed(hour, name):
+                """The journal's failed sign-ins of `name` in `hour`, where
+                nothing else counts that provider's sign-ins in it."""
+                entry = self.faucet.get(hour)
+                if entry is None or (hour, name) in self.sign_in_cover:
+                    return None
+                return entry["failed"].get(name)
+
+            names = {name for bucket in buckets for name in bucket.get("sign_ins", {})}
+            names |= {name for hour, entry in self.faucet.items() for name in entry["failed"]
+                      if (hour, name) not in self.sign_in_cover}
+            for name in sorted(names, key=lambda name: (name not in PROVIDER_LABELS, name)):
+                series = {"label": label(name)}
+                for i, field in enumerate(SIGN_IN_FIELDS):
+                    series[field] = [bucket["sign_ins"][name][i] if name in bucket.get("sign_ins", {})
+                                     else journal_failed(hour, name) if field == "failed" else None
+                                     for hour, bucket in zip(hours, buckets)]
+                hourly["providers"][name] = series
+
+        since = sorted(self.admission)
+        admission = {"t": since}
+        for i, key in enumerate((*ADMISSION_COUNTS, "share")):
+            admission[key] = [self.admission[hour][i] for hour in since]
+        days = sorted(self.wallets)
+        wallets = {"days": days}
+        for milestone in WALLET_MILESTONES:
+            wallets[milestone] = [self.wallets[day].get(milestone) for day in days]
+
+        checks = self.last.get("checks") if self.last and isinstance(self.last.get("checks"), dict) else {}
+        failing = [[key, result] for key, result in sorted(checks.items())
+                   if isinstance(result, str) and result not in ("ok", "skip")]
+        return {"generated": generated, "last": self.last["t"] if self.last else None,
+                "last_backfilled": bool(self.last and self.last.get("backfilled")),
+                "rows": self.rows, "fine_from": self.fine_from, "stale": STALE_SECONDS,
+                "levels": levels, "hourly": hourly, "admission": admission, "wallets": wallets,
+                "health": {"codes": codes, "texts": texts, "fails": fails},
+                "current": self.current, "failing": failing}
+
+
+def csv_fields(row, wallets_today):
+    """One metrics.csv line for `row` (CSV_COLUMNS): times in ISO 8601 UTC,
+    blank where the row has no reading. `wallets_today` is the run's UTC
+    day's wallet counts as known by then."""
+    def value(key):
+        number = reading(row, key)
+        return "" if number is None else number
+
+    def counts_text(counts):
+        return ";".join(f"{name}:" + "/".join("" if c is None else str(c) for c in entry)
+                        for name, entry in sorted(counts.items()))
+
+    fields = [iso_utc(row["t"]), row["t"], row.get("backfilled", "") if isinstance(row.get("backfilled"), str)
+              else ""]
+    fields += [value(key) for key in ("balance", "tip", "shielded_blocks", "scanned_height", "newest",
+                                      "open", "queued", "welcomed", "welcome_amount")]
+    welcomes = row_welcomes(row)
+    fields += ["" if welcomes is None else welcomes, value("enrolled"), value("places"), value("campaign")]
+    sample = row_sign_ins(row)
+    fields.append(iso_utc(sample[1]) if sample else "")
+    providers = sample[2] if sample else {}
+    for provider in CSV_PROVIDERS:
+        entry = providers.get(provider, [])
+        fields += [entry[i] if i < len(entry) else "" for i in range(len(SIGN_IN_FIELDS))]
+    fields.append(counts_text({name: entry for name, entry in providers.items() if name not in CSV_PROVIDERS}))
+    admission = row.get("admission")
+    if valid_admission_entry(admission):
+        hour = admission.get("hour")
+        fields += [iso_utc(hour) if is_count(hour) else "", iso_utc(admission["since"]),
+                   *[admission[key] for key in ADMISSION_COUNTS], admission["top_network_share"]]
+    else:
+        fields += [""] * (3 + len(ADMISSION_COUNTS))
+    digest = row.get("digest")
+    if valid_digest_entry(digest):
+        fields += [digest["seconds"], digest["spent"], digest.get("funded", ""),
+                   counts_text(digest.get("sign_ins", {}))]
+    else:
+        fields += [""] * 4
+    faucet = row.get("faucet")
+    if valid_faucet_entry(faucet):
+        failed = faucet["failed"]
+        fields += [faucet["welcomes"], faucet["sigils"], *[failed.get(provider, "") for provider in CSV_PROVIDERS],
+                   ";".join(f"{name}:{count}" for name, count in sorted(failed.items())
+                            if name not in CSV_PROVIDERS)]
+    else:
+        fields += [""] * (3 + len(CSV_PROVIDERS))
+    fields.append(utc_day(row["t"]))
+    fields += [(wallets_today or {}).get(milestone, "") for milestone in WALLET_MILESTONES]
+    checks = row.get("checks")
+    if isinstance(checks, dict):
+        failing = sorted(key for key, result in checks.items()
+                         if isinstance(key, str) and isinstance(result, str) and result not in ("ok", "skip"))
+        fields += [len(failing), ";".join(failing)]
+    else:
+        fields += ["", ""]
+    return fields
+
+
+def write_atomically(path, text):
+    """Write `text` to a temporary file beside `path`, then rename it over
+    `path`, so a reader never sees half of it."""
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+
+
+def page_html(data):
+    """The page: PAGE_TEMPLATE with `data` inlined as JSON, every <, > and &
+    escaped so no text in it can end the script element."""
+    blob = (json.dumps(data, separators=(",", ":"), ensure_ascii=True)
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    return PAGE_TEMPLATE.replace("/*DATA*/", blob)
+
+
+def render_page(history, page, now, deadline=None):
+    """Read the whole history and write `page`/index.html and
+    `page`/metrics.csv, each through a temporary file renamed into place.
+    TimeoutError once `deadline` has passed; the files are then left as
+    they were."""
+    page.mkdir(mode=0o700, exist_ok=True)
+    last = read_last_row(history)
+    builder = PageData((last["t"] if last else now) - FINE_SECONDS)
+    fd, temporary = tempfile.mkstemp(prefix=".metrics.csv.", dir=page)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file, lineterminator="\n")
+            writer.writerow(CSV_COLUMNS)
+            for row in history_rows(history, deadline):
+                if builder.add(row):
+                    writer.writerow(csv_fields(row, builder.wallets.get(utc_day(row["t"]))))
+        html = page_html(builder.data(now))
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("the run's time budget ran out")
+        write_atomically(page / "index.html", html)
+        os.replace(temporary, page / "metrics.csv")
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+
+
+def record_run(config, now, results, observed):
+    """Append this run's row to the history, then render the page, within
+    the run's budget. Neither ever raises: a failure is printed, and the
+    run's exit status stays what its alerts made it. A run without a state
+    directory keeps no history."""
+    if not config["state_dir"]:
+        return
+    history = config["state_dir"] / HISTORY_FILE
+    try:
+        append_history(history, history_row(now, results, observed, read_last_row(history)))
+    except Exception as error:  # noqa: BLE001 -- the history must never fail the run
+        print(f"history not appended: {type(error).__name__}: {error}", file=sys.stderr)
+    left = config["run_end"] - time.monotonic()
+    if left < RENDER_MIN_SECONDS:
+        print(f"metrics page not rendered: only {left:.0f} s of the run's budget left", file=sys.stderr)
+        return
+    try:
+        render_page(history, config["state_dir"] / PAGE_DIR, now,
+                    config["run_end"] - RENDER_RESERVE_SECONDS)
+    except Exception as error:  # noqa: BLE001 -- the page must never fail the run
+        print(f"metrics page not rendered: {type(error).__name__}: {error}", file=sys.stderr)
+
+
+# --- Back-fill -----------------------------------------------------------------
+# History rows for the time before recording began, from files an operator
+# gives (no network): the journal's check results, the state's unconfirmed
+# record dated by Bitcoin block times, DIGEST messages from a Telegram
+# export, and the faucet journal's welcome batches and failed sign-ins per
+# hour. Every row carries `backfilled` with its source; admission counts
+# cannot be back-filled (the wallet server keeps two hours of them), nor can
+# the faucet's welcome requests, refusals or challenges (no line says them).
+
+
+class BackfillError(Exception):
+    pass
+
+
+LABEL_PROVIDERS = {text: name for name, text in PROVIDER_LABELS.items()}
+NUMBER = r"(\d[\d,]*)"
+DIGEST_HEAD = re.compile(r"DIGEST past (\d+) min: (.*)")
+DIGEST_WALLETS = re.compile(rf"; (?:{NUMBER} new wallets \({NUMBER} in all\)|wallets: {NUMBER} in all)(?=;|$)")
+DIGEST_ENROLLED = re.compile(rf"; (?:{NUMBER} enrolled by GitHub/X sign-in \({NUMBER} this campaign\)"
+                             rf"|enrolled by GitHub/X sign-in: {NUMBER} this campaign)(?=;|$)")
+DIGEST_SIGN_INS = re.compile(rf"; ([A-Za-z0-9_-]+) sign-ins: {NUMBER} verified, {NUMBER} failed, "
+                             rf"{NUMBER} cancelled(?:, {NUMBER} turned away for low activity)?(?=;|$)")
+DIGEST_BLOCKS = re.compile(rf"; (?:{NUMBER} ledger blocks \({NUMBER} in all\)|ledger blocks: {NUMBER} in all)"
+                           r"(?=;|$)")
+DIGEST_SPEND = re.compile(rf"; publisher spent {NUMBER} sats(?: and received {NUMBER})? \({NUMBER} spent "
+                          r"since [^)]*\)(?=;|$)")
+DIGEST_BALANCE = re.compile(rf"; balance {NUMBER} sats(?:, about [^;]*)?$")
+TIMED_LINE = re.compile(r"(\d{9,11}|\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z)\s+(.*)")
+# The faucet's line for a welcome batch it paid (pay_batch() in
+# crates/cli/src/faucet.rs), N the batch's payees.
+FAUCET_WELCOMED = re.compile(r"faucet: welcomed (\d{1,9}) on one sigil")
+# The lines of the sign-ins the faucet's /status counts as failed
+# (count_sign_in() with verified false, in crates/cli/src/faucet.rs), one
+# line each, the provider's name first: a campaign sign-in whose user info
+# could not be read (`faucet: <p> login failed: <cause>`) or lacks a count
+# the activity minimums need (`faucet: the <p> user info has no follower
+# count|post count at <where>`), and a names-service sign-in whose user info
+# could not be read (`names: <p> login failed: <cause>`), which shares the
+# counter. Matched from the start only: the rest is never read.
+FAUCET_FAILED = re.compile(r"faucet: ([a-z0-9_-]{1,32}) login failed: "
+                           r"|faucet: the ([a-z0-9_-]{1,32}) user info has no (?:follower|post) count at "
+                           r"|names: ([a-z0-9_-]{1,32}) login failed: ")
+
+
+def parse_check_line(message):
+    """(key, result) from one of the lines main() prints for a check:
+    `ok   <key>`, `FAIL <key>: <failure>` or `skip <key>: not judged this
+    run: <reason>`; None for any other line."""
+    if message.startswith("ok   ") and len(message) > 5:
+        return message[5:], "ok"
+    if message.startswith("FAIL "):
+        key, separator, failure = message[5:].partition(": ")
+        return (key, failure) if separator and key and failure else None
+    if message.startswith("skip "):
+        key, separator, _ = message[5:].partition(": not judged this run: ")
+        return (key, "skip") if separator and key else None
+    return None
+
+
+def journal_entries(path):
+    """(Unix seconds, message, the entry) for each valid line of
+    `journalctl -o json` output; a torn or invalid line is skipped."""
+    with open(path, encoding="utf-8", errors="replace") as file:
+        for line in file:
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            message = entry.get("MESSAGE")
+            if isinstance(message, list):
+                # journalctl gives a message that is not UTF-8 as its bytes.
+                try:
+                    message = bytes(message).decode("utf-8", "replace")
+                except (TypeError, ValueError):
+                    continue
+            try:
+                seconds = int(entry.get("__REALTIME_TIMESTAMP")) // 1_000_000
+            except (TypeError, ValueError):
+                continue
+            if isinstance(message, str) and seconds >= 0:
+                yield seconds, message.rstrip("\n"), entry
+
+
+def journal_rows(path):
+    """One row a run from `journalctl -u glass-mainnet-monitor -o json`:
+    lines grouped by their unit invocation, `t` the run's first line's time,
+    `checks` its check lines."""
+    runs = {}
+    for seconds, message, entry in journal_entries(path):
+        invocation = entry.get("_SYSTEMD_INVOCATION_ID") or entry.get("INVOCATION_ID")
+        if not isinstance(invocation, str):
+            continue
+        run = runs.setdefault(invocation, {"t": seconds, "checks": {}})
+        run["t"] = min(run["t"], seconds)
+        check = parse_check_line(message)
+        if check:
+            run["checks"][check[0]] = without_threshold(check[1])
+    return [{"t": run["t"], "checks": run["checks"], "backfilled": "journal"}
+            for run in runs.values() if run["checks"]]
+
+
+def read_heights(path):
+    """Bitcoin block times, {height: unix time}, from a JSON object or from
+    lines of `height unix_time`."""
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    heights = {}
+    if isinstance(parsed, dict):
+        for height, seconds in parsed.items():
+            if not (str(height).isdigit() and is_count(seconds)):
+                raise BackfillError(f"{path}: {height!r}: {seconds!r} is not a height and a Unix time")
+            heights[int(height)] = seconds
+        return heights
+    for number, line in enumerate(text.splitlines(), 1):
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            raise BackfillError(f"{path}, line {number}: expected 'height unix_time'")
+        heights[int(parts[0])] = int(parts[1])
+    return heights
+
+
+def state_rows(path, heights_path):
+    """Rows from a state file's unconfirmed record, [height, newest]
+    entries, at the times `heights_path` gives those heights."""
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+    except ValueError:
+        raise BackfillError(f"{path} is not JSON") from None
+    history = state.get("history") if isinstance(state, dict) else None
+    if not valid_history(history):
+        raise BackfillError(f"{path} has no unconfirmed record ('history') in the right shape")
+    if isinstance(state.get("digest"), dict):
+        print(f"{path}: the digest record holds only totals since it began: nothing to back-fill from it",
+              file=sys.stderr)
+    if heights_path is None:
+        print(f"{path}: skipped: its record is by Bitcoin height, which only --heights dates",
+              file=sys.stderr)
+        return []
+    heights = read_heights(heights_path)
+    rows = [{"t": heights[height], "newest": newest, "scanned_height": height, "backfilled": "state"}
+            for height, newest in history if height in heights]
+    if len(rows) < len(history):
+        print(f"{path}: {len(history) - len(rows)} of {len(history)} entries have no time in "
+              f"{heights_path}: left out", file=sys.stderr)
+    return rows
+
+
+def message_text(text):
+    """A Telegram export's message text: a string, or a list of strings and
+    {type, text} entities."""
+    if isinstance(text, str):
+        return text
+    if isinstance(text, list):
+        return "".join(part if isinstance(part, str) else str(part.get("text", ""))
+                       if isinstance(part, dict) else "" for part in text)
+    return ""
+
+
+def parse_digest(line):
+    """The figures a DIGEST line (digest_text()) gives: the totals as row
+    fields (`welcomes`, `enrolled`, `shielded_blocks`, `balance`) and the
+    period's own under `digest` ({seconds, spent, funded?, sign_ins?}); None
+    for a line that is not one."""
+    head = DIGEST_HEAD.search(line)
+    if not head:
+        return None
+    body = "; " + head.group(2).rstrip()
+
+    def number(text):
+        return int(text.replace(",", ""))
+
+    spend = DIGEST_SPEND.search(body)
+    if not spend:
+        return None
+    row, digest = {}, {"seconds": int(head.group(1)) * 60, "spent": number(spend.group(1))}
+    if spend.group(2):
+        digest["funded"] = number(spend.group(2))
+    for pattern, key in ((DIGEST_WALLETS, "welcomes"), (DIGEST_ENROLLED, "enrolled"),
+                         (DIGEST_BLOCKS, "shielded_blocks")):
+        match = pattern.search(body)
+        if match:
+            row[key] = number(match.group(2) or match.group(3))
+    balance = DIGEST_BALANCE.search(body)
+    if balance:
+        row["balance"] = number(balance.group(1))
+    sign_ins = {}
+    for match in DIGEST_SIGN_INS.finditer(body):
+        name = LABEL_PROVIDERS.get(match.group(1), match.group(1))
+        if PROVIDER_NAME.fullmatch(name):
+            sign_ins[name] = [number(match.group(i)) for i in (2, 3, 4)] + (
+                [number(match.group(5))] if match.group(5) else [])
+    if sign_ins:
+        digest["sign_ins"] = sign_ins
+    row["digest"] = digest
+    return row
+
+
+def digest_rows(path):
+    """One row a DIGEST message, at the message's time, from a Telegram
+    Desktop export (result.json) or from lines of `<time> <message>`, the
+    time in Unix seconds or ISO 8601 UTC (2026-12-19T10:00:00Z)."""
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        export = json.loads(text)
+    except ValueError:
+        export = None
+    entries = []
+    if isinstance(export, dict) and isinstance(export.get("messages"), list):
+        for message in export["messages"]:
+            if not isinstance(message, dict):
+                continue
+            try:
+                seconds = int(message.get("date_unixtime"))
+            except (TypeError, ValueError):
+                continue
+            entries.append((seconds, message_text(message.get("text"))))
+    else:
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            match = TIMED_LINE.fullmatch(line.strip())
+            if not match:
+                raise BackfillError(f"{path}, line {number}: no time at its start: each line must be "
+                                    "'<unix seconds or 2026-12-19T10:00:00Z> <DIGEST message>'")
+            stamp = match.group(1)
+            if stamp.isdigit():
+                seconds = int(stamp)
+            else:
+                seconds = iso_seconds(stamp if stamp.count(":") == 2 else stamp[:-1] + ":00Z")
+                if seconds is None:
+                    raise BackfillError(f"{path}, line {number}: {stamp} is not a real time")
+                seconds = int(seconds)
+            entries.append((seconds, match.group(2)))
+    rows = []
+    for seconds, message in entries:
+        for line in message.splitlines():
+            row = parse_digest(line)
+            if row is not None:
+                rows.append({"t": seconds, **row, "backfilled": "digest"})
+    return rows
+
+
+def faucet_journal_rows(path):
+    """One row a whole UTC clock hour from `journalctl -u
+    glass-mainnet-faucet -o json`, at the hour's end, for every hour from
+    the journal's first line's to its last's (hours without a matching line
+    are zeros, since the journal shows nothing happened in them), with that
+    hour's figures under `faucet`: `welcomes`, the payees of the welcome
+    batches paid (the N of each `faucet: welcomed N on one sigil` line,
+    which the faucet prints once a batch is paid, a claim paid on the same
+    sigil not counted); `sigils`, how many such lines; and `failed`, the
+    sign-ins that failed per provider, the lines the faucet's own /status
+    `failed` counter counts (FAUCET_FAILED). Only the provider's name and
+    the count are kept: no cause or other text from a line reaches a row."""
+    first = last = None
+    hours = {}
+    for seconds, message, _ in journal_entries(path):
+        first = seconds if first is None else min(first, seconds)
+        last = seconds if last is None else max(last, seconds)
+        welcomed = FAUCET_WELCOMED.fullmatch(message)
+        failed = None if welcomed else FAUCET_FAILED.match(message)
+        if not (welcomed or failed):
+            continue
+        hour = hours.setdefault(seconds - seconds % HOUR, {"welcomes": 0, "sigils": 0, "failed": {}})
+        if welcomed:
+            hour["welcomes"] += int(welcomed.group(1))
+            hour["sigils"] += 1
+        else:
+            name = next(group for group in failed.groups() if group)
+            if PROVIDER_NAME.fullmatch(name):
+                hour["failed"][name] = hour["failed"].get(name, 0) + 1
+    if first is None:
+        return []
+    # Every provider the journal names, and the two the faucet offers: a
+    # provider without a failure line in an hour had none in it.
+    names = sorted(set(PROVIDER_LABELS).union(*(hour["failed"] for hour in hours.values())))
+    rows = []
+    for start in range(first - first % HOUR, last - last % HOUR + HOUR, HOUR):
+        hour = hours.get(start, {"welcomes": 0, "sigils": 0, "failed": {}})
+        rows.append({"t": start + HOUR, "backfilled": "faucet", "faucet": {
+            "seconds": HOUR, "welcomes": hour["welcomes"], "sigils": hour["sigils"],
+            "failed": {name: hour["failed"].get(name, 0) for name in names}}})
+    return rows
+
+
+def combine(rows):
+    """Back-filled rows in time order, those of one time made one (the
+    fields of each, the first source's where they share one)."""
+    merged = {}
+    for row in rows:
+        existing = merged.get(row["t"])
+        if existing is None:
+            merged[row["t"]] = dict(row)
+            continue
+        for key, value in row.items():
+            if key != "backfilled":
+                existing.setdefault(key, value)
+        sources = existing["backfilled"].split("+")
+        if row["backfilled"] not in sources:
+            existing["backfilled"] = "+".join(sources + [row["backfilled"]])
+    return [merged[t] for t in sorted(merged)]
+
+
+def merge_history(path, rows):
+    """Merge back-filled `rows` into the history at `path`, rewritten
+    through a temporary file with the original's owner: in time order, only
+    rows before the first recorded (not back-filled) row, and never at a
+    time already present, so existing rows win. Invalid lines are dropped.
+    Returns how many rows were added."""
+    path = Path(path)
+    existing = []
+    if path.exists():
+        for line in path.read_bytes().splitlines():
+            row = parse_row(line)
+            if row is not None:
+                existing.append((row["t"], line.strip(), "backfilled" in row))
+    times = {t for t, _, _ in existing}
+    recorded = [t for t, _, backfilled in existing if not backfilled]
+    first = min(recorded) if recorded else None
+    added = [(row["t"], json.dumps(row, separators=(",", ":"), sort_keys=True).encode(), True)
+             for row in rows if row["t"] not in times and (first is None or row["t"] < first)]
+    lines = [line for _, line, _ in sorted(existing + added, key=lambda item: item[0])]
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(b"".join(line + b"\n" for line in lines))
+        if path.exists():
+            info = path.stat()
+            with contextlib.suppress(PermissionError):
+                os.chown(temporary, info.st_uid, info.st_gid)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+    return len(added)
+
+
+def backfill(args):
+    rows = []
+    try:
+        if args.journal:
+            found = journal_rows(args.journal)
+            print(f"{args.journal}: {len(found)} runs", file=sys.stderr)
+            rows += found
+        if args.state:
+            found = state_rows(args.state, args.heights)
+            print(f"{args.state}: {len(found)} rows", file=sys.stderr)
+            rows += found
+        if args.digests:
+            found = digest_rows(args.digests)
+            print(f"{args.digests}: {len(found)} digests", file=sys.stderr)
+            rows += found
+        if args.faucet_journal:
+            found = faucet_journal_rows(args.faucet_journal)
+            print(f"{args.faucet_journal}: {len(found)} hours", file=sys.stderr)
+            rows += found
+    except (OSError, BackfillError) as error:
+        print(f"back-fill failed: {error}", file=sys.stderr)
+        return 1
+    rows = combine(rows)
+    if args.merge:
+        try:
+            added = merge_history(args.merge, rows)
+        except OSError as error:
+            print(f"back-fill failed: {error}", file=sys.stderr)
+            return 1
+        print(f"merged {added} of {len(rows)} rows into {args.merge}", file=sys.stderr)
+        return 0
+    for row in rows:
+        print(json.dumps(row, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
+# The metrics page (page_html()): one file, no request of any kind beyond
+# itself. Its script draws the inlined data (PageData.data()) as SVG; the
+# derivations are done in Python, so it only slices, buckets and draws.
+PAGE_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Shielded CSV mainnet metrics</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff; --page: #f6f6f4; --text: #191919; --muted: #666666; --grid: #e7e7e7;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #6a4ce2;
+  --ok: #0aac23; --fail: #dc3c3d; --skip: #b5b5b5; --none: #eeeeee; --warn-bg: #fff4d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #191919; --page: #111111; --text: #efefef; --muted: #9c9c9c; --grid: #303030;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #9887ef;
+    --ok: #0aac23; --fail: #dc3c3d; --skip: #5c5c5c; --none: #262626; --warn-bg: #3a2e0c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 24px 0 8px; }
+h3 { font-size: 14px; margin: 0 0 6px; font-weight: 600; }
+.muted { color: var(--muted); }
+.stale { background: var(--warn-bg); padding: 8px 12px; border-radius: 6px; margin: 8px 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 12px 0; }
+.tile { background: var(--surface); border-radius: 8px; padding: 8px 12px; }
+.tile b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+.tile span { color: var(--muted); font-size: 12px; }
+.failing { background: var(--surface); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.failing li { margin: 2px 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0;
+  position: sticky; top: 0; background: var(--page); padding: 8px 0; z-index: 2; }
+.bar button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--grid);
+  background: var(--surface); color: var(--text); cursor: pointer; }
+.bar button[aria-pressed="true"] { border-color: var(--s1); box-shadow: inset 0 0 0 1px var(--s1); }
+.bar a { margin-left: auto; color: var(--s1); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr)); gap: 12px; }
+.chart { background: var(--surface); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.legend i, .tip i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; touch-action: pan-y; }
+.plot text { fill: var(--muted); font-size: 11px; }
+.plot .gridline { stroke: var(--grid); stroke-width: 1; }
+.plot .guide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; }
+.tip { position: absolute; top: 0; pointer-events: none; background: var(--surface); color: var(--text);
+  border: 1px solid var(--grid); border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0,0,0,.15); display: none; z-index: 1; max-width: 90vw; }
+.tip.wrap { white-space: normal; width: max-content; max-width: min(420px, 90vw); }
+.empty { color: var(--muted); margin: 24px 0; text-align: center; }
+.health { background: var(--surface); border-radius: 8px; padding: 10px 12px; }
+.hrow { display: grid; grid-template-columns: minmax(90px, 26%) 1fr; gap: 8px; align-items: center; margin: 2px 0; }
+.hrow .name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.keys { display: flex; gap: 12px; font-size: 12px; color: var(--muted); margin-bottom: 6px; flex-wrap: wrap; }
+.keys i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+footer { margin: 24px 0; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Shielded CSV mainnet metrics</h1>
+<div class="muted" id="when"></div>
+<div id="stale" class="stale" hidden></div>
+<div class="tiles" id="tiles"></div>
+<div id="failing"></div>
+<div class="bar" id="ranges" role="group" aria-label="Time range"></div>
+<div id="charts"></div>
+<footer class="muted">Times are US Central Time (America/Chicago); wallet counts are per UTC day.
+Everything here is public: readings of the node's public endpoints and of the publisher's balance on chain.
+Rows marked back-filled were rebuilt from the monitor's journal, state or digests, or the faucet's journal
+(welcomes paid, welcome sigils and failed sign-ins per hour).</footer>
+</main>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const TZ = "America/Chicago";
+const fmtFull = new Intl.DateTimeFormat("en-US", {timeZone: TZ, month: "short", day: "numeric",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+const fmtTime = new Intl.DateTimeFormat("en-US", {timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+const fmtDay = new Intl.DateTimeFormat("en-US", {timeZone: TZ, month: "short", day: "numeric"});
+const fmtUtcDay = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", day: "numeric"});
+const parts = new Intl.DateTimeFormat("en-US", {timeZone: TZ, year: "numeric", month: "numeric", day: "numeric",
+  hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23"});
+const RANGES = [["24 h", 86400], ["7 d", 7 * 86400], ["30 d", 30 * 86400], ["all", Infinity]];
+const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
+let range = 7 * 86400;
+
+function esc(text) {
+  return String(text).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"})[c]);
+}
+function num(v, digits) {
+  if (v == null) return "\u2013";
+  return v.toLocaleString("en-US", {maximumFractionDigits: digits == null ? 1 : digits});
+}
+function when(t) { return fmtFull.format(new Date(t * 1000)); }
+function ago(seconds) {
+  if (seconds < 90) return Math.round(seconds) + " s ago";
+  if (seconds < 5400) return Math.round(seconds / 60) + " min ago";
+  if (seconds < 172800) return Math.round(seconds / 3600) + " h ago";
+  return Math.round(seconds / 86400) + " days ago";
+}
+// Seconds Central Time is ahead of UTC at `t` (negative).
+function offset(t) {
+  const p = {};
+  for (const part of parts.formatToParts(new Date(t * 1000))) p[part.type] = part.value;
+  return (Date.UTC(+p.year, p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) / 1000) - Math.floor(t);
+}
+// The first index whose time is at or after `t`.
+function from(times, t) {
+  let lo = 0, hi = times.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (times[mid] < t) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+function nearest(times, t) {
+  const i = from(times, t);
+  if (i <= 0) return 0;
+  if (i >= times.length) return times.length - 1;
+  return t - times[i - 1] < times[i] - t ? i - 1 : i;
+}
+// At most `max` points: each bucket the sum, the largest or the last
+// reading of the points it stands for (null where it has none).
+function bucket(times, columns, max, how) {
+  const n = times.length;
+  if (n <= max) return {t: times, columns, size: 1};
+  const k = Math.ceil(n / max), t = [], out = columns.map(() => []);
+  for (let i = 0; i < n; i += k) {
+    t.push(times[i]);
+    columns.forEach((column, j) => {
+      let acc = null;
+      for (let m = i; m < Math.min(i + k, n); m++) {
+        const v = column[m];
+        if (v == null) continue;
+        acc = acc == null ? v : how === "sum" ? acc + v : how === "max" ? Math.max(acc, v) : v;
+      }
+      out[j].push(acc);
+    });
+  }
+  return {t, columns: out, size: k};
+}
+function niceStep(span) {
+  const raw = span / 4, power = Math.pow(10, Math.floor(Math.log10(raw)));
+  const unit = raw / power;
+  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
+}
+function shortNumber(v) {
+  const a = Math.abs(v);
+  if (a >= 1e9) return num(v / 1e9, 2) + "G";
+  if (a >= 1e6) return num(v / 1e6, 2) + "M";
+  if (a >= 1e4) return num(v / 1e3, 1) + "k";
+  return num(v, 2);
+}
+// Time ticks on Central Time's hours and days, or on UTC days for `utc`.
+function timeTicks(t0, t1, utc) {
+  const steps = [3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 14 * 86400, 30 * 86400,
+                 91 * 86400, 182 * 86400, 365 * 86400];
+  const step = steps.find(s => (t1 - t0) / s <= 6) || steps[steps.length - 1];
+  const ticks = [];
+  const shift = utc ? 0 : offset(t0);
+  let t = Math.ceil((t0 + shift) / step) * step - shift;
+  for (let guard = 0; t <= t1 && guard < 50; guard++) {
+    ticks.push(t);
+    let next = t + step;
+    // Across a change to or from daylight saving time, back to midnight.
+    if (!utc && step >= 86400) next = Math.round((next + offset(next)) / 86400) * 86400 - offset(next);
+    t = next;
+    if (t <= ticks[ticks.length - 1]) t = ticks[ticks.length - 1] + step;
+  }
+  const label = utc ? (x => fmtUtcDay.format(new Date(x * 1000)))
+    : step < 86400 && t1 - t0 <= 2 * 86400 ? (x => fmtTime.format(new Date(x * 1000)))
+    : (x => fmtDay.format(new Date(x * 1000)));
+  return ticks.map(x => [x, label(x)]);
+}
+
+// One chart. spec: {title, kind: "line" | "bar", t, series: [{name, v}],
+// step (seconds a bar covers), how ("sum" | "max" | "last"), unit, extra
+// (series shown on hover only), utc (times are UTC days), labels (hover
+// text per point), zero (the y axis starts at 0), start, end}.
+function chart(spec) {
+  const box = document.createElement("section");
+  box.className = "chart";
+  let head = "<h3>" + esc(spec.title) + "</h3>";
+  if (spec.series.length > 1) {
+    head += "<div class=\"legend\">" + spec.series.map((s, i) =>
+      "<span><i style=\"background:" + COLORS[i] + "\"></i>" + esc(s.name) + "</span>").join("") + "</div>";
+  }
+  box.innerHTML = head + "<div class=\"plot\"></div>";
+  const plot = box.lastChild;
+  box.draw = () => draw(plot, spec);
+  return box;
+}
+
+function draw(plot, spec) {
+  const i0 = from(spec.t, spec.start);
+  const max = spec.kind === "bar" ? Math.max(24, Math.floor((plot.clientWidth || 600) / 4)) : 1500;
+  const columns = spec.series.map(s => s.v.slice(i0)).concat((spec.extra || []).map(s => s.v.slice(i0)));
+  const b = bucket(spec.t.slice(i0), columns, max, spec.how || (spec.kind === "bar" ? "sum" : "last"));
+  const shown = b.columns.slice(0, spec.series.length), extra = b.columns.slice(spec.series.length);
+  const values = shown.flat().filter(v => v != null);
+  if (!values.length) { plot.innerHTML = "<p class=\"empty\">No readings in this range.</p>"; return; }
+  const W = Math.max(260, plot.clientWidth || 600), H = 170, L = 52, R = 8, T = 8, B = 20;
+  const pw = W - L - R, ph = H - T - B;
+  const width = (spec.step || 0) * b.size;
+  const t0 = Math.min(spec.start, b.t[0]);
+  const t1 = Math.max(spec.end, b.t[b.t.length - 1] + width, t0 + 1);
+  let lo = Math.min(...values), hi = Math.max(...values);
+  if (spec.zero !== false || spec.kind === "bar") lo = Math.min(0, lo);
+  if (hi === lo) hi = lo + 1;
+  const ystep = niceStep(hi - lo);
+  lo = Math.floor(lo / ystep) * ystep; hi = Math.ceil(hi / ystep) * ystep;
+  const x = t => L + (t - t0) / (t1 - t0) * pw, y = v => T + ph - (v - lo) / (hi - lo) * ph;
+  let svg = "";
+  for (let v = lo; v <= hi + ystep / 2; v += ystep) {
+    svg += "<line class=\"gridline\" x1=\"" + L + "\" x2=\"" + (W - R) + "\" y1=\"" + y(v) + "\" y2=\"" + y(v) + "\"/>"
+      + "<text x=\"" + (L - 4) + "\" y=\"" + (y(v) + 4) + "\" text-anchor=\"end\">" + shortNumber(v) + "</text>";
+  }
+  for (const [t, text] of timeTicks(t0, t1, spec.utc)) {
+    svg += "<text x=\"" + x(t) + "\" y=\"" + (H - 4) + "\" text-anchor=\"middle\">" + esc(text) + "</text>";
+  }
+  shown.forEach((column, j) => {
+    const color = COLORS[j];
+    if (spec.kind === "bar") {
+      const w = Math.max(1, x(b.t[0] + width) - x(b.t[0]) - 1);
+      column.forEach((v, i) => {
+        if (v == null) return;
+        const top = y(Math.max(v, 0)), base = y(Math.max(lo, 0));
+        svg += "<rect x=\"" + x(b.t[i]) + "\" y=\"" + top + "\" width=\"" + w + "\" height=\"" + Math.max(0, base - top)
+          + "\" fill=\"" + color + "\" rx=\"1\"/>";
+      });
+      return;
+    }
+    let path = "", run = 0;
+    column.forEach((v, i) => {
+      if (v == null) { if (run === 1) path += "h0.1"; run = 0; return; }
+      path += (run ? "L" : "M") + x(b.t[i]).toFixed(1) + " " + y(v).toFixed(1);
+      run++;
+    });
+    if (run === 1) path += "h0.1";
+    svg += "<path d=\"" + path + "\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>";
+    if (b.t.length <= 62) {
+      column.forEach((v, i) => {
+        if (v != null) svg += "<circle cx=\"" + x(b.t[i]) + "\" cy=\"" + y(v) + "\" r=\"2.5\" fill=\"" + color + "\"/>";
+      });
+    }
+  });
+  svg += "<line class=\"guide\" y1=\"" + T + "\" y2=\"" + (T + ph) + "\" x1=\"-9\" x2=\"-9\"/>";
+  plot.innerHTML = "<svg viewBox=\"0 0 " + W + " " + H + "\" height=\"" + H + "\" role=\"img\" aria-label=\""
+    + esc(spec.title) + "\">" + svg + "</svg><div class=\"tip\"></div>";
+  const guide = plot.querySelector(".guide"), tip = plot.querySelector(".tip"), svgEl = plot.firstChild;
+  const centre = width / 2;
+  function show(event) {
+    const box = svgEl.getBoundingClientRect();
+    const px = (event.clientX - box.left) / box.width * W;
+    if (px < L - 10 || px > W - R + 10) { hide(); return; }
+    const t = t0 + (px - L) / pw * (t1 - t0) - centre;
+    const i = nearest(b.t, t);
+    const gx = x(b.t[i]) + (spec.kind === "bar" ? Math.max(1, x(b.t[0] + width) - x(b.t[0]) - 1) / 2 : 0);
+    guide.setAttribute("x1", gx); guide.setAttribute("x2", gx);
+    let head = spec.labels ? esc(spec.labels[i0 + i * b.size] || "")
+      : width ? when(b.t[i]) + " \u2013 " + fmtTime.format(new Date((b.t[i] + width) * 1000)) : when(b.t[i]);
+    if (spec.labels && b.size > 1) head += " (" + b.size + " days)";
+    let rows = shown.map((column, j) => "<div><i style=\"background:" + COLORS[j] + "\"></i>"
+      + esc(spec.series[j].name) + ": <b>" + num(column[i], spec.digits) + "</b>" + (spec.unit ? " " + spec.unit : "") + "</div>");
+    rows = rows.concat(extra.map((column, j) => "<div>" + esc(spec.extra[j].name) + ": <b>" + num(column[i], spec.digits)
+      + "</b>" + (spec.unit ? " " + spec.unit : "") + "</div>"));
+    tip.innerHTML = "<div>" + head + "</div>" + rows.join("");
+    tip.style.display = "block";
+    const left = gx / W * box.width;
+    tip.style.left = Math.max(0, Math.min(left + 12, box.width - tip.offsetWidth)) + "px";
+  }
+  function hide() { tip.style.display = "none"; guide.setAttribute("x1", -9); guide.setAttribute("x2", -9); }
+  plot.onpointermove = show;
+  plot.onpointerdown = show;
+  plot.onpointerleave = hide;
+}
+
+// The health strip: a row of cells per check, each cell a run (or, over a
+// long range, the runs it stands for: failed if any failed, else ok if any
+// was judged, else not judged).
+function health(start, end) {
+  const box = document.createElement("section");
+  box.className = "health";
+  const H = D.health, times = D.levels.t, i0 = from(times, start);
+  const keys = Object.keys(H.codes).filter(key => H.codes[key].slice(i0).replace(/-/g, "").length);
+  box.innerHTML = "<h3>Checks, one cell per run</h3><div class=\"keys\"><span><i style=\"background:var(--ok)\"></i>ok</span>"
+    + "<span><i style=\"background:var(--fail)\"></i>failed</span><span><i style=\"background:var(--skip)\"></i>not judged</span>"
+    + "<span><i style=\"background:var(--none)\"></i>no result</span></div>";
+  if (!keys.length) { box.innerHTML += "<p class=\"empty\">No check results in this range.</p>"; return box; }
+  const fails = {};
+  for (const key of keys) { fails[key] = new Map(H.fails[key]); }
+  box.draw = () => {
+    box.querySelectorAll(".hrow").forEach(row => row.remove());
+    const n = times.length - i0;
+    const width = Math.max(200, (box.clientWidth || 600) * 0.72);
+    const k = Math.max(1, Math.ceil(n / Math.max(30, Math.floor(width / 4))));
+    const cells = Math.ceil(n / k), cw = width / cells;
+    for (const key of keys) {
+      const codes = H.codes[key];
+      const summary = [];
+      for (let c = 0; c < cells; c++) {
+        let code = "-", text = null, failed = 0;
+        for (let i = i0 + c * k; i < Math.min(i0 + (c + 1) * k, times.length); i++) {
+          const here = codes[i];
+          if (here === "f") { failed++; if (text == null && fails[key].has(i)) text = H.texts[fails[key].get(i)]; }
+          if (here === "f" || (here === "o" && code !== "f") || (here === "s" && code === "-")) code = here;
+        }
+        summary.push([code, text, failed, times[i0 + c * k], times[Math.min(i0 + (c + 1) * k, times.length) - 1]]);
+      }
+      const fill = {o: "var(--ok)", f: "var(--fail)", s: "var(--skip)", "-": "var(--none)"};
+      let svg = "";
+      summary.forEach(([code], c) => {
+        svg += "<rect x=\"" + (c * cw) + "\" y=\"0\" width=\"" + Math.max(0.5, cw - (cw > 3 ? 1 : 0)) + "\" height=\"14\" fill=\"" + fill[code] + "\"/>";
+      });
+      const row = document.createElement("div");
+      row.className = "hrow";
+      row.innerHTML = "<div class=\"name\" title=\"" + esc(key) + "\">" + esc(key) + "</div><div class=\"plot\"><svg viewBox=\"0 0 "
+        + width + " 14\" height=\"14\" preserveAspectRatio=\"none\">" + svg + "</svg><div class=\"tip wrap\"></div></div>";
+      const plot = row.lastChild, tip = plot.lastChild;
+      const show = event => {
+        const r = plot.getBoundingClientRect();
+        const c = Math.max(0, Math.min(cells - 1, Math.floor((event.clientX - r.left) / r.width * cells)));
+        const [code, text, failed, a, z] = summary[c];
+        const label = {o: "ok", f: "failed", s: "not judged", "-": "no result"}[code];
+        tip.innerHTML = "<div>" + esc(when(a)) + (z > a ? " \u2013 " + esc(when(z)) : "") + "</div><div><b>" + label + "</b>"
+          + (k > 1 && failed ? " (" + failed + " of " + k + " runs failed)" : "") + "</div>"
+          + (text ? "<div>" + esc(text) + "</div>" : "");
+        tip.style.display = "block";
+        tip.style.top = "18px";
+        tip.style.left = Math.max(0, Math.min(event.clientX - r.left + 8, r.width - tip.offsetWidth)) + "px";
+      };
+      plot.onpointermove = show;
+      plot.onpointerdown = show;
+      plot.onpointerleave = () => { tip.style.display = "none"; };
+      box.appendChild(row);
+    }
+  };
+  return box;
+}
+
+function header() {
+  const last = D.last;
+  const el = document.getElementById("when");
+  if (last == null) { el.textContent = "No runs recorded yet."; return; }
+  const age = Date.now() / 1000 - last;
+  el.textContent = "Last run " + when(last) + " Central Time (" + ago(age) + "); " + num(D.rows, 0) + " rows recorded.";
+  if (age > D.stale) {
+    const stale = document.getElementById("stale");
+    stale.hidden = false;
+    stale.textContent = "The newest run is " + ago(age).replace(" ago", "") + " old: the monitor may have stopped, or its page is no longer being published.";
+  }
+  const c = D.current;
+  const tiles = [["balance", "publisher balance, sats"], ["shielded_blocks", "L2 blocks in all"],
+    ["open", "blocks awaiting L1 confirmation"], ["queued", "sigils queued"], ["welcomes", "welcomes paid in all"],
+    ["enrolled", "enrolled this campaign"], ["places", "places left today"], ["tip", "Bitcoin tip height"]];
+  document.getElementById("tiles").innerHTML = tiles.filter(([key]) => c[key]).map(([key, text]) => {
+    const [v, t] = c[key];
+    const old = t < last ? " (" + ago(last - t).replace(" ago", "") + " before the last run)" : "";
+    return "<div class=\"tile\"><b>" + num(v, 0) + "</b><span>" + esc(text) + esc(old) + "</span></div>";
+  }).join("") + "<div class=\"tile\"><b>" + D.failing.length + "</b><span>checks failing in the last run</span></div>";
+  if (D.failing.length) {
+    document.getElementById("failing").innerHTML = "<div class=\"failing\"><b>Failing in the last run</b><ul>"
+      + D.failing.map(([key, text]) => "<li><b>" + esc(key) + "</b>: " + esc(text) + "</li>").join("") + "</ul></div>";
+  }
+}
+
+function render() {
+  const holder = document.getElementById("charts");
+  holder.innerHTML = "";
+  const end = D.last == null ? Date.now() / 1000 : D.last;
+  const L = D.levels, Hr = D.hourly, A = D.admission, W = D.wallets;
+  // Every chart shares one time axis: the range, or less where the history
+  // begins later.
+  const first = Math.min(...[L.t[0], Hr.t[0], A.t[0]].filter(t => t != null), end);
+  const start = Math.max(end - range, first);
+  const all = [];
+  function section(title, charts) {
+    const h = document.createElement("h2");
+    h.textContent = title;
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    holder.append(h, grid);
+    for (const spec of charts) {
+      const box = chart(Object.assign({start, end}, spec));
+      grid.appendChild(box);
+      all.push(box);
+    }
+  }
+  const line = (title, t, series, more) => Object.assign({title, kind: "line", t, series}, more || {});
+  const bars = (title, t, series, more) => Object.assign({title, kind: "bar", t, series, step: 3600}, more || {});
+  section("Publisher", [
+    line("Publisher balance", L.t, [{name: "balance", v: L.balance}], {unit: "sats", zero: false, digits: 0}),
+    bars("Sats spent per hour", Hr.t, [{name: "spent", v: Hr.spent || []}], {unit: "sats", digits: 0,
+      extra: [{name: "funded", v: Hr.funded || []}]}),
+    line("Sats spent since the history began", L.t, [{name: "spent", v: L.spent_total}], {unit: "sats", digits: 0}),
+  ]);
+  section("Ledger", [
+    line("L2 blocks in all", L.t, [{name: "blocks", v: L.shielded_blocks}], {zero: false, digits: 0}),
+    bars("L2 blocks per hour", Hr.t, [{name: "blocks", v: Hr.blocks || []}], {digits: 0}),
+    line("Awaiting L1 confirmation, and queued", L.t, [{name: "blocks awaiting L1 confirmation", v: L.open},
+      {name: "sigils queued", v: L.queued}], {digits: 0}),
+  ]);
+  section("Faucet", [
+    line("Enrolled this campaign, and places left today", L.t, [{name: "enrolled", v: L.enrolled},
+      {name: "places left today", v: L.places}], {digits: 0}),
+    line("Welcomes paid in all", L.t, [{name: "welcomes", v: L.welcomes}], {zero: false, digits: 0}),
+    bars("Welcomes paid per hour", Hr.t, [{name: "welcomes", v: Hr.welcomes || []}], {digits: 0}),
+    // Known only from a back-filled faucet journal: blank elsewhere.
+    bars("Welcome sigils per hour", Hr.t, [{name: "sigils", v: Hr.welcome_sigils || []}], {digits: 0}),
+  ]);
+  section("Sign-ins per hour", Object.values(Hr.providers).map(p =>
+    line(p.label + " sign-ins per hour", Hr.t, [{name: "verified", v: p.verified}, {name: "failed", v: p.failed},
+      {name: "cancelled", v: p.denied}, {name: "turned away for low activity", v: p.inactive}],
+      {how: "sum", step: 3600, digits: 0})));
+  section("Welcome admission per whole hour", [
+    line("Welcome requests per hour", A.t, [{name: "requests", v: A.requests}, {name: "welcomed", v: A.welcomed},
+      {name: "refused at the caps", v: A.refused}, {name: "challenged", v: A.challenged}], {how: "sum", step: 3600, digits: 0}),
+    line("Busiest network's share of the hour's requests", A.t, [{name: "share", v: A.share.map(v => v * 100)}],
+      {how: "max", step: 3600, unit: "%", digits: 0}),
+  ]);
+  const days = W.days.map(day => Date.parse(day + "T00:00:00Z") / 1000);
+  const dayStart = Math.min(Math.floor(start / 86400) * 86400, Math.floor(end / 86400) * 86400 - 86400);
+  section("Wallets per UTC day", [
+    Object.assign(line("Wallets per UTC day", days, [{name: "created", v: W.wallet_created},
+      {name: "first coin received", v: W.first_coin_received}, {name: "first payment sent", v: W.first_payment_sent},
+      {name: "backup restored", v: W.backup_restored}], {utc: true, labels: W.days.map(d => d + " (UTC)"), how: "sum", digits: 0}),
+      {start: dayStart, end: Math.max(end, days.length ? days[days.length - 1] : end)}),
+  ]);
+  const h = document.createElement("h2");
+  h.textContent = "Health";
+  const strip = health(start, end);
+  holder.append(h, strip);
+  all.push(strip);
+  for (const box of all) if (box.draw) box.draw();
+}
+
+header();
+const bar = document.getElementById("ranges");
+for (const [text, seconds] of RANGES) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = text;
+  button.setAttribute("aria-pressed", String(seconds === range));
+  button.onclick = () => {
+    range = seconds;
+    bar.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+    render();
+  };
+  bar.appendChild(button);
+}
+const download = document.createElement("a");
+download.href = "metrics.csv";
+download.setAttribute("download", "");
+download.textContent = "Download every run (metrics.csv)";
+bar.appendChild(download);
+render();
+let resizing = null;
+window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(render, 150); });
+</script>
+</body>
+</html>
+"""
 
 
 # --- Alerting ---------------------------------------------------------------
@@ -1675,7 +3210,33 @@ def main(argv=None):
                       help="send one test message to the alert sink and exit")
     mode.add_argument("--find-telegram-chat", action="store_true",
                       help="print the id of the one group the bot's recent updates show it in")
+    mode.add_argument("--backfill", action="store_true",
+                      help="write history rows for the time before recording began, from the files "
+                           "named below, to stdout (or merge them into --merge's history file)")
+    sources = parser.add_argument_group("back-fill sources (with --backfill)")
+    sources.add_argument("--journal", metavar="FILE",
+                         help="the output of journalctl -u glass-mainnet-monitor -o json")
+    sources.add_argument("--state", metavar="FILE", help="a copy of state.json (needs --heights)")
+    sources.add_argument("--heights", metavar="FILE",
+                         help="Bitcoin block times: a JSON object {height: unix time} or lines of "
+                              "'height unix_time'")
+    sources.add_argument("--digests", metavar="FILE",
+                         help="a Telegram Desktop chat export (result.json) or lines of "
+                              "'<unix time or ISO 8601 UTC> <DIGEST message>'")
+    sources.add_argument("--faucet-journal", metavar="FILE",
+                         help="the output of journalctl -u glass-mainnet-faucet -o json: welcomes paid, "
+                              "welcome sigils and failed sign-ins per hour")
+    sources.add_argument("--merge", metavar="HISTORY",
+                         help="merge the rows into this history.jsonl instead of printing them")
     args = parser.parse_args(argv)
+    given = [name for name in ("journal", "state", "heights", "digests", "faucet_journal", "merge")
+             if getattr(args, name)]
+    if args.backfill:
+        if not any(getattr(args, name) for name in ("journal", "state", "digests", "faucet_journal")):
+            parser.error("--backfill needs at least one of --journal, --state, --digests and --faucet-journal")
+        return backfill(args)
+    if given:
+        parser.error(f"--{given[0].replace('_', '-')} is only for --backfill")
     try:
         config = load_config(need_sink=not args.dry_run and not args.find_telegram_chat)
         if args.find_telegram_chat and not config["telegram_token"]:
@@ -1801,7 +3362,7 @@ def main(argv=None):
     # sink takes leaves the queue at once, so a later one failing sends no
     # message twice.
     save_state(path, state)
-    sent = 0
+    sent, status = 0, 0
     # A reminder or recovery of an outage whose ALERT went to General (the
     # topic took no messages then) says so, wherever it goes now. Each batch
     # is rendered from what the sends before it did.
@@ -1814,7 +3375,8 @@ def main(argv=None):
             save_state(path, state)
             print(f"alert not delivered, kept for the next run: {failure}"
                   + (f" ({sent} message(s) were sent first)" if sent else ""), file=sys.stderr)
-            return 1
+            status = 1
+            break
         for message in state["outbox"][:count]:
             if message["kind"] == "ALERT" and where.get("general"):
                 general.add(message["key"])
@@ -1826,7 +3388,10 @@ def main(argv=None):
         save_state(path, state)
     if sent:
         print(f"sent {sent} message(s)")
-    return 0
+    # The history and the page come after the sends, so they never delay an
+    # alert, and nothing they do changes the run's exit status.
+    record_run(config, now, results, observed)
+    return status
 
 
 if __name__ == "__main__":

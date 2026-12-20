@@ -20,13 +20,14 @@ if ! flock -w 300 9; then
     exit 1
 fi
 
-# The release is the script, both units, the settings the deploy sends
-# (monitor.env always, webhook.env when the staging Environment holds the
-# Telegram bot's token), and the timer's enabled and running states.
-# Settings the deploy does not send stay as they are on the host.
-sources=("$stage/mainnet-monitor.py" "$stage/$service" "$stage/$timer")
-destinations=("$install_dir/mainnet-monitor.py" "$unit_dir/$service" "$unit_dir/$timer")
-modes=(0644 0644 0644)
+# The release is the script, the metrics page's publish step, both units,
+# the settings the deploy sends (monitor.env always, webhook.env when the
+# staging Environment holds the Telegram bot's token), and the timer's
+# enabled and running states. Settings the deploy does not send stay as
+# they are on the host.
+sources=("$stage/mainnet-monitor.py" "$stage/publish-page.py" "$stage/$service" "$stage/$timer")
+destinations=("$install_dir/mainnet-monitor.py" "$install_dir/publish-page.py" "$unit_dir/$service" "$unit_dir/$timer")
+modes=(0644 0644 0644 0644)
 settings=()
 for name in monitor.env webhook.env; do
     file=$config_dir/$name
@@ -209,7 +210,8 @@ except module["ConfigError"] as error:
     sys.exit(f"Invalid monitor configuration: {error}")
 if not config["explorer"] or any("MAINNET_HOST" in url for url in
                                  [config["explorer"], config["metrics"], config["faucet"],
-                                  config["admission"], *config["health_urls"]]):
+                                  config["admission"], config["wallet_metrics"],
+                                  *config["health_urls"]]):
     sys.exit("Set the public wallet hostname (MAINNET_WALLET_HOST) in /etc/glass-mainnet-monitor/monitor.env.")
 optional = set(os.environ.get("MONITOR_OPTIONAL_CHECKS", "").split())
 unknown = optional - {"endpoints", "metrics"}

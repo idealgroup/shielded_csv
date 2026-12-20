@@ -94,7 +94,7 @@ jobs:
             exit 1
           }
           staged=$package
-          scp -F "$ssh_dir/config" deploy/mainnet-monitor/{install.sh,mainnet-monitor.py,glass-mainnet-monitor.service,glass-mainnet-monitor.timer} "deploy:$staged/"
+          scp -F "$ssh_dir/config" deploy/mainnet-monitor/{install.sh,mainnet-monitor.py,publish-page.py,glass-mainnet-monitor.service,glass-mainnet-monitor.timer} "deploy:$staged/"
 
           # The settings: monitor.env from the example, on the wallet host,
           # and webhook.env (the bot) when the Environment holds its token.

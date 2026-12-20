@@ -38,6 +38,14 @@ DEPLOY_HOST {
 	handle_path /x-standin/* {
 		reverse_proxy 127.0.0.1:9570
 	}
+	# The mainnet monitor's metrics page (deploy/mainnet-monitor/README.md,
+	# Metrics page), which its unit copies here after each run.
+	redir /mainnet-metrics /mainnet-metrics/
+	handle_path /mainnet-metrics/* {
+		header Cache-Control no-cache
+		root * /var/lib/glass-mainnet-metrics-page
+		file_server
+	}
 	header X-Robots-Tag noindex
 	# The wallet app's own server: the pages, the captcha and the welcome.
 	handle {
