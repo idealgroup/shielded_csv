@@ -16,19 +16,42 @@ const root = temp();
 const served = source(path.join(root, "source"));
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-// The child of a `sleep` that never waits for it: once it exits it stays a
-// zombie, its pid in use, until the `sleep` ends, which the test makes it.
-async function zombie(t) {
-  const parent = spawn("sh", ["-c", 'sh -c "exit 0" & echo $!; exec sleep 60'], { stdio: ["ignore", "pipe", "inherit"] });
-  t.after(() => parent.kill());
-  const [line] = await once(parent.stdout, "data");
-  const pid = Number(String(line).trim());
+// Waits for a process to reach a state, as its first letter.
+async function reaches(pid, letter, what) {
   for (let i = 0; ; i++) {
     const state = stateOf(pid) ?? "";
-    if (state.startsWith("Z")) return pid;
-    assert.ok(i < 100, `the child of sleep is a zombie (state ${state})`);
+    if (state.startsWith(letter)) return;
+    assert.ok(i < 100, `${what} (state ${state})`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+// The child of a stopped shell: a stopped process runs nothing, so the child,
+// killed only once the shell is seen stopped, stays a zombie, its pid in use,
+// until the shell ends, which the test makes it. (A running shell reaps a
+// child that ends before the shell's last builtin does, and the pid is then
+// gone. The shell is stopped in a `read` of a pipe held open, not in a
+// `wait`: a wait already in the kernel takes the child all the same.)
+async function zombie(t) {
+  const parent = spawn("sh", ["-c", "sleep 60 & echo $!; read held"], { stdio: ["pipe", "pipe", "inherit"] });
+  let pid;
+  // The child first, if it is known: its pid is its own, running or a
+  // zombie, for as long as the shell has not ended.
+  t.after(() => {
+    try {
+      if (pid) process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    parent.kill("SIGKILL");
+  });
+  const [line] = await once(parent.stdout, "data");
+  pid = Number(String(line).trim());
+  parent.kill("SIGSTOP");
+  await reaches(parent.pid, "T", "the shell is stopped");
+  process.kill(pid, "SIGKILL");
+  await reaches(pid, "Z", "the child of the stopped shell is a zombie");
+  return pid;
 }
 
 test("a lock whose holder has exited but is not reaped is taken over", async (t) => {
