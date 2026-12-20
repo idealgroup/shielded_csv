@@ -31,12 +31,9 @@ async function app(t, welcomeUrl, { trustProxy = false } = {}) {
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
   const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-status-test-"));
-  // The request budgets (create-handler.js) are off: these tests send one
-  // client more lookups than its admission budget allows, to reach the
-  // lookup quota behind it.
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd, env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: CAPTCHA_KEY, CAPTCHA_MEMORY: "8",
-      TRUST_PROXY: trustProxy ? "loopback" : "", REQUEST_LIMITS: "off" },
+      TRUST_PROXY: trustProxy ? "loopback" : "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(async () => {
