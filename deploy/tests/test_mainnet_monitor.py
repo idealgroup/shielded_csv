@@ -74,6 +74,9 @@ class Fake:
         # None: a faucet released before them, which gives none.
         self.sign_ins = None
         self.sign_ins_since = 1000
+        # A `young` count each provider's entry also gives, as a faucet
+        # that counts young sign-ins does; None: none given.
+        self.sign_ins_young = None
         # The wallet server's /metrics/admission (/w/metrics/admission): the
         # last whole hour's counts, and how far into it the server started
         # (None: before it).
@@ -184,6 +187,7 @@ def handler(fake):
                     status['sign_ins'] = {'since': fake.sign_ins_since, 'providers': {
                         name: {'verified': counts[0], 'failed': counts[1], 'denied': counts[2],
                                **({'inactive': counts[3]} if len(counts) > 3 else {}),
+                               **({'young': fake.sign_ins_young} if fake.sign_ins_young is not None else {}),
                                'last_verified': fake.sign_ins_since if counts[0] else None}
                         for name, counts in fake.sign_ins.items()}}
                 return self.answer(200, status)
@@ -1627,6 +1631,21 @@ class MainnetMonitor(unittest.TestCase):
         self.run_monitor()
         self.digest_due()
         self.assertIn('X sign-ins: 1 verified, 0 failed, 0 cancelled; ', self.sent())
+
+    def test_a_young_count_among_the_sign_ins_changes_nothing(self):
+        # A faucet that also counts sign-ins turned away as young: the
+        # monitor reads the counts it knows, as before, and alerts on none.
+        self.fake.sign_ins_young = 7
+        self.fake.sign_ins = {'github': (1, 0, 0, 0)}
+        self.assertIsNone(self.sent())
+        self.fake.sign_ins = {'github': (3, 0, 1, 1)}
+        self.fake.sign_ins_young = 9
+        self.assertIsNone(self.sent())
+        state = json.loads((self.state / 'state.json').read_text())
+        self.assertEqual(state['sign_ins'][-1][2]['github'], [3, 0, 1, 1])
+        self.digest_due()
+        self.assertIn('GitHub sign-ins: 2 verified, 0 failed, 1 cancelled, 1 turned away for low activity; ',
+                      self.sent())
 
     def test_refusals_at_the_caps_alert_and_resolve(self):
         self.fake.admission.update(refused=20, requests=90, welcomed=30)

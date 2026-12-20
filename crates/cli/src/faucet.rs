@@ -1352,6 +1352,9 @@ struct SignInCount {
     /// Campaign sign-ins turned away for too little activity
     /// (`inactive`); each is also `verified`.
     inactive: u64,
+    /// Campaign sign-ins turned away as made on or after the cutoff date
+    /// (`young`); each is also `verified`.
+    young: u64,
     /// When the latest `verified` was, in Unix seconds.
     last_verified: Option<u64>,
 }
@@ -2560,7 +2563,8 @@ impl Faucet {
     }
 
     /// The campaign's answer to a sign-in `provider` verified for
-    /// `account`: too young for the campaign's cutoff; then, past it, too
+    /// `account`: too young for the campaign's cutoff, counted as `young`;
+    /// then, past it, too
     /// little activity for the provider's minimums (not `active`), counted
     /// as `inactive`; or [`Self::admit`]. Nothing is put on record for an
     /// account turned away, and user info without a creation date the
@@ -2582,6 +2586,7 @@ impl Faucet {
                 return Outcome::Failed;
             };
             if created >= *cutoff {
+                self.sign_ins.count(provider.name, |count| count.young += 1);
                 return Outcome::Young;
             }
         }

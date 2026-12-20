@@ -720,7 +720,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "last_verified": null}}}})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null}}}})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -751,6 +751,12 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
         "https://app.test/?faucet=young&before=2025-01-01"
     );
     assert!(browser.tokens(&alice).await.is_none());
+    // `/status` counts it as young, and as verified: the provider worked.
+    let github = &browser.status().await["sign_ins"]["providers"]["github"];
+    assert_eq!(
+        (&github["young"], &github["verified"]),
+        (&1.into(), &1.into())
+    );
     // A provider that refuses the user info fails the sign-in (its status
     // and error body go to the log), with nothing put on record.
     assert_eq!(
@@ -1371,7 +1377,7 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     assert_eq!(
         status["providers"],
         serde_json::json!({
-            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "last_verified": null}
+            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null}
         })
     );
 
@@ -1433,8 +1439,9 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
 /// with the provider) with nothing put on record, and enrols
 /// once it has enough; a count GitHub will not give fails the sign-in. No
 /// query is made for a young account or one already enrolled. `/status`
-/// counts each turned away as `inactive` and `verified`, and each whose count
-/// failed as `failed`, not `verified`.
+/// counts each turned away as `inactive` and `verified`, a young one as
+/// `young` and `verified`, and each whose count failed as `failed`, not
+/// `verified`.
 #[tokio::test]
 async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-prior-{}", std::process::id()));
@@ -1491,14 +1498,14 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
             .filter(|(asker, _)| *asker == user)
             .count()
     };
-    let counted = |verified: u64, failed: u64, inactive: u64| {
+    let counted = |verified: u64, failed: u64, inactive: u64, young: u64| {
         let browser = browser.clone();
         async move {
             let mut github = browser.status().await["sign_ins"]["providers"]["github"].clone();
             github.as_object_mut().unwrap().remove("last_verified");
             assert_eq!(
                 github,
-                serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive})
+                serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive, "young": young})
             );
         }
     };
@@ -1522,7 +1529,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
     );
     assert_eq!(browser.join(&kay, 1).await, inactive);
     assert!(browser.tokens(&kay).await.is_none());
-    counted(2, 0, 2).await;
+    counted(2, 0, 2, 0).await;
 
     // The query asked with the account's token: one collection a span of
     // at most a year, from the day the account was made (2020-01-01) to the
@@ -1580,7 +1587,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         let wallet = wallet(&nodes.network).await;
         assert_eq!(browser.join(&wallet, user).await, issued, "{counts:?}");
     }
-    counted(6, 0, 2).await;
+    counted(6, 0, 2, 0).await;
 
     // Enrolled already: not counted again, with the same wallet or another.
     let before = asked(1);
@@ -1598,7 +1605,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         format!("https://app.test/?faucet=young&before={cutoff}")
     );
     assert_eq!(asked(YOUNG), 0);
-    counted(9, 0, 2).await;
+    counted(9, 0, 2, 1).await;
 
     // GitHub answers errors, or refuses: failed, counted as failed and not
     // verified, with nothing on record.
@@ -1613,7 +1620,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         assert!(browser.tokens(&wallet).await.is_none());
         assert_eq!(asked(user), 1);
     }
-    counted(9, 2, 2).await;
+    counted(9, 2, 2, 1).await;
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

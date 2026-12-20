@@ -5046,8 +5046,10 @@ minutes.
 **Account age.** With `[faucet] created_before`, an account must have been
 made before that date to sign in. The faucet reads the date the provider
 reports, as a UTC day, and turns an account made on or after the cutoff
-away before anything is put on record (`?faucet=young&before=`); a provider
-answer without a date fails the sign-in. A fixed date, unlike a minimum
+away before anything is put on record (`?faucet=young&before=`), which the
+faucet's `/status` counts by provider as `young` (and `verified`), in memory
+only, with no handle or id, so an operator sees how many sign-ins the
+cutoff turns away; a provider answer without a date fails the sign-in. A fixed date, unlike a minimum
 age, cannot be met by waiting: an account made once the campaign is known
 is never paid. It does not stop someone who already holds many older
 accounts, or buys them. The faucet offers only providers whose user info
