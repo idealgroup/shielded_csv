@@ -725,7 +725,7 @@ Open http://localhost:3000. `client/network.json` points the wallet at that node
 
 Anonymous onboarding metrics are off unless `client/network.json` has a `metrics` key, the URL of a wallet server's `/metrics` (`https://example.org/metrics`); the checked-in file has none, so local and self-hosted builds send nothing, and only [the deploy](#deploy) sets it, to the demo host's own server. With it, the app (`client/src/metrics.js`) sends a bare `POST <metrics>/<milestone>`, with no body, the first time the wallet in this browser reaches each of four milestones: `wallet_created` (Create, or a gift link that made the wallet), `first_coin_received` (a coin credited from a courier or a proof file), `first_payment_sent` (a payment of its own on-chain) and `backup_restored` (the 12 words restored a wallet from its backup). A flag per milestone in `localStorage` (`glass_metric_<milestone>`) keeps each to once, so clearing the site's data counts them again. Nothing else is sent: no wallet id, address, amount, courier or time. A failed request is not retried and never touches the wallet. They go to the wallet server, not a courier, since a wallet may use another courier or none.
 
-`server.js` answers `POST /metrics/<milestone>` for those four names only (404 for any other) with 204, ignoring any body and keeping no address or header, and adds one to that milestone's count for the day (UTC). Milestone posts are limited per client by their own [request budget](#request-budgets), 20 at once and then 20 an hour per address: one past it is answered `429` and not counted, and the app does not send it again. `GET /metrics` returns the counts, `{ "2026-11-05": { "wallet_created": 3, … } }`. They are saved to `METRICS_FILE` (default `metrics.json` in the working directory) at most once a second after a count and when the server stops (SIGTERM or SIGINT), through a temporary file renamed over it, and loaded at start; a file that cannot be read or does not hold a JSON object starts the counts afresh. The counts are public to anyone who can reach the server, as is what they count.
+`server.js` answers `POST /metrics/<milestone>` for those four names only (404 for any other) with 204, ignoring any body and keeping no address or header, and adds one to that milestone's count for the day (UTC). `GET /metrics` returns the counts, `{ "2026-11-05": { "wallet_created": 3, … } }`. They are saved to `METRICS_FILE` (default `metrics.json` in the working directory) at most once a second after a count and when the server stops (SIGTERM or SIGINT), through a temporary file renamed over it, and loaded at start; a file that cannot be read or does not hold a JSON object starts the counts afresh. The counts are public to anyone who can reach the server, as is what they count.
 
 ## Captcha
 
@@ -753,56 +753,6 @@ and challenge creation. A failed initial result also remains cached; retrying
 the listener requires `/welcome-retry` and its captcha. Beyond the bound,
 requests are not remembered. This memory resets on restart; existing wallets recover through `/welcome-retry`, which never
 spends free creates and requires its own captcha exchange on every attempt.
-
-Ahead of all of this, `/create`, `/welcome-retry` and `/welcome-status` are
-covered by the admission [request budget](#request-budgets), so a client
-sending far more of them than a wallet does is told to wait before any
-challenge is made or checked.
-
-## Request budgets
-
-Every request `server.js` receives takes a token from per-client token
-buckets (`requestBudget` in `create-handler.js`), checked as soon as its path is read and before
-any body is read, file looked up or handler run. Each budget counts in two
-tiers, as the captcha's counts do: the client's address (an IPv4 address or
-IPv6 /64) and its network (an IPv4 /24 or IPv6 /48), and a request must fit
-both tiers of every budget that covers it:
-
-| Budget | Covers | Address: burst, refill | Network: burst, refill |
-|---|---|---|---|
-| General | every request | 600, 2 a second | 2400, 8 a second |
-| Admission | `POST /create`, `POST /welcome-retry`, `POST /welcome-status`, `POST /report`, `POST /report/challenge` | 30, 6 a minute | 120, 24 a minute |
-| Milestones | `POST /metrics/<anything>` | 20, 20 an hour | 100, 100 an hour |
-
-A page load takes a few dozen files and a wallet asks for little else, so the
-budgets are far above what a wallet uses. One that does not fit is answered
-`429` with `{ error: "busy", retry_after }` and `Retry-After`, the whole
-seconds until it would fit, the same answer as a spent challenge limit, which
-the app waits out and asks again on creation, retry and lookup; Report an
-issue shows it as too many reports, with the minutes to wait. A browser loading
-a page is answered a short page instead of the JSON, saying the wallet is
-busy, which loads itself again after that many seconds; it runs no script. A refused
-request takes no token from any budget, so a client held back recovers at the
-refill rate, and a request covered by two budgets (a milestone post is
-general and milestones) takes from each only when both fit. The other limits
-(the captcha's levels and challenge limits, the lookup quota, the report caps)
-apply as before to what gets through.
-
-The client's address is read as the captcha reads it: the last entry of
-`X-Forwarded-For` when the request comes from this host and
-`TRUST_PROXY=loopback` is set, the connection's address otherwise. With
-`TRUST_PROXY=loopback`, a request from this host with no usable forwarded
-address is a process here reaching the server directly, and is not limited;
-without it, every peer is limited by its own address, loopback included. The
-buckets are kept in memory only, by an HMAC of the prefix under a key made at
-start and never stored, never the address itself, and reset on restart;
-nothing about a client is logged or written anywhere. Each tier of each
-budget holds at most 50 000 clients; when one is full, buckets that have
-refilled to their burst are dropped (at most once a minute), and a client
-there is still no room for is not limited at that tier. That differs from the
-challenge limits, where such clients share one bucket: shared here, it would
-refuse page loads to every new visitor. `REQUEST_LIMITS=off` in the
-environment turns the budgets off; any other value, or none, leaves them on.
 
 ## Report an issue
 
