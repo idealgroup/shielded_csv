@@ -7,7 +7,7 @@ import vm from "node:vm";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
-import { createGetCoinsAction, createFaucetActions, createTokenStore, dailyClaimsOff, discoverFaucetActions, inspectFaucetPayment, windowOf } from "../client/src/get-coins.js";
+import { createGetCoinsAction, createFaucetActions, createTokenStore, dailyClaimsOff, discoverFaucetActions, inspectFaucetPayment, readFaucetStatus, windowOf } from "../client/src/get-coins.js";
 import { faucetAskIsUncertain } from "../client/src/faucet-attempts.js";
 import * as faucetAsks from "../client/src/faucet-asks.js";
 
@@ -116,6 +116,24 @@ test("payment inspection refuses incomplete targets and unavailable legacy endpo
   }
   mock.method(globalThis, "fetch", async () => ({ ok: false, status: 404 }));
   await assert.rejects(inspectFaucetPayment("saved-request"), /status service/);
+});
+
+test("a status read says whether the welcome is queued, only as the faucet says it", async ({ mock }) => {
+  const coin = "ab".repeat(32);
+  for (const [value, expected] of [
+    [{ payment_coins: [], queued: true }, { payment_coins: [], queued: true }],
+    [{ payment_coins: [coin.toUpperCase()], queued: false }, { payment_coins: [coin], queued: false }],
+    // An older faucet says nothing of the queue; anything not a boolean is dropped.
+    [{ payment_coins: [] }, { payment_coins: [] }],
+    [{ payment_coins: [], queued: 1 }, { payment_coins: [] }],
+    [{ queued: "true", payment_coins: ["bad"] }, {}],
+  ]) {
+    mock.method(globalThis, "fetch", async () => ({ ok: true, json: async () => value }));
+    assert.deepEqual(await readFaucetStatus("saved-request"), expected);
+    mock.restoreAll();
+  }
+  mock.method(globalThis, "fetch", async () => ({ ok: false, status: 503 }));
+  await assert.rejects(readFaucetStatus("saved-request"), /status service/);
 });
 function deferred() {
   let resolve;
@@ -371,9 +389,22 @@ test("a queued ask whose payment has not arrived says so", () => {
   const fresh = pane({ offers: welcomeOnly, askedAgo: "just now", ask: { state: "queued", amount: 5, created: new Date().toISOString() } });
   assert.match(fresh, /Its payment may still arrive/);
   assert.doesNotMatch(fresh, /arrived yet/);
-  const old = pane({ offers: welcomeOnly, askedAgo: "5 min ago", ask: { state: "queued", amount: 5, created: new Date(Date.now() - 5 * 60_000).toISOString() } });
+  const ask = (minutes, attempt) => ({ state: "queued", amount: 5, attempt, request: "pane-request", created: new Date(Date.now() - minutes * 60_000).toISOString() });
+  const old = pane({ offers: welcomeOnly, askedAgo: "5 min ago", ask: ask(5, "pane-old") });
   assert.match(old, /The payment hasn(&#x27;|')t arrived yet\. Retry to ask the faucet again\./);
   assert.deepEqual(buttons(old), ["Retry welcome"]);
+  // A welcome the faucet says it holds for a batch, or one it is being
+  // asked about, is not yet stalled at five minutes; held, it is at twenty.
+  for (const check of ["held", "checking"]) {
+    const waiting = ask(5, `pane-${check}`);
+    faucetAsks.noteFaucetAskCheck(waiting, check);
+    const html = pane({ offers: welcomeOnly, askedAgo: "5 min ago", ask: waiting });
+    assert.match(html, /Its payment may still arrive/, check);
+    assert.doesNotMatch(html, /arrived yet/, check);
+  }
+  const late = ask(25, "pane-late");
+  faucetAsks.noteFaucetAskCheck(late, "held");
+  assert.match(pane({ offers: welcomeOnly, askedAgo: "25 min ago", ask: late }), /arrived yet/);
   // After the wallet's own retry nothing more happens by itself, so it says so at once.
   const spent = pane({ offers: welcomeOnly, askedAgo: "just now", ask: { state: "queued", auto: true, amount: 5, created: new Date().toISOString() } });
   assert.match(spent, /arrived yet/);

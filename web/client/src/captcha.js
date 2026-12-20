@@ -2,7 +2,8 @@
 // wallet server's `/create`, see server.js), a new wallet asks it first;
 // past a client's first, it answers with an ALTCHA proof-of-work challenge
 // whose work doubles with each further wallet (create-handler.js), solved
-// here in workers (captcha-worker.js) and sent back. A speed bump only: `mint` is unbacked
+// here in workers (captcha-worker.js) and sent back; with a faucet, a client
+// past its caps on new welcomes is refused (`limit`). A speed bump only: `mint` is unbacked
 // demo issuance any other client can call, and a script solves the
 // challenge as well as this page.
 //
@@ -33,6 +34,8 @@ const WELCOME_FAILURES = {
   empty: "The faucet has no coins available for a new welcome. Wait for it to be refilled.",
   full: "The faucet queue is full. Wait for a slot to become available.",
   unavailable: "The faucet is unavailable. Try again after it reconnects.",
+  // The app server's own refusal: the client is at its caps (create-handler.js).
+  limit: "Too many new wallets from this network. Try again later.",
 };
 
 function welcomeFailure(reason) {

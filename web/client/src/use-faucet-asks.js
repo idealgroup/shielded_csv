@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as wallet from "./client-wallet.js";
 import { CAPTCHA, WELCOME_STATUS, retryWelcome, solve, welcome } from "./captcha.js";
 import { readFaucetOutcome } from "./faucet.jsx";
-import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetAskUnanswered, faucetPaymentIds, sameFaucetAsk } from "./faucet-asks.js";
+import { STALLED, WELCOME_CHECK_AHEAD, WELCOME_STALLED, faucetAdmissionPatch, faucetAskCheck, faucetAskPayment, faucetAskUnanswered, faucetAskWait, faucetPaymentIds, noteFaucetAskCheck, sameFaucetAsk, subscribeFaucetAskChecks } from "./faucet-asks.js";
 
-export { STALLED };
+export { STALLED, WELCOME_STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
-import { createFaucetActions, createTokenStore, inspectFaucetPayment, windowOf } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, inspectFaucetPayment, readFaucetStatus, windowOf } from "./get-coins.js";
 import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { pendingFaucetLogin } from "./faucet-tab.js";
 
@@ -796,11 +796,49 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   const askAgain = useRef(onAsk);
   askAgain.current = onAsk;
   const stalledKey = stalledWelcome && autoKey(stalledWelcome);
+  const [checkRevision, setCheckRevision] = useState(0);
+  useLayoutEffect(() => subscribeFaucetAskChecks(() => setCheckRevision((count) => count + 1)), []);
+
+  // Before that welcome's wait is up, ask the faucet once, read-only,
+  // whether it still has the welcome queued: it may hold welcomes to pay
+  // them together on one sigil. Queued and unpaid, the ask is held and
+  // waits [`WELCOME_STALLED`] from when it was asked; anything else (not
+  // queued, already paid, no answer, an older faucet that does not say)
+  // leaves it the usual [`STALLED`]. A layout effect, so after a reload a
+  // check is under way before the ask is first shown, not after it has
+  // read as stalled. What it found is kept in memory only.
+  useLayoutEffect(() => {
+    const ask = stalledWelcome;
+    if (ask?.state !== "queued" || ask.auto || faucetAskCheck(ask)) return;
+    const created = Date.parse(ask.created);
+    if (Number.isNaN(created) || Date.now() - created >= WELCOME_STALLED) return;
+    let timer = null;
+    const check = () => {
+      timer = null;
+      if (faucetAskCheck(ask)) return;
+      noteFaucetAskCheck(ask, "checking");
+      readFaucetStatus(ask.request, WELCOME_STATUS, solve).then(
+        (status) => noteFaucetAskCheck(ask, status.queued === true && !status.payment_coins?.length ? "held" : "checked"),
+        () => noteFaucetAskCheck(ask, "checked"));
+    };
+    const wait = created + STALLED - WELCOME_CHECK_AHEAD - Date.now();
+    if (wait <= 0) check();
+    else timer = setTimeout(check, wait);
+    return () => { if (timer !== null) clearTimeout(timer); };
+  }, [stalledKey, stalledWelcome?.state, stalledWelcome?.auto]);
+
   useEffect(() => {
     if (stalledWelcome?.state !== "queued" || stalledWelcome.auto || !coordinationAvailable || !offers.welcome) return;
     if (autoTried.current.has(stalledKey)) return;
+    // While its check is under way, or the faucet holds it, the wait is the
+    // longer one; this is set again for what the check finds.
+    const ask = stalledWelcome;
+    const wait = faucetAskWait(ask);
     let timer, active = true;
     const due = async () => {
+      // A check begun or ended, or a hold found, since this was set: it is
+      // set again for that.
+      if (faucetAskWait(ask) !== wait) return;
       // Behind a submission under way, here or in another tab: look again
       // shortly rather than drop the one try. That includes a try that
       // found the lock held when this tab had not yet seen it taken.
@@ -809,10 +847,10 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       if (!submitting.current && !live.current.busy) await askAgain.current({ auto: true });
       if (active && !autoTried.current.has(stalledKey)) timer = setTimeout(due, 5_000);
     };
-    const created = Date.parse(stalledWelcome.created);
-    timer = setTimeout(due, Math.max(0, (Number.isNaN(created) ? Date.now() : created) + STALLED - Date.now()));
+    const created = Date.parse(ask.created);
+    timer = setTimeout(due, Math.max(0, (Number.isNaN(created) ? Date.now() : created) + wait - Date.now()));
     return () => { active = false; clearTimeout(timer); };
-  }, [stalledKey, stalledWelcome?.state, stalledWelcome?.auto, coordinationAvailable, offers.welcome]);
+  }, [stalledKey, stalledWelcome?.state, stalledWelcome?.auto, coordinationAvailable, offers.welcome, checkRevision]);
 
   // A separate faucet page reports only the public OAuth outcome. The saved
   // attempt and current wallet binding remain authoritative in this tab.

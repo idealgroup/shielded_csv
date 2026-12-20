@@ -45,7 +45,7 @@ import { REPORT, ReportPage, ReportScreen, useReportStatus } from "./report.jsx"
 import { GATED, WELCOME_RETRY, askCreate, solve } from "./captcha.js";
 import { useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
-import { faucetAskStalled } from "./faucet-asks.js";
+import { faucetAskHeld, faucetAskStalled } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
@@ -7834,7 +7834,9 @@ function requestRow(entry, { status, onShow }) {
 // Retry, when it never got there. Queued asks and recovery requests stay
 // retryable: the faucet can lose an unpaid queue or stop proof delivery.
 // A queued ask whose payment has not arrived after a few minutes reads
-// No payment yet rather than Queued, so a stalled ask does not look fine.
+// No payment yet rather than Queued, so a stalled ask does not look fine;
+// a welcome the faucet says it still holds in its queue, to pay in a
+// batch, waits longer and says so (`faucetAskHeld`).
 // What the state means is in the expansion, above Retry. A row with nothing
 // to retry opens only where it has something to say that its state on the
 // right does not: why it failed, or why this browser cannot submit.
@@ -7865,7 +7867,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, pi
         {failed && entry.note && <span className={`${note} text-red-600 dark:text-red-400`}>{entry.note}</span>}
         {interrupted && <span className={note}>Retry checks the same request; its payment may still arrive.</span>}
         {restart && <span className={note}>Ask again to continue.</span>}
-        {queued && <span className={note}>{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
+        {queued && <span className={note}>{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : faucetAskHeld(entry) ? "Welcomes are paid in batches and can take up to about 15 minutes. Retry if it does not arrive; an earlier payment may still arrive." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
       </>
     ),
     actions: retryable ? <ActivityAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} /> : null,

@@ -152,12 +152,14 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
   storage: rawStorage = dom.window.localStorage, tabSession = session(), navigationType = "navigate", wallet = {}, offered = offers,
   failInitialWrite = false, deferActivation = false, locks = locksFor(rawStorage), owner = "wallet-a", network = ["test-chain", "publisher", "validator", "sequencer"],
   inspect = async () => { throw new Error("Faucet status is unavailable"); },
+  // The faucet's read-only answer for a queued welcome's check.
+  status = async () => { throw new Error("Faucet status is unavailable"); },
   // By default the faucet has every sign-in's token requests on record, so
   // a sign-in that returns goes on to be paid.
   api = faucetApi({ recorded: ["ask:github:3", "ask:x:3"] }), tokenStorage = session() } = {}) {
   const priorFetch = globalThis.fetch;
   globalThis.fetch = api.fetch;
-  const submitted = [], navigations = [], welcomeUpdates = [], inspected = [];
+  const submitted = [], navigations = [], welcomeUpdates = [], inspected = [], checked = [];
   // The faucet page's sign-in: the login address it would open, after the
   // ask is saved.
   const navigate = (url) => {
@@ -299,6 +301,9 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       if (name.includes("get-coins")) return { inspectFaucetPayment: async (request, _url, solve) => {
         assert.equal(typeof solve, "function", "the hook must supply its existing captcha worker solver");
         inspected.push(request); return inspect(request);
+      }, readFaucetStatus: async (request, _url, solve) => {
+        assert.equal(typeof solve, "function", "the hook must supply its existing captcha worker solver");
+        checked.push(request); return status(request);
       }, createTokenStore, windowOf, createFaucetActions: (options) => createFaucetActions({
         ...options,
         request: async () => {
@@ -375,7 +380,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       await act(async () => { await result.done; await tick(); });
       return result.error;
     },
-    state: () => current, submitted, navigations, welcomeUpdates, inspected, storage, rawStorage, tabSession, metadata,
+    state: () => current, submitted, navigations, welcomeUpdates, inspected, checked, storage, rawStorage, tabSession, metadata,
     api, tokenStorage, missingRequests: missing,
     async settle() { await act(async () => { await tick(); await tick(); await tick(); }); },
     context: () => boundContext,
@@ -3002,7 +3007,7 @@ test("a claim or a sign-in that never came back is not taken up by itself", asyn
 
 const queuedRow = (overrides = {}) => ({
   faucet: true, request, address, attempt: "stalled", state: "queued", amount: 5, provider: null, before: [],
-  to: "Faucet", memo: "", paid: 0, created: new Date(Date.now() - 10 * 60_000).toISOString(), ...overrides,
+  to: "Faucet", memo: "", paid: 0, created: new Date(Date.now() - 30 * 60_000).toISOString(), ...overrides,
 });
 
 test("a queued ask whose payment has not arrived is asked again once, by itself", async () => {
@@ -3025,18 +3030,65 @@ test("a queued ask whose payment has not arrived is asked again once, by itself"
   } finally { await app.close(); }
 });
 
-test("an ask just queued waits three minutes before it is asked again", async () => {
+test("a welcome ask is stalled after three minutes, or twenty while the faucet holds it", () => {
+  const now = Date.parse("2026-12-19T12:00:00Z");
+  let n = 0;
+  const ask = (minutes, overrides = {}) => ({ state: "queued", provider: null, attempt: `stall-${++n}`, request,
+    created: new Date(now - minutes * 60_000).toISOString(), ...overrides });
+  assert.equal(helpers.WELCOME_STALLED, 20 * 60_000);
+  assert.equal(helpers.STALLED, 3 * 60_000);
+  // Not asked about, or found lost or paid: three minutes, as any ask.
+  assert.equal(helpers.faucetAskStalled(ask(2), now), false);
+  assert.equal(helpers.faucetAskStalled(ask(3), now), true);
+  const lost = ask(3);
+  helpers.noteFaucetAskCheck(lost, "checked");
+  assert.equal(helpers.faucetAskStalled(lost, now), true);
+  assert.equal(helpers.faucetAskHeld(lost), false);
+  // Being asked about, it does not read as stalled meanwhile.
+  const checking = ask(5);
+  helpers.noteFaucetAskCheck(checking, "checking");
+  assert.equal(helpers.faucetAskStalled(checking, now), false);
+  assert.equal(helpers.faucetAskHeld(checking), false);
+  // Held in the faucet's queue: twenty minutes from when it was asked.
+  for (const [minutes, stalled] of [[5, false], [15, false], [20, true]]) {
+    const held = ask(minutes);
+    helpers.noteFaucetAskCheck(held, "held");
+    assert.equal(helpers.faucetAskHeld(held), true);
+    assert.equal(helpers.faucetAskStalled(held, now), stalled, `held ${minutes} min`);
+  }
+  // A sign-in's ask and a claim are not asked about.
+  for (const extra of [{ provider: "github" }, { provider: "github", claim: true }]) {
+    const signIn = ask(3, extra);
+    helpers.noteFaucetAskCheck(signIn, "held");
+    assert.equal(helpers.faucetAskStalled(ask(2, extra), now), false);
+    assert.equal(helpers.faucetAskStalled(signIn, now), true);
+    assert.equal(helpers.faucetAskHeld(signIn), false);
+  }
+  // The wallet's own retry spent, a welcome is stalled at once, as before.
+  assert.equal(helpers.faucetAskStalled(ask(0, { auto: true }), now), true);
+  assert.equal(helpers.faucetAskStalled(ask(30, { state: "recovering" }), now), false);
+});
+
+test("a welcome the faucet still has queued is held, and asked again after twenty minutes", async () => {
   dom.window.localStorage.clear();
-  const app = await harness({ rows: [queuedRow({ created: new Date().toISOString() })], submit: async () => receipt("pending") });
+  const app = await harness({ rows: [queuedRow({ attempt: "held-welcome", created: new Date().toISOString() })],
+    status: async () => ({ payment_coins: [], queued: true }), submit: async () => receipt("pending") });
   try {
-    await app.elapse(2 * 60_000);
-    assert.equal(app.submitted.length, 0);
-    assert.ok(app.waiting().some((delay) => delay > 2 * 60_000 && delay <= 3 * 60_000));
-    // The faucet still has it queued: it stays queued, and is left alone.
+    // Nothing is checked until the three minutes are nearly up.
+    assert.deepEqual(app.checked, []);
+    assert.ok(app.waiting().some((delay) => delay > helpers.STALLED - helpers.WELCOME_CHECK_AHEAD - 1_000 && delay <= helpers.STALLED - helpers.WELCOME_CHECK_AHEAD));
     await app.elapse(3 * 60_000);
+    assert.deepEqual(app.checked, [request], "the faucet is asked once");
+    assert.equal(helpers.faucetAskHeld(app.state().ask), true);
+    assert.equal(app.submitted.length, 0, "a held welcome is not asked again at three minutes");
+    // Asked again, once, at twenty minutes; the faucet is not polled meanwhile.
+    await app.elapse(15 * 60_000);
+    assert.equal(app.submitted.length, 0);
+    assert.ok(app.waiting().some((delay) => delay > 15 * 60_000 && delay <= 20 * 60_000));
+    await app.elapse(20 * 60_000);
     assert.equal(app.submitted.length, 1);
-    assert.equal(app.state().ask.state, "queued");
-    assert.equal(app.state().ask.auto, true);
+    assert.deepEqual([app.state().ask.state, app.state().ask.auto], ["queued", true]);
+    assert.deepEqual(app.checked, [request]);
     await app.elapse(60 * 60_000);
     assert.equal(app.submitted.length, 1);
     // A manual retry keeps the mark, so it does not earn another automatic one.
@@ -3045,16 +3097,68 @@ test("an ask just queued waits three minutes before it is asked again", async ()
     assert.deepEqual([app.state().ask.state, app.state().ask.auto], ["queued", true]);
     await app.elapse(60 * 60_000);
     assert.equal(app.submitted.length, 2);
-    // A payment that arrives first leaves nothing to ask again.
+    assert.deepEqual(app.checked, [request], "an ask already asked again is not checked");
   } finally { await app.close(); }
+  // A payment that arrives first leaves nothing to ask again.
   dom.window.localStorage.clear();
-  const paid = await harness({ rows: [queuedRow({ created: new Date().toISOString() })] });
+  const paid = await harness({ rows: [queuedRow({ attempt: "held-paid", created: new Date().toISOString() })],
+    status: async () => ({ payment_coins: [], queued: true }) });
   try {
     await paid.history(received());
     assert.equal(paid.state().ask, null);
     await paid.elapse(60 * 60_000);
     assert.equal(paid.submitted.length, 0);
   } finally { await paid.close(); }
+});
+
+test("a welcome the faucet lost, paid, or cannot say of, is asked again at three minutes", async () => {
+  const coin = "ab".repeat(32);
+  for (const [name, status] of [
+    ["lost", async () => ({ payment_coins: [], queued: false })],
+    ["paid", async () => ({ payment_coins: [coin], queued: false })],
+    ["paid while queued", async () => ({ payment_coins: [coin], queued: true })],
+    ["older faucet", async () => ({ payment_coins: [] })],
+    ["unavailable", async () => { throw new Error("Faucet status is unavailable"); }],
+  ]) {
+    dom.window.localStorage.clear();
+    const app = await harness({ rows: [queuedRow({ attempt: `checked-${name}`, created: new Date().toISOString() })],
+      status, submit: async () => receipt("pending") });
+    try {
+      await app.elapse(2 * 60_000);
+      assert.equal(app.submitted.length, 0, name);
+      await app.elapse(3 * 60_000);
+      assert.deepEqual(app.checked, [request], name);
+      assert.equal(helpers.faucetAskHeld(app.state().ask), false, name);
+      // Its wait is still the three minutes (the clock here stands still).
+      assert.ok(app.waiting().some((delay) => delay > 2 * 60_000 && delay <= 3 * 60_000), name);
+      await app.elapse(3 * 60_000);
+      assert.equal(app.submitted.length, 1, `${name}: asked again at three minutes`);
+      assert.equal(app.state().ask.auto, true, name);
+    } finally { await app.close(); }
+  }
+});
+
+test("a welcome found past its three minutes, as after a reload, is checked before it is asked again", async () => {
+  dom.window.localStorage.clear();
+  let answer;
+  const app = await harness({ rows: [queuedRow({ attempt: "reloaded-welcome", created: new Date(Date.now() - 10 * 60_000).toISOString() })],
+    status: () => new Promise((resolve) => { answer = resolve; }), submit: async () => receipt("pending") });
+  try {
+    // The check began as the ask was first shown: it never read as stalled.
+    assert.deepEqual(app.checked, [request]);
+    assert.equal(helpers.faucetAskStalled(app.state().ask), false);
+    await app.elapse(5 * 60_000);
+    assert.equal(app.submitted.length, 0, "nothing is asked again while the check is under way");
+    await app.settle();
+    answer({ payment_coins: [], queued: true });
+    await app.settle();
+    assert.equal(helpers.faucetAskHeld(app.state().ask), true);
+    assert.equal(helpers.faucetAskStalled(app.state().ask), false);
+    // Twenty minutes from when it was asked, ten of them gone.
+    assert.ok(app.waiting().some((delay) => delay > 9 * 60_000 && delay <= 10 * 60_000));
+    await app.elapse(10 * 60_000);
+    assert.equal(app.submitted.length, 1);
+  } finally { await app.close(); }
 });
 
 test("a stalled sign-in's ask is not asked again by itself", async () => {

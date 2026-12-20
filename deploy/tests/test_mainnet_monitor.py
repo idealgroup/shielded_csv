@@ -74,6 +74,22 @@ class Fake:
         # None: a faucet released before them, which gives none.
         self.sign_ins = None
         self.sign_ins_since = 1000
+        # The wallet server's /metrics/admission (/w/metrics/admission): the
+        # last whole hour's counts, and how far into it the server started
+        # (None: before it).
+        self.admission = {'requests': 40, 'welcomed': 12, 'refused': 2, 'challenged': 20,
+                          'top_network_share': 0.2}
+        self.admission_started = None
+
+    def admission_answer(self):
+        def iso(seconds):
+            return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(seconds))
+        hour = int(time.time()) // 3600 * 3600
+        since = hour - 3600 + (self.admission_started or 0)
+        return {'hour': iso(hour),
+                'current': {'since': iso(hour), 'requests': 1, 'welcomed': 1, 'refused': 0,
+                            'challenged': 0, 'top_network_share': 1},
+                'previous': {'since': iso(since), **self.admission}}
 
     def set_blocks(self, states):
         """states[i] is ledger block i + first's state."""
@@ -171,6 +187,8 @@ def handler(fake):
                                'last_verified': fake.sign_ins_since if counts[0] else None}
                         for name, counts in fake.sign_ins.items()}}
                 return self.answer(200, status)
+            if path == '/w/metrics/admission':
+                return self.answer(200, fake.admission_answer())
             if path == '/x/pending':
                 return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
                                          'in_flight': None, 'additional_in_flight': [],
@@ -275,6 +293,7 @@ class MainnetMonitor(unittest.TestCase):
             'MONITOR_EXPLORER_URL': f'{base}/x',
             'MONITOR_METRICS_URL': f'{base}/m/bitcoin',
             'MONITOR_FAUCET_URL': f'{base}/f',
+            'MONITOR_ADMISSION_URL': f'{base}/w/metrics/admission',
             'MONITOR_TIMEOUT_SECONDS': '5',
             'MONITOR_WEBHOOK_URL': f'{base}/hook/{SECRET}',
             'STATE_DIRECTORY': str(self.state),
@@ -299,11 +318,21 @@ class MainnetMonitor(unittest.TestCase):
         return posts[0] if posts else None
 
     def test_all_healthy_sends_nothing(self):
+        self.fake.sign_ins = {'github': (0, 0, 0), 'x': (0, 0, 0)}
         result = self.run_monitor()
         self.assertEqual(self.fake.posts, [])
         self.assertNotIn('FAIL', result.stdout)
         for key in ['endpoint', 'bitcoind', 'balance', 'explorer', 'scan lag', 'sequencing',
-                    'validator', 'unconfirmed']:
+                    'validator', 'unconfirmed', 'admission', 'welcome caps', 'welcome network']:
+            self.assertIn(f'ok   {key}', result.stdout)
+        for provider in ['github', 'x']:
+            self.assertIn(f'skip sign-in {provider}: not judged this run: no two readings of its '
+                          'counters yet', result.stdout)
+        self.assertIn("skip welcome rate: not judged this run: no reading of the faucet's welcomes "
+                      'from an hour ago yet', result.stdout)
+        result = self.run_monitor()
+        self.assertEqual(self.fake.posts, [])
+        for key in ['sign-in github', 'sign-in x']:
             self.assertIn(f'ok   {key}', result.stdout)
         self.assertTrue((self.state / 'state.json').exists())
         self.assertEqual(self.fake.blocks_requests, 0, '/blocks is never read')
@@ -1598,6 +1627,206 @@ class MainnetMonitor(unittest.TestCase):
         self.run_monitor()
         self.digest_due()
         self.assertIn('X sign-ins: 1 verified, 0 failed, 0 cancelled; ', self.sent())
+
+    def test_refusals_at_the_caps_alert_and_resolve(self):
+        self.fake.admission.update(refused=20, requests=90, welcomed=30)
+        text = self.sent()
+        self.assertRegex(text, r'\[test net\] ALERT welcome caps: the wallet server refused 20 welcome '
+                               r'requests at their per-client caps in the hour \d\d:00-\d\d:00 UTC '
+                               r'\(90 requests, 30 new welcomes; alert at 20\): ')
+        self.assertIn("The caps and the faucet's welcome sigil budget already limit what it is paid",
+                      text)
+        self.assertNotIn('welcome network', text)
+        self.assertIsNone(self.sent(), 'the same hour does not alert again')
+        self.fake.admission['refused'] = 19
+        self.assertIn('RESOLVED welcome caps', self.sent())
+        # The threshold comes from the environment; 0 turns the check off,
+        # which drops its record without a message.
+        self.fake.admission['refused'] = 40
+        self.assertIsNone(self.sent(MONITOR_WELCOME_REFUSED_MAX='41'))
+        self.assertIn('ALERT welcome caps', self.sent())
+        result = self.run_monitor('--dry-run', MONITOR_WELCOME_REFUSED_MAX='0')
+        self.assertNotIn('welcome caps', result.stdout)
+        self.assertIsNone(self.sent(MONITOR_WELCOME_REFUSED_MAX='0'))
+        self.assertNotIn('welcome caps', json.loads((self.state / 'state.json').read_text())['checks'])
+        self.assertIn('ALERT welcome caps', self.sent(), 'turned on again, it alerts afresh')
+
+    def test_one_network_making_most_requests_alerts(self):
+        self.fake.admission.update(requests=30, top_network_share=0.5)
+        text = self.sent()
+        self.assertRegex(text, r'ALERT welcome network: 50% of the 30 welcome requests in the hour '
+                               r'\d\d:00-\d\d:00 UTC came from one network \(an IPv4 /24 or IPv6 /48; '
+                               r'alert at 50% of 30 or more\), with 12 new welcomes and 2 refused')
+        self.assertIn('the server keeps no address to name it by', text)
+        # Below the minimum of requests a dominant network is no alert.
+        self.fake.admission.update(requests=29, top_network_share=1)
+        self.assertIn('RESOLVED welcome network', self.sent())
+        self.assertIsNone(self.sent(MONITOR_WELCOME_NETWORK_MIN_REQUESTS='29',
+                                    MONITOR_WELCOME_NETWORK_SHARE_PERCENT='101'))
+        self.assertIn('ALERT welcome network: 100% of the 29',
+                      self.sent(MONITOR_WELCOME_NETWORK_MIN_REQUESTS='29'))
+        self.fake.admission.update(requests=100, top_network_share=0.49)
+        self.assertIn('RESOLVED welcome network', self.sent())
+
+    def test_an_hour_the_wallet_server_did_not_count_whole_is_not_judged(self):
+        self.fake.admission.update(refused=50, requests=60, top_network_share=0.9)
+        text = self.sent()
+        self.assertIn('ALERT welcome caps', text)
+        self.assertIn('ALERT welcome network', text)
+        # A restart within the hour: its counts are low, but say nothing.
+        self.fake.admission.update(refused=0, requests=0, top_network_share=0)
+        self.fake.admission_started = 600
+        result = self.run_monitor('--dry-run')
+        for key in ['welcome caps', 'welcome network']:
+            self.assertIn(f'skip {key}: not judged this run: the wallet server started within the '
+                          'last hour, which it did not count whole', result.stdout)
+        self.assertIn('ok   admission', result.stdout)
+        self.assertIsNone(self.sent())
+        # So is one in which it did not run at all.
+        self.fake.admission_started = 3600 + 5
+        self.assertIsNone(self.sent())
+        self.fake.admission_started = None
+        text = self.sent()
+        self.assertIn('RESOLVED welcome caps', text)
+        self.assertIn('RESOLVED welcome network', text)
+
+    def test_unreadable_admission_counts_fail_admission_only(self):
+        self.fake.admission['refused'] = 50
+        self.assertIn('ALERT welcome caps', self.sent())
+        self.fake.admission['refused'] = 0
+        answer = self.fake.admission_answer()
+        previous = answer['previous']
+        for bad in [[], {**answer, 'hour': '2026-12-19T10:30:00.000Z'},
+                    {**answer, 'hour': '2026-12-19 10:00:00'},
+                    {**answer, 'hour': '2026-02-30T10:00:00.000Z'},
+                    {**answer, 'previous': {**previous, 'refused': -1}},
+                    {**answer, 'previous': {**previous, 'requests': True}},
+                    {**answer, 'previous': {**previous, 'top_network_share': 1.5}},
+                    {**answer, 'previous': {**previous, 'top_network_share': '0.5'}},
+                    {**answer, 'previous': {**previous, 'since': '2000-01-01T00:00:00.000Z'}},
+                    {k: v for k, v in answer.items() if k != 'current'}]:
+            self.fake.raw['/w/metrics/admission'] = bad
+            result = self.run_monitor('--dry-run')
+            self.assertIn(f'FAIL admission: wallet server admission counts {self.base}/w/metrics/'
+                          'admission answered in the wrong shape', result.stdout, bad)
+            self.assertNotIn('welcome caps', result.stdout, bad)
+            self.assertNotIn('welcome network', result.stdout, bad)
+        del self.fake.raw['/w/metrics/admission']
+        self.fake.down.add('w')
+        text = self.sent()
+        self.assertIn(f'ALERT admission: wallet server admission counts {self.base}/w/metrics/admission '
+                      'unreachable: HTTP 500', text)
+        self.assertNotIn('RESOLVED welcome caps', text)
+        self.fake.down.clear()
+        text = self.sent()
+        self.assertIn('RESOLVED admission', text)
+        self.assertIn('RESOLVED welcome caps', text)
+
+    def test_without_an_admission_url_its_checks_do_not_run(self):
+        self.fake.admission['refused'] = 50
+        self.assertIn('ALERT welcome caps', self.sent())
+        result = self.run_monitor('--dry-run', MONITOR_ADMISSION_URL='')
+        self.assertNotIn('admission', result.stdout)
+        self.assertNotIn('welcome network', result.stdout)
+        # Turned off, its record is dropped without a message.
+        self.assertIsNone(self.sent(MONITOR_ADMISSION_URL=''))
+        self.assertNotIn('welcome caps', json.loads((self.state / 'state.json').read_text())['checks'])
+        self.assertNotIn('welcome caps', self.run_monitor(MONITOR_ADMISSION_URL='').stdout)
+        bad = self.run_monitor(code=2, MONITOR_ADMISSION_URL='file:///etc/passwd')
+        self.assertIn('MONITOR_ADMISSION_URL', bad.stderr)
+
+    def welcomes(self, readings=None):
+        """The welcome rate check's readings as [seconds ago, welcomed];
+        given `readings` in that form, they replace the saved ones first."""
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        now = int(time.time())
+        if readings is not None:
+            state['welcomes'] = [[now - ago, welcomed] for ago, welcomed in readings]
+            path.write_text(json.dumps(state))
+        return [[now - taken, welcomed] for taken, welcomed in state['welcomes']]
+
+    def test_welcomes_paid_fast_alert_from_the_faucet_alone(self):
+        env = {'MONITOR_ADMISSION_URL': ''}
+        self.assertIsNone(self.sent(**env), 'the first reading only starts counting')
+        self.welcomes([[1800, 20]])
+        self.fake.welcomed += 2 * 100
+        self.assertIn("skip welcome rate: not judged this run: no reading of the faucet's welcomes "
+                      'from an hour ago yet', self.run_monitor('--dry-run', **env).stdout)
+        # 60 new welcomes (of 2 units each) since the oldest reading within
+        # the hour; the one before it is not counted.
+        self.welcomes([[3900, 0], [3300, 20]])
+        self.fake.welcomed = 20 + 2 * 60
+        text = self.sent(**env)
+        self.assertIn('ALERT welcome rate: the faucet paid 60 new welcomes in the last 55 min '
+                      '(alert at 60 in an hour): more than usual, as from a farm spread over many '
+                      'addresses, which per-client caps do not see.', text)
+        self.assertIn("The faucet's welcome sigil budget already bounds", text)
+        self.assertIsNone(self.sent(**env), 'still failing, not repeated yet')
+        # An hour on with none paid since, it resolves.
+        self.welcomes([[3900, 20], [3300, 140]])
+        self.assertIn('RESOLVED welcome rate', self.sent(**env))
+        # 59 is under the threshold, which comes from the environment.
+        self.welcomes([[3900, 140], [3300, 140]])
+        self.fake.welcomed = 140 + 2 * 59
+        self.assertIsNone(self.sent(**env))
+        self.welcomes([[3900, 140], [3300, 140]])
+        self.assertIsNone(self.sent(MONITOR_WELCOMES_PER_HOUR_MAX='60', **env))
+        self.welcomes([[3900, 140], [3300, 140]])
+        self.assertIn('ALERT welcome rate: the faucet paid 59 new welcomes',
+                      self.sent(MONITOR_WELCOMES_PER_HOUR_MAX='59', **env))
+        # Readings older than two hours are dropped.
+        self.welcomes([[8000, 0], [3300, 140]])
+        self.run_monitor('--dry-run', **env)
+        self.run_monitor(**env)
+        self.assertEqual([welcomed for _, welcomed in self.welcomes()], [140, 258])
+
+    def test_welcome_rate_skips_a_faucet_it_cannot_read_and_restarts_on_a_new_network(self):
+        self.run_monitor()
+        self.welcomes([[3900, 20], [3300, 20]])
+        self.fake.welcomed = 20 + 2 * 70
+        self.assertIn('ALERT welcome rate', self.sent())
+        for fault in ['down', 'missing']:
+            if fault == 'down':
+                self.fake.down.add('f')
+            else:
+                self.fake.raw['/f/status'] = {'amount': 230, 'welcome_amount': 0, 'welcomed': 5}
+            self.welcomes([[3900, 20], [3300, 20]])
+            result = self.run_monitor('--dry-run')
+            self.assertIn('skip welcome rate: not judged this run: the faucet', result.stdout, fault)
+            self.assertIsNone(self.sent(), fault)
+            self.fake.down.clear()
+            self.fake.raw.clear()
+        # A new network's faucet starts from fewer welcomes: the readings
+        # start again, and the alert stands until judged.
+        self.welcomes([[3900, 20], [3300, 20]])
+        self.fake.welcomed = 4
+        self.assertIsNone(self.sent())
+        self.assertEqual([welcomed for _, welcomed in self.welcomes()], [4])
+        self.welcomes([[3900, 4], [3300, 4]])
+        self.assertIn('RESOLVED welcome rate', self.sent())
+        # Turned off, it does not run, and keeps no readings.
+        result = self.run_monitor(MONITOR_WELCOMES_PER_HOUR_MAX='0')
+        self.assertNotIn('welcome rate', result.stdout)
+        self.assertEqual(self.welcomes(), [])
+
+    def test_a_state_file_from_before_the_welcome_checks_loads(self):
+        self.fake.confirmed = 1
+        self.assertIn('ALERT balance', self.sent())
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        del state['welcomes']
+        path.write_text(json.dumps(state))
+        self.assertIsNone(self.sent(), 'the balance alert is still known')
+        self.assertEqual(len(self.welcomes()), 1)
+        # Readings in the wrong shape are dropped, nothing else.
+        state = json.loads(path.read_text())
+        state['welcomes'] = [[1, 'x']]
+        path.write_text(json.dumps(state))
+        self.assertIsNone(self.sent())
+        self.assertEqual(len(self.welcomes()), 1)
+        self.fake.confirmed = 2_000_000
+        self.assertIn('RESOLVED balance', self.sent())
 
     def test_telegram_settings_are_checked(self):
         both = self.run_monitor('--test-alert', code=2, **self.telegram(MONITOR_WEBHOOK_URL=f'{self.base}/hook/{SECRET}'))

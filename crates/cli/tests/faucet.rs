@@ -1836,7 +1836,10 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     for _ in 0..2 {
         assert_eq!(
             welcome_status(&listener, &to).await,
-            (StatusCode::OK, serde_json::json!({ "payment_coins": [] }))
+            (
+                StatusCode::OK,
+                serde_json::json!({ "payment_coins": [], "queued": false })
+            )
         );
     }
     assert_eq!(
@@ -1845,12 +1848,13 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
         "inspection must not admit a welcome or reserve its coins"
     );
     assert_eq!(
-        welcome_status(&listener, &to).await.1["payment_coins"],
-        serde_json::json!([])
+        welcome_status(&listener, &to).await.1,
+        serde_json::json!({ "payment_coins": [], "queued": true })
     );
     faucet.pay_welcomes().await;
     let made = welcome_status(&listener, &to).await.1;
     assert_eq!(made["payment_coins"].as_array().unwrap().len(), 1);
+    assert_eq!(made["queued"], false);
     nodes.flush_and_scan().await;
     faucet.settle().await;
     assert_eq!(
@@ -1864,7 +1868,10 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     );
     assert_eq!(
         made,
-        serde_json::json!({ "payment_coins": [hex::encode(recipient.history()[0].coin)] })
+        serde_json::json!({
+            "payment_coins": [hex::encode(recipient.history()[0].coin)],
+            "queued": false
+        })
     );
     // The recipient's pull deleted what it credited; expire whatever else.
     nodes.courier.sweep(u64::MAX).unwrap();
@@ -1882,7 +1889,10 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     let mut other = wallet(&nodes.network).await;
     assert_eq!(
         welcome_status(&listener, &request(&mut other).await).await,
-        (StatusCode::OK, serde_json::json!({ "payment_coins": [] }))
+        (
+            StatusCode::OK,
+            serde_json::json!({ "payment_coins": [], "queued": false })
+        )
     );
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

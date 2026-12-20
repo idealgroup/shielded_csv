@@ -149,6 +149,7 @@ test("welcome refusal messages describe required state changes without promising
     ["empty", /refilled/, false], ["full", /slot to become available/, false],
     ["request", /network and courier/, true], ["disabled", /not configured/, true],
     ["unavailable", /after it reconnects/, false],
+    ["limit", /Too many new wallets from this network\. Try again later\./, false],
   ]) {
     globalThis.fetch = async () => ({ ok: false, json: async () => ({ welcome: false, error: reason }) });
     await assert.rejects(retryWelcome("saved-address"), error => {
@@ -159,6 +160,13 @@ test("welcome refusal messages describe required state changes without promising
       return true;
     });
   }
+});
+
+test("a client at its caps is told so on a new wallet's welcome, asked once", async () => {
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return { ok: true, status: 200, json: async () => ({ welcome: false, error: "limit" }) }; };
+  await assert.rejects(welcome("new-wallet"), error => error.reason === "limit" && /Try again later/.test(error.message) && !error.permanent);
+  assert.equal(calls, 1);
 });
 
 test("an unrecognized error cannot be exposed as a faucet refusal", async () => {

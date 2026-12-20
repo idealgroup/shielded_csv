@@ -213,6 +213,16 @@ test("welcome lookup preserves empty versus unknown complete targets and sanitiz
     assert.equal(answer.status, 200);
     assert.deepEqual(answer.body, expected);
   }
+  // `queued` passes only as a boolean; an older faucet gives none.
+  for (const [queued, expected] of [
+    [true, { payment_coins: [], queued: true }], [false, { payment_coins: [], queued: false }],
+    [undefined, { payment_coins: [] }], [1, { payment_coins: [] }], ["true", { payment_coins: [] }],
+  ]) {
+    response = { body: { payment_coins: [], queued, extra: "dropped" } };
+    const answer = await lookup(call, "saved-public-request");
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body, expected);
+  }
   for (response of [
     { status: 404, body: "old faucet" }, { status: 500, body: { error: "private text" } },
     { status: 400, body: { error: "unknown" } },
