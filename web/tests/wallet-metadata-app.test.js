@@ -10106,6 +10106,106 @@ for (const [label, options, says] of [
   });
 }
 
+// A phone often brings the X sign-in back in a new tab (X's app opens the
+// return there), with none of the tab's mark: the browser-wide record of a
+// sign-in begun at this site in the last 30 minutes names the names service
+// to send the code to, and the return is asked before it is linked, as a
+// link from elsewhere is. The record is used once by a return, left by a
+// load that is not one, and read as none once expired; a link's `service`
+// wins over it, and a record naming another names service sends nothing.
+const BEGUN_KEY = "glass_names_sign_in_begun";
+const begunRecord = (names, ago) => JSON.stringify({ names, at: Date.now() - ago });
+test("real App: an X sign-in back in a new tab asks, then links through the names service this browser began it at", async () => {
+  const calls = [];
+  let stored;
+  const app = await signedInAs("max", { names: claimingNames(calls), mark: null, service: null, seed(context) {
+    stored = context.stored;
+    stored.set(BEGUN_KEY, begunRecord(NAMES_ORIGIN, 60 * 1000));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(stored.has(BEGUN_KEY), false, "used up by the return");
+    assert.match(app.host.textContent, /Link @max to this wallet and claim its tips\?/);
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [], "nothing registered before Yes");
+    await app.click("Link to this wallet");
+    await app.emit();
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: an X sign-in back in the tab that began it is linked at once and clears the browser-wide record", async () => {
+  const calls = [];
+  let stored;
+  const app = await signedInAs("max", { names: claimingNames(calls), seed(context) {
+    stored = context.stored;
+    stored.set(BEGUN_KEY, begunRecord(NAMES_ORIGIN, 60 * 1000));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(stored.has(BEGUN_KEY), false, "used up by the return");
+    assert.ok(!app.button("Link to this wallet"), "not asked");
+    assert.deepEqual(calls.filter(c => c[0] === "register"), [["register"]]);
+    assert.equal(app.metadata.getItem("glass_x_handle"), entries("max"));
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+for (const [label, record, service, says] of [
+  ["begun more than 30 minutes ago", begunRecord(NAMES_ORIGIN, 31 * 60 * 1000), null, /wasn't started from this wallet site in this browser, so nothing was sent or linked\. Sign in again/],
+  ["begun at another names service", begunRecord("https://old-names.test", 60 * 1000), null, /made with another tip service than this app uses now, so nothing was sent or linked\. Sign in again/],
+  ["whose link names another names service than this browser began one at", begunRecord(NAMES_ORIGIN, 60 * 1000), "https://old-names.test", /made with another tip service than this app uses now, so nothing was sent or linked\. Sign in again/],
+]) {
+  test(`real App: an X sign-in back in a new tab ${label} sends its code nowhere`, async () => {
+    const calls = [];
+    let stored;
+    const app = await signedInAs("max", { names: claimingNames(calls), mark: null, service, seed(context) {
+      stored = context.stored;
+      stored.set(BEGUN_KEY, record);
+    } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      assert.deepEqual(calls.filter(c => c[0] === "register" || c[1] === "max"), [], "nothing registered or claimed");
+      assert.ok(!app.button("Link to this wallet"), "not offered");
+      assert.match(app.host.textContent, says);
+      assert.equal(stored.has(BEGUN_KEY), false, "removed");
+    } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+  });
+}
+
+// Sign in with X marks the tab with the wallet, and the browser with only
+// the names service and the time.
+test("real App: Sign in with X records the names service it begins at, browser-wide", async () => {
+  const calls = [];
+  window.history.replaceState(null, "", "/#names=expired");
+  const names = { ...claimingNames(calls), loginUrl: async () => { calls.push(["loginUrl"]); return "https://names.test/login"; } };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    const before = Date.now();
+    await app.click("Try again");
+    await app.emit();
+    assert.deepEqual(calls.filter(([call]) => call === "loginUrl"), [["loginUrl"]]);
+    const record = JSON.parse(app.stored.get(BEGUN_KEY));
+    assert.deepEqual(Object.keys(record).sort(), ["at", "names"], "nothing but the service and the time");
+    assert.equal(record.names, NAMES_ORIGIN);
+    assert.ok(record.at >= before && record.at <= Date.now());
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: the wallet opened in another tab while X signs in leaves the record for the return", async () => {
+  let stored;
+  const record = begunRecord(NAMES_ORIGIN, 60 * 1000);
+  const app = await harness({ initiallyActive: "wallet-a", names: claimingNames([]), seed(context) {
+    context.metadata.activate("wallet-a");
+    stored = context.stored;
+    stored.set(BEGUN_KEY, record);
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(stored.get(BEGUN_KEY), record, "kept");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
 // The registration succeeds while the wallet registry cannot be saved, so
 // the handle cannot be saved and nothing is claimed; once storage recovers,
 // the registry's generation goes from unknown to 1, but the same wallet has

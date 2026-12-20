@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -106,7 +106,11 @@ const PROFILES_KEY = "glass_x_profiles";
 // for that wallet, no other copy of it installed since in any tab (every
 // names call of the return is bound to that view, and refused otherwise),
 // and only while the app's names service is that one still, so that its
-// one-time code goes to no other.
+// one-time code goes to no other. A return in another tab (a phone's X app
+// often opens it in a new one) has no mark: the browser-wide record begun
+// beside it (tips.js, `SIGN_IN_BEGUN_KEY`) names only the names service, so
+// such a return sends its code there but is linked only once the user says
+// so, as a link from elsewhere is.
 const SIGN_IN_KEY = "glass_names_sign_in";
 // Set once the line offered after a tip is sent with no X handle linked
 // ("Link your X account to receive tips") is dismissed: it is not offered
@@ -1093,7 +1097,14 @@ if (NAMES) {
     if (view) started = { view, names: typeof mark.names === "string" ? mark.names : null };
   } catch {}
   try { sessionStorage.removeItem(SIGN_IN_KEY); } catch {}
-  if (returned) pendingClaim = { returned, started };
+  // `begun`: the names origin a sign-in begun in any tab of this browser in
+  // the last `SIGN_IN_BEGUN_MS` was begun at (`signInWithX`), or null; read,
+  // and used up, only by a sign-in's return, so that the wallet opened in
+  // another tab meanwhile leaves it for the return. It is not `started`:
+  // it names no wallet, so a return taken up by it is asked before linking.
+  let begun = null;
+  try { begun = takeSignInBegun(localStorage, Date.now(), !!returned); } catch {}
+  if (returned) pendingClaim = { returned, started, begun };
   else if (isClaimLink(location.hash)) pendingClaim = { start: true };
 }
 // The address the page was opened at, link and all: a load again that the
@@ -10014,7 +10025,8 @@ export function App() {
   // The sign-in is marked with the wallet it was begun for (its view token,
   // public values), so its return is linked straight away only to that
   // wallet: the return's calls are bound to that view (the claim link's
-  // effect, below).
+  // effect, below). The browser-wide record beside it names only the names
+  // service, for a return that lands in another tab: that one asks first.
   const signInWithX = async () => {
     const shown = walletGeneration.current;
     setClaimView({ step: "opening" });
@@ -10027,6 +10039,7 @@ export function App() {
       const url = await session.names.loginUrl();
       if (!session.current()) return;
       try { sessionStorage.setItem(SIGN_IN_KEY, JSON.stringify({ view: session.token, names: NAMES.origin })); } catch {}
+      try { beginSignIn(localStorage, NAMES.origin, Date.now()); } catch {}
       location.assign(url);
     } catch (e) {
       if (session && !session.current()) return;
@@ -10236,13 +10249,16 @@ export function App() {
     pendingClaim = null;
     setClaimOpen(true);
     if (intent.start) return setClaimView({ step: "start" });
-    const { returned, started } = intent;
+    const { returned, started, begun } = intent;
     if (returned.outcome !== "signed_in") return setClaimView({ step: "failed", outcome: returned.outcome, message: signInMessage(returned.outcome) });
     // The code goes only to the names service that issued it: the one this
-    // tab's sign-in was started at, or the one a faucet opt-in's link names.
-    // With the app's names service another by now, or none named, nothing
-    // is sent; signing in again issues a code here.
-    const issuer = started ? started.names : returned.service;
+    // tab's sign-in was started at, the one a faucet opt-in's link names, or
+    // else the one a sign-in begun in another tab of this browser lately was
+    // started at (`begun`: a phone's return in a new tab). With the app's
+    // names service another by now, or none named, nothing is sent; signing
+    // in again issues a code here. `begun` grants nothing a link naming
+    // `service` could not, and the code still goes to `NAMES.origin` only.
+    const issuer = started ? started.names : (returned.service ?? begun);
     if (!issuer || issuer !== NAMES.origin) {
       const outcome = issuer ? "other_service" : "not_started_here";
       return setClaimView({ step: "failed", outcome, message: signInMessage(outcome) });
@@ -10252,7 +10268,8 @@ export function App() {
       const session = await claimSessionFor(shown, null);
       if (!session) return;
       // A sign-in this tab did not start (a link from elsewhere: the
-      // faucet's opt-in, say) is linked only once the user says so, to the
+      // faucet's opt-in, say, or a return that landed in another tab than
+      // the one that began it) is linked only once the user says so, to the
       // wallet shown then (`session`), and not asked at all when its
       // account is linked here already under that handle, or when the
       // wallet links as many handles as it can.

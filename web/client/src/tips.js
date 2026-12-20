@@ -145,6 +145,48 @@ export function signInFragment({ code, handle, id, service = null }) {
   return new URLSearchParams({ names: "signed_in", code, handle, id, ...(service ? { service } : {}) }).toString();
 }
 
+// Browser-wide (`localStorage`), beside the tab's own mark of an X sign-in
+// (main.jsx, `SIGN_IN_KEY`): `{ names, at }`, the origin of the names service
+// a sign-in from this site was begun at and when (`Date.now()`), nothing
+// secret and no wallet. A phone often brings the sign-in back in another tab
+// than the one that began it (X's app opens the return in a new one), where
+// the tab's mark is missing; this record lets such a return send its one-time
+// code to the names service this browser began the sign-in at, for
+// `SIGN_IN_BEGUN_MS`. It grants nothing a link could not (anyone can link to
+// the app with `service=` naming its names service): such a return is still
+// not this tab's sign-in, so it is linked only once the user says so.
+export const SIGN_IN_BEGUN_KEY = "glass_names_sign_in_begun";
+export const SIGN_IN_BEGUN_MS = 30 * 60 * 1000;
+// How far ahead of the clock a record's time may be (another tab's clock
+// read a moment later, a small correction): further, and it is not read.
+const SIGN_IN_BEGUN_AHEAD_MS = 60 * 1000;
+
+// Record, in `storage`, a sign-in begun now at the names service `names`.
+export function beginSignIn(storage, names, now) {
+  try { storage.setItem(SIGN_IN_BEGUN_KEY, JSON.stringify({ names, at: now })); } catch {}
+}
+
+// The names origin of a sign-in begun in this browser within
+// `SIGN_IN_BEGUN_MS` of `now`, read from `storage` on a load that is a
+// sign-in's return (`returning`), or null. The record is used once: a return
+// removes it, and one that is malformed or out of its window is removed on
+// any load; a fresh one is left on a load that is not a return, so that the
+// wallet opened in another tab while the user is at X does not drop it.
+export function takeSignInBegun(storage, now, returning) {
+  let names = null, found = false;
+  try {
+    const raw = storage.getItem(SIGN_IN_BEGUN_KEY);
+    found = raw !== null && raw !== undefined;
+    const record = found ? JSON.parse(raw) : null;
+    const at = record?.at;
+    if (typeof record?.names === "string" && record.names && typeof at === "number" && Number.isFinite(at) && at <= now + SIGN_IN_BEGUN_AHEAD_MS && now - at <= SIGN_IN_BEGUN_MS) names = record.names;
+  } catch {}
+  if (found && (returning || names === null)) {
+    try { storage.removeItem(SIGN_IN_BEGUN_KEY); } catch {}
+  }
+  return returning ? names : null;
+}
+
 // The fragment keys the tips' links and the sign-in's return use, which the
 // app takes out of the address bar once it has read them.
 export const FRAGMENT_KEYS = ["tip", "claim", "names", "code", "handle", "id", "service"];
@@ -157,8 +199,9 @@ export function signInMessage(outcome) {
     // Begun for a wallet that is not the one open now (another was
     // installed meanwhile): nothing was linked.
     case "other_wallet": return "That X sign-in was started from another wallet, so nothing was linked to this one. Sign in again to link your handle here.";
-    // Nothing in this browser at this address started it and its link names
-    // no tip service (a sign-in begun at another address of the wallet site
+    // Neither this tab nor, within `SIGN_IN_BEGUN_MS`, any tab of this
+    // browser at this address began it, and its link names no tip service
+    // (a sign-in begun at another address of the wallet site, or longer ago,
     // returns like this): the code was sent nowhere.
     case "not_started_here": return "That X sign-in wasn't started from this wallet site in this browser, so nothing was sent or linked. Sign in again to link your handle here.";
     // Its one-time code was issued by another tip service than the one
