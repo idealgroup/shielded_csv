@@ -48,7 +48,16 @@
 //! age cutoff, so an empty account made in bulk is turned away
 //! (`inactive`, counted in `/status`); user info without a count a set
 //! minimum needs fails the sign-in, counted as failed rather than verified.
-//! GitHub's activity is not measured. Enrolment can be limited
+//! With `min_prior_contributions` in `[faucet.github]` (which needs
+//! `created_before`), a GitHub account must show that many contributions
+//! dated before the cutoff, counted in one GraphQL query with the user's own
+//! token: repositories created, issues and pull requests opened, and pull
+//! request reviews given. Commits never count, since GitHub dates a commit
+//! by its author date, which can be backdated. The query is made only when
+//! its answer can matter: not for an account the cutoff turns away, nor
+//! outside a campaign window, nor for one already enrolled. Too few is
+//! `inactive` too; a count GitHub will not give fails the sign-in, counted
+//! as failed. Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
 //! bounds what the campaign can pay. When the campaign is over the token
 //! secret and the records of who enrolled are deleted. When a repeating
@@ -137,8 +146,9 @@ use clap::Args;
 use oauth2::basic::BasicClient;
 use oauth2::url::Url;
 use oauth2::{
-    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
-    EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
+    AccessToken, AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -147,7 +157,7 @@ use tokio::time::Instant as RecoveryInstant;
 
 use glass_core::account::BalanceError;
 use glass_core::claim::deposit::GenesisDeposit;
-use glass_core::date::day_of_date;
+use glass_core::date::{date_of_day, day_of_date};
 use glass_core::hash::Digest as MailboxDigest;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;
@@ -259,6 +269,10 @@ struct Defaults {
     /// Where it holds how many posts the account has made, if it says:
     /// what `min_posts` is checked against.
     posts: Option<&'static str>,
+    /// Its GraphQL endpoint, if the faucet counts the account's
+    /// contributions there: what `min_prior_contributions` is checked
+    /// against.
+    graphql_url: Option<&'static str>,
     /// X takes a confidential client's credentials only in a Basic header;
     /// GitHub only in the body.
     auth_type: AuthType,
@@ -281,6 +295,9 @@ const PROVIDERS: [Defaults; 2] = [
         // measured.
         followers: None,
         posts: None,
+        // Its contributions are counted with the user's own token, under no
+        // scope: public activity only.
+        graphql_url: Some("https://api.github.com/graphql"),
         auth_type: AuthType::RequestBody,
         // GitHub otherwise passes a browser signed in to an account that
         // already authorised the app straight back with that account, so
@@ -299,6 +316,7 @@ const PROVIDERS: [Defaults; 2] = [
         display_name: "/data/name",
         followers: Some("/data/public_metrics/followers_count"),
         posts: Some("/data/public_metrics/tweet_count"),
+        graphql_url: None,
         auth_type: AuthType::BasicAuth,
         // X's authorization page documents no account-picker parameter.
         authorize_params: &[],
@@ -323,6 +341,18 @@ struct Provider {
     /// The posts a campaign sign-in's account must have made, if a
     /// minimum is set.
     min_posts: Option<Minimum>,
+    /// The contributions dated before `[faucet] created_before` a campaign
+    /// sign-in's account must show, if a minimum is set.
+    min_prior: Option<PriorMinimum>,
+}
+
+/// The contributions an account must show before the faucet's cutoff
+/// date, at least `least`, counted at the GraphQL endpoint `url`
+/// ([`contributions_query`]).
+#[derive(Debug, Clone)]
+struct PriorMinimum {
+    url: String,
+    least: u64,
 }
 
 /// A count a provider's user info must show at least `least` of, at the
@@ -478,9 +508,11 @@ pub enum Outcome {
     Denied,
     /// The account was made on or after the faucet's cutoff date.
     Young,
-    /// The account has fewer followers or posts than the provider's
-    /// `min_followers` or `min_posts`.
-    Inactive,
+    /// The account has fewer followers or posts than X's `min_followers`
+    /// or `min_posts`, or fewer contributions before the cutoff date than
+    /// GitHub's `min_prior_contributions`. `provider` is the login's, for
+    /// the app's wording.
+    Inactive { provider: &'static str },
     /// Not token requests for a sign-in today.
     Request,
     /// The provider failed, or the record could not be written.
@@ -498,7 +530,7 @@ impl Outcome {
             Outcome::Expired => "expired",
             Outcome::Denied => "denied",
             Outcome::Young => "young",
-            Outcome::Inactive => "inactive",
+            Outcome::Inactive { .. } => "inactive",
             Outcome::Request => "request",
             Outcome::Failed => "failed",
         }
@@ -1312,7 +1344,8 @@ struct SignInCount {
     verified: u64,
     /// The code exchange or the user-info lookup failed, or, for a
     /// campaign's sign-in, the user info lacked a count one of the
-    /// provider's activity minimums needs.
+    /// provider's activity minimums needs, or GitHub's contributions could
+    /// not be counted.
     failed: u64,
     /// The provider sent the user back without a code: cancelled there.
     denied: u64,
@@ -1688,9 +1721,10 @@ impl Faucet {
             .or(network.courier.clone())
             .context("the faucet delivers through a courier: set [faucet] courier")?;
         let sections = [&section.github, &section.x];
+        let has_cutoff = section.created_before.is_some();
         let mut providers = Vec::new();
         for (defaults, section) in PROVIDERS.iter().zip(sections) {
-            if let Some(provider) = provider(defaults, section, url)? {
+            if let Some(provider) = provider(defaults, section, url, has_cutoff)? {
                 providers.push(provider);
             }
         }
@@ -2041,6 +2075,10 @@ impl Faucet {
                     url.query_pairs_mut().append_pair("before", date);
                 }
             }
+            // The app words GitHub's rule and X's differently.
+            Outcome::Inactive { provider } => {
+                url.query_pairs_mut().append_pair("provider", provider);
+            }
             _ => {}
         }
         Redirect::to(url.as_str())
@@ -2384,7 +2422,7 @@ impl Faucet {
         let account = self.account(provider, code, verifier).await;
         self.count_sign_in(provider, account.is_ok());
         let account = match account {
-            Ok(account) => account,
+            Ok((account, _)) => account,
             Err(e) => {
                 eprintln!("names: {} login failed: {e:#}", provider.name);
                 return (NamesOutcome::Failed, None);
@@ -2439,7 +2477,7 @@ impl Faucet {
         // without one a set minimum needs, the provider has not given what
         // the sign-in needs, so it fails and counts as failed, not verified.
         let active = match &account {
-            Ok(account) => provider
+            Ok((account, _)) => provider
                 .active(account)
                 .inspect_err(|(what, at)| {
                     eprintln!(
@@ -2450,9 +2488,21 @@ impl Faucet {
                 .ok(),
             Err(_) => None,
         };
+        // GitHub's contributions before the cutoff are read with the user's
+        // own token, after the user info; a count the faucet cannot read
+        // fails the sign-in alike.
+        let active = match (&account, active) {
+            (Ok((account, token)), Some(true)) => self
+                .prior_activity(provider, account, token, first)
+                .await
+                .inspect_err(|e| eprintln!("faucet: {} login failed: {e:#}", provider.name))
+                .ok(),
+            _ => active,
+        };
         self.count_sign_in(provider, active.is_some());
+        // The token is dropped here: it is never kept.
         let account = match account {
-            Ok(account) => account,
+            Ok((account, _)) => account,
             Err(e) => {
                 eprintln!("faucet: {} login failed: {e:#}", provider.name);
                 return (Outcome::Failed, None);
@@ -2467,7 +2517,7 @@ impl Faucet {
 
     /// [`Self::finish_faucet`] once `provider` has verified `account`,
     /// `active` if it shows the activity the provider's minimums ask
-    /// ([`Provider::active`]).
+    /// ([`Provider::active`], [`Self::prior_activity`]).
     async fn finish_faucet_for(
         &self,
         provider: &Provider,
@@ -2538,7 +2588,9 @@ impl Faucet {
         if !active {
             self.sign_ins
                 .count(provider.name, |count| count.inactive += 1);
-            return Outcome::Inactive;
+            return Outcome::Inactive {
+                provider: provider.name,
+            };
         }
         self.admit(provider.name, &account.id, requests, first)
             .await
@@ -2619,14 +2671,110 @@ impl Faucet {
         });
     }
 
-    /// The signed-in account: the code exchanged for a token, which reads
-    /// the provider's user info.
+    /// Whether `account`, which `provider` verified for a campaign sign-in
+    /// on `first`, shows the contributions before the cutoff date that
+    /// `min_prior_contributions` asks, counted at GitHub with the user's
+    /// own `token` ([`Self::prior_contributions`]). True, with no request
+    /// made, when the answer cannot matter: with no minimum set, for an
+    /// account with no creation date or too young (the cutoff answers
+    /// those), with no campaign window open for the sign-in (`closed`), and
+    /// for an account already enrolled, which is not checked again. `Err`
+    /// when the count cannot be read.
+    async fn prior_activity(
+        &self,
+        provider: &Provider,
+        account: &Account,
+        token: &AccessToken,
+        first: u32,
+    ) -> anyhow::Result<bool> {
+        let (Some(minimum), Some((cutoff, _))) = (&provider.min_prior, &self.cutoff) else {
+            return Ok(true);
+        };
+        let Some(created) = account.created.filter(|created| created < cutoff) else {
+            return Ok(true);
+        };
+        let today = self.clock.today();
+        let Some(live) = self
+            .live(today)
+            .await
+            .filter(|live| live.window.runs(today) && live.window.runs(first))
+        else {
+            return Ok(true);
+        };
+        let nullifier = tokens::nullifier(&live.secret, provider.name, &account.id);
+        if live.issuer.enrolled_as(&nullifier).await {
+            return Ok(true);
+        }
+        let count = self
+            .prior_contributions(&minimum.url, token, created, *cutoff)
+            .await?;
+        Ok(count >= minimum.least)
+    }
+
+    /// How many repositories the account of `token`, made on the day
+    /// `created`, created, and issues, pull requests and pull request
+    /// reviews it opened or gave, dated before the day `cutoff`, by
+    /// GitHub's GraphQL API at `url`: one query, each of whose collections
+    /// spans at most a year ([`contribution_spans`]). Commits are not
+    /// counted: GitHub dates them by their author date, which whoever makes
+    /// them chooses. An answer with `errors`, or without one of the counts,
+    /// is an error, as is a refusal, logged by its bounded excerpt.
+    async fn prior_contributions(
+        &self,
+        url: &str,
+        token: &AccessToken,
+        created: u32,
+        cutoff: u32,
+    ) -> anyhow::Result<u64> {
+        let spans = contribution_spans(created, cutoff);
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token.secret())
+            .header(header::ACCEPT, "application/json")
+            .json(&serde_json::json!({ "query": contributions_query(&spans) }))
+            .send()
+            .await
+            .context("counting the contributions")?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "the contributions answered {status}: {}",
+                error_excerpt(response).await
+            );
+        }
+        let answer: serde_json::Value =
+            response.json().await.context("reading the contributions")?;
+        if let Some(errors) = answer.get("errors").filter(|errors| !errors.is_null()) {
+            anyhow::bail!(
+                "the contributions answered errors: {}",
+                excerpt(errors.to_string().as_bytes())
+            );
+        }
+        let mut total = 0u64;
+        for span in 0..spans.len() {
+            for field in CONTRIBUTIONS {
+                let at = format!("/data/viewer/c{span}/{field}");
+                let count = answer
+                    .pointer(&at)
+                    .and_then(serde_json::Value::as_u64)
+                    .with_context(|| format!("the contributions have no count at {at}"))?;
+                total = total.saturating_add(count);
+            }
+        }
+        Ok(total)
+    }
+
+    /// The signed-in account, and the token it was read with: the code
+    /// exchanged for a token, which reads the provider's user info. The
+    /// token is for a campaign sign-in's [`Self::prior_activity`]; it is
+    /// never kept or logged.
     async fn account(
         &self,
         provider: &Provider,
         code: String,
         verifier: PkceCodeVerifier,
-    ) -> anyhow::Result<Account> {
+    ) -> anyhow::Result<(Account, AccessToken)> {
         let token = provider
             .client
             .exchange_code(AuthorizationCode::new(code))
@@ -2672,14 +2820,15 @@ impl Faucet {
             info.pointer(minimum?.at)
                 .and_then(serde_json::Value::as_u64)
         };
-        Ok(Account {
+        let account = Account {
             id,
             created,
             handle,
             name,
             followers: count(provider.min_followers),
             posts: count(provider.min_posts),
-        })
+        };
+        Ok((account, token.access_token().clone()))
     }
 
     /// Spend `token` on a claim paying `request`: a first token pays
@@ -3531,11 +3680,64 @@ fn excerpt(body: &[u8]) -> String {
     }
 }
 
-/// The provider `section` configures, if its client id is set.
+/// The counts of contributions `min_prior_contributions` adds up, in each
+/// of GitHub's `contributionsCollection`s: repositories created, issues
+/// opened, pull requests opened and pull request reviews given. Not
+/// `totalCommitContributions`: GitHub dates a commit by its author date,
+/// which can be set to any day, so commits pushed today could pass as old.
+const CONTRIBUTIONS: [&str; 4] = [
+    "totalRepositoryContributions",
+    "totalIssueContributions",
+    "totalPullRequestContributions",
+    "totalPullRequestReviewContributions",
+];
+
+/// The most days one of GitHub's `contributionsCollection`s is asked to
+/// span: GitHub refuses a span longer than a year.
+const CONTRIBUTION_SPAN_DAYS: u32 = 365;
+
+/// The spans contributions are counted over for an account made on the day
+/// `created`, before the day `cutoff`: from the start of `created` to the
+/// end of the day before `cutoff`, each of at most
+/// [`CONTRIBUTION_SPAN_DAYS`] days (`from` 00:00:00Z on its first day, `to`
+/// 23:59:59Z on its last), in order. None when `created` is not before
+/// `cutoff`.
+fn contribution_spans(created: u32, cutoff: u32) -> Vec<(String, String)> {
+    (created..cutoff)
+        .step_by(CONTRIBUTION_SPAN_DAYS as usize)
+        .map(|start| {
+            let end = (start + CONTRIBUTION_SPAN_DAYS - 1).min(cutoff - 1);
+            (
+                format!("{}T00:00:00Z", date_of_day(start)),
+                format!("{}T23:59:59Z", date_of_day(end)),
+            )
+        })
+        .collect()
+}
+
+/// The GraphQL query that counts the signed-in user's [`CONTRIBUTIONS`]
+/// over `spans`, one aliased collection (`c0`, `c1`, …) for each, in one
+/// request.
+fn contributions_query(spans: &[(String, String)]) -> String {
+    let fields = CONTRIBUTIONS.join(" ");
+    let collections: Vec<String> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, (from, to))| {
+            format!("c{i}: contributionsCollection(from: \"{from}\", to: \"{to}\") {{ {fields} }}")
+        })
+        .collect();
+    format!("query {{ viewer {{ {} }} }}", collections.join(" "))
+}
+
+/// The provider `section` configures, if its client id is set. A
+/// `min_prior_contributions` needs `has_cutoff`, `[faucet] created_before`,
+/// before which the contributions are counted.
 fn provider(
     defaults: &Defaults,
     section: &ProviderSection,
     url: &str,
+    has_cutoff: bool,
 ) -> anyhow::Result<Option<Provider>> {
     let name = defaults.name;
     let minimum = |key: &str, at: Option<&'static str>, least: Option<u64>| match (at, least) {
@@ -3548,6 +3750,21 @@ fn provider(
     };
     let min_followers = minimum("min_followers", defaults.followers, section.min_followers)?;
     let min_posts = minimum("min_posts", defaults.posts, section.min_posts)?;
+    let min_prior = match (defaults.graphql_url, section.min_prior_contributions) {
+        (_, None) => None,
+        (None, Some(_)) => anyhow::bail!(
+            "[faucet.{name}] min_prior_contributions is not supported: the faucet does not count \
+             {name}'s contributions"
+        ),
+        (Some(_), Some(_)) if !has_cutoff => anyhow::bail!(
+            "[faucet.{name}] min_prior_contributions needs [faucet] created_before: it counts \
+             contributions dated before that day"
+        ),
+        (Some(default), Some(least)) => Some(PriorMinimum {
+            url: section.graphql_url.clone().unwrap_or(default.into()),
+            least,
+        }),
+    };
     let Some(id) = section.client_id.clone() else {
         return Ok(None);
     };
@@ -3582,6 +3799,7 @@ fn provider(
         display_name: defaults.display_name,
         min_followers,
         min_posts,
+        min_prior,
     }))
 }
 
@@ -3987,7 +4205,7 @@ mod tests {
             ..Default::default()
         };
         let defaults = |name: &str| PROVIDERS.iter().find(|d| d.name == name).unwrap();
-        let x = provider(defaults("x"), &section, "https://faucet.test")
+        let x = provider(defaults("x"), &section, "https://faucet.test", false)
             .unwrap()
             .unwrap();
         assert!(
@@ -4010,7 +4228,7 @@ mod tests {
             min_posts: None,
             ..section
         };
-        let x = provider(defaults("x"), &plain, "https://faucet.test")
+        let x = provider(defaults("x"), &plain, "https://faucet.test", false)
             .unwrap()
             .unwrap();
         assert!(x.min_followers.is_none() && x.min_posts.is_none());
@@ -4023,12 +4241,150 @@ mod tests {
                 min_posts: posts,
                 ..Default::default()
             };
-            let error = provider(defaults("github"), &github, "https://faucet.test")
+            let error = provider(defaults("github"), &github, "https://faucet.test", false)
                 .err()
                 .unwrap()
                 .to_string();
             assert!(error.starts_with("[faucet.github] min_"), "{error}");
         }
+    }
+
+    #[test]
+    fn prior_contributions_are_read_for_github_with_a_cutoff_and_refused_otherwise() {
+        let section = ProviderSection {
+            client_id: Some("id".into()),
+            client_secret: Some("shh".into()),
+            min_prior_contributions: Some(1),
+            ..Default::default()
+        };
+        let defaults = |name: &str| PROVIDERS.iter().find(|d| d.name == name).unwrap();
+        let github = provider(defaults("github"), &section, "https://faucet.test", true)
+            .unwrap()
+            .unwrap();
+        let minimum = github.min_prior.unwrap();
+        assert_eq!(
+            (minimum.url.as_str(), minimum.least),
+            ("https://api.github.com/graphql", 1)
+        );
+        // The endpoint can be overridden, as the user info's can.
+        let mocked = ProviderSection {
+            graphql_url: Some("http://127.0.0.1:1/graphql".into()),
+            ..ProviderSection {
+                min_prior_contributions: Some(3),
+                ..section
+            }
+        };
+        let github = provider(defaults("github"), &mocked, "https://faucet.test", true)
+            .unwrap()
+            .unwrap();
+        let minimum = github.min_prior.unwrap();
+        assert_eq!(
+            (minimum.url.as_str(), minimum.least),
+            ("http://127.0.0.1:1/graphql", 3)
+        );
+        // Unset, nothing is required, with or without a cutoff.
+        let plain = ProviderSection {
+            client_id: Some("id".into()),
+            client_secret: Some("shh".into()),
+            ..Default::default()
+        };
+        for has_cutoff in [false, true] {
+            let github = provider(
+                defaults("github"),
+                &plain,
+                "https://faucet.test",
+                has_cutoff,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(github.min_prior.is_none());
+        }
+        // Without `created_before` there is no date to count before; X's
+        // contributions are not counted. Both are configuration errors,
+        // also without a client id.
+        for (name, has_cutoff, error) in [
+            (
+                "github",
+                false,
+                "[faucet.github] min_prior_contributions needs [faucet] created_before",
+            ),
+            (
+                "x",
+                true,
+                "[faucet.x] min_prior_contributions is not supported",
+            ),
+            (
+                "x",
+                false,
+                "[faucet.x] min_prior_contributions is not supported",
+            ),
+        ] {
+            let unconfigured = ProviderSection {
+                client_id: None,
+                min_prior_contributions: Some(1),
+                ..Default::default()
+            };
+            let refused = provider(
+                defaults(name),
+                &unconfigured,
+                "https://faucet.test",
+                has_cutoff,
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(refused.starts_with(error), "{refused}");
+        }
+    }
+
+    #[test]
+    fn contributions_are_asked_for_in_spans_of_at_most_a_year_before_the_cutoff() {
+        let created = day_of_date("2020-01-01").unwrap();
+        let cutoff = day_of_date("2023-03-01").unwrap();
+        let spans = contribution_spans(created, cutoff);
+        assert_eq!(
+            spans,
+            [
+                ("2020-01-01T00:00:00Z", "2020-12-30T23:59:59Z"),
+                ("2020-12-31T00:00:00Z", "2021-12-30T23:59:59Z"),
+                ("2021-12-31T00:00:00Z", "2022-12-30T23:59:59Z"),
+                ("2022-12-31T00:00:00Z", "2023-02-28T23:59:59Z"),
+            ]
+            .map(|(from, to)| (from.to_owned(), to.to_owned()))
+        );
+        // Each starts the day after the last ends and spans at most 365
+        // days: never more than a year, leap or not.
+        for (i, (from, to)) in spans.iter().enumerate() {
+            let (start, end) = (day_of_date(from).unwrap(), day_of_date(to).unwrap());
+            assert!(end - start < CONTRIBUTION_SPAN_DAYS, "{from} to {to}");
+            if let Some((next, _)) = spans.get(i + 1) {
+                assert_eq!(day_of_date(next).unwrap(), end + 1);
+            }
+        }
+        // One day before the cutoff is one span of that day; an account
+        // not made before it has none.
+        assert_eq!(
+            contribution_spans(cutoff - 1, cutoff),
+            [(
+                "2023-02-28T00:00:00Z".to_owned(),
+                "2023-02-28T23:59:59Z".to_owned()
+            )]
+        );
+        assert!(contribution_spans(cutoff, cutoff).is_empty());
+        // One aliased collection a span, the four counts in each and no
+        // commits.
+        let query = contributions_query(&spans[..2]);
+        assert_eq!(
+            query,
+            "query { viewer { \
+             c0: contributionsCollection(from: \"2020-01-01T00:00:00Z\", to: \"2020-12-30T23:59:59Z\") \
+             { totalRepositoryContributions totalIssueContributions totalPullRequestContributions \
+             totalPullRequestReviewContributions } \
+             c1: contributionsCollection(from: \"2020-12-31T00:00:00Z\", to: \"2021-12-30T23:59:59Z\") \
+             { totalRepositoryContributions totalIssueContributions totalPullRequestContributions \
+             totalPullRequestReviewContributions } } }"
+        );
+        assert!(!query.contains("Commit"));
     }
 
     #[test]
@@ -4040,7 +4396,7 @@ mod tests {
         };
         let prompt = |name: &str| {
             let defaults = PROVIDERS.iter().find(|d| d.name == name).unwrap();
-            let provider = provider(defaults, &section, "https://faucet.test")
+            let provider = provider(defaults, &section, "https://faucet.test", false)
                 .unwrap()
                 .unwrap();
             let (challenge, _) = PkceCodeChallenge::new_random_sha256();

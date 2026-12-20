@@ -1080,7 +1080,7 @@ async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_d
         for launched in [false, true] {
             assert_eq!(
                 browser.faucet_sign_in(&kay, 61, "kay", launched).await,
-                "https://app.test/?faucet=inactive"
+                "https://app.test/?faucet=inactive&provider=x"
             );
         }
         assert!(!browser.on_record(&kay).await);

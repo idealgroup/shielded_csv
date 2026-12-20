@@ -253,11 +253,57 @@ const REFUSED: u64 = 7_403;
 
 /// A mock OAuth provider: `/authorize` signs in whoever `user` names at
 /// once, `/token` checks the PKCE verifier against the challenge, and
-/// `/user` answers GitHub's way, refusing [`REFUSED`]'s.
+/// `/user` answers GitHub's way, refusing [`REFUSED`]'s. `/graphql` counts
+/// contributions GitHub's way, from `contributions`.
 #[derive(Clone, Default)]
 struct Provider {
     /// Code → (user, PKCE challenge).
     codes: Arc<StdMutex<HashMap<String, (String, String)>>>,
+    /// User → how `/graphql` answers for them; a user not here has made
+    /// no contribution.
+    contributions: Arc<StdMutex<HashMap<u64, Contributions>>>,
+    /// Every query `/graphql` was asked, with the user whose token asked.
+    queries: Arc<StdMutex<Vec<(u64, String)>>>,
+}
+
+/// How the mock's `/graphql` answers for one user.
+#[derive(Clone, Copy, Debug)]
+enum Contributions {
+    /// These counts, all in the last span asked for; zeros in the others.
+    Counts {
+        repositories: u64,
+        issues: u64,
+        pull_requests: u64,
+        reviews: u64,
+        commits: u64,
+    },
+    /// A body with GraphQL `errors`.
+    Errors,
+    /// A refusal: 502 with an error body.
+    Refused,
+}
+
+impl Contributions {
+    const NONE: Contributions = Contributions::Counts {
+        repositories: 0,
+        issues: 0,
+        pull_requests: 0,
+        reviews: 0,
+        commits: 0,
+    };
+}
+
+/// The `(from, to)` of each `contributionsCollection` in `query`, in order.
+fn spans_asked(query: &str) -> Vec<(String, String)> {
+    query
+        .split("contributionsCollection(from: \"")
+        .skip(1)
+        .map(|rest| {
+            let (from, rest) = rest.split_once("\", to: \"").unwrap();
+            let (to, _) = rest.split_once('"').unwrap();
+            (from.to_owned(), to.to_owned())
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -323,6 +369,41 @@ fn provider_router(provider: Provider) -> Router {
                 // long ago.
                 let created = if user >= YOUNG { "2999-01-01T00:00:00Z" } else { "2020-01-01T00:00:00Z" };
                 Json(serde_json::json!({"id": user, "created_at": created, "login": "someone"})).into_response()
+            }),
+        )
+        .route(
+            "/graphql",
+            post(|State(p): State<Provider>, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                let auth = headers[header::AUTHORIZATION].to_str().unwrap();
+                let user = auth.strip_prefix("Bearer token-").unwrap().parse::<u64>().unwrap();
+                let query = body["query"].as_str().unwrap().to_owned();
+                let spans = spans_asked(&query).len();
+                p.queries.lock().unwrap().push((user, query));
+                let answer = p.contributions.lock().unwrap().get(&user).copied();
+                let (repositories, issues, pull_requests, reviews, commits) = match answer.unwrap_or(Contributions::NONE) {
+                    Contributions::Counts { repositories, issues, pull_requests, reviews, commits } => {
+                        (repositories, issues, pull_requests, reviews, commits)
+                    }
+                    Contributions::Errors => {
+                        let errors = serde_json::json!({"errors": [{"message": "Something went wrong\nwhile executing your query."}]});
+                        return Json(errors).into_response();
+                    }
+                    Contributions::Refused => {
+                        return (StatusCode::BAD_GATEWAY, "upstream\nunavailable").into_response();
+                    }
+                };
+                let mut viewer = serde_json::Map::new();
+                for i in 0..spans {
+                    let last = u64::from(i + 1 == spans);
+                    viewer.insert(format!("c{i}"), serde_json::json!({
+                        "totalRepositoryContributions": repositories * last,
+                        "totalIssueContributions": issues * last,
+                        "totalPullRequestContributions": pull_requests * last,
+                        "totalPullRequestReviewContributions": reviews * last,
+                        "totalCommitContributions": commits * last,
+                    }));
+                }
+                Json(serde_json::json!({"data": {"viewer": viewer}})).into_response()
             }),
         )
         .with_state(provider)
@@ -1339,6 +1420,200 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     let last = github["last_verified"].as_u64().unwrap();
     assert!(last >= since, "{last} < {since}");
     assert_eq!(status["providers"].as_object().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// With `min_prior_contributions` under `[faucet.github]`, a campaign
+/// sign-in's GitHub account must show that many contributions dated before
+/// `[faucet] created_before`, counted in one GraphQL query with the user's
+/// own token: repositories created, issues and pull requests opened and
+/// reviews given, never commits. One with fewer is turned away (`inactive`,
+/// with the provider) with nothing put on record, and enrols
+/// once it has enough; a count GitHub will not give fails the sign-in. No
+/// query is made for a young account or one already enrolled. `/status`
+/// counts each turned away as `inactive` and `verified`, and each whose count
+/// failed as `failed`, not `verified`.
+#[tokio::test]
+async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-prior-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cutoff = date(today());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        campaign_start: Some(date(today())),
+        created_before: Some(cutoff.clone()),
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+            graphql_url: Some(format!("{provider}/graphql")),
+            min_prior_contributions: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), PROVER, &section, None)
+            .await
+            .unwrap(),
+    );
+    let router = glass_cli::faucet::router(faucet);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        faucet: url,
+    };
+    let contributed = |user: u64, contributions: Contributions| {
+        mock.contributions
+            .lock()
+            .unwrap()
+            .insert(user, contributions);
+    };
+    let asked = |user: u64| {
+        mock.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asker, _)| *asker == user)
+            .count()
+    };
+    let counted = |verified: u64, failed: u64, inactive: u64| {
+        let browser = browser.clone();
+        async move {
+            let mut github = browser.status().await["sign_ins"]["providers"]["github"].clone();
+            github.as_object_mut().unwrap().remove("last_verified");
+            assert_eq!(
+                github,
+                serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive})
+            );
+        }
+    };
+    let inactive = "https://app.test/?faucet=inactive&provider=github";
+    let issued = "https://app.test/?faucet=issued&provider=github";
+
+    // No contribution at all, then commits alone, however many: turned
+    // away, with nothing on record.
+    let kay = wallet(&nodes.network).await;
+    assert_eq!(browser.join(&kay, 1).await, inactive);
+    assert!(browser.tokens(&kay).await.is_none());
+    contributed(
+        1,
+        Contributions::Counts {
+            repositories: 0,
+            issues: 0,
+            pull_requests: 0,
+            reviews: 0,
+            commits: 500,
+        },
+    );
+    assert_eq!(browser.join(&kay, 1).await, inactive);
+    assert!(browser.tokens(&kay).await.is_none());
+    counted(2, 0, 2).await;
+
+    // The query asked with the account's token: one collection a span of
+    // at most a year, from the day the account was made (2020-01-01) to the
+    // end of the day before the cutoff, each the day after the last; and
+    // never commits.
+    let queries = mock.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2);
+    for (user, query) in &queries {
+        assert_eq!(*user, 1);
+        assert!(!query.contains("Commit"), "{query}");
+        assert!(query.starts_with("query { viewer { c0: "), "{query}");
+        let spans = spans_asked(query);
+        let day = |at: &str| glass_core::date::day_of_date(at).unwrap();
+        assert_eq!(spans[0].0, "2020-01-01T00:00:00Z");
+        assert_eq!(
+            spans.last().unwrap().1,
+            format!("{}T23:59:59Z", date(today() - 1))
+        );
+        for (i, (from, to)) in spans.iter().enumerate() {
+            assert!(from.ends_with("T00:00:00Z") && to.ends_with("T23:59:59Z"));
+            assert!(day(to) - day(from) < 365, "{from} to {to}");
+            assert!(query.contains(&format!("c{i}: contributionsCollection(from: \"{from}\"")));
+            if let Some((next, _)) = spans.get(i + 1) {
+                assert_eq!(day(next), day(to) + 1);
+            }
+        }
+    }
+
+    // A repository made before the cutoff: the same account enrols.
+    contributed(
+        1,
+        Contributions::Counts {
+            repositories: 1,
+            issues: 0,
+            pull_requests: 0,
+            reviews: 0,
+            commits: 0,
+        },
+    );
+    assert_eq!(browser.join(&kay, 1).await, issued);
+    assert!(browser.tokens(&kay).await.is_some());
+    // So does one with one issue, one pull request or one review.
+    for (user, counts) in [(2, (0, 1, 0, 0)), (3, (0, 0, 1, 0)), (4, (0, 0, 0, 1))] {
+        let (repositories, issues, pull_requests, reviews) = counts;
+        contributed(
+            user,
+            Contributions::Counts {
+                repositories,
+                issues,
+                pull_requests,
+                reviews,
+                commits: 0,
+            },
+        );
+        let wallet = wallet(&nodes.network).await;
+        assert_eq!(browser.join(&wallet, user).await, issued, "{counts:?}");
+    }
+    counted(6, 0, 2).await;
+
+    // Enrolled already: not counted again, with the same wallet or another.
+    let before = asked(1);
+    assert_eq!(browser.join(&kay, 1).await, issued);
+    let other = wallet(&nodes.network).await;
+    assert_eq!(
+        browser.join(&other, 1).await,
+        "https://app.test/?faucet=claimed"
+    );
+    assert_eq!(asked(1), before);
+
+    // Too young: the cutoff answers, with no query made.
+    assert_eq!(
+        browser.join(&other, YOUNG).await,
+        format!("https://app.test/?faucet=young&before={cutoff}")
+    );
+    assert_eq!(asked(YOUNG), 0);
+    counted(9, 0, 2).await;
+
+    // GitHub answers errors, or refuses: failed, counted as failed and not
+    // verified, with nothing on record.
+    contributed(5, Contributions::Errors);
+    contributed(6, Contributions::Refused);
+    for user in [5, 6] {
+        let wallet = wallet(&nodes.network).await;
+        assert_eq!(
+            browser.join(&wallet, user).await,
+            "https://app.test/?faucet=failed"
+        );
+        assert!(browser.tokens(&wallet).await.is_none());
+        assert_eq!(asked(user), 1);
+    }
+    counted(9, 2, 2).await;
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

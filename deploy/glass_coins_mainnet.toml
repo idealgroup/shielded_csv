@@ -228,6 +228,13 @@ welcome_sigils_per_day = 100
 
 [faucet.github]
 client_id = "GITHUB_CLIENT_ID"
+# A campaign sign-in's GitHub account must show at least this many
+# repositories created, issues or pull requests opened or reviews given,
+# dated before created_before (one GraphQL query with the user's own
+# token, no scope): turns away aged but empty accounts held or bought in
+# bulk. Commits never count: their dates can be set at will. Names
+# sign-ins are not held to it.
+min_prior_contributions = 1
 
 [faucet.x]
 client_id = "X_CLIENT_ID"

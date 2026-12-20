@@ -280,6 +280,16 @@ export function tooNew(before) {
   return `This account is too new: the faucet pays accounts made before ${day ?? "its cutoff date"}`;
 }
 
+// A GitHub account turned away for too little activity: the faucet counts
+// repositories, issues, pull requests and reviews made before its cutoff,
+// never commits. X's wording (OUTCOMES.inactive) is the default for any
+// other provider, or none given.
+export function tooQuiet(provider) {
+  if (provider !== "github") return OUTCOMES.inactive;
+  return "This GitHub account shows too little public activity: the faucet counts repositories, issues, "
+    + "pull requests and reviews, not commits. Sign in with an account you actively use";
+}
+
 export function readFaucetOutcome(search) {
   const params = new URLSearchParams(search);
   const outcome = params.get("faucet");
@@ -291,5 +301,8 @@ export function readFaucetOutcome(search) {
   // Activity say why, so the pane need not). It takes only accounts made
   // before its cutoff.
   if (outcome === "young") return { state: "failed", note: tooNew(params.get("before")), refused: true };
+  if (outcome === "inactive") {
+    return { state: "failed", note: tooQuiet(params.get("provider")), refused: true };
+  }
   return { state: "failed", note: OUTCOMES[outcome] ?? OUTCOMES.failed, refused: true };
 }
