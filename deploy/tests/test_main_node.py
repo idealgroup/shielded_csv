@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import unittest
 
-from deploy_test_support import ROOT, workflow_step
+from deploy_test_support import ROOT
 from l2_deploy_test_support import Host
 
 SCRIPT = ROOT / 'deploy/install-node.sh'
@@ -984,36 +984,10 @@ class MainNode(unittest.TestCase):
                 self.assertNotIn('start', self.faucet_actions())
                 self.assertEqual(self.host.read()['faucet_active'], 'FAUCET_STOP_FAIL' in failure)
 
-    def test_the_workflow_runs_the_script_and_resets_nothing_itself(self):
-        step = workflow_step('Install and restart the node')
-        payload = step.split("<<'REMOTE'\n", 1)[1].rsplit('\nREMOTE', 1)[0] + '\n'
-        self.assertIn('ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" '
-                      '"$REQUIRE_EXISTING_NETWORK" <<\'REMOTE\'\n', step)
-        self.assertEqual(payload.split(), ['set', '-e', 'stage=$1', 'GLASS_REQUIRE_EXISTING_NETWORK=$2',
-                                          'bash', '"$stage/install-node.sh"', '"$stage"'])
-        for reset in ['mv ', '.bak-', 'ExecMainStatus', 'faucet address', 'FAUCET_ADDRESS', 'rm ', 'permit']:
-            self.assertNotIn(reset, step)
-        # The payload is literal stdin: no quoting an apostrophe could end.
-        self.assertNotIn("'", payload)
-        checked = subprocess.run(['bash', '-n'], input=payload, capture_output=True, text=True)
-        self.assertEqual(checked.returncode, 0, checked.stderr)
-        copy = workflow_step('Copy binary, config, units, app and DA key')
-        self.assertIn(' deploy/install-node.sh ', copy)
-        for name in STAGED:
-            self.assertIn(f'deploy/{name} ', copy)
-        self.assertNotIn('guard', copy)
+    def test_the_script_parses_and_no_guard_unit_ships(self):
         self.assertFalse((ROOT / 'deploy/glasscoins-node-guard').exists())
         checked = subprocess.run(['bash', '-n', str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
-
-    def test_the_workflow_updates_prune_after_the_public_health_checks(self):
-        workflow = (ROOT / '.github/workflows/deploy.yml').read_text()
-        self.assertLess(workflow.index('      - name: Check HTTPS'),
-                        workflow.index('      - name: Install the backup prune timer'))
-        step = workflow_step('Install the backup prune timer')
-        self.assertIn('install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune', step)
-        self.assertIn('"$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer"', step)
-        self.assertIn('systemctl enable --now glasscoins-prune.timer', step)
 
     def test_the_unit_leaves_the_start_to_the_node_and_never_restarts_its_refusal(self):
         unit = UNIT.read_text()

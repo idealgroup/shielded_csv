@@ -1,8 +1,8 @@
-# Called by deploy.yml after main succeeds, and run by hand on its own: no
-# push runs either. By default, including on manual dispatch, the selected ref upgrades the backend and web app together on
-# staging's own network. The new binary and browser wallet must derive the
-# installed identity from the prepared config. An incompatible identity or
-# store needs a deliberate staging reset. Main's reset input never grants one.
+# Run by hand only (manual dispatch): no push runs it. By default the
+# selected ref upgrades the backend and web app together on staging's own
+# network. The new binary and browser wallet must derive the installed
+# identity from the prepared config. An incompatible identity or store needs
+# a deliberate staging reset.
 #
 # A manual dispatch with reset_staging_network=true installs the binaries, app,
 # config, units and Caddy site from deploy/staging and starts a fresh network.
@@ -59,13 +59,11 @@
 # `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
 #
 # The faucet has a host of its own, FAUCET_HOST, set once in the job's `env`
-# below (not taken from deploy.yml, whose env does not reach a called
-# workflow). network-json.py writes it into network.json, and the job puts it
+# below. network-json.py writes it into network.json, and the job puts it
 # in place of FAUCET_HOST in deploy/staging, as it does DEPLOY_HOST.
 name: Deploy staging
 
 on:
-  workflow_call:
   workflow_dispatch:
     inputs:
       reset_staging_network:

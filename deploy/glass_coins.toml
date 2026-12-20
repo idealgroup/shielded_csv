@@ -1,4 +1,4 @@
-# glass_coins.toml for the public demo node deployed by .github/workflows/deploy.yml.
+# glass_coins.toml for the Mutinynet main demo node, which no current workflow deploys.
 # The DA layer is Mutinynet; the funded key is not in this file but read from
 # GLASS_DA_SECRET in /etc/glasscoins/node.env (the GLASS_DA_SECRET repository
 # secret). The services bind on loopback only: Caddy serves them over HTTPS
@@ -125,8 +125,8 @@ enable = true
 addr = "127.0.0.1:8130"
 
 # The faucet (glasscoins-faucet.service, started by the deploy job): it reads
-# this file for its wallet's endpoints. .github/workflows/deploy.yml puts the
-# demo host in place of DEPLOY_HOST. configure-main-faucet.py selects the
+# this file for its wallet's endpoints. The deploy puts the demo host in
+# place of DEPLOY_HOST. configure-main-faucet.py selects the
 # wallet origin for welcomes only, or FAUCET_HOST when social login is enabled.
 [faucet]
 addr = "127.0.0.1:8140"
@@ -153,7 +153,7 @@ welcome_amount = 2
 # limits, which belong to this section), then [faucet.github] and [faucet.x]
 # for whichever of the FAUCET_<PROVIDER>_CLIENT_ID variables are set, and
 # writes their secrets to
-# /etc/glasscoins/faucet.env (see .github/workflows/deploy.yml). Providers
+# /etc/glasscoins/faucet.env. Providers
 # need the redirect URI https://FAUCET_HOST/faucet/callback/<provider>
 # allowed in the OAuth app; FAUCET_HOST is a host name, not an IP address.
 # Keep this the end of the file, with [faucet] the last section: the lines

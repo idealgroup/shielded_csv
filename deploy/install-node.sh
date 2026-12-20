@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Called only by the main demo deploy (.github/workflows/deploy.yml), with
-# the directory the job staged its files in: install the node's binary,
+# Run by the main demo deploy (no current workflow runs it), with the
+# directory the job staged its files in: install the node's binary,
 # config, environment and units, and restart the node, without ever
 # changing the network a node has started.
 #

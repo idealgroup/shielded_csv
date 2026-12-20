@@ -3,12 +3,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import re
 import textwrap
 
 ROOT = Path(__file__).resolve().parents[2]
 
-def workflow_step(name, workflow="deploy.yml"):
+def workflow_step(name, workflow):
     source=(ROOT/".github/workflows"/workflow).read_text()
     lines=source.splitlines(keepends=True)
     marker="      - name: "+name
@@ -24,9 +23,6 @@ def workflow_step(name, workflow="deploy.yml"):
     section=''.join(lines[start+1:end])
     body=section.split("        run: ",1)[1]
     return textwrap.dedent(body[2:]) if body.startswith("|\n") else body.strip()+"\n"
-
-def remote_step(name):
-    return textwrap.dedent(re.split(r"(?m)^\s*'\s*$",workflow_step(name).split("deploy '\n",1)[1],maxsplit=1)[0])
 
 MOCK = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys
