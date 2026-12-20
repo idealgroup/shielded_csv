@@ -7,6 +7,7 @@ import {
   afterBackgroundClaim, arrivingTipRows, markArrivingTips, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, withClaim, withListedPayouts,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
   accountHandles, alreadyLinkedMessage, faucetNamesReturn, faucetOffer, faucetTipOffer, namesOrigin, OTHER_SERVICE_TIP, isAccountId, LINK_CAP_MESSAGE, linkFull, linkPrivacy, MAX_LINKED_HANDLES, overCapMessage, restoreOverCap, RESTORE_TOO_MANY, signInFragment, walletLinkUrl,
+  beginSignIn, SIGN_IN_BEGUN_KEY, SIGN_IN_BEGUN_MS, takeSignInBegun,
 } from "./tips.js";
 
 const base = "https://wallet.test/";
@@ -91,6 +92,55 @@ test("the claim link and the sign-in's return are read from the fragment", () =>
   assert.equal(signInReturn("#names=signed_in&code=%3Cscript%3E123&handle=carol").outcome, "failed");
   assert.equal(signInReturn("#names=whatever").outcome, "failed");
   for (const outcome of ["denied", "expired", "failed", "other", "other_service", "not_started_here"]) assert.ok(signInMessage(outcome).length > 10);
+});
+
+// The browser-wide record of a sign-in begun here names only its names
+// service, is read only by a return within its window, and is used once.
+test("a sign-in begun in this browser is read once, by a return within its window", () => {
+  const store = () => {
+    const values = new Map();
+    return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+  };
+  const now = 1_800_000_000_000;
+  const names = "https://names.test";
+  const storage = store();
+  beginSignIn(storage, names, now);
+  assert.deepEqual(JSON.parse(storage.values.get(SIGN_IN_BEGUN_KEY)), { names, at: now }, "nothing but the service and the time");
+  // A load that is not a return leaves a fresh record, and reads nothing.
+  assert.equal(takeSignInBegun(storage, now + 1000, false), null);
+  assert.ok(storage.values.has(SIGN_IN_BEGUN_KEY), "kept for the return");
+  // The return reads it, and removes it.
+  assert.equal(takeSignInBegun(storage, now + SIGN_IN_BEGUN_MS, true), names);
+  assert.equal(storage.values.has(SIGN_IN_BEGUN_KEY), false, "used once");
+  assert.equal(takeSignInBegun(storage, now + SIGN_IN_BEGUN_MS, true), null);
+  // Out of its window, from too far ahead, or malformed: read as none, and
+  // removed by any load.
+  for (const [label, raw] of [
+    ["expired", JSON.stringify({ names, at: now - SIGN_IN_BEGUN_MS - 1 })],
+    ["from the future", JSON.stringify({ names, at: now + 10 * 60 * 1000 })],
+    ["no time", JSON.stringify({ names })],
+    ["a time that is not a number", JSON.stringify({ names, at: String(now) })],
+    ["no service", JSON.stringify({ at: now })],
+    ["a service that is not a string", JSON.stringify({ names: 1, at: now })],
+    ["an empty service", JSON.stringify({ names: "", at: now })],
+    ["not JSON", "{"],
+    ["null", "null"],
+  ]) {
+    for (const returning of [true, false]) {
+      const bad = store();
+      bad.values.set(SIGN_IN_BEGUN_KEY, raw);
+      assert.equal(takeSignInBegun(bad, now, returning), null, label);
+      assert.equal(bad.values.has(SIGN_IN_BEGUN_KEY), false, `${label} removed`);
+    }
+  }
+  // A little ahead of the clock (another tab's read) still counts.
+  const ahead = store();
+  beginSignIn(ahead, names, now + 1000);
+  assert.equal(takeSignInBegun(ahead, now, true), names);
+  // Storage that cannot be read, written or cleared reads as none, and throws nothing.
+  const broken = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); }, removeItem() { throw new Error("blocked"); } };
+  beginSignIn(broken, names, now);
+  assert.equal(takeSignInBegun(broken, now, true), null);
 });
 
 test("names-service failures read as the app's words, by their code alone", () => {
