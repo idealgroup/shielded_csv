@@ -69,8 +69,9 @@ class Fake:
         self.tg_drip_refusal = False  # a 401 whose body comes a byte every 0.1 s
         # The faucet's /status (/f/status): what the digest counts.
         self.welcomed, self.welcome_amount, self.enrolled, self.campaign = 20, 2, 5, 100
-        # Its sign_ins: provider -> (verified, failed, denied); None: a faucet
-        # released before them, which gives none.
+        # Its sign_ins: provider -> (verified, failed, denied[, inactive]),
+        # inactive left out as a faucet released before it leaves it out;
+        # None: a faucet released before them, which gives none.
         self.sign_ins = None
         self.sign_ins_since = 1000
 
@@ -165,9 +166,10 @@ def handler(fake):
                           'campaign': {'start': fake.campaign, 'days': 7}}
                 if fake.sign_ins is not None:
                     status['sign_ins'] = {'since': fake.sign_ins_since, 'providers': {
-                        name: {'verified': verified, 'failed': failed, 'denied': denied,
-                               'last_verified': fake.sign_ins_since if verified else None}
-                        for name, (verified, failed, denied) in fake.sign_ins.items()}}
+                        name: {'verified': counts[0], 'failed': counts[1], 'denied': counts[2],
+                               **({'inactive': counts[3]} if len(counts) > 3 else {}),
+                               'last_verified': fake.sign_ins_since if counts[0] else None}
+                        for name, counts in fake.sign_ins.items()}}
                 return self.answer(200, status)
             if path == '/x/pending':
                 return self.answer(200, {'queued': [], 'queued_count': fake.queued, 'landed': {},
@@ -1520,6 +1522,8 @@ class MainnetMonitor(unittest.TestCase):
         for malformed in [{'since': 1000, 'providers': {'x': {'verified': -1, 'failed': 0, 'denied': 0}}},
                           {'since': 'yesterday', 'providers': {}},
                           {'since': 1000, 'providers': {'x': {'verified': True, 'failed': 0, 'denied': 0}}},
+                          {'since': 1000, 'providers': {'x': {'verified': 0, 'failed': 0, 'denied': 0,
+                                                             'inactive': None}}},
                           {'since': 1000, 'providers': {'X Corp': {'verified': 0, 'failed': 0, 'denied': 0}}},
                           {'since': 1000, 'providers': []}, []]:
             self.fake.raw['/f/status'] = {'amount': 230, 'sign_ins': malformed}
@@ -1565,6 +1569,35 @@ class MainnetMonitor(unittest.TestCase):
         self.digest_due()
         self.assertIn('GitHub sign-ins: 0 verified, 0 failed, 0 cancelled; '
                       'X sign-ins: 1 verified, 0 failed, 0 cancelled; ', self.sent())
+
+    def test_digest_gives_sign_ins_turned_away_for_low_activity_where_counted(self):
+        # An older faucet gives no inactive count; the upgraded one, after a
+        # restart, does for X, counted from its start.
+        self.fake.sign_ins = {'x': (5, 1, 2)}
+        self.assertIsNone(self.sent())
+        self.fake.sign_ins_since = int(time.time())
+        self.fake.sign_ins = {'github': (1, 0, 0, 0), 'x': (4, 0, 1, 3)}
+        self.assertIsNone(self.sent(), 'turned away is no failure')
+        self.fake.sign_ins = {'github': (2, 0, 0, 0), 'x': (9, 0, 1, 5)}
+        self.assertIsNone(self.sent())
+        self.digest_due()
+        self.assertIn('GitHub sign-ins: 2 verified, 0 failed, 0 cancelled, 0 turned away for low activity; '
+                      'X sign-ins: 9 verified, 0 failed, 1 cancelled, 5 turned away for low activity; ',
+                      self.sent())
+        # Kept in the readings of the state file, it counts from where the
+        # last digest ended.
+        state = json.loads((self.state / 'state.json').read_text())
+        self.assertEqual(state['sign_ins'][-1][2]['x'], [9, 0, 1, 5])
+        self.fake.sign_ins = {'github': (2, 0, 0, 0), 'x': (10, 0, 1, 6)}
+        self.digest_due()
+        self.assertIn('X sign-ins: 1 verified, 0 failed, 0 cancelled, 1 turned away for low activity; ',
+                      self.sent())
+        # Back to a faucet without it: the line leaves it out.
+        self.fake.sign_ins_since = int(time.time()) + 1
+        self.fake.sign_ins = {'x': (1, 0, 0)}
+        self.run_monitor()
+        self.digest_due()
+        self.assertIn('X sign-ins: 1 verified, 0 failed, 0 cancelled; ', self.sent())
 
     def test_telegram_settings_are_checked(self):
         both = self.run_monitor('--test-alert', code=2, **self.telegram(MONITOR_WEBHOOK_URL=f'{self.base}/hook/{SECRET}'))

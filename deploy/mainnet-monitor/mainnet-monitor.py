@@ -626,11 +626,12 @@ def valid_digest(digest):
 
 
 def valid_sign_in_counts(counts):
-    """Whether `counts` is {provider: [verified, failed, denied]}, as a
-    reading of the faucet's sign-in counters is kept."""
+    """Whether `counts` is {provider: [verified, failed, denied]} or
+    {provider: [verified, failed, denied, inactive]}, as a reading of the
+    faucet's sign-in counters is kept (see faucet_sign_ins())."""
     return isinstance(counts, dict) and all(
         isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and isinstance(entry, list)
-        and len(entry) == 3 and all(map(is_count, entry))
+        and len(entry) in (3, 4) and all(map(is_count, entry))
         for name, entry in counts.items())
 
 
@@ -1034,7 +1035,9 @@ def fetch_faucet(config):
 
 def faucet_sign_ins(status):
     """The sign-in counters in the faucet's /status `status`: (since,
-    {provider: [verified, failed, denied]}), None when it gives none (a
+    {provider: [verified, failed, denied, inactive]}), inactive (campaign
+    sign-ins turned away for too little activity) left out where a faucet
+    released before it gives none; None when it gives no counters at all (a
     faucet released before them), or False when they are in the wrong shape:
     `since` and each count a whole number of 0 or more, `last_verified` one
     or null, and each provider's name a short lower-case word."""
@@ -1050,17 +1053,23 @@ def faucet_sign_ins(status):
     for name, entry in providers.items():
         if not (isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and isinstance(entry, dict)
                 and all(is_count(entry.get(key)) for key in ("verified", "failed", "denied"))
+                and ("inactive" not in entry or is_count(entry["inactive"]))
                 and (entry.get("last_verified") is None or is_count(entry.get("last_verified")))):
             return False
         counts[name] = [entry["verified"], entry["failed"], entry["denied"]]
+        if "inactive" in entry:
+            counts[name].append(entry["inactive"])
     return sign_ins["since"], counts
 
 
 def sign_in_totals(samples, start):
-    """Per provider, the [verified, failed, denied] sign-ins between
-    consecutive readings in `samples`, counting only the intervals whose
-    earlier reading was taken at `start` or later, and the providers at
-    least one such interval covers. Within one faucet process (the same
+    """Per provider, the [verified, failed, denied, inactive] sign-ins
+    between consecutive readings in `samples`, counting only the intervals
+    whose earlier reading was taken at `start` or later, and the providers
+    at least one such interval covers. inactive adds only the intervals
+    whose readings give it (both, within one process; the later, across a
+    restart), and is None when none does, as with a faucet released before
+    it. Within one faucet process (the same
     `since`) an interval adds what each counter grew; a counter that went
     down there says nothing, and the interval is left out. A later `since`
     is a faucet restart: when it is no earlier than the earlier reading,
@@ -1081,9 +1090,11 @@ def sign_in_totals(samples, start):
                 grew = counts
             else:
                 continue
-            total = totals.setdefault(name, [0, 0, 0])
-            for i, value in enumerate(grew):
+            total = totals.setdefault(name, [0, 0, 0, None])
+            for i, value in enumerate(grew[:3]):
                 total[i] += value
+            if len(grew) > 3:
+                total[3] = (total[3] or 0) + grew[3]
             covered.add(name)
     return totals, covered
 
@@ -1137,7 +1148,7 @@ def check_sign_ins(config, state, faucet, now, results):
     totals, covered = sign_in_totals(samples, now - window)
     for provider in sorted(counts):
         key = f"sign-in {provider}"
-        verified, failed, _ = totals.get(provider, [0, 0, 0])
+        verified, failed = totals.get(provider, [0, 0])[:2]
         failing = (f"{label(provider)} sign-in failing: {failed} failed, {verified} verified "
                    f"in the last {span(window)}")
         if key in state["checks"]:
@@ -1283,9 +1294,12 @@ def digest_text(digest, observed, faucet, now, sign_ins=({}, set())):
     # leaves alone shows here.
     totals, covered = sign_ins
     for provider in sorted(covered):
-        verified, failed, denied = totals[provider]
-        parts.append(f"{label(provider)} sign-ins: {verified:,} verified, {failed:,} failed, "
-                     f"{denied:,} cancelled")
+        verified, failed, denied, inactive = totals[provider]
+        line = (f"{label(provider)} sign-ins: {verified:,} verified, {failed:,} failed, "
+                f"{denied:,} cancelled")
+        if inactive is not None:
+            line += f", {inactive:,} turned away for low activity"
+        parts.append(line)
     blocks = observed.get("blocks")
     new = grown(digest["blocks"], blocks)
     if new is not None:
