@@ -435,9 +435,9 @@ fails it too, and a failed upgrade restores the previous release. So:
 **Browser storage.** Beside the keyfile, the browser keeps data a tester
 would miss: the wallet-scoped metadata in `localStorage`
 (`web/client/src/wallet-metadata.js`: queued payments, Lightning payouts in
-flight, tip payouts still owed, asked requests, payee labels), the app-data
-blob the keyfile and backup carry (`web/client/src/app-data.js`: labels,
-request history and gift secrets), and other keys such as earned withdrawal
+flight, tip payouts still owed, asked requests, payee and Activity entry
+labels), the app-data blob the keyfile and backup carry
+(`web/client/src/app-data.js`: labels, request history and gift secrets), and other keys such as earned withdrawal
 tokens ([web app: Storage](web/README.md#storage)). Earlier builds dropped
 such data on a storage change: flat keys of older builds are never read,
 retired keys are deleted, and a blob of another `APP_DATA_VERSION` decodes

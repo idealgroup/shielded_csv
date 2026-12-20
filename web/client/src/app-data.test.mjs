@@ -54,11 +54,31 @@ test("a blob over the budget drops the oldest rows first", () => {
   assert.ok(kept.length < rows.length);
 });
 
+test("a blob over the budget drops entry labels, oldest first, before any request", () => {
+  // A full list of long labels and enough requests that both do not fit.
+  const labels = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`coin:${"d".repeat(60)}${String(i).padStart(4, "0")}`, "l".repeat(200)]));
+  const rows = Array.from({ length: 40 }, (_, i) => request(`r${i}`, { memo: "m".repeat(1000) }));
+  const blob = encodeAppData({ glass_entry_labels: labels, glass_requests: rows });
+  assert.ok(new TextEncoder().encode(blob).length <= APP_DATA_BUDGET);
+  const kept = decodeAppData(blob);
+  assert.equal(kept.glass_requests.length, rows.length, "every request stays");
+  const names = Object.keys(kept.glass_entry_labels ?? {});
+  assert.ok(names.length < 200, "labels were dropped");
+  assert.deepEqual(names, Object.keys(labels).slice(200 - names.length), "the newest labels stay");
+  // Where requests alone do not fit, every label is gone before the first request.
+  const more = Array.from({ length: 200 }, (_, i) => request(`r${i}`, { memo: "m".repeat(1000) }));
+  const tight = decodeAppData(encodeAppData({ glass_entry_labels: labels, glass_requests: more }));
+  assert.deepEqual(tight.glass_entry_labels ?? {}, {});
+  assert.ok(tight.glass_requests.length < more.length);
+});
+
 test("merging keeps local values and adds what is missing", () => {
   const local = [request("new", { paid: 5, created: "2026-11-21T10:00:00.000Z" })];
   const merged = mergeKey("glass_requests", local, [request("new", { paid: 1 }), request("old")]);
   assert.deepEqual(merged.map((row) => [row.request, row.paid]), [["new", 5], ["old", 0]]);
   assert.deepEqual(mergeKey("glass_payees", { x: "local" }, { x: "wallet", y: "wallet" }), { x: "local", y: "wallet" });
+  // Entry labels likewise, text only.
+  assert.deepEqual(mergeKey("glass_entry_labels", { "coin:a": "local" }, { "coin:a": "wallet", "coin:b": "wallet", "coin:c": 5, "coin:d": "" }), { "coin:b": "wallet", "coin:a": "local" });
   // Markers are oldest first: what the wallet brings goes before what is here.
   assert.deepEqual(mergeKey("glass_hidden_requests", ["a"], ["a", "b"]), ["b", "a"]);
   assert.deepEqual(mergeKey("glass_couriers", ["u1"], ["u2", "u1"]), ["u1", "u2"]);

@@ -1112,7 +1112,8 @@ async function backUp() {
 // wallet holds and the browser lacks is put back once per wallet (a restore,
 // or a browser that never had it), then what the browser holds goes into the
 // wallet, which makes a backup due. Best effort: failing only leaves the
-// backup without it until the next cycle.
+// backup without it until the next cycle. The app calls it too, right after
+// a change the blob must take before the page can close (an entry label).
 async function syncAppData() {
   try {
     await serialized(() => syncAppDataLocked());
@@ -2526,6 +2527,7 @@ export {
   cleanupMetadata,
   backupError,
   carriedGifts,
+  syncAppData,
   prepareHandoff,
   createLightningInvoice,
   createRequest,
