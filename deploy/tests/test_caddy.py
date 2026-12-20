@@ -11,7 +11,7 @@ import socket
 import tempfile
 import unittest
 
-from deploy_test_support import Host, MOCK, ROOT, remote_step
+from deploy_test_support import Host, MOCK, ROOT
 
 
 class Caddy(unittest.TestCase):
@@ -237,10 +237,6 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
         self.assertIn('--address unix//run/caddy/admin.sock',unit)
 
     def test_one_locked_transaction_activates_binary_unit_config_start_and_missing_socket(self):
-        workflow=(ROOT/'.github/workflows/deploy.yml').read_text()
-        self.assertIn('deploy/caddy-transaction.sh',workflow)
-        for old in ['activate-caddy.sh','install-caddy.sh','prepare-caddy.sh','rollback-caddy.sh']:
-            self.assertNotIn(old,workflow)
         for binary,unit,active,admin,expected in [(True,False,True,True,'restart'),(False,True,True,True,'restart'),(False,False,True,True,'reload'),(False,False,False,True,'start'),(False,False,True,False,'restart')]:
             with self.subTest(binary=binary,unit=unit,active=active,admin=admin),tempfile.TemporaryDirectory() as tmp:
                 host,_,snapshot,script,_=self.fixture(Path(tmp),binary,unit,active=active,admin=admin)
@@ -337,16 +333,6 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
             orphan=base/'.caddy-rollback.orphan'; orphan.mkdir()
             result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
             self.assertFalse(list(base.glob('.caddy-complete.*'))); self.assertFalse(orphan.exists())
-
-    def test_workflow_orders_app_before_transaction_and_persists_helper(self):
-        # Inspect workflow text only: never execute a path-rewritten app installer
-        # on the self-hosted runner.
-        workflow=(ROOT/'.github/workflows/deploy.yml').read_text()
-        self.assertLess(workflow.index('      - name: Install and restart the app\n'),workflow.index('      - name: Install Caddy\n'))
-        self.assertNotIn('caddy',remote_step('Install and restart the app').lower())
-        self.assertIn('deploy/caddy-transaction-client.py',workflow)
-        self.assertIn('"https://${{ vars.DEPLOY_HOST }}"',workflow)
-        self.assertLess(workflow.index('      - name: Install Caddy\n'),workflow.index('      - name: Check HTTPS\n'))
 
     def test_command_substitution_failure_rolls_back_once(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -645,7 +645,7 @@ the last step on, changes must keep testers' wallets
   12 words for anything else; a reset, announced beforehand, would end the
   network and its coins.
 - [ ] Plan staging deploys. No merge deploys staging: it is upgraded when
-  `Deploy` or `Deploy staging` is dispatched, so changes can be batched and
+  `Deploy staging` is dispatched, so changes can be batched and
   checked first.
 - [ ] Put the rule in force: replace the status line of
   [keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
@@ -941,77 +941,47 @@ proofs are stubs and this unaudited wallet is for test funds only.
 ## Deploy
 
 The public wallet and faucet names already point to the new mainnet VPS
-under HTTPS maintenance. Keep the legacy Mutinynet `Deploy` workflow
-idle. Staging keeps its own host and can be upgraded by manually
+under HTTPS maintenance. No workflow deploys the Mutinynet main demo; its
+node, faucet, app and Caddy files remain in [`deploy/`](../deploy) and are
+described below. Staging keeps its own host and can be upgraded by manually
 dispatching `Deploy staging`. The private mainnet uses separate build
 and deploy dispatches for initial startup behind maintenance and for
 public cutover. [Mainnet launch sequence](../deploy/mainnet/README.md#launch-sequence)
 
-The main `Deploy` workflow installs main-wallet and its welcome-only faucet,
-verifies their HTTPS endpoints, then calls the reusable staging workflow for
-dev-wallet and `dev-faucet.shieldedcsv.com` from the same commit. Main failure
-skips dev. Each network keeps its own configuration, keys, data and GitHub Environment; a
-shared source revision does not share ledger state. The parent concurrency
-lock serializes complete main-then-dev deployment pairs without cancelling a
-running deployment.
-
-Main keeps automatic welcome payments and welcome retries, with its faucet API
-at the wallet's `/faucet` and its retry page at `/faucet-page`. Its workflow has
-`FAUCET_SOCIAL_ENABLED: "false"`: campaign/provider variables are ignored, no
-OAuth secrets are sent to the host, and the separate `FAUCET_HOST` Caddy
-site and HTTPS checks are omitted. The faucet wallet and host credentials are
-kept: a secrets file an earlier deploy installed stays in
-`/etc/glasscoins/faucet.env` and is still read by the faucet, but with no
-provider configured it has no sign-in to use them for.
-Staging keeps its own campaign and GitHub/X configuration independently.
-
-To activate main social login, change that single workflow line to
-`FAUCET_SOCIAL_ENABLED: "true"` and deploy. The existing `FAUCET_HOST`, campaign,
-client IDs and secrets supply the configuration; DNS and provider callbacks
-must already be ready as described below. The build renderer
-(`deploy/configure-main-faucet.py`) selects matching browser/server URLs and
-appends `deploy/faucet.caddy` only when enabled. With the faucet on a host of
-its own, the main faucet page then takes direct claims as staging's does. The
-token issuer stays the
-same in both modes, and neither mode uses browser minting for new wallets.
+The main demo's build renderer (`deploy/configure-main-faucet.py`) has two
+modes. Welcome-only keeps automatic welcome payments and welcome retries,
+with the faucet API at the wallet's `/faucet` and its retry page at
+`/faucet-page`. Social login selects browser/server URLs on a `FAUCET_HOST`
+of the faucet's own and appends `deploy/faucet.caddy`; the faucet page there
+takes direct claims as staging's does. The token issuer stays the same in
+both modes, and neither mode uses browser minting for new wallets. Staging
+keeps its own campaign and GitHub/X configuration independently.
 
 To try a change on staging before it merges, dispatch `Deploy staging` by hand
 from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. That
 ref upgrades dev-wallet, `dev-faucet.shieldedcsv.com` and their backend
-together when compatible with the installed staging network. A `Deploy`
-dispatch's staging call uses the same path, and dispatching `Deploy staging`
-from `main` upgrades staging alone.
+together when compatible with the installed staging network. Dispatching
+`Deploy staging` from `main` upgrades staging from `main`.
 
 Demo upgrades require the recorded network by default. A change of identity,
 including the version reset, stops an ordinary upgrade before it replaces
-the installed network. Dispatching `Deploy` with `reset_network=true` starts
-a new Mutinynet demo under a fresh identity and skips the staging job.
-Neither a demo reset nor a staging reset is part of the Bitcoin mainnet launch.
+the installed network. Neither a demo reset nor a staging reset is part of
+the Bitcoin mainnet launch.
 
 If a candidate node fails, the main installer tries to resume the previously
 healthy node using its prior release, regardless of the faucet's prior
 state. The old node must resume its checkpoint. The installer restarts a
-previously active faucet after verifying its recorded wallet. The backup
-pruner is updated after the public service checks pass.
+previously active faucet after verifying its recorded wallet.
 
-To verify and recover the installed main faucet, dispatch `Deploy` from
-`main` with `recover_faucet=true`. The recovery checks the installed binary
-and config against the recorded identity. It stops the faucet to release
-its wallet lock, verifies the keyfile against the recorded genesis
-recipient, then starts the faucet and checks its status. The workflow
-requires the installed node to be running and runs only the faucet recovery job.
+Every `Deploy staging` run shares one concurrency group, so two deploys
+never overlap on the staging host. GitHub keeps a single waiting run per
+group and cancels an older waiting one, so a dispatch made while another
+run is waiting cancels that one: check Actions for a waiting `Deploy
+staging` run before dispatching, and re-run the cancelled job if it happens.
 
-Previews and main's own staging deploy share one concurrency group, so two
-deploys never overlap on the staging host. GitHub keeps a single waiting run
-per group and cancels an older waiting one, so a preview dispatched while a
-`Deploy`'s staging call is waiting cancels it: check Actions for a running
-`Deploy` before dispatching, and re-run the cancelled job if it happens.
-
-Main uses the demo host's existing server; dev uses the server selected by the
-`staging` Environment's `DEPLOY_HOST` (`dev-wallet.shieldedcsv.com` for the current
-installation). Each faucet DNS record must point at its corresponding wallet
-server. No branch copying or manual second deploy is required for main and
-dev.
+Dev uses the server selected by the `staging` Environment's `DEPLOY_HOST`
+(`dev-wallet.shieldedcsv.com` for the current installation). Its faucet DNS
+record must point at that wallet server.
 
 Dev's existing independent faucet service remains in use; its network config
 sets `faucet` to `https://dev-faucet.shieldedcsv.com/faucet` and `faucet_page` to
@@ -1031,31 +1001,20 @@ allow first issuance. These changes do not change signing or persistence
 encodings, and do not establish protocol security.
 
 
-Before enabling main social login, choose a new `FAUCET_HOST` (set once in
-`deploy.yml`'s `env`): `faucet.shieldedcsv.com` belongs to the Bitcoin
-mainnet faucet from launch. Point its DNS A/AAAA records at the
-demo server and allow HTTPS certificate issuance. Caddy serves the page,
-static assets and faucet API on that host, while the wallet remains on
-`DEPLOY_HOST`. Update the existing OAuth clients' callback allowlists:
-
-- GitHub: `https://<FAUCET_HOST>/faucet/callback/github`
-- X: `https://<FAUCET_HOST>/faucet/callback/x`
-
-The existing client IDs and secrets can stay. Update a provider's website or
-homepage URL to the faucet page if configured there. `[faucet] url` sets the
-new callback base, and `app` the page that receives its outcome. The deployed
-`issuer` explicitly keeps `https://DEPLOY_HOST/faucet`, the previous token
-name: changing it would change seed-derived requests and token challenges,
+In the main demo's config, `[faucet] url` sets the faucet's callback base,
+and `app` the page that receives its outcome. Its `issuer` explicitly keeps
+`https://DEPLOY_HOST/faucet`, the previous token name: changing it would change seed-derived requests and token challenges,
 breaking an existing campaign's enrolments and unspent tokens. This is a
 routing/configuration change; no token, signing, keyfile or ledger encoding
 changes. The old main-origin API route remains available for existing clients.
 
 
-[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). Where the host was once reached at another address (its bare IP address, before it had a name), the `DEPLOY_FORMER_HOST` variable has Caddy send that address's visitors on to the present one; a wallet saved in the browser under the old address does not come along, since storage is per origin, and is restored from its words. It sets `metrics` and `captcha` in the built `network.json` to the demo host's `/metrics` and `/create`. With `FAUCET_SOCIAL_ENABLED` false, `faucet` and `faucet_page` use that wallet host's `/faucet` and `/faucet-page`; with it true they use `https://<FAUCET_HOST>/faucet` and `https://<FAUCET_HOST>/`. The app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets when `FAUCET_SOCIAL_ENABLED` is true (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). With social login disabled, or without `FAUCET_CAMPAIGN`, it runs in welcomes-only mode: new wallets are paid ₿ 2 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The faucet's balance is the network's genesis deposit, which block 1 pays to its wallet. The node starts a ledger from nothing only under a start permit, the file its config's `ledger_start_permit` names (`/var/lib/glasscoins/permit/first-start`), holding the network's `nonce`; it removes the permit once the new ledger's first checkpoint is durable, and on any start without a checkpoint or a matching permit (a boot or an automatic restart included) it exits 77 and its unit stays stopped, with the reason in its journal. The host records the network it runs in `/var/lib/glasscoins-deploy/network` (its identity, as `glass faucet network` prints it, the config's `nonce`, and the deposit's recipient and amount), and [`deploy/install-node.sh`](../deploy/install-node.sh) fills the deposit in from that record, so a deploy never resets a network that has started: if the faucet's wallet is no longer the one the deposit pays, or if the node cannot resume its data (its ledger lost included), the deploy fails and leaves the data in place. A new network is started only under a network identity the host has never run, by drawing a new `nonce` in `deploy/glass_coins.toml` or by a consensus version bump: the deploy then adds the old identity to `/var/lib/glasscoins-deploy/retired-networks` (a retired identity is refused, so a rollback cannot start an old network over), moves the old node data (all but the courier's directory) and the faucet's directory to dated `.bak-` backups, makes a new faucet wallet, writes the start permit, records the network, and starts the node at the Mutinynet tip.
+The main demo's units, Caddyfile, config and node installer are in [`deploy/`](../deploy); no workflow deploys them. The app's unit keeps the metrics counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. The host also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) with the campaign the repository's `FAUCET_CAMPAIGN` variable sets when `FAUCET_SOCIAL_ENABLED` is true (lines of the faucet's config: `campaign_start` and the campaign's amounts and limits) and, with it, whichever sign-ins are configured (`FAUCET_GITHUB_CLIENT_ID` and `FAUCET_X_CLIENT_ID`, with their `FAUCET_<PROVIDER>_SECRET` secrets). With social login disabled, or without `FAUCET_CAMPAIGN`, it runs in welcomes-only mode: new wallets are paid ₿ 2 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and asking the Faucet again on Request submits to the app server's welcome retry endpoint once its capability check succeeds. The faucet's balance is the network's genesis deposit, which block 1 pays to its wallet. The node starts a ledger from nothing only under a start permit, the file its config's `ledger_start_permit` names (`/var/lib/glasscoins/permit/first-start`), holding the network's `nonce`; it removes the permit once the new ledger's first checkpoint is durable, and on any start without a checkpoint or a matching permit (a boot or an automatic restart included) it exits 77 and its unit stays stopped, with the reason in its journal. The host records the network it runs in `/var/lib/glasscoins-deploy/network` (its identity, as `glass faucet network` prints it, the config's `nonce`, and the deposit's recipient and amount), and [`deploy/install-node.sh`](../deploy/install-node.sh) fills the deposit in from that record, so a deploy never resets a network that has started: if the faucet's wallet is no longer the one the deposit pays, or if the node cannot resume its data (its ledger lost included), the deploy fails and leaves the data in place. A new network is started only under a network identity the host has never run, by drawing a new `nonce` in `deploy/glass_coins.toml` or by a consensus version bump: the deploy then adds the old identity to `/var/lib/glasscoins-deploy/retired-networks` (a retired identity is refused, so a rollback cannot start an old network over), moves the old node data (all but the courier's directory) and the faucet's directory to dated `.bak-` backups, makes a new faucet wallet, writes the start permit, records the network, and starts the node at the Mutinynet tip.
 
-Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
-The main workflow installs and health-checks the app first, then installs,
-validates and activates Caddy under the host lock. The host checks HTTPS for
+Shared Caddy deployment on the main demo host uses
+[`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh), which no
+current workflow runs. The app is installed and health-checked first; the
+transaction then installs, validates and activates Caddy under the host lock. The host checks HTTPS for
 `/network.json`, then [`caddy-transaction-client.py`](../deploy/caddy-transaction-client.py)
 checks that endpoint from the runner, outside the server. The host keeps its lock
 and rollback snapshot while waiting for the runner's acceptance. Rejection,
@@ -1160,9 +1119,8 @@ installers must hold the same host lock and refuse changes while a recovery
 snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
-**Staging.** The [reusable staging workflow](../.github/workflows/deploy-staging.yml)
-runs after a successful demo upgrade or by manual dispatch from a branch.
-Demo resets skip staging. The version-1 build cannot resume the existing
+**Staging.** The [staging workflow](../.github/workflows/deploy-staging.yml)
+runs by manual dispatch, from `main` or from a branch. The version-1 build cannot resume the existing
 development ledger, so keep its installed release and signed state together.
 Staging has its own validator, faucet campaign with GitHub and X sign-ins,
 courier, Mutinynet bridge and Lightning payout service. The bridge's post

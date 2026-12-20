@@ -138,8 +138,8 @@ Every bump:
    suggested replacement can be newer, such as `try_update` in place of
    `fetch_update`. Clippy's `incompatible_msrv` catches that outside tests
    only, so check fixes with `cargo +1.89.0 check --all-targets --locked`.
-3. When CI passes, merge by hand. Merging deploys nothing: `Deploy` and
-   `Deploy staging` run only when dispatched.
+3. When CI passes, merge by hand. Merging deploys nothing: `Deploy staging`
+   runs only when dispatched.
 
 Once anyone else has pushed to the branch, Dependabot stops rebasing it; if
 `main` moves on, rebase it yourself (`@dependabot recreate` would drop those
@@ -265,9 +265,7 @@ identity.
 A new identity starts a new network. Coins stay on the previous ledger.
 If the browser can still decode an existing keyfile, it recognises the
 network mismatch and offers to save the file or start anew. An incompatible
-keyfile fails decoding before that check. Dispatching `Deploy` from `main`
-with `reset_network=true` replaces only the Mutinynet demo. Skip that
-dispatch for the public Bitcoin mainnet launch. The demo host only accepts an
+keyfile fails decoding before that check. The demo host only accepts an
 identity it has never run: it keeps the identities of the networks
 before, and refuses one of them, so reverting to an earlier revision does not
 deploy. Under the identity it runs it changes nothing it cannot resume: if
@@ -293,12 +291,12 @@ upgrades against its independent network identity and requires an explicit
 under a fresh DA marker.
 
 The [Bitcoin mainnet runbook](deploy/mainnet/README.md) covers the separate
-host, network, approval and manual workflow. Demo and staging resets apply
-only to Mutinynet.
+host, network, approval and manual workflow. Staging resets apply only to
+Mutinynet.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).
-[Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
+[Mutinynet config](config/mutinynet.toml) and [staging deployment](.github/workflows/deploy-staging.yml)
 perform real external operations; running tests does not authorize either.
 `da = "bitcoin"` publishes on Bitcoin mainnet and pays its fees in real bitcoin from the
 DA funding key; no test runs it, and only a task that authorizes mainnet publication

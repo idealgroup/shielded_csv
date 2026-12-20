@@ -306,12 +306,9 @@ esac
                 if lightning == 'mainnet':
                     self.assertIn('must pay Lightning on Signet', result.stderr)
 
-    def test_main_reset_does_not_authorize_staging_reset(self):
-        main = (ROOT / '.github/workflows/deploy.yml').read_text().split('  deploy-dev:\n', 1)[1]
-        self.assertNotIn('with:', main)
-        self.assertNotIn('reset_staging_network', main)
+    def test_only_the_dispatch_input_resets_staging(self):
         source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
-        self.assertIn('  workflow_call:\n  workflow_dispatch:\n', source)
+        self.assertIn('\non:\n  workflow_dispatch:\n', source)
         conditions = dict(re.findall(r'(?m)^      - name: (.*)\n        if: (.*)$', source))
         for step in ["Choose this deploy's network", 'Install and restart the node']:
             self.assertEqual(conditions[step],
