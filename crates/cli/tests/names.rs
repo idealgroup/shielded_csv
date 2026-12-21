@@ -1820,7 +1820,8 @@ async fn a_wallet_of_another_network_cannot_bind_upload_or_claim() {
 
 /// A registered handle is paid straight to one of its bundles: two senders
 /// get different addresses, no escrow is made, and once the bundles are
-/// used up new senders must wait for a refill. An escrowed tip past its expiry
+/// used up a new sender's tip goes into escrow, for the handle's wallet to
+/// claim, until a refill. An escrowed tip past its expiry
 /// is refused by the service and refunded by its sender's sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
@@ -1898,22 +1899,54 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     assert_eq!(carol.balance(), Value(30));
     // No escrow was made for carol.
     assert!(carol.waiting_tips("carol", "9").await.unwrap().is_empty());
-    // The two bundles are used. A new sender cannot pay or create escrow
-    // until Carol refills, while Alice can resolve her existing address.
+    // The two bundles are used. A new sender's tip goes into escrow until
+    // Carol refills, held for her wallet to claim, while Alice can resolve
+    // her existing address.
     let mut new_sender = wallet(&network, &clock).await;
     new_sender.mint(Value(1_000)).await.unwrap();
-    assert!(matches!(
-        new_sender
-            .tip("carol", Value(10), None, Duration::ZERO, tokio::time::sleep)
-            .await,
-        Err(Error::Names(glass_wallet::names::ClientError::Exhausted))
-    ));
-    assert_eq!(new_sender.balance(), Value(1_000));
-    assert!(new_sender.wallet().escrows().is_empty());
+    assert_eq!(
+        new_sender.resolve_handle("carol").await.unwrap(),
+        Resolved::Exhausted {
+            handle: "carol".into()
+        }
+    );
+    assert!(new_sender.wallet().payee("carol").is_none());
+    let escrowed = new_sender
+        .tip(
+            "carol",
+            Value(10),
+            Some(ConfirmedRoute::Escrow),
+            Duration::ZERO,
+            tokio::time::sleep,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(escrowed.route, TipRoute::Escrow { .. }));
+    assert_eq!(new_sender.balance(), Value(990));
+    assert_eq!(new_sender.wallet().escrows().len(), 1);
+    assert!(new_sender.wallet().payee("carol").is_none());
     assert!(matches!(
         alice.resolve_handle("carol").await.unwrap(),
         Resolved::Registered { kept: true, request, .. } if request.opening.address() == *a
     ));
+    // Handed over once final, it waits for Carol's wallet, which claims it
+    // by its name key as any escrowed tip.
+    assert_eq!(
+        uploaded(&land(&mut nodes, &mut new_sender).await, "carol"),
+        1
+    );
+    let waiting = carol.waiting_tips("carol", "9").await.unwrap();
+    assert_eq!(listed(&waiting, TipState::Waiting), [10]);
+    let claims = carol.claim_tips("carol", "9").await.unwrap();
+    assert_eq!(claims.attempts.len(), 1);
+    assert_eq!(claims.attempts[0].result.as_ref().unwrap().amount, 10);
+    nodes.flush_and_scan().await;
+    names.poll().await;
+    let payouts = carol.collect_payouts("carol", "9").await.unwrap();
+    assert_eq!(credited(&payouts), [10]);
+    assert_eq!(carol.balance(), Value(40));
+    // Once Carol refills, the next resolve takes a bundle of her own, and
+    // a tip confirmed for escrow is refused unpaid.
     let account = carol.top_up_bundles("carol", "9", 1).await.unwrap();
     assert_eq!(account.unused, 2);
     assert!(matches!(
@@ -1921,6 +1954,19 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
         Resolved::Registered { kept: false, request, .. }
             if request.opening.address() != *a && request.opening.address() != *b
     ));
+    assert!(matches!(
+        new_sender
+            .tip(
+                "carol",
+                Value(10),
+                Some(ConfirmedRoute::Escrow),
+                Duration::ZERO,
+                tokio::time::sleep
+            )
+            .await,
+        Err(Error::TipRouteChanged { .. })
+    ));
+    assert_eq!(new_sender.balance(), Value(990));
     alice.ratchet().await.unwrap();
 
     // A tip to a handle with no wallet, never claimed. Its payment names

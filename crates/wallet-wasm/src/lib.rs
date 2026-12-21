@@ -4652,15 +4652,20 @@ impl GlassWallet {
 
     /// Who `handle` names, to show before paying: `{ registered: true,
     /// handle, user_id, name, key, address, last_resort, kept }` or `{
-    /// registered: false, handle }`. `name` is the display name the service
+    /// registered: false, handle, exhausted }`. `registered` false means a
+    /// tip goes into escrow (`tip` with route `"escrow"`): `exhausted` false
+    /// when no wallet has registered the handle, true when one has but the
+    /// tip service has none of its addresses left for this wallet (the
+    /// handle's wallet claims the escrowed tip; once it refills, the handle
+    /// resolves registered again). `name` is the display name the service
     /// keeps with the binding (X's word at the account's sign-in), bound to
     /// `user_id` rather than the handle: whom the address pays. A registered handle's bundle is kept in the wallet
     /// as this sender's standing address for it (looked up only the first
     /// time, `kept` false then), so the `tip` that follows pays the same
     /// one. A kept bundle whose account or key the service no longer names
     /// is refused with `namesCode` `key_changed` until `forget_handle`.
-    /// A legacy shared bundle is replaced before use. A registered handle
-    /// without an available unique address for this wallet is `exhausted`.
+    /// A legacy shared bundle is replaced before use, and is never paid:
+    /// with no unique address to replace it, the handle is `exhausted`.
     pub async fn resolve_handle(&self, handle: String) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -4680,6 +4685,7 @@ impl GlassWallet {
             address: Option<String>,
             last_resort: bool,
             kept: bool,
+            exhausted: bool,
         }
         to_js(&match resolved {
             Resolved::Registered {
@@ -4697,6 +4703,7 @@ impl GlassWallet {
                 address: Some(hex::encode(request.opening.address().to_bytes())),
                 last_resort: payee.last_resort,
                 kept,
+                exhausted: false,
             },
             Resolved::NotRegistered { handle } => View {
                 registered: false,
@@ -4707,6 +4714,18 @@ impl GlassWallet {
                 address: None,
                 last_resort: false,
                 kept: false,
+                exhausted: false,
+            },
+            Resolved::Exhausted { handle } => View {
+                registered: false,
+                handle,
+                user_id: None,
+                name: None,
+                key: None,
+                address: None,
+                last_resort: false,
+                kept: false,
+                exhausted: true,
             },
         })
     }
@@ -4727,8 +4746,8 @@ impl GlassWallet {
     }
 
     /// Tip `amount` to the X account `handle`: its wallet's kept bundle when
-    /// the handle is registered, else an escrow account of this wallet's
-    /// opened for this tip. `route` is where the
+    /// the handle is registered with an address for this wallet, else an
+    /// escrow account of this wallet's opened for this tip. `route` is where the
     /// user confirmed the tip goes, as `resolve_handle` showed it:
     /// `"escrow"`, or `"registered"` with that `address` (hex). If the handle
     /// resolves anywhere else now, nothing is paid and the call fails with

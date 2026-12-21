@@ -50,21 +50,28 @@ pub enum TipRoute {
         /// Retained for compatibility. New tips always report false.
         last_resort: bool,
     },
-    /// The handle has none: paid to an escrow account of this wallet's,
-    /// opened for this tip, at `address`. The names service is not handed
+    /// The handle has none, or none of its wallet's addresses was left for
+    /// this wallet (`exhausted`, [`Resolved::Exhausted`]): paid to an escrow
+    /// account of this wallet's, opened for this tip, at `address`. The
+    /// names service is not handed
     /// the account by [`WalletService::tip`]: the caller asks
     /// [`WalletService::hand_over_tip`] once the tip returns, and
     /// [`WalletService::refresh_tips`] hands over every final tip not
     /// handed over yet. Until then the tip is listed
     /// [`TipStatus::Landing`].
-    Escrow { address: Address, epoch: u32 },
+    Escrow {
+        address: Address,
+        epoch: u32,
+        exhausted: bool,
+    },
 }
 
 /// The route a user confirmed for a tip before it is paid
 /// ([`WalletService::tip`]): what [`WalletService::resolve_handle`] showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmedRoute {
-    /// The handle had no wallet: the tip goes into escrow, and can be taken
+    /// The handle had no wallet, or none of its wallet's addresses was
+    /// free for this wallet: the tip goes into escrow, and can be taken
     /// back.
     Escrow,
     /// The handle's wallet, paid at this address of its kept bundle.
@@ -92,6 +99,22 @@ pub enum Resolved {
     },
     /// No wallet has registered the handle: a tip goes into escrow.
     NotRegistered { handle: String },
+    /// A wallet has registered the handle, but the names service has no
+    /// address of it left for this wallet: every bundle it uploaded is
+    /// taken, and this wallet keeps none for the handle (or keeps only a
+    /// legacy shared one, which is not paid). A tip goes into escrow, as
+    /// for [`Self::NotRegistered`], which the handle's wallet claims by its
+    /// name key. Nothing is kept for the handle: once its wallet refills,
+    /// the next resolve takes a bundle of its own.
+    Exhausted { handle: String },
+}
+
+impl Resolved {
+    /// Whether a tip to this resolution goes into escrow
+    /// ([`ConfirmedRoute::Escrow`]).
+    pub fn escrowed(&self) -> bool {
+        matches!(self, Self::NotRegistered { .. } | Self::Exhausted { .. })
+    }
 }
 
 /// A tip made ([`WalletService::tip`]).
@@ -376,7 +399,11 @@ where
     /// wallet's standing address for the handle ([`TipPayee`]). Later calls
     /// check the same account and key via `/key` and reuse the bundle.
     /// A legacy shared bundle must first be replaced by a unique bundle
-    /// for that same account and key. If the handle's binding changes,
+    /// for that same account and key. A registered handle with no bundle
+    /// left for this wallet (`503 exhausted`, or only a legacy shared
+    /// address) resolves to [`Resolved::Exhausted`]: the tip goes into
+    /// escrow, nothing new is kept, and a legacy shared bundle kept for the
+    /// handle stays kept, to be replaced later. If the handle's binding changes,
     /// the kept bundle stays and the call fails with [`Error::NameKeyChanged`].
     /// The caller decides whether to [`Self::forget_handle`] and resolve afresh.
     pub async fn resolve_handle(&mut self, handle: &str) -> Result<Resolved, Error> {
@@ -406,7 +433,11 @@ where
         } else {
             None
         };
-        match client.lookup(&handle).await? {
+        let looked_up = match client.lookup(&handle).await {
+            Err(names::ClientError::Exhausted) => return Ok(Resolved::Exhausted { handle }),
+            looked_up => looked_up?,
+        };
+        match looked_up {
             Lookup::Registered(registered) => {
                 // The binding can change between /key and /lookup.
                 if kept.as_ref().is_some_and(|old| {
@@ -417,7 +448,7 @@ where
                 }
                 let (request, key) = self.check_bundle(&registered.key, &registered.request)?;
                 if shared_address == Some(request.opening.address()) {
-                    return Err(names::ClientError::Exhausted.into());
+                    return Ok(Resolved::Exhausted { handle });
                 }
                 if registered.request.len() > PAYEE_REQUEST_BYTES
                     || registered.user_id.len() > PAYEE_USER_ID_BYTES
@@ -510,9 +541,10 @@ where
     /// Tip `amount` to the X account `handle`: to its wallet when one has
     /// registered the handle at the names service (the bundle
     /// [`Self::resolve_handle`] keeps for it, signed by the name key the
-    /// service named), else into an escrow account of this wallet's opened
-    /// for this tip alone, which goes to the service once the tip is final
-    /// so that the handle's wallet can claim it. Paid as [`Self::pay`] does
+    /// service named), else (no wallet registered, or none of its bundles
+    /// left for this wallet: [`Resolved::Exhausted`]) into an escrow account
+    /// of this wallet's opened for this tip alone, which goes to the service
+    /// once the tip is final so that the handle's wallet can claim it. Paid as [`Self::pay`] does
     /// for `timeout`, the payment recording the handle it tipped
     /// ([`crate::Transfer::tip`]). An escrow's record is saved with the
     /// tip's coin, in the save that makes the payment: a tip whose payment
@@ -583,17 +615,14 @@ where
                     paid,
                 })
             }
-            Resolved::NotRegistered { .. } => {
+            resolved @ (Resolved::NotRegistered { .. } | Resolved::Exhausted { .. }) => {
+                let exhausted = matches!(resolved, Resolved::Exhausted { .. });
                 let status = client.status().await?;
                 if !self.wallet.can_add_escrow() {
                     return Err(Error::EscrowsFull);
                 }
                 let escrow = self.new_escrow(&handle, &status, self.wallet.next_escrow_epoch())?;
-                let request = Gift::from_secret(
-                    &self.network,
-                    &self.wallet.escrow_secret(&handle, escrow.epoch),
-                )?
-                .request(&self.network, Some(escrow.courier.clone()))?;
+                let request = self.escrow_request(&escrow)?;
                 let paid = self
                     .pay_inner(
                         vec![Self::tip_recipient(request, amount)],
@@ -614,6 +643,7 @@ where
                     route: TipRoute::Escrow {
                         address: escrow.address,
                         epoch: escrow.epoch,
+                        exhausted,
                     },
                     paid,
                 })
@@ -627,7 +657,7 @@ where
         confirmed: ConfirmedRoute,
     ) -> Result<(), Error> {
         match (resolved, confirmed) {
-            (Resolved::NotRegistered { .. }, ConfirmedRoute::Escrow) => Ok(()),
+            (resolved, ConfirmedRoute::Escrow) if resolved.escrowed() => Ok(()),
             (Resolved::Registered { request, .. }, ConfirmedRoute::Registered { address })
                 if request.opening.address() == address =>
             {
@@ -748,16 +778,11 @@ where
             Self::check_tip_route(handle, &resolved, *confirmed)?;
             let (request, escrow) = match resolved {
                 Resolved::Registered { request, .. } => (*request, None),
-                Resolved::NotRegistered { .. } => {
+                Resolved::NotRegistered { .. } | Resolved::Exhausted { .. } => {
                     let escrow =
                         self.new_escrow(handle, status.as_ref().expect("confirmed escrow"), epoch)?;
                     epoch += 1;
-                    let request = Gift::from_secret(
-                        &self.network,
-                        &self.wallet.escrow_secret(handle, escrow.epoch),
-                    )?
-                    .request(&self.network, Some(escrow.courier.clone()))?;
-                    (request, Some(Box::new(escrow)))
+                    (self.escrow_request(&escrow)?, Some(Box::new(escrow)))
                 }
             };
             payments.push(Self::tip_recipient(request, *amount));
@@ -771,6 +796,16 @@ where
             .pay_inner(payments, Duration::ZERO, |_| async {}, true, Some(&tips))
             .await?;
         Ok(paid.ids)
+    }
+
+    /// The payment request a tip into `escrow` pays: its gift account's,
+    /// naming the service's courier.
+    fn escrow_request(&self, escrow: &Escrow<P>) -> Result<PaymentRequest, Error> {
+        Gift::from_secret(
+            &self.network,
+            &self.wallet.escrow_secret(&escrow.handle, escrow.epoch),
+        )?
+        .request(&self.network, Some(escrow.courier.clone()))
     }
 
     /// Build the record for a new escrow at a preflighted, unused epoch.
@@ -3701,18 +3736,36 @@ mod tests {
         erin.persist().await.unwrap();
         erin.wallet = storage.saved().await;
 
+        // No unique bundle left: the shared one is not paid, the tip goes
+        // into escrow, and the kept record stays for a later replacement.
         service.answer("/lookup", 503, serde_json::json!({ "error": "exhausted" }));
+        assert_eq!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
         assert!(matches!(
-            erin.tip("dave", Value(5), None, Duration::ZERO, |_| async {})
-                .await,
-            Err(Error::Names(names::ClientError::Exhausted))
+            erin.tip(
+                "dave",
+                Value(5),
+                Some(ConfirmedRoute::Registered { address: shared }),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
         ));
-        // An old server still serving the shared request also fails closed.
+        // An old server still serving the shared request also falls back.
         service.answer("/lookup", 200, lookup("7", 5, true));
-        assert!(matches!(
-            erin.resolve_handle("dave").await,
-            Err(Error::Names(names::ClientError::Exhausted))
-        ));
+        assert_eq!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
+        assert_eq!(storage.saved().await.payee("dave"), Some(&cached));
+        assert!(erin.wallet().escrows().is_empty());
         // A changed account between /key and /lookup cannot replace the pin.
         service.answer("/lookup", 200, lookup("8", 6, false));
         assert!(matches!(
@@ -3741,7 +3794,7 @@ mod tests {
             erin.resolve_handle("dave").await.unwrap(),
             Resolved::Registered { kept: true, request, .. } if request.opening.address() == unique
         ));
-        assert_eq!(service.asked("/lookup"), 4);
+        assert_eq!(service.asked("/lookup"), 5);
     }
 
     /// The couriers a recovery names are only those of bundles this

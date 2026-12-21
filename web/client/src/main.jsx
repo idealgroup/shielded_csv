@@ -3242,7 +3242,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         const live = (await looking) ?? { state: "unavailable", handle };
         if (read !== reads.current) return;
         const profile = tipProfile(found, live);
-        const route = { tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, tipView: view, profile };
+        const route = { tip: found.handle, registered: found.registered, exhausted: !found.registered && found.exhausted === true, tipAddress: found.address ?? null, tipView: view, profile };
         // X's own case where it says more than the lowercased handle; an
         // all-lowercase answer keeps the case the field shows (the user's,
         // a saved X contact's).
@@ -5634,7 +5634,9 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           {to && !missing && (
             <div className="ml-10 text-[12px] leading-snug">
               {to.profile?.name && <p className="truncate">{to.profile.name}</p>}
-              <p>{to.registered ? `Their wallet · ${shortAddress(to.tipAddress)}` : "No linked wallet · held by the tip service"}</p>
+              {/* An escrow route: no wallet linked, or a linked wallet with
+                  none of its addresses left for this one (`exhausted`). */}
+              <p>{to.registered ? `Their wallet · ${shortAddress(to.tipAddress)}` : to.exhausted ? "No address free · held by the tip service until they claim it" : "No linked wallet · held by the tip service"}</p>
             </div>
           )}
           {reading && handle && <p role="status" className="mt-1 text-[12px] leading-snug">Checking @{handle}…</p>}
@@ -7523,9 +7525,19 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
     try {
       await onAnswer(handle);
     } catch (e) {
+      if (!live.current) return;
       setError(e?.message || RESTORE_SAVE_FAILED);
       setDeferrable(true);
-    } finally { setBusy(false); }
+    } finally {
+      if (live.current) {
+        setBusy(false);
+        setSlow(false);
+      }
+    }
+  };
+  const defer = () => {
+    live.current = false;
+    onDefer();
   };
   const find = () => {
     const { handles, invalid, tooMany } = typedHandles(typed);
@@ -7559,7 +7571,7 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
       <div className="flex gap-2">
         <PressDepth onClick={find} disabled={busy}>Find my tips</PressDepth>
         <PressDepth onClick={() => answer(null)} disabled={busy}>I didn't link one</PressDepth>
-        {deferrable && <PressDepth onClick={onDefer} disabled={busy}>Not now</PressDepth>}
+        {(deferrable || slow) && <PressDepth onClick={defer} disabled={busy && !slow}>Not now</PressDepth>}
       </div>
     </div>
   );

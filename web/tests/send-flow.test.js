@@ -3524,16 +3524,20 @@ test("Send: a handle pasted among payees is refused, and they stay", async () =>
   } finally { await app.close(); }
 });
 
-test("Send: an exhausted tip pool offers a retry and leaves payment unavailable", async () => {
-  const names = tipNames({ carol: Object.assign(new Error("the recipient has no unique tip address available"), { namesCode: "exhausted" }) });
+// A linked wallet with none of its addresses left for this one: the
+// wallet resolves the handle to escrow (`exhausted`), and the row says so.
+test("Send: a linked handle with no address free says the tip service holds it, and pays escrow", async () => {
+  const names = tipNames({ carol: { registered: false, exhausted: true, handle: "carol", address: null } });
   const app = await harness({ names });
   try {
     await app.type("@carol");
+    assert.match(app.host.textContent, /No address free · held by the tip service until they claim it/);
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/, "the handle has a wallet");
+    assert.doesNotMatch(app.host.textContent, /no unique address/);
     await app.amountKey("2");
-    assert.match(app.host.textContent, /@carol has no unique address available for your tip\. Nothing was sent\. Try again later\./);
-    assert.equal(app.sent.length, 0);
-    assert.equal(app.button(tipSlide).disabled, true, "there is no route to fund");
-    assert.equal(app.button("Check handle").disabled, false, "the check can be tried again");
+    assert.equal(app.button(tipSlide).disabled, false, "the escrow route can be paid");
+    await app.click(tipSlide);
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 2, registered: false, address: null, view: SEND_VIEW } }]), "paid into escrow");
   } finally { await app.close(); }
 });
 

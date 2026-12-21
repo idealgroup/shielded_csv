@@ -2967,9 +2967,18 @@ concurrent lookups with one address left get one successful reply and one
 `503 exhausted`. The service reads the pool and used-address log after a
 restart, including reservations recorded before a reply was lost. An empty
 pool for a registered handle returns `503 exhausted` even with a legacy
-shared bundle on file. A tip that needs a new address fails before spending
-and can be retried after the recipient's wallet refills the pool.
-`404 not_registered` still selects escrow.
+shared bundle on file. `404 not_registered` selects escrow, and so does an
+exhausted pool for a sender that needs a new address: `resolve_handle`
+returns `Resolved::Exhausted` (the handle has a wallet, but no address is
+free for this sender) and the tip goes into an escrow account exactly as
+for an unregistered handle (`ConfirmedRoute::Escrow`, revocable, handed
+over once final). The escrow accepts tips for any handle, and the handle's
+registered wallet lists and claims them by its name key, as it claims tips
+escrowed before it registered. Nothing is kept for the handle (a legacy
+shared bundle kept for it stays kept, unpaid, until a unique one replaces
+it), so once the recipient refills the pool the next resolve takes a
+pairwise bundle, and a tip still confirmed for escrow is refused unpaid
+with `Error::TipRouteChanged` for the sender to confirm the new route.
 
 `WalletService::resolve_handle` checks a fresh bundle's signature against
 the named key, requires a courier and no amount, and saves it in the keyfile
@@ -2982,8 +2991,10 @@ If the account or key changed, or the handle became unregistered, the wallet
 keeps the pin and reports `Error::NameKeyChanged`. The user can verify the
 change and run `glass wallet tip-forget` to resolve again. A legacy shared
 bundle must be replaced with a different, pairwise address for the same X
-account and key before a new tip can spend. Updated wallets also refuse
-shared bundles from older servers. If a browser had already shown the
+account and key before a new tip can spend; with none to replace it the
+handle resolves `Exhausted` and the tip is escrowed. Updated wallets also
+never pay shared bundles from older servers (`last_resort` true): those
+resolve `Exhausted` too. If a browser had already shown the
 shared address for confirmation, it asks the sender to confirm the new route.
 
 A tip records its handle with the payment (`Transfer::tip`) before saving,
