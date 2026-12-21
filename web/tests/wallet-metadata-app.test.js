@@ -9259,7 +9259,7 @@ function heldTipNames(calls, { answer = () => null } = {}) {
     waitingTips: async handle => {
       calls.push(["waitingTips", handle]);
       return [...tips].filter(([, t]) => !t.acknowledged).map(([escrow, t]) => ({
-        escrow, amount: t.amount, state: t.state,
+        escrow, amount: t.amount, state: t.state, ...(t.tippedAt !== undefined ? { tipped_at: t.tippedAt } : {}),
         payout: t.state === "claimed" ? { to: "a".repeat(64), amount: t.amount, coin: "c".repeat(64) } : null,
       }));
     },
@@ -9315,6 +9315,41 @@ test("real App: a claimed tip's payment reads Tip via @handle, an ordinary one R
     const plain = [...app.host.querySelectorAll("li")].filter(li => /^Received/.test(li.textContent));
     assert.equal(plain.length, 1, "the other payment stays Received");
     assert.doesNotMatch(plain[0].textContent, /Tip via|Claimed/);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// A claimed tip shows when it was sent (the service's `tipped_at`, kept in
+// this browser by the payout's address, `glass_x_tip_sent`), not when it
+// was claimed: on its way, and once the wallet lists its payout, which
+// stays placed by its arrival (tips.test.mjs covers the times refused).
+test("real App: a claimed tip shows when it was sent, not when it was claimed", async () => {
+  const calls = [];
+  const names = heldTipNames(calls);
+  const sentAt = Math.floor(Date.now() / 1000) - 3 * 24 * 3600;
+  names.tips.set("e".repeat(64), { amount: 35, state: "waiting", tippedAt: sentAt });
+  // Its payout is not in yet: collected as arriving.
+  names.collect = async handle => { calls.push(["collect", handle]); return [{ escrow: "e".repeat(64), handle, address: "a".repeat(64), coin: "c".repeat(64), amount: 35, state: "arriving" }]; };
+  const app = await signedInAs("max", { names });
+  const history = transfers => { app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null }); };
+  history([]);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.emit({ type: "balance_update" }, 50);
+    await app.click("Close Claim tips");
+    await app.emit({ type: "balance_update" }, 50);
+    const arriving = rowOf(app, /Claimed · paying out/);
+    assert.ok(arriving, `shown arriving: ${app.host.textContent}`);
+    assert.match(arriving.textContent, /3 days ago/);
+    const saved = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_tip_sent")));
+    assert.equal(saved["a".repeat(64)].at, sentAt, "kept by the payout's address");
+    // Credited: the wallet's row for it, received just now, shows the sent time.
+    history([{ ...receivedRow("d".repeat(64), 2, { account: "1", claimed: true }), created: new Date().toISOString() }, { ...receivedRow("b".repeat(64), 1), counterparty: "f".repeat(64), created: new Date().toISOString() }]);
+    await app.emit(); await app.emit({ type: "balance_update" }, 50);
+    const tip = rowOf(app, /Tip via @max/);
+    assert.ok(tip, `a tip row: ${app.host.textContent}`);
+    assert.match(tip.textContent, /3 days ago/);
+    const plain = [...app.host.querySelectorAll("li")].find(li => /^Received/.test(li.textContent));
+    assert.match(plain.textContent, /just now/, "any other payment shows its arrival");
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 

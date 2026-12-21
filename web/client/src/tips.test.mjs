@@ -6,6 +6,7 @@ import {
   notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLinkHandle, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
   afterBackgroundClaim, arrivingTipRows, markArrivingTips, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, withClaim, withListedPayouts,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
+  prunedTipSentTimes, receivedTipSent, SENT_SKEW_S, sentTime, TIP_SENT_KEPT, TIP_SENT_PENDING_MS, tipSentTimes, withTipSentTimes,
   accountHandles, alreadyLinkedMessage, faucetNamesReturn, faucetOffer, faucetTipOffer, namesOrigin, OTHER_SERVICE_TIP, isAccountId, LINK_CAP_MESSAGE, linkFull, linkPrivacy, MAX_LINKED_HANDLES, overCapMessage, restoreOverCap, RESTORE_TOO_MANY, signInFragment, walletLinkUrl,
   beginSignIn, SIGN_IN_BEGUN_KEY, SIGN_IN_BEGUN_MS, takeSignInBegun,
 } from "./tips.js";
@@ -1086,4 +1087,98 @@ test("a listing that claimed nothing shows the payouts the service still lists a
 test("the tips' sync watches a claim on a quicker clock for a while", () => {
   assert.ok(TIP_WATCH_MS < TIP_CHECK_MS);
   assert.ok(TIP_WATCH_FOR_MS >= 60 * 1000);
+});
+
+// Received tips show when they were sent (web/README.md, Activity): the
+// service's `tipped_at`, kept in this browser by the payout's address.
+test("a sent time is taken only as a positive number of seconds no later than the arrival, give or take the skew", () => {
+  const arrival = 1_700_000_000_000;
+  assert.equal(sentTime(1_699_000_000, arrival), 1_699_000_000);
+  assert.equal(sentTime(arrival / 1000 + SENT_SKEW_S, arrival), arrival / 1000 + SENT_SKEW_S, "within the skew");
+  assert.equal(sentTime(arrival / 1000 + SENT_SKEW_S + 1, arrival), null, "after the payout arrived");
+  for (const bad of [0, -5, NaN, Infinity, "1699000000", null, undefined, {}]) assert.equal(sentTime(bad, arrival), null, String(bad));
+  assert.equal(sentTime(1_699_000_000, NaN), null, "no arrival to check it against");
+});
+
+test("a claim's rows carry each listed tip's sent time, and the payout's address with it", () => {
+  const rows = claimRows([{ escrow: "e1", amount: 30, state: "waiting", tipped_at: 1_699_000_000 }, { escrow: "e2", amount: 7, state: "waiting", tipped_at: "soon" }], {
+    attempts: [{ escrow: "e1", amount: 30, claimed: 30, address: "AB12" }, { escrow: "e2", amount: 7, claimed: 7, address: "cd34" }],
+  });
+  assert.deepEqual(rows.map((r) => [r.to, r.sentAt]), [["AB12", 1_699_000_000], ["cd34", undefined]]);
+  // A row first heard of from a payout gains it from a later listing.
+  const bare = claimRows([], { payouts: [{ escrow: "e3", amount: 5, address: "ef56", state: "arriving" }] });
+  assert.equal(bare[0].sentAt, undefined);
+  const listed = withClaim(bare, [{ escrow: "e3", amount: 5, state: "claimed", tipped_at: 1_698_000_000 }]);
+  assert.equal(listed[0].sentAt, 1_698_000_000);
+  assert.equal(withClaim(listed, [{ escrow: "e3", amount: 5, state: "claimed", tipped_at: 1_698_000_000 }]), listed, "nothing new: the rows themselves");
+});
+
+test("sent times are kept by payout address, bounded, and read back only as they were kept", () => {
+  const now = 1_700_000_000_000;
+  const rows = [
+    { escrow: "e1", to: "AB12", sentAt: 1_699_000_000, state: "arriving" },
+    { escrow: "e2", to: "cd34", sentAt: now / 1000 + SENT_SKEW_S + 60, state: "arriving" },
+    { escrow: "e3", sentAt: 1_699_000_000, state: "arriving" },
+    { escrow: "e4", to: "not hex", sentAt: 1_699_000_000, state: "arriving" },
+  ];
+  const none = tipSentTimes(null);
+  const times = withTipSentTimes(none, rows, now);
+  assert.deepEqual({ ...times }, { ab12: { at: 1_699_000_000, saved: now } }, "a future time, no address or no hex address is not kept");
+  assert.equal(Object.getPrototypeOf(times), null);
+  assert.equal(withTipSentTimes(times, rows, now + 1), times, "kept already: unchanged");
+  assert.deepEqual(tipSentTimes(JSON.stringify(times)), times, "what is kept reads back the same");
+  const odd = tipSentTimes('{"__proto__":{"at":1,"saved":1},"AB":{"at":1,"saved":1},"cd":{"at":-1,"saved":1},"ef":{"at":5,"saved":"x"},"0a":{"at":5,"saved":2}}');
+  assert.deepEqual({ ...odd }, { "0a": { at: 5, saved: 2 } });
+  assert.deepEqual({ ...tipSentTimes("not json") }, {});
+  assert.deepEqual({ ...tipSentTimes([1, 2]) }, {});
+  // At most TIP_SENT_KEPT, the newest kept.
+  let many = none;
+  for (let i = 0; i < TIP_SENT_KEPT + 5; i++) many = withTipSentTimes(many, [{ to: i.toString(16).padStart(4, "0"), sentAt: 1_699_000_000 }], now + i);
+  assert.equal(Object.keys(many).length, TIP_SENT_KEPT);
+  assert.equal(Object.hasOwn(many, "0000"), false, "the oldest dropped");
+  assert.equal(Object.hasOwn(many, (TIP_SENT_KEPT + 4).toString(16).padStart(4, "0")), true);
+});
+
+test("sent times no listed payment needs are dropped once past the wait for a payout on its way", () => {
+  const now = 1_700_000_000_000;
+  const times = tipSentTimes({ ab12: { at: 1, saved: now - TIP_SENT_PENDING_MS - 1 }, cd34: { at: 2, saved: now - TIP_SENT_PENDING_MS - 1 }, ef56: { at: 3, saved: now - 1000 }, "0a0a": { at: 4, saved: now - TIP_SENT_PENDING_MS - 1 } });
+  const transfers = [{ direction: "INCOMING", counterparty: "AB12" }, { direction: "OUTGOING", counterparty: "cd34" }];
+  const left = prunedTipSentTimes(times, transfers, { keep: ["0A0A"], now });
+  assert.deepEqual(Object.keys(left).sort(), ["0a0a", "ab12", "ef56"], "listed, still arriving, or saved lately");
+  assert.equal(prunedTipSentTimes(left, transfers, { keep: ["0a0a"], now }), left, "nothing to drop: unchanged");
+});
+
+test("a claimed tip's row shows its sent time where kept and valid, its arrival otherwise", () => {
+  const now = 1_700_000_000_000;
+  const accounts = accountHandles({ links: [e("carol", "9")], owed: [] });
+  const times = tipSentTimes({ ab12: { at: 1_699_000_000, saved: now }, cd34: { at: 1_700_500_000, saved: now }, ef56: { at: 1_699_000_000, saved: now } });
+  const created = new Date(1_699_900_000_000).toISOString();
+  const transfers = [
+    { id: "1", direction: "INCOMING", counterparty: "AB12", created, tipVia: { account: "9", claimed: true } },
+    { id: "2", direction: "INCOMING", counterparty: "cd34", created, tipVia: { account: "9", claimed: true } },
+    { id: "3", direction: "INCOMING", counterparty: "ef56", created, tipVia: { account: "9", claimed: false } },
+    { id: "4", direction: "INCOMING", counterparty: "9999", created, tipVia: { account: "9", claimed: true } },
+  ];
+  const marked = markReceivedTips(transfers, accounts, times, now);
+  assert.deepEqual(marked[0].receivedTip, { handle: "carol", claimed: true, sent: new Date(1_699_000_000_000).toISOString() });
+  assert.deepEqual(marked[1].receivedTip, { handle: "carol", claimed: true }, "sent after it arrived: ignored");
+  assert.deepEqual(marked[2].receivedTip, { handle: "carol", claimed: false }, "a direct tip arrives when sent");
+  assert.deepEqual(marked[3].receivedTip, { handle: "carol", claimed: true }, "none kept");
+  assert.equal(marked[0].created, created, "still placed by its arrival");
+  // One not timed yet is checked against now.
+  assert.equal(receivedTipSent(times, { counterparty: "ab12", created: null }, now), new Date(1_699_000_000_000).toISOString());
+  assert.equal(receivedTipSent(times, { counterparty: "cd34", created: null }, now), null);
+  assert.equal(receivedTipSent(null, transfers[0], now), null);
+});
+
+test("a tip on its way, and its payout's row before it is credited, show the claim's sent time", () => {
+  const now = 1_700_000_000_000;
+  const rows = claimRows([{ escrow: "e1", amount: 30, state: "waiting", tipped_at: 1_699_000_000 }, { escrow: "e2", amount: 7, state: "waiting", tipped_at: now / 1000 + 3600 }], {
+    attempts: [{ escrow: "e1", amount: 30, claimed: 30, address: "ab12" }, { escrow: "e2", amount: 7, claimed: 7, address: "cd34" }],
+  });
+  const view = { step: "claimed", handle: "alice", id: "1", rows };
+  const sent = new Date(1_699_000_000_000).toISOString();
+  assert.deepEqual(arrivingTipRows(view, [], now).map((r) => r.arrivingTip), [{ handle: "alice", escrow: "e1", sent }, { handle: "alice", escrow: "e2" }]);
+  const kept = { id: "incoming-1d", direction: "INCOMING", status: "PRECONFIRMED", amount: 30, counterparty: "AB12", created: null };
+  assert.deepEqual(markArrivingTips([kept], view, now)[0].receivedTip, { handle: "alice", claimed: true, sent });
 });
