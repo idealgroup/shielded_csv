@@ -8,8 +8,17 @@ import {
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
   prunedTipSentTimes, receivedTipSent, SENT_SKEW_S, sentTime, TIP_SENT_KEPT, TIP_SENT_PENDING_MS, tipSentTimes, withTipSentTimes,
   accountHandles, alreadyLinkedMessage, faucetNamesReturn, faucetOffer, faucetTipOffer, namesOrigin, OTHER_SERVICE_TIP, isAccountId, LINK_CAP_MESSAGE, linkFull, linkPrivacy, MAX_LINKED_HANDLES, overCapMessage, restoreOverCap, RESTORE_TOO_MANY, signInFragment, walletLinkUrl,
-  beginSignIn, SIGN_IN_BEGUN_KEY, SIGN_IN_BEGUN_MS, takeSignInBegun,
+  beginSignIn, SIGN_IN_BEGUN_KEY, SIGN_IN_BEGUN_MS, takeSignInBegun, confirmedRoute,
 } from "./tips.js";
+
+// The route a tip is confirmed for is the one the check showed: escrow,
+// the kept address, or the account and key of a registered handle whose
+// bundle the tip takes.
+test("a tip's confirmed route is what the handle's check showed", () => {
+  assert.deepEqual(confirmedRoute({ registered: false, handle: "dave", address: null, exhausted: true }), { route: "escrow", address: null });
+  assert.deepEqual(confirmedRoute({ registered: true, handle: "carol", address: "a".repeat(64), user_id: "9", key: "b".repeat(64), kept: true }), { route: "registered", address: "a".repeat(64) });
+  assert.deepEqual(confirmedRoute({ registered: true, handle: "carol", address: null, user_id: "9", key: "b".repeat(64), kept: false }), { route: "account", address: null, user_id: "9", key: "b".repeat(64) });
+});
 
 const base = "https://wallet.test/";
 

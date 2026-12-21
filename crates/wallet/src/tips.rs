@@ -50,28 +50,40 @@ pub enum TipRoute {
         /// Retained for compatibility. New tips always report false.
         last_resort: bool,
     },
-    /// The handle has none: paid to an escrow account of this wallet's,
-    /// opened for this tip, at `address`. The names service is not handed
+    /// The handle has none, or none of its wallet's addresses was left for
+    /// this wallet (`exhausted`, [`Resolved::Exhausted`]): paid to an escrow
+    /// account of this wallet's, opened for this tip, at `address`. The
+    /// names service is not handed
     /// the account by [`WalletService::tip`]: the caller asks
     /// [`WalletService::hand_over_tip`] once the tip returns, and
     /// [`WalletService::refresh_tips`] hands over every final tip not
     /// handed over yet. Until then the tip is listed
     /// [`TipStatus::Landing`].
-    Escrow { address: Address, epoch: u32 },
+    Escrow {
+        address: Address,
+        epoch: u32,
+        exhausted: bool,
+    },
 }
 
 /// The route a user confirmed for a tip before it is paid
 /// ([`WalletService::tip`]): what [`WalletService::resolve_handle`] showed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmedRoute {
-    /// The handle had no wallet: the tip goes into escrow, and can be taken
+    /// The handle had no wallet, or none of its wallet's addresses was
+    /// free for this wallet: the tip goes into escrow, and can be taken
     /// back.
     Escrow,
     /// The handle's wallet, paid at this address of its kept bundle.
     Registered { address: Address },
+    /// The handle's wallet, the X account `user_id` under the name key
+    /// `key`, of which this wallet kept no bundle when it was shown
+    /// ([`Resolved::Named`]): the tip takes one of that account's bundles.
+    Account { user_id: String, key: PublicKey },
 }
 
-/// Who a handle names ([`WalletService::resolve_handle`]).
+/// Who a handle names ([`WalletService::resolve_handle`], or
+/// [`WalletService::take_handle`] as a tip is paid).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
     /// The handle has a wallet, paid at `payee`'s bundle, which this wallet
@@ -82,7 +94,8 @@ pub enum Resolved {
         request: Box<PaymentRequest>,
         key: PublicKey,
         /// Whether the bundle was kept before this call: no bundle was
-        /// taken from the service for it.
+        /// taken from the service for it. Always so from
+        /// [`WalletService::resolve_handle`], which takes none.
         kept: bool,
         /// The account's display name, as the service holds it with the
         /// binding ([`names::Registered::name`]): bound to `payee`'s X id,
@@ -90,8 +103,69 @@ pub enum Resolved {
         /// them when they signed in. May be empty.
         name: String,
     },
+    /// The handle has a wallet, the X account `user_id` under the name key
+    /// `key` (as `POST /names/key` names it), of which this wallet keeps no
+    /// bundle yet: a tip takes one ([`WalletService::take_handle`]) once
+    /// it is confirmed ([`ConfirmedRoute::Account`]). `name` as for
+    /// [`Self::Registered`].
+    Named {
+        handle: String,
+        user_id: String,
+        key: PublicKey,
+        name: String,
+    },
     /// No wallet has registered the handle: a tip goes into escrow.
     NotRegistered { handle: String },
+    /// A wallet has registered the handle, but the names service has no
+    /// address of it left for this wallet: every bundle it uploaded is
+    /// taken, and this wallet keeps none for the handle (or keeps only a
+    /// legacy shared one, which is not paid). A tip goes into escrow, as
+    /// for [`Self::NotRegistered`], which the handle's wallet claims by its
+    /// name key. Nothing is kept for the handle. Found only by taking a
+    /// bundle ([`WalletService::take_handle`]); for [`EXHAUSTED_FOR_SECS`]
+    /// after, while `/key` still names the same account and key, this
+    /// wallet then resolves the handle so without taking a bundle
+    /// ([`WalletService::resolve_handle`]).
+    Exhausted { handle: String },
+}
+
+/// How long, in seconds, a handle whose bundles a take found used up for
+/// this wallet resolves to [`Resolved::Exhausted`] without a take
+/// ([`WalletService::resolve_handle`]): long enough for the tip refused
+/// with [`Error::TipRouteChanged`] to be confirmed again for escrow, short
+/// enough that a sender is soon shown the wallet again once its owner
+/// refills it.
+pub const EXHAUSTED_FOR_SECS: u64 = 60;
+
+/// A handle whose bundles a take found used up for this wallet: the
+/// account and name key `/key` named then, and when (the service's clock,
+/// in seconds).
+pub(crate) struct ExhaustedHandle {
+    user_id: String,
+    key: PublicKey,
+    at: u64,
+}
+
+/// How far `/key` resolves a handle ([`WalletService::named_route`]).
+enum Named {
+    Resolved(Box<Resolved>),
+    /// A registered account this wallet keeps no bundle of; `shared`, the
+    /// legacy shared address it keeps for the handle, if any.
+    Account {
+        handle: String,
+        user_id: String,
+        key: PublicKey,
+        name: String,
+        shared: Option<Address>,
+    },
+}
+
+impl Resolved {
+    /// Whether a tip to this resolution goes into escrow
+    /// ([`ConfirmedRoute::Escrow`]).
+    pub fn escrowed(&self) -> bool {
+        matches!(self, Self::NotRegistered { .. } | Self::Exhausted { .. })
+    }
 }
 
 /// A tip made ([`WalletService::tip`]).
@@ -369,97 +443,255 @@ where
         Ok(self.names_client()?.lookup(&handle).await?)
     }
 
-    /// Who `handle` names, for showing before a tip and for the tip itself.
-    /// The first time this wallet resolves a registered handle it looks the
-    /// handle up, taking one bundle, checks it (signed by the name key the
-    /// service named, naming a courier) and keeps it, saved, as this
-    /// wallet's standing address for the handle ([`TipPayee`]). Later calls
-    /// check the same account and key via `/key` and reuse the bundle.
-    /// A legacy shared bundle must first be replaced by a unique bundle
-    /// for that same account and key. If the handle's binding changes,
-    /// the kept bundle stays and the call fails with [`Error::NameKeyChanged`].
-    /// The caller decides whether to [`Self::forget_handle`] and resolve afresh.
+    /// Who `handle` names, for showing before a tip: taking no bundle. A
+    /// registered handle is asked of the service by `POST /names/key`. One
+    /// this wallet keeps a bundle for ([`TipPayee`]) is checked to name the
+    /// same account and key, and resolves to that bundle
+    /// ([`Resolved::Registered`], `kept`); one it keeps none for (or only a
+    /// legacy shared one, which is never paid) resolves to the account the
+    /// service names ([`Resolved::Named`]), whose bundle a tip takes once
+    /// confirmed ([`Self::take_handle`]), or, if a take found that very
+    /// account's bundles under that very key used up for this wallet less
+    /// than [`EXHAUSTED_FOR_SECS`] ago, to the escrow route
+    /// ([`Resolved::Exhausted`]). Past that, or once `/key` names another
+    /// account or key, or with no clock set, what the take found is dropped
+    /// and the account is shown again. If a kept bundle's binding changed (another
+    /// account or key, or the handle unregistered), the kept bundle stays and
+    /// the call fails with [`Error::NameKeyChanged`]; the caller decides
+    /// whether to [`Self::forget_handle`] and resolve afresh.
     pub async fn resolve_handle(&mut self, handle: &str) -> Result<Resolved, Error> {
         let handle = Self::handle(handle)?;
         let client = self.names_client()?;
         self.save_settled().await?;
         let kept = self.wallet.payee(&handle).cloned();
-        let shared_address = if let Some(payee) = &kept {
-            let Some(named) = client.key(&handle).await?.filter(|named| {
-                named.user_id == payee.user_id
-                    && names::parse_key(&named.key).is_some()
-                    && names::parse_key(&named.key) == names::parse_key(&payee.key)
-            }) else {
-                return Err(Error::NameKeyChanged { handle });
+        let named = client.key(&handle).await?;
+        match self.named_route(handle, kept, named)? {
+            Named::Resolved(resolved) => Ok(*resolved),
+            Named::Account {
+                handle,
+                user_id,
+                key,
+                name,
+                ..
+            } => {
+                if self.still_exhausted(&handle, &user_id, &key) {
+                    return Ok(Resolved::Exhausted { handle });
+                }
+                Ok(Resolved::Named {
+                    handle,
+                    user_id,
+                    key,
+                    name,
+                })
+            }
+        }
+    }
+
+    /// Whether a take found `handle`'s bundles used up for this wallet
+    /// under the account `user_id` and key `key` less than
+    /// [`EXHAUSTED_FOR_SECS`] ago. An entry that no longer answers so (too
+    /// old, another binding, or no clock to tell its age) is dropped.
+    fn still_exhausted(&mut self, handle: &str, user_id: &str, key: &PublicKey) -> bool {
+        let now = self.now();
+        let Some(entry) = self.handles_exhausted.get(handle) else {
+            return false;
+        };
+        let fresh = now.is_some_and(|now| now.saturating_sub(entry.at) < EXHAUSTED_FOR_SECS);
+        if fresh && entry.user_id == user_id && entry.key == *key {
+            return true;
+        }
+        self.handles_exhausted.remove(handle);
+        false
+    }
+
+    /// Remember that a take found `handle`'s bundles used up for this
+    /// wallet under the account `user_id` and key `key`. Not remembered
+    /// with no clock set: its age could not be told.
+    fn mark_exhausted(&mut self, handle: &str, user_id: &str, key: PublicKey) {
+        if let Some(at) = self.now() {
+            self.handles_exhausted.insert(
+                handle.to_owned(),
+                ExhaustedHandle {
+                    user_id: user_id.to_owned(),
+                    key,
+                    at,
+                },
+            );
+        }
+    }
+
+    /// What `/key`'s answer `named` says of `handle`, with `kept` the
+    /// bundle this wallet keeps for it: resolved as far as it goes without
+    /// taking a bundle.
+    fn named_route(
+        &self,
+        handle: String,
+        kept: Option<TipPayee>,
+        named: Option<names::NameKey>,
+    ) -> Result<Named, Error> {
+        let Some(named) = named else {
+            return match kept {
+                Some(_) => Err(Error::NameKeyChanged { handle }),
+                None => Ok(Named::Resolved(Box::new(Resolved::NotRegistered {
+                    handle,
+                }))),
             };
-            let (request, key) = self.check_bundle(&payee.key, &payee.request)?;
+        };
+        let key = names::parse_key(&named.key);
+        if let Some(payee) = &kept {
+            if named.user_id != payee.user_id
+                || key.is_none()
+                || key != names::parse_key(&payee.key)
+            {
+                return Err(Error::NameKeyChanged { handle });
+            }
             if !payee.last_resort {
-                return Ok(Resolved::Registered {
+                let (request, key) = self.check_bundle(&payee.key, &payee.request)?;
+                return Ok(Named::Resolved(Box::new(Resolved::Registered {
                     payee: payee.clone(),
                     request: Box::new(request),
                     key,
                     kept: true,
                     name: names::display_name(&named.name),
-                });
+                })));
             }
-            Some(request.opening.address())
-        } else {
-            None
-        };
-        match client.lookup(&handle).await? {
-            Lookup::Registered(registered) => {
-                // The binding can change between /key and /lookup.
-                if kept.as_ref().is_some_and(|old| {
-                    registered.user_id != old.user_id
-                        || names::parse_key(&registered.key) != names::parse_key(&old.key)
-                }) {
-                    return Err(Error::NameKeyChanged { handle });
-                }
-                let (request, key) = self.check_bundle(&registered.key, &registered.request)?;
-                if shared_address == Some(request.opening.address()) {
-                    return Err(names::ClientError::Exhausted.into());
-                }
-                if registered.request.len() > PAYEE_REQUEST_BYTES
-                    || registered.user_id.len() > PAYEE_USER_ID_BYTES
-                {
-                    return Err(Error::BadNameRequest("the bundle is too long to keep"));
-                }
-                if !crate::wallet::is_x_id(&registered.user_id) {
-                    return Err(Error::BadNameRequest("the account's X id is not a number"));
-                }
-                let name = names::display_name(&registered.name);
-                let payee = TipPayee {
-                    handle,
-                    user_id: registered.user_id,
-                    key: hex::encode(key.to_bytes()),
-                    request: registered.request,
-                    last_resort: false,
-                };
-                // The bundle is this wallet's from here on, whether or not
-                // it is saved: the service hands it to no one else. Not
-                // saved, it stays kept and unsaved, and the next call saves
-                // it before it reports anything (`save_settled`).
-                self.wallet.keep_payee(payee.clone());
-                self.persist().await?;
-                Ok(Resolved::Registered {
-                    payee,
-                    request: Box::new(request),
-                    key,
-                    kept: false,
-                    name,
-                })
-            }
-            Lookup::NotRegistered if kept.is_some() => Err(Error::NameKeyChanged { handle }),
-            Lookup::NotRegistered => Ok(Resolved::NotRegistered { handle }),
         }
+        let key = key.ok_or(Error::BadNameRequest("the name key is not an x-only key"))?;
+        if !crate::wallet::is_x_id(&named.user_id) {
+            return Err(Error::BadNameRequest("the account's X id is not a number"));
+        }
+        // A legacy shared bundle kept for the handle: never paid, so its
+        // address is what a replacement must differ from.
+        let shared = match &kept {
+            Some(payee) => Some(
+                self.check_bundle(&payee.key, &payee.request)?
+                    .0
+                    .opening
+                    .address(),
+            ),
+            None => None,
+        };
+        Ok(Named::Account {
+            handle,
+            user_id: named.user_id,
+            key,
+            name: names::display_name(&named.name),
+            shared,
+        })
+    }
+
+    /// Who `handle` names, for paying it: what [`Self::resolve_handle`]
+    /// shows, except that a registered handle this wallet keeps no bundle
+    /// for (or only a legacy shared one) is looked up, taking one bundle,
+    /// which is checked (signed by the name key the service named, naming
+    /// a courier, within what a keyfile keeps) and kept, saved, as this
+    /// wallet's standing address for the handle ([`Resolved::Registered`],
+    /// not `kept`). What [`Self::tip`] and [`Self::tip_many`] run once the
+    /// user confirmed `confirmed`, if anything was shown: for
+    /// [`ConfirmedRoute::Account`], a handle that names another account or
+    /// key by then fails with [`Error::TipRouteChanged`] before any bundle
+    /// is taken, and a bundle the lookup hands for another one is not kept.
+    /// A bundle taken stays kept whatever becomes of the tip. With none
+    /// left for this wallet (`503 exhausted`, or only the legacy shared
+    /// address) the handle resolves to [`Resolved::Exhausted`], and so
+    /// does every [`Self::resolve_handle`] for [`EXHAUSTED_FOR_SECS`] after
+    /// while `/key` names the same account and key, or until a take finds
+    /// a bundle again; a legacy shared bundle kept stays kept. A take
+    /// always asks `/lookup`, whatever was found before.
+    pub async fn take_handle(
+        &mut self,
+        handle: &str,
+        confirmed: Option<&ConfirmedRoute>,
+    ) -> Result<Resolved, Error> {
+        let handle = Self::handle(handle)?;
+        let client = self.names_client()?;
+        self.save_settled().await?;
+        let kept = self.wallet.payee(&handle).cloned();
+        let named = client.key(&handle).await?;
+        let (handle, user_id, key, shared) = match self.named_route(handle, kept.clone(), named)? {
+            Named::Resolved(resolved) => return Ok(*resolved),
+            Named::Account {
+                handle,
+                user_id,
+                key,
+                shared,
+                ..
+            } => (handle, user_id, key, shared),
+        };
+        let shown_other = |id: &str, k: &PublicKey| {
+            matches!(confirmed, Some(ConfirmedRoute::Account { user_id, key })
+                if user_id != id || key != k)
+        };
+        if shown_other(&user_id, &key) {
+            return Err(Error::TipRouteChanged { handle });
+        }
+        let registered = match client.lookup(&handle).await {
+            Err(names::ClientError::Exhausted) => {
+                self.mark_exhausted(&handle, &user_id, key);
+                return Ok(Resolved::Exhausted { handle });
+            }
+            Ok(Lookup::NotRegistered) if kept.is_some() => {
+                return Err(Error::NameKeyChanged { handle });
+            }
+            Ok(Lookup::NotRegistered) => return Ok(Resolved::NotRegistered { handle }),
+            Ok(Lookup::Registered(registered)) => registered,
+            Err(e) => return Err(e.into()),
+        };
+        // The binding can change between /key and /lookup.
+        let looked_up = names::parse_key(&registered.key);
+        if registered.user_id != user_id || looked_up != Some(key) {
+            if kept.is_some() {
+                return Err(Error::NameKeyChanged { handle });
+            }
+            if confirmed.is_some() {
+                return Err(Error::TipRouteChanged { handle });
+            }
+        }
+        let (request, key) = self.check_bundle(&registered.key, &registered.request)?;
+        if shared == Some(request.opening.address()) {
+            self.mark_exhausted(&handle, &user_id, key);
+            return Ok(Resolved::Exhausted { handle });
+        }
+        if registered.request.len() > PAYEE_REQUEST_BYTES
+            || registered.user_id.len() > PAYEE_USER_ID_BYTES
+        {
+            return Err(Error::BadNameRequest("the bundle is too long to keep"));
+        }
+        if !crate::wallet::is_x_id(&registered.user_id) {
+            return Err(Error::BadNameRequest("the account's X id is not a number"));
+        }
+        let name = names::display_name(&registered.name);
+        let payee = TipPayee {
+            handle,
+            user_id: registered.user_id,
+            key: hex::encode(key.to_bytes()),
+            request: registered.request,
+            last_resort: false,
+        };
+        self.handles_exhausted.remove(&payee.handle);
+        // The bundle is this wallet's from here on, whether or not it is
+        // saved: the service hands it to no one else. Not saved, it stays
+        // kept and unsaved, and the next call saves it before it reports
+        // anything (`save_settled`).
+        self.wallet.keep_payee(payee.clone());
+        self.persist().await?;
+        Ok(Resolved::Registered {
+            payee,
+            request: Box::new(request),
+            key,
+            kept: false,
+            name,
+        })
     }
 
     /// Drop the bundle kept for `handle`, so that the next
     /// [`Self::resolve_handle`] or [`Self::tip`] looks it up afresh: what a
-    /// caller does once it accepts [`Error::NameKeyChanged`]. Whether one
-    /// was kept.
+    /// caller does once it accepts [`Error::NameKeyChanged`]. Also forgets
+    /// that a take found the handle's bundles used up
+    /// ([`Resolved::Exhausted`]). Whether a bundle was kept.
     pub async fn forget_handle(&mut self, handle: &str) -> Result<bool, Error> {
         let handle = Self::handle(handle)?;
+        self.handles_exhausted.remove(&handle);
         self.save_settled().await?;
         let before = self.wallet.clone();
         if !self.wallet.forget_payee(&handle) {
@@ -509,10 +741,11 @@ where
 
     /// Tip `amount` to the X account `handle`: to its wallet when one has
     /// registered the handle at the names service (the bundle
-    /// [`Self::resolve_handle`] keeps for it, signed by the name key the
-    /// service named), else into an escrow account of this wallet's opened
-    /// for this tip alone, which goes to the service once the tip is final
-    /// so that the handle's wallet can claim it. Paid as [`Self::pay`] does
+    /// it keeps, or takes now ([`Self::take_handle`]), signed by the name key the
+    /// service named), else (no wallet registered, or none of its bundles
+    /// left for this wallet: [`Resolved::Exhausted`]) into an escrow account
+    /// of this wallet's opened for this tip alone, which goes to the service
+    /// once the tip is final so that the handle's wallet can claim it. Paid as [`Self::pay`] does
     /// for `timeout`, the payment recording the handle it tipped
     /// ([`crate::Transfer::tip`]). An escrow's record is saved with the
     /// tip's coin, in the save that makes the payment: a tip whose payment
@@ -531,8 +764,16 @@ where
     /// A caller that showed the user where the tip goes passes what it
     /// showed as `confirmed`: if the handle resolves anywhere else now (it
     /// registered a wallet in between, say, so that the tip would no longer
-    /// be escrowed and revocable), nothing is paid and the call fails with
-    /// [`Error::TipRouteChanged`], for the caller to ask again.
+    /// be escrowed and revocable, or a named account's bundles ran out for
+    /// this wallet), nothing is paid and the call fails with
+    /// [`Error::TipRouteChanged`], for the caller to ask again. A bundle
+    /// taken for the tip stays kept however the tip ends.
+    ///
+    /// A bundle is taken only once the tip is known to be payable as far
+    /// as can be told without one: the balance covers `amount`
+    /// ([`BalanceError::InsufficientBalance`]) and, for a tip confirmed
+    /// into escrow, an escrow can be opened ([`Error::EscrowsFull`], or the
+    /// names service's origin too long to keep). The payment checks again.
     pub async fn tip<S, F>(
         &mut self,
         handle: &str,
@@ -547,11 +788,25 @@ where
     {
         let handle = Self::handle(handle)?;
         let client = self.names_client()?;
-        let resolved = self.resolve_handle(&handle).await?;
-        if let Some(confirmed) = confirmed {
+        // Checked before a bundle is taken, on the wallet as settled: the
+        // payment's own checks follow.
+        self.save_settled().await?;
+        if amount > self.wallet.balance() {
+            return Err(Error::Balance(BalanceError::InsufficientBalance));
+        }
+        if confirmed == Some(ConfirmedRoute::Escrow) {
+            if !self.wallet.can_add_escrow() {
+                return Err(Error::EscrowsFull);
+            }
+            self.kept_names_origin()?;
+        }
+        let resolved = self.take_handle(&handle, confirmed.as_ref()).await?;
+        if let Some(confirmed) = &confirmed {
             Self::check_tip_route(&handle, &resolved, confirmed)?;
         }
         match resolved {
+            // `take_handle` takes a named account's bundle, or fails.
+            Resolved::Named { handle, .. } => Err(Error::TipRouteChanged { handle }),
             Resolved::Registered {
                 payee,
                 request,
@@ -583,17 +838,14 @@ where
                     paid,
                 })
             }
-            Resolved::NotRegistered { .. } => {
+            resolved @ (Resolved::NotRegistered { .. } | Resolved::Exhausted { .. }) => {
+                let exhausted = matches!(resolved, Resolved::Exhausted { .. });
                 let status = client.status().await?;
                 if !self.wallet.can_add_escrow() {
                     return Err(Error::EscrowsFull);
                 }
                 let escrow = self.new_escrow(&handle, &status, self.wallet.next_escrow_epoch())?;
-                let request = Gift::from_secret(
-                    &self.network,
-                    &self.wallet.escrow_secret(&handle, escrow.epoch),
-                )?
-                .request(&self.network, Some(escrow.courier.clone()))?;
+                let request = self.escrow_request(&escrow)?;
                 let paid = self
                     .pay_inner(
                         vec![Self::tip_recipient(request, amount)],
@@ -614,6 +866,7 @@ where
                     route: TipRoute::Escrow {
                         address: escrow.address,
                         epoch: escrow.epoch,
+                        exhausted,
                     },
                     paid,
                 })
@@ -621,18 +874,29 @@ where
         }
     }
 
+    /// Whether what `handle` resolves to as it is paid ([`Self::take_handle`])
+    /// is the route the user confirmed: escrow, the very address shown, or,
+    /// for a registered account shown with no bundle kept, a bundle of that
+    /// account under that name key.
     fn check_tip_route(
         handle: &str,
         resolved: &Resolved,
-        confirmed: ConfirmedRoute,
+        confirmed: &ConfirmedRoute,
     ) -> Result<(), Error> {
         match (resolved, confirmed) {
-            (Resolved::NotRegistered { .. }, ConfirmedRoute::Escrow) => Ok(()),
+            (resolved, ConfirmedRoute::Escrow) if resolved.escrowed() => Ok(()),
             (Resolved::Registered { request, .. }, ConfirmedRoute::Registered { address })
-                if request.opening.address() == address =>
+                if request.opening.address() == *address =>
             {
                 Ok(())
             }
+            (
+                Resolved::Registered { payee, key, .. },
+                ConfirmedRoute::Account {
+                    user_id,
+                    key: shown,
+                },
+            ) if payee.user_id == *user_id && key == shown => Ok(()),
             _ => Err(Error::TipRouteChanged {
                 handle: handle.to_owned(),
             }),
@@ -657,7 +921,9 @@ where
     /// route and the amount that handle is tipped. Retrying the same batch
     /// returns its original IDs, and ordinary wallet publication and
     /// delivery finish the saved payments. Every route is checked before any
-    /// batch coin is made.
+    /// batch coin is made. No bundle is taken before the list is known to
+    /// be payable as far as can be told without one: positive amounts, a
+    /// balance covering the total, and room for every escrow confirmed.
     pub async fn tip_many(
         &mut self,
         batch: [u8; 16],
@@ -727,6 +993,9 @@ where
         if escrow_count > self.escrow_capacity() {
             return Err(Error::EscrowsFull);
         }
+        if escrow_count > 0 {
+            self.kept_names_origin()?;
+        }
         let total = recipients
             .iter()
             .try_fold(0u64, |total, (_, _, amount)| total.checked_add(amount.0))
@@ -744,20 +1013,17 @@ where
         let mut payments = Vec::with_capacity(recipients.len());
         let mut tips = Vec::with_capacity(recipients.len());
         for (handle, confirmed, amount) in &recipients {
-            let resolved = self.resolve_handle(handle).await?;
-            Self::check_tip_route(handle, &resolved, *confirmed)?;
+            let resolved = self.take_handle(handle, Some(confirmed)).await?;
+            Self::check_tip_route(handle, &resolved, confirmed)?;
             let (request, escrow) = match resolved {
+                // `take_handle` takes a named account's bundle, or fails.
+                Resolved::Named { handle, .. } => return Err(Error::TipRouteChanged { handle }),
                 Resolved::Registered { request, .. } => (*request, None),
-                Resolved::NotRegistered { .. } => {
+                Resolved::NotRegistered { .. } | Resolved::Exhausted { .. } => {
                     let escrow =
                         self.new_escrow(handle, status.as_ref().expect("confirmed escrow"), epoch)?;
                     epoch += 1;
-                    let request = Gift::from_secret(
-                        &self.network,
-                        &self.wallet.escrow_secret(handle, escrow.epoch),
-                    )?
-                    .request(&self.network, Some(escrow.courier.clone()))?;
-                    (request, Some(Box::new(escrow)))
+                    (self.escrow_request(&escrow)?, Some(Box::new(escrow)))
                 }
             };
             payments.push(Self::tip_recipient(request, *amount));
@@ -771,6 +1037,16 @@ where
             .pay_inner(payments, Duration::ZERO, |_| async {}, true, Some(&tips))
             .await?;
         Ok(paid.ids)
+    }
+
+    /// The payment request a tip into `escrow` pays: its gift account's,
+    /// naming the service's courier.
+    fn escrow_request(&self, escrow: &Escrow<P>) -> Result<PaymentRequest, Error> {
+        Gift::from_secret(
+            &self.network,
+            &self.wallet.escrow_secret(&escrow.handle, escrow.epoch),
+        )?
+        .request(&self.network, Some(escrow.courier.clone()))
     }
 
     /// Build the record for a new escrow at a preflighted, unused epoch.
@@ -2391,6 +2667,12 @@ fn tip_list_digest(
                 bytes.push(1);
                 bytes.extend_from_slice(&address.to_bytes());
             }
+            ConfirmedRoute::Account { user_id, key } => {
+                bytes.push(2);
+                bytes.extend_from_slice(&(user_id.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(user_id.as_bytes());
+                bytes.extend_from_slice(&key.to_bytes());
+            }
         }
         if legacy_amount.is_none() {
             bytes.extend_from_slice(&amount.0.to_le_bytes());
@@ -3636,7 +3918,7 @@ mod tests {
         );
     }
 
-    /// A first lookup's bundle whose save fails is not reported kept until
+    /// A first take's bundle whose save fails is not reported kept until
     /// it is saved: the retry saves it, and takes no second bundle.
     #[tokio::test]
     async fn a_bundle_kept_unsaved_is_saved_before_a_resolve_succeeds() {
@@ -3658,10 +3940,10 @@ mod tests {
         );
         let (mut erin, storage) = flaky_at(&service).await;
         storage.set(true, false);
-        assert!(erin.resolve_handle("dave").await.is_err());
+        assert!(erin.take_handle("dave", None).await.is_err());
         storage.set(false, false);
         assert!(matches!(
-            erin.resolve_handle("dave").await.unwrap(),
+            erin.take_handle("dave", None).await.unwrap(),
             Resolved::Registered { .. }
         ));
         assert!(storage.saved().await.payee("dave").is_some());
@@ -3700,23 +3982,69 @@ mod tests {
         erin.wallet.keep_payee(cached.clone());
         erin.persist().await.unwrap();
         erin.wallet = storage.saved().await;
+        // Funded, so that the tips below get as far as taking a bundle.
+        erin.wallet.mint(Value(30)).unwrap();
 
+        let account = ConfirmedRoute::Account {
+            user_id: "7".into(),
+            key: key.derive_pubkey(),
+        };
+        // Shown, the account is named and no bundle is taken: the shared
+        // one is never paid.
+        assert_eq!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Named {
+                handle: "dave".into(),
+                user_id: "7".into(),
+                key: key.derive_pubkey(),
+                name: String::new(),
+            }
+        );
+        assert_eq!(service.asked("/lookup"), 0);
+
+        // No unique bundle left as the tip is paid: it is refused, and the
+        // handle resolves to escrow from then on; the kept record stays
+        // for a later replacement.
         service.answer("/lookup", 503, serde_json::json!({ "error": "exhausted" }));
         assert!(matches!(
-            erin.tip("dave", Value(5), None, Duration::ZERO, |_| async {})
-                .await,
-            Err(Error::Names(names::ClientError::Exhausted))
+            erin.tip(
+                "dave",
+                Value(5),
+                Some(account.clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
         ));
-        // An old server still serving the shared request also fails closed.
+        assert_eq!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
+        assert_eq!(service.asked("/lookup"), 1, "the resolve asked nothing");
+        // An old server still serving the shared request also falls back.
         service.answer("/lookup", 200, lookup("7", 5, true));
-        assert!(matches!(
-            erin.resolve_handle("dave").await,
-            Err(Error::Names(names::ClientError::Exhausted))
-        ));
+        assert_eq!(
+            erin.take_handle("dave", None).await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
+        service.answer("/lookup", 200, lookup("7", 5, false));
+        assert_eq!(
+            erin.take_handle("dave", None).await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
+        assert_eq!(storage.saved().await.payee("dave"), Some(&cached));
+        assert!(erin.wallet().escrows().is_empty());
         // A changed account between /key and /lookup cannot replace the pin.
         service.answer("/lookup", 200, lookup("8", 6, false));
         assert!(matches!(
-            erin.resolve_handle("dave").await,
+            erin.take_handle("dave", None).await,
             Err(Error::NameKeyChanged { .. })
         ));
         assert_eq!(storage.saved().await.payee("dave"), Some(&cached));
@@ -3741,7 +4069,274 @@ mod tests {
             erin.resolve_handle("dave").await.unwrap(),
             Resolved::Registered { kept: true, request, .. } if request.opening.address() == unique
         ));
-        assert_eq!(service.asked("/lookup"), 4);
+        assert_eq!(service.asked("/lookup"), 5);
+    }
+
+    /// A registered handle this wallet keeps no bundle for is shown by its
+    /// account and key alone: only a confirmed tip takes a bundle, once,
+    /// and only of the account shown. Bundles run out at pay time: the tip
+    /// is refused and the handle shows the escrow route.
+    #[tokio::test]
+    async fn a_bundle_is_taken_only_for_a_confirmed_tip_of_the_account_shown() {
+        let service = Service::new(account(3, None), 0);
+        let dave = wallet_at(&service).await;
+        let key = dave.wallet().name_key("7");
+        let other = dave.wallet().name_key("8");
+        let named = hex::encode(key.derive_pubkey().to_bytes());
+        let renamed = hex::encode(other.derive_pubkey().to_bytes());
+        let request = bundle_of(&dave, 5, "https://courier.test", &key);
+        let others = bundle_of(&dave, 6, "https://courier.test", &other);
+        let answer_key = |user_id: &str, key: &str| {
+            service.answer(
+                "/key",
+                200,
+                serde_json::json!({ "handle": "dave", "user_id": user_id, "key": key, "name": "Dave" }),
+            )
+        };
+        let answer_lookup = |user_id: &str, key: &str, request: &str| {
+            service.answer(
+                "/lookup",
+                200,
+                serde_json::json!({ "handle": "dave", "user_id": user_id, "key": key,
+                    "request": request, "last_resort": false, "name": "Dave" }),
+            )
+        };
+        let shown = ConfirmedRoute::Account {
+            user_id: "7".into(),
+            key: key.derive_pubkey(),
+        };
+        let (mut erin, storage) = flaky_at(&service).await;
+        // Funded, so that the tips below get as far as taking a bundle.
+        erin.wallet.mint(Value(30)).unwrap();
+        answer_key("7", &named);
+        answer_lookup("7", &named, &request);
+        assert!(matches!(
+            erin.resolve_handle("@Dave").await.unwrap(),
+            Resolved::Named { user_id, key: k, name, .. }
+                if user_id == "7" && k == key.derive_pubkey() && name == "Dave"
+        ));
+        assert_eq!(service.asked("/lookup"), 0, "showing takes no bundle");
+
+        // The handle names another account by the time the tip is paid:
+        // refused before any bundle is taken.
+        answer_key("8", &renamed);
+        assert!(matches!(
+            erin.tip(
+                "dave",
+                Value(5),
+                Some(shown.clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
+        ));
+        assert_eq!(service.asked("/lookup"), 0);
+        // ... or between /key and /lookup: the bundle handed is not kept.
+        answer_key("7", &named);
+        answer_lookup("8", &renamed, &others);
+        assert!(matches!(
+            erin.tip(
+                "dave",
+                Value(5),
+                Some(shown.clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
+        ));
+        assert_eq!(service.asked("/lookup"), 1);
+        assert!(erin.wallet().payee("dave").is_none());
+        assert!(storage.saved().await.payee("dave").is_none());
+
+        // Confirmed for the account shown: one bundle taken and kept.
+        answer_lookup("7", &named, &request);
+        assert!(matches!(
+            erin.take_handle("dave", Some(&shown)).await.unwrap(),
+            Resolved::Registered { kept: false, ref payee, .. } if payee.user_id == "7"
+        ));
+        assert_eq!(service.asked("/lookup"), 2);
+        assert_eq!(
+            storage.saved().await.payee("dave").unwrap().request,
+            request
+        );
+        // Kept from then on, shown with its address, and taken no more.
+        assert!(matches!(
+            erin.resolve_handle("dave").await.unwrap(),
+            Resolved::Registered { kept: true, .. }
+        ));
+        assert!(matches!(
+            erin.take_handle("dave", Some(&shown)).await.unwrap(),
+            Resolved::Registered { kept: true, .. }
+        ));
+        assert_eq!(service.asked("/lookup"), 2);
+
+        // Another sender, whose take finds the bundles used up.
+        let (mut fay, _) = flaky_at(&service).await;
+        fay.wallet.mint(Value(30)).unwrap();
+        assert!(matches!(
+            fay.resolve_handle("dave").await.unwrap(),
+            Resolved::Named { .. }
+        ));
+        service.answer("/lookup", 503, serde_json::json!({ "error": "exhausted" }));
+        assert!(matches!(
+            fay.tip(
+                "dave",
+                Value(5),
+                Some(shown.clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
+        ));
+        assert_eq!(
+            fay.resolve_handle("dave").await.unwrap(),
+            Resolved::Exhausted {
+                handle: "dave".into()
+            }
+        );
+        assert!(fay.wallet().payee("dave").is_none());
+        // Refilled: a tip confirmed for escrow takes the new bundle, keeps
+        // it, and is refused for the user to confirm the wallet.
+        answer_lookup("7", &named, &request);
+        assert!(matches!(
+            fay.tip(
+                "dave",
+                Value(5),
+                Some(ConfirmedRoute::Escrow),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+            Err(Error::TipRouteChanged { .. })
+        ));
+        assert!(matches!(
+            fay.resolve_handle("dave").await.unwrap(),
+            Resolved::Registered { kept: true, .. }
+        ));
+    }
+
+    /// Bundles a take found used up are remembered only for
+    /// [`EXHAUSTED_FOR_SECS`], only while `/key` names the same account and
+    /// key, and not past [`WalletService::forget_handle`]: within that, a
+    /// resolve shows the escrow route asking nothing of `/lookup`.
+    #[tokio::test]
+    async fn an_exhausted_handle_is_remembered_briefly_and_for_its_binding() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let service = Service::new(account(3, None), 0);
+        let dave = wallet_at(&service).await;
+        let key = dave.wallet().name_key("7").derive_pubkey();
+        let other = dave.wallet().name_key("8").derive_pubkey();
+        let answer_key = |user_id: &str, key: &PublicKey| {
+            service.answer(
+                "/key",
+                200,
+                serde_json::json!({ "handle": "dave", "user_id": user_id,
+                    "key": hex::encode(key.to_bytes()) }),
+            )
+        };
+        service.answer("/lookup", 503, serde_json::json!({ "error": "exhausted" }));
+        let (mut erin, _) = flaky_at(&service).await;
+        let start = 1_000_000;
+        let now = Arc::new(AtomicU64::new(start));
+        let clock = now.clone();
+        erin.set_clock(Box::new(move || clock.load(SeqCst)));
+        let exhausted = Resolved::Exhausted {
+            handle: "dave".into(),
+        };
+        let named = |user_id: &str, key: PublicKey| Resolved::Named {
+            handle: "dave".into(),
+            user_id: user_id.into(),
+            key,
+            name: String::new(),
+        };
+
+        // Within the lifetime, for the same binding: escrow, nothing taken.
+        answer_key("7", &key);
+        assert_eq!(erin.take_handle("dave", None).await.unwrap(), exhausted);
+        assert_eq!(service.asked("/lookup"), 1);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), exhausted);
+        now.store(start + EXHAUSTED_FOR_SECS - 1, SeqCst);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), exhausted);
+        assert_eq!(service.asked("/lookup"), 1, "a resolve takes nothing");
+
+        // Past it, the account is shown again, and what was found is gone.
+        now.store(start + EXHAUSTED_FOR_SECS, SeqCst);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("7", key));
+        now.store(start, SeqCst);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("7", key));
+
+        // Another account, or another key, drops it.
+        assert_eq!(erin.take_handle("dave", None).await.unwrap(), exhausted);
+        answer_key("8", &key);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("8", key));
+        answer_key("7", &key);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("7", key));
+        assert_eq!(erin.take_handle("dave", None).await.unwrap(), exhausted);
+        answer_key("7", &other);
+        assert_eq!(
+            erin.resolve_handle("dave").await.unwrap(),
+            named("7", other)
+        );
+        answer_key("7", &key);
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("7", key));
+
+        // Forgetting the handle drops it too.
+        assert_eq!(erin.take_handle("dave", None).await.unwrap(), exhausted);
+        assert!(!erin.forget_handle("dave").await.unwrap());
+        assert_eq!(erin.resolve_handle("dave").await.unwrap(), named("7", key));
+        assert_eq!(service.asked("/lookup"), 4, "only takes asked /lookup");
+    }
+
+    /// A tip the balance cannot cover takes none of the handle's bundles:
+    /// it is refused before `/lookup` is asked, as a list whose total the
+    /// balance cannot cover is.
+    #[tokio::test]
+    async fn an_unpayable_tip_takes_no_bundle() {
+        let service = Service::new(account(3, None), 0);
+        let dave = wallet_at(&service).await;
+        let key = dave.wallet().name_key("7");
+        let named = hex::encode(key.derive_pubkey().to_bytes());
+        let request = bundle_of(&dave, 5, "https://courier.test", &key);
+        service.answer(
+            "/key",
+            200,
+            serde_json::json!({ "handle": "dave", "user_id": "7", "key": named }),
+        );
+        service.answer(
+            "/lookup",
+            200,
+            serde_json::json!({ "handle": "dave", "user_id": "7", "key": named,
+                "request": request, "last_resort": false }),
+        );
+        let shown = ConfirmedRoute::Account {
+            user_id: "7".into(),
+            key: key.derive_pubkey(),
+        };
+        let (mut erin, _) = flaky_at(&service).await;
+        erin.wallet.mint(Value(5)).unwrap();
+        for confirmed in [Some(shown.clone()), None] {
+            assert!(matches!(
+                erin.tip("dave", Value(6), confirmed, Duration::ZERO, |_| async {})
+                    .await,
+                Err(Error::Balance(BalanceError::InsufficientBalance))
+            ));
+        }
+        assert!(matches!(
+            erin.tip_many(
+                [0x41; 16],
+                vec![
+                    ("dave".into(), shown.clone(), Value(3)),
+                    ("fay".into(), shown.clone(), Value(3)),
+                ],
+            )
+            .await,
+            Err(Error::Balance(BalanceError::InsufficientBalance))
+        ));
+        assert_eq!(service.asked("/lookup"), 0);
+        assert!(erin.wallet().payee("dave").is_none());
     }
 
     /// The couriers a recovery names are only those of bundles this
@@ -3807,9 +4402,14 @@ mod tests {
             serde_json::json!({ "handle": "dave", "user_id": "7", "key": named,
                 "request": bundle, "last_resort": false, "name": "" }),
         );
+        service.answer(
+            "/key",
+            200,
+            serde_json::json!({ "handle": "dave", "user_id": "7", "key": named, "name": "" }),
+        );
         let (mut erin, storage) = flaky_at(&service).await;
         assert!(matches!(
-            erin.resolve_handle("dave").await.unwrap(),
+            erin.take_handle("dave", None).await.unwrap(),
             Resolved::Registered { .. }
         ));
         let saved = storage.saved().await;
@@ -3868,10 +4468,15 @@ mod tests {
             serde_json::json!({ "handle": "dave", "user_id": "7", "key": named,
                 "request": request, "last_resort": false, "name": "" }),
         );
+        service.answer(
+            "/key",
+            200,
+            serde_json::json!({ "handle": "dave", "user_id": "7", "key": named, "name": "" }),
+        );
         let (mut erin, storage) = flaky_at(&service).await;
         erin.backup_due = false;
         storage.set(true, false);
-        assert!(erin.resolve_handle("dave").await.is_err());
+        assert!(erin.take_handle("dave", None).await.is_err());
         storage.set(false, false);
         erin.save_settled().await.unwrap();
         assert!(storage.saved().await.payee("dave").is_some());

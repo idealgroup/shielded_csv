@@ -453,10 +453,12 @@ enum Commands {
     /// Query the publisher's status.
     Status,
     /// Tip an X account: to its wallet when one has registered the handle at
-    /// the names service (`--names`), else into an escrow account of this
-    /// wallet's, one per tip, that the service holds — handed over once the
-    /// payment is reported, if the tip is final by then, else by `tips` once
-    /// it is — until the handle's owner signs in and claims it. A tip in escrow can be taken back (`tip-take-back`) until
+    /// the names service (`--names`) and has an address left for this
+    /// wallet, else into an escrow account of this wallet's, one per tip,
+    /// that the service holds — handed over once the payment is reported,
+    /// if the tip is final by then, else by `tips` once it is — until the
+    /// handle's owner claims it, signing in with X or from the wallet
+    /// registered for the handle. A tip in escrow can be taken back (`tip-take-back`) until
     /// it is claimed, and is taken back by `tips` once past its expiry.
     Tip {
         /// The handle, with or without `@`.
@@ -934,10 +936,17 @@ async fn tip(
                 hex::encode(address.to_bytes()),
             );
         }
-        TipRoute::Escrow { address, .. } => {
+        TipRoute::Escrow {
+            address, exhausted, ..
+        } => {
+            let why = if *exhausted {
+                "has a wallet but no address free for this one, and its wallet can claim it"
+            } else {
+                "has no wallet yet, and can claim it once they sign in"
+            };
             println!(
-                "tipped @{} {amount} into escrow {}: @{} has no wallet yet, and can claim it \
-                 once they sign in; until then `tip-take-back @{}` takes it back",
+                "tipped @{} {amount} into escrow {}: @{} {why}; until then `tip-take-back @{}` \
+                 takes it back",
                 tipped.handle,
                 hex::encode(address.to_bytes()),
                 tipped.handle,

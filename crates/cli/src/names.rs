@@ -1,6 +1,7 @@
 //! The names service (`[names]`), served by `glass faucet` under `/names`:
 //! a registrar binding X accounts to wallets' name keys, and an escrow for
-//! tips to handles no wallet has registered.
+//! tips to handles no wallet has registered, or whose wallet has no bundle
+//! left for the sender.
 //!
 //! ```text
 //! GET  /names/status                     { network, courier, escrow_days, max_bundles, login }
@@ -13,8 +14,10 @@
 //!                                        to the signing key { outcome, account }; 409 bound,
 //!                                        409 account when I is not C's account
 //! POST /names/lookup  { handle, network } { handle, user_id, key, request, last_resort },
-//!                                        one bundle taken; 404 not_registered
+//!                                        one bundle taken (a wallet looks up only to
+//!                                        pay a confirmed tip); 404 not_registered
 //! POST /names/key     { handle, network } { handle, user_id, key }, no bundle taken
+//!                                        (what a wallet shows a handle by)
 //! POST /names/account  signed "account"  { handle, user_id, unused, last_resort, max_bundles,
 //!                                        issued }
 //! POST /names/issued   signed "issued" - { issued }: the signing key's own upload hint,
@@ -61,7 +64,10 @@
 //! and one by another key is refused unless it asks to replace the key,
 //! which drops the bundles signed by the old one. A lookup hands each bundle
 //! out once, ever ([`Used`]), so two senders never pay one pairwise address;
-//! with none left it returns `503 exhausted`. Legacy last-resort addresses
+//! with none left it returns `503 exhausted`, and the sender's wallet tips
+//! into escrow instead: the escrow takes tips for any handle, registered or
+//! not, and the handle's wallet claims them by its name key as it claims
+//! tips escrowed before it registered. Legacy last-resort addresses
 //! stay reserved so they can never be handed out again as pairwise bundles.
 //!
 //! An escrowed tip's account is a gift account whose secret its sender

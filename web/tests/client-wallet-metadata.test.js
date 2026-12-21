@@ -3144,7 +3144,14 @@ test("new tip lists require per-recipient amounts and saved shared amounts are n
   assert.deepEqual(normalized, { id, recipients: legacy.recipients.map((row) => ({ ...row, amount: 5 })) });
   assert.equal(tipBatchTotal(normalized.recipients), 10);
   assert.throws(() => readTipBatch(raw, { allowLegacy: false }), /could not be read/);
+  // A registered handle shown with no address is confirmed by its account
+  // and name key: the tip takes the bundle.
+  const account = { id, recipients: [{ handle: "ann", route: "account", address: null, user_id: "9", key: "d".repeat(64), amount: 3 }] };
+  assert.deepEqual(readTipBatch(JSON.stringify({ draft: account, install: null }), { allowLegacy: false }).draft, account);
   for (const draft of [
+    { id, recipients: [{ ...account.recipients[0], user_id: "nine" }] },
+    { id, recipients: [{ ...account.recipients[0], key: "d".repeat(63) }] },
+    { id, recipients: [{ ...account.recipients[0], address: "c".repeat(64) }] },
     { ...mixed, amount: 5 },
     { ...legacy, amount: "5" },
     { ...legacy, amount: 0 },

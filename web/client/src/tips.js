@@ -715,12 +715,29 @@ export function typedHandles(value) {
 }
 export const RESTORE_TOO_MANY = `Enter at most ${MAX_LINKED_HANDLES} X handles.`;
 
+// The route a tip to `found` (a handle as `names.resolve` answered) is
+// confirmed for, as `GlassWallet.tip` and `tip_many` take it: escrow; the
+// kept address shown; or, for a registered handle shown with no address
+// (no bundle kept yet: the tip takes one), the account and name key shown.
+export function confirmedRoute(found) {
+  if (!found?.registered) return { route: "escrow", address: null };
+  if (found.address) return { route: "registered", address: found.address };
+  return { route: "account", address: null, user_id: found.user_id, key: found.key };
+}
+
 // The words for a restore's answer this browser could not save, which the
 // question then shows with Not now (it is asked again after a reload); and
 // for a question it could not save at all, which it shows until storage
 // takes it.
 export const RESTORE_SAVE_FAILED = "This browser could not save your answer. Free some browser storage, then try again.";
 export const RESTORE_UNSAVED = "This browser could not save this question, so it is not asked again after you leave. Free some browser storage.";
+// While an answer waits for its turn in the wallet (the wallet's lock, held
+// by work queued before it, as a restored wallet's first sync), the
+// question says it is saving; past RESTORE_SLOW_MS it offers Not now too,
+// and the answer still lands when its turn comes.
+export const RESTORE_SAVING = "Saving your answer…";
+export const RESTORE_SLOW = "The wallet is still busy. Not now closes this: your answer is saved once the wallet is free, or, if it cannot be, you are asked again after a reload.";
+export const RESTORE_SLOW_MS = 4000;
 
 // `@a`, `@a and @b`, `@a, @b and @c`.
 function handlesText(handles) {

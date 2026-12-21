@@ -291,24 +291,28 @@ export function createWalletDriver({
   }
 
   // A tip to an X handle (`GlassWallet.tip`), in the wallet `view` names:
-  // its kept bundle, or escrow, by the `route` the user confirmed
-  // (`"escrow"`, or `"registered"` with the `address` shown); the wallet
+  // its kept bundle, a bundle of the account shown taken now, or escrow,
+  // by the `route` the user confirmed (`"escrow"`; `"registered"` with the
+  // `address` shown; or `"account"` with the `account` shown, `{ user_id,
+  // key }`, for a registered handle shown with no address); the wallet
   // refuses it (`route_changed`) if the handle resolves elsewhere now.
   // Classified as any payment (`attempt`), in the same wallet turn.
-  async function tip(view, handle, sats, { beforePay, route, address = null } = {}) {
+  async function tip(view, handle, sats, { beforePay, route, address = null, account = null } = {}) {
     let amount;
     try {
       requireView(view);
       amount = Number(sats || 0);
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
-      if (route !== "escrow" && !(route === "registered" && typeof address === "string")) {
+      if (route !== "escrow" && !(route === "registered" && typeof address === "string") &&
+          !(route === "account" && typeof account?.user_id === "string" && typeof account?.key === "string")) {
         throw new Error("a tip is paid by the route confirmed for it");
       }
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
     return attempt(view, (wallet) =>
-      wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined), beforePay);
+      wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined,
+        route === "account" ? account.user_id : undefined, route === "account" ? account.key : undefined), beforePay);
   }
 
   // A pasted list's tips (`GlassWallet.tip_many`) on one sigil, each

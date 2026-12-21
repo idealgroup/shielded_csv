@@ -1856,8 +1856,8 @@ struct Committed {
 mod tips;
 use tips::Tipping;
 pub use tips::{
-    ClaimAttempt, Claims, ConfirmedRoute, MAX_TIP_RECIPIENTS, Payout, PayoutState, Recovered,
-    Resolved, TakenBack, Tip, TipChange, TipRoute, TipStatus, Tipped,
+    ClaimAttempt, Claims, ConfirmedRoute, EXHAUSTED_FOR_SECS, MAX_TIP_RECIPIENTS, Payout,
+    PayoutState, Recovered, Resolved, TakenBack, Tip, TipChange, TipRoute, TipStatus, Tipped,
 };
 
 /// Whether publication maintenance changed only retry metadata or a visible link.
@@ -1904,6 +1904,13 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// wallet's own and the contacts'. Session state: it names nothing in a
     /// card.
     collect_couriers: Vec<String>,
+    /// Registered handles whose bundle a tip found used up for this wallet
+    /// (`503 exhausted`, or only a legacy shared one), with the account and
+    /// key `/key` named then and when: for [`EXHAUSTED_FOR_SECS`],
+    /// while `/key` names the same account and key, they resolve to the
+    /// escrow route ([`crate::service::Resolved::Exhausted`]) without a
+    /// take. Session state.
+    pub(crate) handles_exhausted: HashMap<String, tips::ExhaustedHandle>,
     /// What storage holds ([`Committed`]), kept apart from the wallet in
     /// memory, which a save that failed can leave ahead of it: what a backup
     /// uploads, and what a pull and every step that waits for a durable save
@@ -2678,6 +2685,7 @@ impl<P: AccountProver> WalletService<P> {
             unconfirmed_contact_saves: HashSet::new(),
             unconfirmed_loaded_rotations: HashSet::new(),
             collect_couriers: Vec::new(),
+            handles_exhausted: HashMap::new(),
             committed: None,
             lightning_in_doubt: None,
             answered: Vec::new(),

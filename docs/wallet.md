@@ -2829,7 +2829,15 @@ between:
   it. An answer that cannot be saved leaves the question open and says "This
   browser could not save your answer. Free some browser storage, then try
   again.", with Not now, which puts the question off until the page is
-  loaded again. The handles entered (at most five, each read once as on
+  loaded again. An answer is saved in a turn of the wallet's queue, behind
+  whatever holds the wallet's lock (a restored wallet's first sync, its
+  courier pull and proofs, or a hidden tab's call): while it waits the
+  question says "Saving your answer…", and after 4 s also "The wallet is
+  still busy. Not now closes this: your answer is saved once the wallet is
+  free, or, if it cannot be, you are asked again after a reload." with Not
+  now. The answer still lands in its turn, in the wallet it was given for;
+  an outcome that comes once the question was put off, or once another
+  wallet was installed, shows nothing. The handles entered (at most five, each read once as on
   Tip on X: one leading `@` allowed and anything else — a second `@`, one
   too long — refused, never read as a shorter or other handle) are saved
   as owed recovery. Every tip check (every 20 s at most)
@@ -2967,24 +2975,70 @@ concurrent lookups with one address left get one successful reply and one
 `503 exhausted`. The service reads the pool and used-address log after a
 restart, including reservations recorded before a reply was lost. An empty
 pool for a registered handle returns `503 exhausted` even with a legacy
-shared bundle on file. A tip that needs a new address fails before spending
-and can be retried after the recipient's wallet refills the pool.
-`404 not_registered` still selects escrow.
+shared bundle on file.
 
-`WalletService::resolve_handle` checks a fresh bundle's signature against
-the named key, requires a courier and no amount, and saves it in the keyfile
-and backup (`TipPayee`). The registered result carries the display name bound to the account’s numeric X ID. The wallet keeps at most 500 bundles, dropping the
-oldest. As a local cache, these bundles do not determine backup ordering
+A sender takes a bundle only to pay a tip its user confirmed, never to
+show a handle: the web app checks a handle as soon as it is typed, pasted
+or opened from a tip link, and a lookup there would let visitors who never
+tip use a recipient's pool up. `WalletService::resolve_handle`, what is
+shown before a tip, asks `POST /names/key` alone, which takes no bundle. A
+handle with no wallet (`404 not_registered`) resolves `NotRegistered`, the
+escrow route. One whose bundle this wallet keeps (`TipPayee`) is checked
+to name the same X account and key, and resolves `Registered` with the
+kept address (`kept`), confirmed as `ConfirmedRoute::Registered` with that
+address. One it keeps none for resolves `Named`: the account's X id, name
+key and display name, with no address, confirmed as
+`ConfirmedRoute::Account { user_id, key }`.
+
+`WalletService::take_handle`, which `tip` and `tip_many` run once the
+route is confirmed and the tip is known to be payable as far as can be told
+without a bundle (a positive amount for `tip_many`, the balance covering
+the tip or the list's total, and room for an escrow confirmed; a tip that
+fails those is refused before any lookup, taking no address), resolves the same way and then, for a `Named` account,
+looks the handle up, taking one bundle. For a route confirmed as
+`Account`, a handle that names another account or key by then is refused
+(`Error::TipRouteChanged`) before any lookup, and a bundle a lookup hands
+for another account (the binding changed between `/key` and `/lookup`) is
+not kept. The bundle's signature is checked against the named key, a
+courier and no amount are required, its size and X id must be within what
+a keyfile keeps, and it is saved in the keyfile and backup (`TipPayee`)
+before anything is reported or paid: it stays kept whatever becomes of the
+tip, and the next tip reuses it. A take that finds no bundle for this
+sender (`503 exhausted`, or only the legacy shared address) resolves
+`Exhausted`: a tip confirmed for the account is refused unpaid
+(`TipRouteChanged`), and for the next 60 seconds
+(`EXHAUSTED_FOR_SECS`), while `/key` still names the same X account and
+key, `resolve_handle` shows the handle as `Exhausted`, the escrow route,
+without asking for a lookup: long enough to confirm the escrow route, short
+enough that a sender is soon shown the wallet again once it refills. Past
+that, once `/key` names another account or key, after `forget_handle`, or
+with no clock set, it shows the account again, and the next confirmed tip
+finds out once more (remembered by the running `WalletService`, not saved:
+a reopened wallet shows the account again). A tip
+confirmed for that escrow route still takes first: if the recipient has
+refilled, the tip takes the new bundle, keeps it, and is refused unpaid
+for the sender to confirm the wallet; otherwise it goes into an escrow
+account exactly as for an unregistered handle (revocable, handed over once
+final). The escrow accepts tips for any handle, and the handle's
+registered wallet lists and claims them by its name key, as it claims tips
+escrowed before it registered. A tip with no route shown (`glass wallet
+tip`) takes the bundle as it pays.
+
+The registered result carries the display name bound to the account’s
+numeric X ID. The wallet keeps at most 500 bundles, dropping the oldest. As
+a local cache, these bundles do not determine backup ordering
 (`Wallet::precedes`). Restoring a copy that lacks a saved bundle makes the
-next lookup a first lookup. A later tip reuses the sender's saved pairwise address after
-`POST /names/key` verifies the same X account and key without taking a bundle.
-If the account or key changed, or the handle became unregistered, the wallet
-keeps the pin and reports `Error::NameKeyChanged`. The user can verify the
-change and run `glass wallet tip-forget` to resolve again. A legacy shared
-bundle must be replaced with a different, pairwise address for the same X
-account and key before a new tip can spend. Updated wallets also refuse
-shared bundles from older servers. If a browser had already shown the
-shared address for confirmation, it asks the sender to confirm the new route.
+next confirmed tip take one afresh. Every resolve and tip of a kept bundle
+first has `POST /names/key` verify the same X account and key without
+taking a bundle. If the account or key changed, or the handle became
+unregistered, the wallet keeps the pin and reports `Error::NameKeyChanged`.
+The user can verify the change and run `glass wallet tip-forget` to
+resolve again. A legacy shared bundle is never paid: the handle is shown
+as `Named`, and the confirmed tip replaces it with a different, pairwise
+address for the same X account and key (with none to replace it, the take
+resolves `Exhausted`, and the kept record stays). Updated wallets also
+never pay shared bundles from older servers (`last_resort` true): those
+take as `Exhausted` too.
 
 A tip records its handle with the payment (`Transfer::tip`) before saving,
 so its Activity label survives forgetting the bundle, changes to the handle,

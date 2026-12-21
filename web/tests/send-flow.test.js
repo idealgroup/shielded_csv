@@ -3467,6 +3467,24 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
   } finally { await app.close(); }
 });
 
+// A registered handle this wallet keeps no address for is shown by its
+// wallet alone: the check takes no bundle (only `resolve`, which asks the
+// tip service by `/names/key`), and the tip, confirmed for the account
+// shown, takes it.
+test("Send: @handle of a registered wallet with no kept address says the address comes with the tip, and pays the account shown", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: null, user_id: "9", key: "c".repeat(64), name: "Carol", kept: false } });
+  const app = await harness({ names, start: { address: "https://wallet.test/#tip=@carol" } });
+  try {
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "the tip link's check takes no bundle");
+    assert.match(app.host.textContent, /Their wallet · address assigned when you tip/);
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/);
+    await app.amountKey("4");
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "an amount takes none either");
+    await app.click(tipSlide);
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 4, registered: true, address: null, view: SEND_VIEW, account: { user_id: "9", key: "c".repeat(64) }, profile: { state: "registered", handle: "carol", name: "Carol", picture: null } } }]), "the tip names the account shown, by its registered name");
+  } finally { await app.close(); }
+});
+
 // A tip link, or a tip's Check again, opens Send with the handle (`start`).
 // The displayed route is ready for the slide once an amount is entered.
 test("Send: @handle with no wallet says where the tip waits, and pays escrow", async () => {
@@ -3524,16 +3542,20 @@ test("Send: a handle pasted among payees is refused, and they stay", async () =>
   } finally { await app.close(); }
 });
 
-test("Send: an exhausted tip pool offers a retry and leaves payment unavailable", async () => {
-  const names = tipNames({ carol: Object.assign(new Error("the recipient has no unique tip address available"), { namesCode: "exhausted" }) });
+// A linked wallet with none of its addresses left for this one: the
+// wallet resolves the handle to escrow (`exhausted`), and the row says so.
+test("Send: a linked handle with no address free says the tip service holds it, and pays escrow", async () => {
+  const names = tipNames({ carol: { registered: false, exhausted: true, handle: "carol", address: null } });
   const app = await harness({ names });
   try {
     await app.type("@carol");
+    assert.match(app.host.textContent, /No address free · held by the tip service until they claim it/);
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/, "the handle has a wallet");
+    assert.doesNotMatch(app.host.textContent, /no unique address/);
     await app.amountKey("2");
-    assert.match(app.host.textContent, /@carol has no unique address available for your tip\. Nothing was sent\. Try again later\./);
-    assert.equal(app.sent.length, 0);
-    assert.equal(app.button(tipSlide).disabled, true, "there is no route to fund");
-    assert.equal(app.button("Check handle").disabled, false, "the check can be tried again");
+    assert.equal(app.button(tipSlide).disabled, false, "the escrow route can be paid");
+    await app.click(tipSlide);
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 2, registered: false, address: null, view: SEND_VIEW } }]), "paid into escrow");
   } finally { await app.close(); }
 });
 
