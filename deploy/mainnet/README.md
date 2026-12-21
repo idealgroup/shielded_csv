@@ -85,10 +85,11 @@ The faucet uses `campaign_start_hour_utc = 8`. Check the host and provider
 clocks against UTC before launch. First start is a separate manual action.
 
 The campaign does not repeat. The cutoff for account creation is February 1,
-2026. The first token pays 800 demo units. Daily claims are off
-(`daily_claims = false`): the 230 a day's token would pay is not paid, and
-day tokens are refused unspent
-([pausing daily claims](../../docs/wallet.md#faucet)).
+2026. The first token pays 800 demo units and a day's token 230. Daily
+claims are paid under a raised day-key epoch (`day_key_epoch = 1`): day
+tokens issued before it are void, and an account enrolled before it signs
+in again, under the sign-in rules in force, for day tokens that count
+([raising the day-key epoch](../../docs/wallet.md#faucet)).
 The inherited enrolment limits allow 300 places on day one and 100 more
 each day, so at most 900 of the 1,000 places open in seven days.
 The 2-unit welcomes have a 210,000-unit budget. Unused welcome budget

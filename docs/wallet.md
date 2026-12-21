@@ -5337,8 +5337,8 @@ token, given back if the batch made no coin. While no token is to spare,
 welcomes wait in the queue, and the next sigil takes all of them (up to 100):
 the bucket's next token (at 100 a day, one about every 14 minutes) or a
 claim's sigil, which is published anyway and takes no token (with
-`daily_claims = false`, as on the mainnet demo, only first claims publish
-one, so under load welcomes mostly wait for the bucket). Unset, a
+`daily_claims = false` only first claims publish one, so under load
+welcomes mostly wait for the bucket). Unset, a
 standalone batch goes out whenever the wallet can publish. The bucket is in
 memory only, and a restart starts it full. It bounds sigils, not welcomes:
 the queue still holds at most 1,000, and a flood faster than the sigils
