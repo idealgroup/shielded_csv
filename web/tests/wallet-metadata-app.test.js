@@ -2096,7 +2096,10 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
       assert.equal(app.button(label).dataset.confirmedLabel, "Sending", "handoff does not claim the payment is sent");
       await app.finishSendTransition();
       assert.equal(Boolean(app.button(label)), false, "the pad closes while the operation remains pending");
-      assert.match(app.host.textContent, /No transactions yet/);
+      // A payment shows in Activity as being sent at once (web/README.md,
+      // Activity); a withdrawal's row comes from the bridge.
+      if (kind === "withdrawal") assert.match(app.host.textContent, /No transactions yet/);
+      else assert.equal([...app.host.querySelectorAll("li")].filter(li => /Sending…/.test(li.textContent)).length, kind === "batch" ? 2 : 1, "one Sending row a payment");
       assert.equal(finished, false);
       await app.settle(() => release());
       assert.equal(finished, true, "App continues owning the operation after the pad unmounts");
@@ -2106,6 +2109,112 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
     }
   });
 }
+
+// A send shows in Activity the moment it is accepted, as Sending, and the
+// same row then reads as the wallet's own once the refresh after the wallet
+// call lands (web/README.md, Activity): one row throughout, the very same
+// element, never none and never two. A send the wallet refuses unpaid
+// leaves no row.
+const activityItems = (app, pattern) => [...app.host.querySelectorAll("li")].filter(li => pattern.test(li.textContent));
+// The most rows matching `pattern` seen at once from now on, counted at
+// every change to the page, an exiting row's fade included.
+const watchRows = (app, pattern) => {
+  let most = activityItems(app, pattern).length;
+  const observer = new window.MutationObserver(() => { most = Math.max(most, activityItems(app, pattern).length); });
+  observer.observe(app.host, { childList: true, subtree: true, characterData: true });
+  return () => { observer.disconnect(); return Math.max(most, activityItems(app, pattern).length); };
+};
+for (const outcome of ["made", "refused"]) {
+  test(`real App: a tip ${outcome === "made" ? "shows as Sending until its own row replaces it" : "refused unpaid leaves no Sending row"}`, async () => {
+    const { activityHistory } = await import("../client/src/activity.js");
+    let release;
+    const making = new Promise(resolve => { release = resolve; });
+    const tipped = [];
+    const names = {
+      resolve: async handle => ({ registered: true, handle, address: "b".repeat(64) }),
+      forget: async () => true,
+      tip: async (handle, amount) => {
+        await making;
+        if (outcome === "refused") throw paymentFailure("The tip service refused the tip");
+        tipped.push({ handle, amount });
+      },
+      refresh: async () => [], list: async () => ({ tips: [] }),
+    };
+    const app = await harness({ initiallyActive: "wallet-a", names });
+    app.wallet.getBalance = async () => ({ available: 20 });
+    // The wallet's history, as GlassWallet.history gives it: the tip once
+    // the wallet has made it.
+    app.wallet.getHistory = async () => activityHistory({ history: tipped.map((t, i) => ({
+      id: i, direction: "sent", amount: t.amount, counterparty: "b".repeat(64), coin: "c".repeat(64), nullifier: null,
+      status: "confirmed", confirmation: "confirmed", courier: "https://courier.test", timestamp: 1_790_000_000, tip: t.handle,
+    })), receipt: false, incoming: [], requests: [] });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      await app.click("Send");
+      await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+      await app.amountKey("2");
+      await app.click("Slide to fund tip");
+      await app.click("Activity");
+      const sending = activityItems(app, /Tip to @dave/);
+      assert.equal(sending.length, 1, "the tip shows at once, while the wallet is still making it");
+      assert.match(sending[0].textContent, /Sending…/);
+      assert.equal(sending[0].querySelector("button"), null, "nothing to open on it");
+      const watched = watchRows(app, /Tip to @dave/);
+      await app.settle(() => release());
+      await app.emit();
+      await app.emit();
+      assert.ok(watched() <= 1, "never two rows for the tip");
+      if (outcome === "made") {
+        const rows = activityItems(app, /Tip to @dave/);
+        assert.equal(rows.length, 1, "its own row alone, once the wallet made it");
+        assert.ok(rows[0] === sending[0], "the same row, updated in place");
+        assert.ok(sending[0].isConnected);
+        assert.doesNotMatch(rows[0].textContent, /Sending…/);
+        assert.ok(rows[0].querySelector("button"), "and now opens, as the tip's own row");
+      } else {
+        assert.equal(activityItems(app, /Tip to @dave|Sending…/).length, 0, "a tip refused unpaid leaves no row");
+        assert.match(app.host.textContent, /The tip service refused the tip/);
+      }
+    } finally {
+      await app.settle(() => release());
+      await app.close();
+    }
+  });
+}
+
+test("real App: a payment shows as Sending until its own row replaces it", async () => {
+  let release;
+  const making = new Promise(resolve => { release = resolve; });
+  const transfers = [];
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  app.wallet.pay = async () => {
+    await making;
+    transfers.push({ id: "1", coin: "out", direction: "OUTGOING", counterparty: "alice", amount: 2, status: "COMPLETED", memo: "", created: "2026-12-20T00:00:00.000Z" });
+  };
+  app.wallet.getHistory = async () => ({ transfers: [...transfers], requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.amountKey("2");
+    await app.click("Slide to send");
+    await app.click("Activity");
+    const [sending] = activityItems(app, /Sending…/);
+    assert.ok(sending, "the payment shows at once");
+    assert.equal(activityItems(app, /₿ 2/).length, 1);
+    const watched = watchRows(app, /₿ 2/);
+    await app.settle(() => release());
+    await app.emit();
+    await app.emit();
+    assert.ok(watched() <= 1, "never two rows for the payment");
+    assert.equal(activityItems(app, /Sending…/).length, 0, "it no longer reads Sending");
+    const rows = activityItems(app, /₿ 2/);
+    assert.equal(rows.length, 1, "the payment's own row alone stands for it");
+    assert.ok(rows[0] === sending, "the same row, updated in place");
+    assert.ok(sending.isConnected);
+  } finally {
+    await app.settle(() => release());
+    await app.close();
+  }
+});
 
 for (const kind of ["single payment", "batch", "withdrawal"]) {
   test(`real App: an early ${kind} failure keeps its reason on the pad without confirming Sent`, async () => {

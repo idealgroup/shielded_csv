@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ACTIVITY_CHIPS, activityRowTypes, activityTabLabel, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
+import { ACTIVITY_CHIPS, activityRowTypes, activityTabLabel, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, dropSettled, dropUnsettled, faucetAskState, pendingGroup, pendingRows, SENDING_MEMO, sendingLabel, sendingRowLabel, sendingMatches, sendingRows, sendingView, settleSending, waitingOnYou } from "./activity-view.js";
 
 const alice = { id: 1, name: "Alice", card: "alice-card" };
 // The contact a transfer is named for, as the App's `contactOfTransfer`.
@@ -283,4 +283,134 @@ test("Pending's tab names what waits on you while anything does; no other tab do
   assert.equal(activityTabLabel(pending, 2), "Pending, 2 waiting on you");
   assert.equal(activityTabLabel(pending, 0), "Pending");
   assert.equal(activityTabLabel({ value: "sent", label: "Sent" }, 2), "Sent");
+});
+
+// A send this tab handed to the wallet a moment ago (`sendingRows`): one
+// row a payment and one a tip, read and typed as their own rows will be.
+const sendingOf = (fields = {}) => sendingRows({
+  send: 7, view: "view-a", before: ["1"], created: "2026-12-20T00:00:00.000Z",
+  payments: [{ amount: 3, to: "Alice", address: "alice-address", contact: true }, { amount: 4, to: "abcd…wxyz", address: "far-address", queued: "q1" }],
+  tips: [{ handle: "dave", amount: 2 }], ...fields,
+});
+
+test("a send still with the wallet shows one row per payment and per tip, read as its own row will be", () => {
+  const rows = sendingOf();
+  assert.deepEqual(rows.map((row) => row.id), ["sending:7:0", "sending:7:1", "sending:7:2"]);
+  assert.ok(rows.every((row) => row.status === "SENDING" && row.direction === "OUTGOING" && row.memo === SENDING_MEMO && row.sending.view === "view-a"));
+  assert.deepEqual(rows.map((row) => row.amount), [3, 4, 2]);
+  assert.deepEqual(rows.map(sendingRowLabel), ["Sending to Alice", "Sending to abcd…wxyz", "Tip to @dave"]);
+  assert.equal(sendingRowLabel(sendingRows({ send: 1, payments: [{ amount: 1 }] })[0]), "Sending");
+  assert.equal(rows[1].sending.queued, "q1");
+  // Nothing that acts on a payment the wallet made: no coin, nullifier,
+  // payee, Pay again or escrow.
+  for (const row of rows) for (const field of ["coin", "nullifier", "payee", "payAgainTo", "counterparty", "recipientMailbox"]) assert.equal(row[field], undefined, field);
+  assert.deepEqual(rows[2].tip, { handle: "dave" });
+});
+
+test("a send still with the wallet is Sent's, waits on others and is no one's to act on", () => {
+  const rows = sendingOf();
+  for (const row of rows) {
+    assert.equal(activityKind(row), "sent");
+    assert.equal(pendingGroup(row), "others");
+  }
+  assert.equal(waitingOnYou(rows), 0, "the badge counts none of them");
+  // Even one paying a queued payment, which waits on you while queued.
+  assert.equal(pendingGroup(rows[1]), "others");
+  assert.deepEqual(pendingRows(rows).others.map((row) => row.id), rows.map((row) => row.id));
+});
+
+test("a send still with the wallet is typed as its own row: X tips, Contacts or Other", () => {
+  const [toContact, toAddress, tip] = sendingOf();
+  assert.deepEqual(activityRowTypes(toContact, contactOf), ["contacts"]);
+  assert.deepEqual(activityRowTypes(toAddress, contactOf), ["other"]);
+  assert.deepEqual(activityRowTypes(tip, contactOf), ["tips"]);
+  assert.equal(activityTyped(tip, ["tips"], contactOf), true);
+  assert.equal(activityTyped(toAddress, ["tips"], contactOf), false);
+  // The search matches what it shows.
+  assert.equal(activityMatches({ texts: [sendingRowLabel(tip), tip.memo, "@dave"], amount: tip.amount }, "@dav"), true);
+  assert.equal(activityMatches({ texts: [sendingRowLabel(toContact), toContact.memo], amount: toContact.amount }, "sending"), true);
+});
+
+const shownIds = (rows, transfers) => sendingView(rows, transfers).shown.map((row) => row.id);
+
+test("a sending row gives way to its payment once the history lists it, one transfer one row", () => {
+  const rows = sendingOf();
+  // Listed before the send began: not its payment.
+  const old = sent({ id: "1", amount: 3, counterparty: "alice-address" });
+  assert.equal(shownIds(rows, [old]).length, 3);
+  // New, but another amount or another payee: not its payment either.
+  assert.equal(shownIds(rows, [sent({ id: "2", amount: 5, counterparty: "alice-address" }), sent({ id: "3", amount: 3, counterparty: "else" })]).length, 3);
+  const paid = sent({ id: "2", amount: 3, counterparty: "alice-address" });
+  const tipped = sent({ id: "4", amount: 2, counterparty: "escrow", tipHandle: "Dave" });
+  const view = sendingView(rows, [tipped, paid, old]);
+  assert.deepEqual(view.shown.map((row) => row.id), ["sending:7:1"]);
+  // Each payment's row takes the key of the sending row it replaces.
+  assert.deepEqual([...view.keys], [["2", "sending:7:0"], ["4", "sending:7:2"]]);
+  assert.equal(view.pending.length, 3, "none is done yet");
+  // One transfer stands for one row: two like payments need two.
+  const twice = sendingRows({ send: 8, payments: [{ amount: 3, address: "a" }, { amount: 3, address: "a" }] });
+  assert.deepEqual(shownIds(twice, [sent({ id: "9", amount: 3, counterparty: "a" })]), ["sending:8:1"]);
+  assert.deepEqual([...sendingMatches(twice, [sent({ id: "9", amount: 3, counterparty: "a" }), sent({ id: "10", amount: 3, counterparty: "a" })])], [["sending:8:0", "9"], ["sending:8:1", "10"]]);
+  // A payment whose address Send did not know is never matched.
+  assert.equal(shownIds(sendingRows({ send: 9, payments: [{ amount: 3 }] }), [sent({ id: "9", amount: 3, counterparty: null })]).length, 1);
+  assert.deepEqual(sendingView([], [paid]), { shown: [], keys: new Map(), pending: [] });
+});
+
+test("sending rows are done once a read begun after the wallet made them lists them, and go at once where it did not make them", () => {
+  const rows = [...sendingOf(), ...sendingRows({ send: 8, tips: [{ handle: "erin", amount: 1 }] })];
+  const paid = sent({ id: "2", amount: 3, counterparty: "alice-address" });
+  const tipped = sent({ id: "4", amount: 2, counterparty: "escrow", tipHandle: "dave" });
+  assert.equal(settleSending(rows, 7, "tip", 5)[2].sending.settledAt, 5);
+  const settled = settleSending(settleSending(rows, 7, "payment", 4), 7, "tip", 5);
+  assert.equal(settleSending(settled, 7, "tip", 6), settled, "marked once");
+  // A read begun before the marks leaves them.
+  assert.equal(dropSettled(settled, 3, [paid, tipped]), settled);
+  // One begun after the first mark settles the payments: the one it lists
+  // is done with its payment, the one it does not list goes.
+  const after4 = dropSettled(settled, 4, [paid, tipped]);
+  assert.deepEqual(after4.map((row) => [row.id, row.sending.done ?? false, row.sending.transfer]), [
+    ["sending:7:0", true, "2"], ["sending:7:2", false, undefined], ["sending:8:0", false, undefined],
+  ]);
+  const after5 = dropSettled(after4, 5, [paid, tipped]);
+  assert.deepEqual(after5.map((row) => [row.id, row.sending.transfer]), [["sending:7:0", "2"], ["sending:7:2", "4"], ["sending:8:0", undefined]]);
+  // Done rows are neither shown nor pending; their payments keep the keys.
+  const view = sendingView(after5, [tipped, paid]);
+  assert.deepEqual(view.shown.map((row) => row.id), ["sending:8:0"]);
+  assert.deepEqual(view.pending.map((row) => row.id), ["sending:8:0"]);
+  assert.deepEqual([...view.keys], [["2", "sending:7:0"], ["4", "sending:7:2"]]);
+  // A done row stays while its payment is listed, and goes once it is not.
+  assert.equal(dropSettled(after5, 9, [paid, tipped]), after5);
+  assert.deepEqual(dropSettled(after5, 9, [tipped]).map((row) => row.id), ["sending:7:2", "sending:8:0"]);
+  assert.deepEqual(sendingView(after5, [tipped]).keys, new Map([["4", "sending:7:2"]]));
+  // The send over: what was not made goes now, what was stays for its read.
+  const tipsOnly = settleSending(rows, 7, "tip", 5);
+  assert.deepEqual(dropUnsettled(tipsOnly, 7).map((row) => row.id), ["sending:7:2", "sending:8:0"]);
+  assert.equal(dropUnsettled(tipsOnly, 99), tipsOnly);
+});
+
+test("a row matched by an early read keeps the same key once it is settled", () => {
+  const rows = sendingRows({ send: 3, before: ["1"], payments: [{ amount: 3, address: "a" }, { amount: 3, address: "a" }], tips: [{ handle: "dave", amount: 2 }] });
+  const history = [sent({ id: "5", amount: 3, counterparty: "a" }), sent({ id: "6", amount: 2, tipHandle: "dave" }), sent({ id: "7", amount: 3, counterparty: "a" })];
+  // An early read, asked for while the wallet was paying and run after.
+  const early = sendingView(rows, history).keys;
+  // The send settles, and a read begun after it is shown.
+  const done = dropSettled(settleSending(settleSending(rows, 3, "payment", 1), 3, "tip", 2), 2, history);
+  assert.ok(done.every((row) => row.sending.done));
+  assert.deepEqual(sendingView(done, history).keys, early, "the same transfer for each row, so its key does not change");
+  // A row settled and matched alongside one still pending takes its own transfer.
+  const half = dropSettled(settleSending(rows, 3, "tip", 1), 1, history);
+  assert.deepEqual(sendingView(half, history).keys, early);
+});
+
+test("another wallet's sending rows match nothing in this wallet's history, and what they made goes", () => {
+  const mine = sendingRows({ send: 1, view: "a", tips: [{ handle: "dave", amount: 2 }] });
+  const theirs = sendingRows({ send: 2, view: "b", tips: [{ handle: "dave", amount: 2 }] });
+  const history = [sent({ id: "5", amount: 2, tipHandle: "dave" })];
+  const inA = (row) => row.sending.view === "a";
+  const list = settleSending(settleSending([...theirs, ...mine], 1, "tip", 1), 2, "tip", 2);
+  const next = dropSettled(list, 2, history, inA);
+  assert.deepEqual(next.map((row) => [row.id, row.sending.transfer]), [["sending:1:0", "5"]], "this wallet's row is done; the other's, made, goes");
+  // Another wallet's row still being sent stays, for its own wallet.
+  const pending = sendingRows({ send: 4, view: "b", tips: [{ handle: "dave", amount: 2 }] });
+  assert.deepEqual(dropSettled([...pending, ...next], 3, history, inA).map((row) => row.id), ["sending:4:0", "sending:1:0"]);
 });

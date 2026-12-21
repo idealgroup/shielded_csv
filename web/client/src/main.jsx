@@ -50,7 +50,7 @@ import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, paidIntroducedRows, requestMeta, requestTitle } from "./contact-requests.js";
-import { ACTIVITY_CHIPS, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
+import { ACTIVITY_CHIPS, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, dropSettled, dropUnsettled, faucetAskState, pendingGroup, pendingRows, sendingLabel, sendingRowLabel, sendingRows, sendingView, settleSending, waitingOnYou } from "./activity-view.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalDrafts, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, postText, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
@@ -644,6 +644,8 @@ const withdrawalDrafts = createWithdrawalDrafts({ storage: localStorage });
 const settleWithdrawalTokens = (view, gate) => settleTokens({ tokens: withdrawalTokens, owner: ownerOf(view), gate, used: (token) => wallet.withdrawals.used(view, token), lock: tokenLock, held: tokenHeld });
 
 function historyDescription(tx) {
+  // A send still with the wallet says so ("Sending…"), nothing else.
+  if (tx.sending) return tx.memo;
   if (tx.tip?.status) return tipState(tx.tip);
   if (tx.receivedTip) return [tx.receivedTip.claimed ? CLAIMED_TIP : "", tx.memo && !isCrypticPaymentString(tx.memo) ? tx.memo : ""].filter(Boolean).join(" · ");
   // The bridge will not take this claim's token and none is kept to try:
@@ -673,6 +675,9 @@ function historyLabel(tx, nameOf) {
     const to = tx.queuedTo || (address?.length > 21 ? shortAddress(address) : address);
     return to ? `Queued payment to ${to}` : "Queued payment";
   }
+  // A send still with the wallet reads as its own row will: a tip's label,
+  // else Sending to whom Send named it for (`sendingRowLabel`).
+  if (tx.status === "SENDING") return sendingRowLabel(tx);
   if (tx.tip) return tipLabel(tx.tip);
   if (tx.receivedTip) return receivedTipLabel(tx.receivedTip);
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? (tx.giftTakenBack ? "Gift taken back" : "Gift received") : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
@@ -4213,7 +4218,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     if (!intents) return null;
     const handed = batch.map((p, i) => ({ ...p, tell: told(p), attach: carries(p), reviewed: intents[i] }));
     const paid = handed.length > 1 ? { batch: handed }
-      : handed.length ? (({ address, amount, queued, intent, tell, attach, reviewed }) => ({ address, amount, queued, intent, tell, attach, choices: { tell, attach }, reviewed }))(handed[0])
+      : handed.length ? (({ address, amount, queued, intent, tell, attach, reviewed, recipient }) => ({ address, amount, queued, intent, tell, attach, choices: { tell, attach }, reviewed, recipient }))(handed[0])
       : {};
     const tipped = tips.length
       ? { tips: { recipients: tips.map(({ handle, route, address, name, amount }) => ({ handle, route, address, name: name || "", amount })), view: sendView } }
@@ -4627,7 +4632,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     const entry = { ...payments[at], address, amount: sats, recipient, tell, attach, shown: termsShown({ address, recipient, listed: payments[at].listed }) };
     const [reviewed] = slideIntents([entry]) ?? [];
     if (!reviewed) return null;
-    return { list: [entry], intents: [reviewed], payment: { address, amount: sats, queued: entry.queued, intent: entry.intent, tell: !!attributionOf(entry) && (tell ?? false), attach: attachChoice(entry), choices: { tell, attach }, reviewed } };
+    // `recipient` (the request as read, and whom the wallet named its
+    // payee) goes with it, for Activity to name the payment while it is
+    // sent (`sendingRows`); the wallet pays `reviewed` alone.
+    return { list: [entry], intents: [reviewed], payment: { address, amount: sats, queued: entry.queued, intent: entry.intent, tell: !!attributionOf(entry) && (tell ?? false), attach: attachChoice(entry), choices: { tell, attach }, reviewed, recipient } };
   };
   // The slide hands over the reviewed payment. A withdrawal may first
   // need a token from the post check.
@@ -8239,12 +8247,15 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
   );
 }
 
-// Activity's rows: queued payments first, newest first, then the wallet's
+// Activity's rows: the payments and tips this tab is still handing to the
+// wallet first (`sending`, `sendingRows`: the newest of all, in the order
+// they were sent), then queued payments, newest first, then the wallet's
 // history with the requests asked and sent to this wallet among it by time
 // (the transfers kept in their order). One payment, one row: a request of
 // this wallet's own that was paid is the payment's row, and the transfer
-// that funds a gift is the gift's.
-function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], failedIncoming = [], arrivingTips = [], contacts = [], paidRequests }) {
+// that funds a gift is the gift's (a queued payment being sent is left out
+// of `queued` by the caller: it is its sending row's).
+function historyRows({ sending = [], transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], failedIncoming = [], arrivingTips = [], contacts = [], paidRequests }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -8338,7 +8349,7 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
   }
   // Failed incoming payments and tips arriving carry no time: first, with
   // the queued ones.
-  return [...waiting, ...arrivingTips, ...failedIncoming.map((f) => ({ ...f, failedIncoming: true })), ...rows];
+  return [...sending, ...waiting, ...arrivingTips, ...failedIncoming.map((f) => ({ ...f, failedIncoming: true })), ...rows];
 }
 
 // Activity's rows (`historyRows`), as `filter`, `types` and `query` leave
@@ -8405,6 +8416,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
       return { texts: ["Payment request", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
     }
     if (tx.failedIncoming) return { texts: ["Incoming payment failed"], amount: tx.amount, addresses: [tx.counterparty] };
+    if (tx.sending) return { texts: [sendingRowLabel(tx), tx.memo, tx.tip && `@${tx.tip.handle}`], amount: tx.amount, addresses: [tx.sending.address] };
     if (tx.arrivingTip) return { texts: [receivedTipLabel(tx.arrivingTip), ARRIVING_TIP, tx.arrivingTip.handle && `@${tx.arrivingTip.handle}`], amount: tx.amount, addresses: [] };
     if (tx.introducedPaid) {
       const item = tx.introducedPaid;
@@ -8518,7 +8530,11 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                 const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
                 let actions = null;
                 let rowPill = null;
-                if (tx.queued) {
+                if (tx.sending) {
+                  // A send still with the wallet has no transfer to act on
+                  // yet: nothing to open (its proof, the explorer, Pay again
+                  // and Take back come with the wallet's own row).
+                } else if (tx.queued) {
                   actions = <ActivityAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
                   if (pill) rowPill = { label: "Send again", name: `Send ${formatBtc(tx.amount)}${tx.queuedTo ? ` to ${tx.queuedTo}` : ""} again`, onClick: () => onResend(tx.queued), disabled: landing };
                 } else if (tx.gift) {
@@ -8594,7 +8610,10 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                 const desc = historyDescription(tx);
                 return (
                   <HistoryRow
-                    key={tx.id}
+                    // A payment this tab sent is drawn under the key its
+                    // sending row had (`rowKey`, `sendingView`), so the row
+                    // that showed it being sent is updated in place.
+                    key={tx.rowKey ?? tx.id}
                     {...common}
                     // A tip: its recipient's picture, kept as the tip service
                     // relays it, with the X mark; neutral where none is known.
@@ -8749,6 +8768,23 @@ export function App() {
   }, [screen]);
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
+  // The payments and tips this tab has handed to the wallet and the wallet
+  // has not finished, one Activity row each (`sendingRows`), from the moment
+  // a send is accepted (`send`) until the wallet's own rows are shown:
+  // making a payment (a tip's handle resolved, its escrow asked for, its
+  // coin proved and saved) takes seconds, and until then the history has
+  // nothing to show for it. A row the wallet's row has replaced is kept,
+  // done, with the payment it stands for (`dropSettled`), for that
+  // payment's row to keep the sending row's key while it is listed. Each row names the wallet it is made in
+  // (`view`): Activity shows it only for that wallet. Kept in this tab
+  // alone, like `givingGifts`, and never saved: a reload meanwhile loses
+  // it, and the wallet's row shows once the wallet has saved the payment.
+  // `sendingMarks` counts the marks of what the wallet has made
+  // (`settleSending`), for a history read to tell whether it began after
+  // one (`refresh`, `dropSettled`); `sendIds`, the sends, for their rows' ids.
+  const [sending, setSending] = useState([]);
+  const sendingMarks = useRef(0);
+  const sendIds = useRef(0);
   // The view (wallet-view.js) the balance and history on screen were read
   // under: the cached one, which the app shows before the wallet opens,
   // until a history read gives the wallet's own. Every action on what the
@@ -9357,6 +9393,10 @@ export function App() {
       return false;
     }
     refreshedAt.current = Date.now();
+    // What the wallet had made of this tab's sends when this read began:
+    // its history then lists those, and their sending rows go once it is
+    // shown (below).
+    const reading = sendingMarks.current;
     let read = false;
     try {
       await opened;
@@ -9406,6 +9446,17 @@ export function App() {
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
+      // The sending rows of what the wallet made before this read began are
+      // done in this same update, which React renders as one with the
+      // history: that history lists the payment (the wallet's calls run one
+      // at a time, and this read was asked for after the call that made it
+      // had returned), and the payment's row is drawn under the sending
+      // row's key (`sendingView`), so the one row is updated in place, never
+      // two shown and never none. A read begun earlier may predate the
+      // payment and leaves the row; one that lists it all the same (asked
+      // for while the wallet was making it, and run after) gives its row
+      // that key in the render that shows it, and this one keeps it.
+      setSending((list) => dropSettled(list, reading, history, (row) => sameShown(row.sending.view, view)));
       writeCache({ balance: available, transfers: history, view });
       setBackupFailure(wallet.backupError());
       readGiftFunding(view);
@@ -10586,7 +10637,35 @@ export function App() {
     // refused in it (`bound`).
     const view = scheduled[0]?.reviewed?.view ?? payment.withdraw?.view ?? payment.lightning?.view ?? payment.tip?.view ?? payment.tips?.view ?? null;
     if (!view) return { accepted: false, reason: "The wallet is still opening" };
-    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report, view };
+    // Accepted: Activity shows the send at once, one row a payment and one
+    // a tip (`sendingRows`), named as Send named each payee, until the
+    // wallet's own rows take their place. A withdrawal and a Lightning
+    // payment show none: their rows come from the bridge and the payout
+    // service, and say where those stand.
+    const id = ++sendIds.current;
+    const rows = payment.withdraw || payment.lightning ? [] : sendingRows({
+      send: id, view, before: transfers.map((t) => t.id),
+      payments: payment.tip ? [] : scheduled.map((p) => {
+        const address = p.recipient?.address || p.address;
+        return {
+          amount: p.amount, address: p.recipient?.address ?? null, queued: p.queued ?? null, contact: p.recipient?.payee?.contact != null,
+          to: p.recipient?.payee?.name || (p.recipient?.mailbox && nameAtMailbox(p.recipient.mailbox)) || (address?.length > 21 ? shortAddress(address) : address),
+        };
+      }),
+      tips: payment.tip ? [payment.tip] : payment.tips ? payment.tips.recipients : [],
+    });
+    if (rows.length) setSending((list) => [...rows, ...list]);
+    // The wallet has made this send's payments ("payment") or tips ("tip"):
+    // their rows show until a history read begun after now is shown
+    // (`refresh`), which lists what was made, and in its update become the
+    // payments' own rows, under the same keys (`dropSettled`). The
+    // mark is counted here, before the refresh that follows is asked for,
+    // never in the state update, which React runs later.
+    const settle = (kind) => {
+      const at = ++sendingMarks.current;
+      setSending((list) => settleSending(list, id, kind, at));
+    };
+    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report, view, settle };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
       : payment.lightning ? sendLightning(payment.lightning, report)
       : payment.tip ? sendTip(payment.tip, context)
@@ -10594,6 +10673,14 @@ export function App() {
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
     operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
+    // However the send ends, the rows of what the wallet did not make go at
+    // once: refused, interrupted, its route changed, another wallet shown,
+    // its outcome unknown or an unexpected error. The failure banner says
+    // what happened, and a queued payment's row is shown again.
+    if (rows.length) {
+      const over = () => setSending((list) => dropUnsettled(list, id));
+      operation.then(over, over);
+    }
     return { accepted: true };
   };
 
@@ -10696,7 +10783,7 @@ export function App() {
   // True once the wallet made the payment (whatever followed it), so a tip
   // list sent with it (`sendWithTips`) goes only after a payment made now.
   const sendPayments = async (scheduled, batch, context) => {
-    const { holder, saved, current, removed, beforePay, rejectRemoved, report, view } = context;
+    const { holder, saved, current, removed, beforePay, rejectRemoved, report, view, settle } = context;
     let items = scheduled;
     let attempted = false;
     const total = items.reduce((sum, p) => sum + p.amount, 0);
@@ -10718,6 +10805,9 @@ export function App() {
       else await wallet.pay(view, items[0].reviewed, { beforePay });
       if (!current()) return true;
       complete();
+      // Marked made before the refresh is asked for: its read shows the
+      // payments, and their sending rows become their rows.
+      settle("payment");
       refresh().then(() => current() && wallet.deliverPending());
       return true;
     } catch (e) {
@@ -10758,6 +10848,7 @@ export function App() {
       const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
       if (outcome === "made") {
         complete();
+        settle("payment");
         report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return true;
@@ -10843,7 +10934,7 @@ export function App() {
   // from the tip list (Open tip list), and the failure says plainly what
   // went out and what did not.
   const sendWithTips = async (scheduled, batch, { recipients }, context) => {
-    const { current, report, view } = context;
+    const { current, report, view, settle } = context;
     const names = NAMES.as(view);
     const paying = scheduled.length > 0;
     const openList = { actionLabel: "Open tip list", action: () => { if (!current()) return; setFailure(null); openTipList(view); } };
@@ -10878,6 +10969,7 @@ export function App() {
     const failed = (detail) => report({ key: Date.now(), title: "Tips not sent", detail: `${before}${detail}`, ...openList }, paying ? "made" : "not-made", {}, false);
     try {
       await names.sendTipBatch(draft);
+      settle("tip");
       if (current()) tipMade(view, recipients, draft.id);
       tipsChecked.current.checked = 0;
       await names.clearTipBatch(draft.id, true).catch(() => {});
@@ -10894,6 +10986,7 @@ export function App() {
           if (current()) tipMade(view, recipients, draft.id);
           tipsChecked.current.checked = 0;
           await names.clearTipBatch(draft.id, true).catch(() => {});
+          settle("tip");
           refresh();
           return;
         }
@@ -10917,7 +11010,7 @@ export function App() {
   // the pad's): another copy installed since pays nothing and says
   // nothing, as any payment refused in a wallet changed since its review
   // (`walletChanged`).
-  const sendTip = async ({ handle, amount, registered, address, profile }, { current, beforePay, report, view }) => {
+  const sendTip = async ({ handle, amount, registered, address, profile }, { current, beforePay, report, view, settle }) => {
     const made = () => profile && keepTipProfile(view, profile);
     // The handle as X writes it where its profile says, and its name.
     const tipped = [{ handle, shown: profile?.handle?.toLowerCase() === handle ? profile.handle : handle, name: profile?.name ?? "" }];
@@ -10931,6 +11024,7 @@ export function App() {
       if (!current()) return;
       tipMade(view, tipped);
       tipsChecked.current.checked = 0;
+      settle("tip");
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
@@ -10940,6 +11034,7 @@ export function App() {
       if (outcome === "made") {
         made();
         tipMade(view, tipped);
+        settle("tip");
         report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
@@ -11682,10 +11777,23 @@ export function App() {
   const arrivingClaim = shownClaim?.session?.current() ? shownClaim : null;
   const arrivingTips = arrivingClaim ? arrivingTipRows(arrivingClaim, shownTransfers) : [];
   const activityTransfers = useMemo(() => (arrivingClaim ? markArrivingTips(shownTransfers, arrivingClaim) : shownTransfers), [shownTransfers, arrivingClaim]);
-  const haveHistory = Boolean(arrivingTips.length || transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length || book.failedIncoming?.length);
+  // The sends this tab is making in the wallet shown (`sending`), each
+  // shown until the history lists what it made, whose row then takes the
+  // sending row's key (`sendingView`, `rowKey`) for as long as this tab
+  // shows it, so it is the same row throughout; another wallet's are
+  // neither shown nor key anything here. A queued payment being sent shows
+  // as its sending row alone while that row is not done, shown or given
+  // way: the queue keeps it until the wallet has made it
+  // (`completeQueued`), and it comes back if the wallet did not.
+  const walletSending = sending.filter((row) => sameShown(row.sending.view, walletView));
+  const { shown: shownSending, keys: sendingKeys, pending: pendingSending } = sendingView(walletSending, activityTransfers);
+  const keyedTransfers = sendingKeys.size ? activityTransfers.map((t) => (sendingKeys.has(String(t.id)) ? { ...t, rowKey: sendingKeys.get(String(t.id)) } : t)) : activityTransfers;
+  const sendingQueued = new Set(pendingSending.map((row) => row.sending.queued).filter(Boolean));
+  const listedQueued = sendingQueued.size ? shownQueued.filter((q) => !sendingQueued.has(q.id)) : shownQueued;
+  const haveHistory = Boolean(shownSending.length || arrivingTips.length || transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length || book.failedIncoming?.length);
   // Activity's rows, for its list, Home's preview and the chips offered.
   const activityRows = historyRows({
-    transfers: activityTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
+    sending: shownSending, transfers: keyedTransfers, queued: listedQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
     walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null,
     requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, failedIncoming: book.failedIncoming, arrivingTips, contacts: book.contacts, paidRequests: contactRequests.paid,
   });
@@ -11786,7 +11894,7 @@ export function App() {
   // saved, under the newest row that tipped it.
   const tipSaveRows = new Map();
   for (const r of tipUnsaved) {
-    const row = activityRows.find((tx) => tx.direction === "OUTGOING" && String(tx.tip?.handle ?? "").toLowerCase() === r.handle.toLowerCase());
+    const row = activityRows.find((tx) => tx.direction === "OUTGOING" && !tx.sending && String(tx.tip?.handle ?? "").toLowerCase() === r.handle.toLowerCase());
     if (row && !tipSaveRows.has(row.id)) tipSaveRows.set(row.id, (
       <TipSaveLine shown={r.shown} error={tipSaveIn.failed?.[r.handle] ?? ""} onSave={() => saveTipHandle(r.handle)} onDismiss={dismissTipSave} />
     ));
