@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_SAVING, RESTORE_SLOW, RESTORE_SLOW_MS, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -7509,9 +7509,15 @@ function BackupWords() {
 // (`typedHandles`, refused here when one is not a handle), or none. It has
 // no ×: it is answered one way or the other, or, once an answer could not
 // be saved (`onAnswer` rejects with the words to show), put off for this
-// page with Not now (`onDefer`). `onAnswer` gets the handles, lowercase, or
-// null. `unsaved`: the question itself is held by this page, not saved,
-// which it says.
+// page with Not now (`onDefer`). While an answer is pending it says it is
+// saving (`RESTORE_SAVING`), and once that has taken RESTORE_SLOW_MS (its
+// turn in the wallet waits behind work queued before it) it offers Not now
+// as well, so it is never a dead end: the answer still lands when its turn
+// comes, in the wallet it was given for (`answerRestore`). An outcome that
+// comes once the question was put off, or once this question is gone (the
+// wallet replaced: it is keyed by the wallet's generation), shows nothing.
+// `onAnswer` gets the handles, lowercase, or null. `unsaved`: the question
+// itself is held by this page, not saved, which it says.
 function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
   const [typed, setTyped] = useState("");
   const [error, setError] = useState("");
@@ -7519,8 +7525,22 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
   // page, which asks it again after a reload.
   const [deferrable, setDeferrable] = useState(false);
   const [busy, setBusy] = useState(false);
+  // An answer pending past RESTORE_SLOW_MS.
+  const [slow, setSlow] = useState(false);
+  // Whether an outcome may still show here: not once unmounted or put off.
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => void (live.current = false);
+  }, []);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => live.current && setSlow(true), RESTORE_SLOW_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
   const answer = async (handle) => {
     setBusy(true);
+    setSlow(false);
     setError("");
     try {
       await onAnswer(handle);
@@ -7568,6 +7588,7 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
         </label>
       </form>
       {error && <p role="alert" className="text-center text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {busy && <p role="status" className="text-center text-[13px] leading-snug">{slow ? RESTORE_SLOW : RESTORE_SAVING}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={find} disabled={busy}>Find my tips</PressDepth>
         <PressDepth onClick={() => answer(null)} disabled={busy}>I didn't link one</PressDepth>

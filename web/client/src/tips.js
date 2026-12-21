@@ -721,6 +721,13 @@ export const RESTORE_TOO_MANY = `Enter at most ${MAX_LINKED_HANDLES} X handles.`
 // takes it.
 export const RESTORE_SAVE_FAILED = "This browser could not save your answer. Free some browser storage, then try again.";
 export const RESTORE_UNSAVED = "This browser could not save this question, so it is not asked again after you leave. Free some browser storage.";
+// While an answer waits for its turn in the wallet (the wallet's lock, held
+// by work queued before it, as a restored wallet's first sync), the
+// question says it is saving; past RESTORE_SLOW_MS it offers Not now too,
+// and the answer still lands when its turn comes.
+export const RESTORE_SAVING = "Saving your answer…";
+export const RESTORE_SLOW = "The wallet is still busy. Not now closes this: your answer is saved once the wallet is free, or, if it cannot be, you are asked again after a reload.";
+export const RESTORE_SLOW_MS = 4000;
 
 // `@a`, `@a and @b`, `@a, @b and @c`.
 function handlesText(handles) {
