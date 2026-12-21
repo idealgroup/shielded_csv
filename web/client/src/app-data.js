@@ -1,5 +1,5 @@
 // What the browser keeps for a wallet that its keyfile and backup do not:
-// payee labels, the requests it made, its gifts, hidden Activity rows and the
+// payee labels, Activity's entry labels, the requests it made, its gifts, hidden Activity rows and the
 // couriers it chose. The wallet carries it as an opaque blob (`app_data`), so
 // the 12 words bring it back. Per-tab caches (issued-ahead requests, prices,
 // drafts) are not in it.
@@ -10,6 +10,8 @@ export const APP_DATA_VERSION = 1;
 export const APP_DATA_BUDGET = 60 * 1024;
 export const REQUESTS = "glass_requests";
 export const PAYEES = "glass_payees";
+// Activity's entry labels: `{ "coin:<coin>" | "gift:<address>": text }`.
+export const ENTRY_LABELS = "glass_entry_labels";
 export const HIDDEN = "glass_hidden_requests";
 export const COURIERS = "glass_couriers";
 export const GIFTS = "glass_given_gifts";
@@ -18,7 +20,7 @@ export const GIFTS = "glass_given_gifts";
 // is.
 export const REMOVED_GIFTS = "glass_removed_gifts";
 // Wallet-scoped metadata among them; the rest live in plain `localStorage`.
-export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, HIDDEN, REMOVED_GIFTS]);
+export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, ENTRY_LABELS, HIDDEN, REMOVED_GIFTS]);
 const PAYEES_KEPT = 200;
 const STATUSES = ["not_ready", "ready", "claimed"];
 const SECRET = /^[0-9a-f]{32}$/;
@@ -28,7 +30,9 @@ const isObject = (value) => value && typeof value === "object" && !Array.isArray
 
 // `keys` maps each name to its value; empty ones are left out. Oldest rows go
 // first when it does not fit, gifts last, since a gift's secret is cash and
-// the rest is not: requests, hidden rows, labels, then removal markers (an
+// the rest is not: Activity's entry labels (the most cosmetic, and a full
+// list is a large share of the budget), requests, hidden rows, payee labels,
+// then removal markers (an
 // old marker dropped can at worst let a removed gift's row back from another
 // copy, its secret still the giver's), then stored gifts, claimed ones first
 // (their secrets are spent: losing the record loses no coins). `carried`: gift
@@ -49,7 +53,7 @@ export function encodeAppData(keys, carried = [], omitted = null) {
   if (kept[GIFTS]) kept[GIFTS] = [...kept[GIFTS].filter(claimed), ...kept[GIFTS].filter((gift) => !claimed(gift))];
   const unclaimed = () => (kept[GIFTS] ?? []).filter((gift) => !claimed(gift)).length;
   const gifts = unclaimed();
-  for (const name of [REQUESTS, HIDDEN, PAYEES, REMOVED_GIFTS, GIFTS]) {
+  for (const name of [ENTRY_LABELS, REQUESTS, HIDDEN, PAYEES, REMOVED_GIFTS, GIFTS]) {
     while (bytes(whole()) > APP_DATA_BUDGET && Object.keys(kept[name] ?? {}).length) {
       // Requests are newest first; the others are oldest first.
       if (name === REQUESTS) kept[name] = kept[name].slice(0, -1);
@@ -90,6 +94,10 @@ export function mergeKey(name, local, incoming) {
   if (name === PAYEES) {
     return isObject(incoming) ? Object.fromEntries(Object.entries({ ...incoming, ...local }).slice(-PAYEES_KEPT)) : local;
   }
+  // An entry label is text; one that is not is skipped.
+  if (name === ENTRY_LABELS) {
+    return isObject(incoming) ? Object.fromEntries(Object.entries({ ...Object.fromEntries(Object.entries(incoming).filter(([, text]) => typeof text === "string" && text)), ...local }).slice(-PAYEES_KEPT)) : local;
+  }
   // Over the cap, the incoming entries go first: the local ones include
   // whatever was marked here since that blob was written.
   if (name === HIDDEN || name === REMOVED_GIFTS) return Array.isArray(incoming) ? union(local, incoming.filter((hash) => typeof hash === "string")).slice(local.length).concat(local).slice(-PAYEES_KEPT) : local;
@@ -117,7 +125,7 @@ export function createAppData({ metadata, storage, gifts, addressOf, courierOf =
   const parse = (raw, fallback) => {
     try { return JSON.parse(raw) ?? fallback; } catch { return fallback; }
   };
-  const emptyOf = (name) => (name === PAYEES ? {} : []);
+  const emptyOf = (name) => (name === PAYEES || name === ENTRY_LABELS ? {} : []);
   // The request's own text says; the row's record of it is the fallback.
   const courierNamed = (row) => {
     if (courierOf) {

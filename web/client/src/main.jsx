@@ -154,6 +154,11 @@ const SHOWN_REQUEST_KEY = "glass_shown_request";
 // reads Gift claimed.
 const PAYEES_KEY = "glass_payees";
 const PAYEES_KEPT = 200;
+// The labels the user gave Activity's payment rows, one entry each
+// (`entryKey`): `{ "coin:<coin>" | "gift:<address>": text }`, the newest
+// 200. Not the names given to mailboxes, which `PAYEES_KEY` keeps.
+const ENTRY_LABELS_KEY = "glass_entry_labels";
+const ENTRY_LABELS_KEPT = 200;
 // Settled requests between contacts kept out of Activity (their markers):
 // local, the wallet keeps their outcome. Nothing here adds one; a list
 // restored with the app data (`app-data.js`) still hides the rows it names.
@@ -436,7 +441,9 @@ function isCrypticPaymentString(value) {
 // The payees remembered (`PAYEES_KEY`), and `remember` to add some (a payee
 // given `null` is forgotten): "faucet", or `LABEL_PREFIX` and a name the user
 // gave a payee that is no contact, kept by an address or by the mailbox it
-// was paid at (`mailbox:<hex>`). Whom a payment to a contact went to is the
+// was paid at (`mailbox:<hex>`). Such a name is read wherever it names a
+// payment, but the app gives none: Activity labels a payment's
+// entry instead (`useEntryLabels`). Whom a payment to a contact went to is the
 // wallet's (`payee` on a transfer), not this browser's: a contact id an
 // earlier version kept under `mailbox:` names nobody.
 const LABEL_PREFIX = "name:";
@@ -453,6 +460,41 @@ function usePayees() {
   }, []);
   useStoredBy(PAYEES_KEY, setPayees, {});
   return [payees, remember];
+}
+
+// Activity's entry labels (`ENTRY_LABELS_KEY`), and `label` to give one
+// (`key`, an `entryKey`) its text, or take it away with an empty one. A
+// change goes into the wallet's app data at once (`syncAppData`), not at the
+// next background cycle: each page load puts that blob back, local labels
+// winning, so a removal the blob had not taken yet would bring the label back.
+function useEntryLabels() {
+  const [labels, setLabels] = useState(() => readJson(ENTRY_LABELS_KEY, {}));
+  const label = useCallback((key, text) => {
+    if (!metadata.identity || !key) return;
+    metadata.bind().transact((view) => {
+      const saved = JSON.parse(view.getItem(ENTRY_LABELS_KEY) ?? "{}");
+      // A label given again is the newest.
+      const rest = Object.entries(saved).filter(([k]) => k !== key);
+      const next = Object.fromEntries((text ? [...rest, [key, text]] : rest).slice(-ENTRY_LABELS_KEPT));
+      const changed = JSON.stringify(next) !== JSON.stringify(saved);
+      if (changed) view.setItem(ENTRY_LABELS_KEY, JSON.stringify(next));
+      setLabels(next);
+      return changed;
+    }).then((changed) => changed && wallet.syncAppData()).catch(() => {});
+  }, []);
+  useStoredBy(ENTRY_LABELS_KEY, setLabels, {});
+  return [labels, label];
+}
+
+// The key of a payment row's entry label: its coin, which a payment keeps
+// from its preconfirmed row to its settled one, or a gift's address, which
+// a restore keeps (its record's id is this browser's). None for a queued
+// payment, not made yet, nor for a gift until it is known paid (it is no
+// payment till then) or while its address is not known.
+function entryKey(tx) {
+  if (tx.queued) return null;
+  if (tx.gift) return tx.giftFunded && typeof tx.gift.address === "string" && tx.gift.address ? `gift:${tx.gift.address}` : null;
+  return typeof tx.coin === "string" && tx.coin ? `coin:${tx.coin}` : null;
 }
 
 // The markers of the request rows hidden from Activity
@@ -7616,11 +7658,11 @@ function CopyLinkAction({ value, disabled }) {
   );
 }
 
-// A local name for a payee that is not a contact, in the expansion of a
-// payment sent to it. It is kept with the wallet's payees, never as a
-// contact; empty, it takes the name away. `field`: its field, which the tap
-// that opens the form focuses.
-function NameForm({ current, field, onSave, onDone }) {
+// A payment row's entry label, in the row opened: kept with this wallet's
+// metadata for that entry alone (`useEntryLabels`); empty, it takes the
+// label away.
+// `field`: its field, which the tap that opens the form focuses.
+function EntryLabelForm({ current, field, onSave, onDone }) {
   const [value, setValue] = useState(current ?? "");
   const save = (text) => {
     onSave(text.trim());
@@ -7634,11 +7676,11 @@ function NameForm({ current, field, onSave, onDone }) {
       }}
       className="flex flex-col gap-2"
     >
-      <FloatingLabelInput label="Name" value={value} inputRef={field} onChange={setValue} maxLength={40} autoComplete="off" hintRow={false} />
+      <FloatingLabelInput label="Label" value={value} inputRef={field} onChange={setValue} maxLength={40} autoComplete="off" hintRow={false} />
       <div className="flex justify-end gap-2">
         {current && (
           <PressDepth depth={2} onClick={() => save("")} className="h-8! text-[12px]!">
-            Remove name
+            Remove label
           </PressDepth>
         )}
         <PressDepth depth={2} onClick={onDone} className="h-8! text-[12px]!">
@@ -7683,12 +7725,16 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
   };
   // A row with something to say but nothing to do still opens, to say it.
   const expandable = Boolean(actions || sideActions || notes);
+  // Closed, the title and meta line are a line each, cut short; opened,
+  // each is shown whole, on as many lines as it takes. A meta line in text
+  // is also the line's tooltip, for a row that does not open.
+  const fit = open && expandable ? "whitespace-normal break-words" : "truncate";
   const content = (
     <>
       {avatar}
       <div className={`min-w-0 flex-1 ${meta === null ? "self-center" : ""}`}>
-        <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""} ${quiet ? QUIET_TEXT : ""}`}>{title}</div>
-        {meta !== null && <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""} ${quiet ? QUIET_TEXT : ""}`}>{meta || " "}</div>}
+        <div className={`${fit} text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""} ${quiet ? QUIET_TEXT : ""}`}>{title}</div>
+        {meta !== null && <div title={typeof meta === "string" && meta ? meta : undefined} className={`${fit} text-[12px] transition-opacity ${muted ? "opacity-80" : ""} ${quiet ? QUIET_TEXT : ""}`}>{meta || " "}</div>}
       </div>
       {!sideActions && (pill ? (
         <div className="shrink-0 text-right tabular-nums">
@@ -8390,10 +8436,11 @@ function historyRows({ sending = [], transfers: paying, queued, gifts, giftFundi
 // what Activity's search matches
 // (`activityMatches`). Home's preview (`compact`) lists every row.
 // `below`: what a row shows under it, by its transfer (`HistoryRow`).
-function History({ compact = false, below = null, filter = "all", types = [], query = "", onLinkX = null, history, pendingContext = {}, transfers: paying, gifts, requestStatus = {}, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+function History({ compact = false, below = null, filter = "all", types = [], query = "", onLinkX = null, history, pendingContext = {}, transfers: paying, requestStatus = {}, contacts = [], price, nameOf, entryLabels = {}, onEntryLabel, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNamingShown] = useState(null);
-  // Each opening or closing of a name form, as the user made it, so an add
+  // The form open in a row: an introduction's Add or a payment's label.
+  // Each opening or closing of such a form, as the user made it, so an add
   // still saving can ask whether its form is still the one asked for:
   // Cancel, closing or opening a row and another segment each make a new
   // one, a refresh that drops the row (the introduction accepted) none.
@@ -8404,7 +8451,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
     namingNow.current = { id };
     setNamingShown(id);
   };
-  // A name form's field, focused in the tap that opens it, keyboard and all
+  // A form's field, focused in the tap that opens it, keyboard and all
   // (iOS raises the keyboard only for a focus within the tap).
   const nameField = useRef(null);
   const openName = (id) => {
@@ -8430,7 +8477,12 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
     setOpenId((now) => (now === id ? null : id));
   };
   // What a row shows, for the search to match: its label, whom it names,
-  // its X handles, its memo, its amount and its address.
+  // its X handles, its memo, its entry label, its amount and its address.
+  // A payment row's entry label, if it has one.
+  const entryLabelOf = (tx) => {
+    const text = entryLabels?.[entryKey(tx)];
+    return typeof text === "string" && text ? text : undefined;
+  };
   const searchFields = (tx) => {
     if (tx.asked) return {
       texts: [tx.asked.faucet ? "Asked Faucet" : requestStatus[tx.asked.request]?.status === "paid" ? "Request paid" : "You requested", tx.asked.memo],
@@ -8453,7 +8505,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
     }
     const handles = [tx.tip?.handle, tx.receivedTip?.handle].filter(Boolean).map((handle) => `@${handle}`);
     return {
-      texts: [historyLabel(tx, nameOf), tx.queuedTo, tx.gift || tx.queued ? undefined : nameOf(tx), ...handles, historyDescription(tx), tx.memo, tx.paidRequest?.name],
+      texts: [historyLabel(tx, nameOf), tx.queuedTo, tx.gift || tx.queued ? undefined : nameOf(tx), ...handles, historyDescription(tx), tx.memo, tx.paidRequest?.name, entryLabelOf(tx)],
       amount: tx.amount,
       addresses: [tx.counterparty, tx.recipientMailbox, tx.queued?.address, tx.gift?.address, tx.withdrawal?.address],
     };
@@ -8551,11 +8603,14 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                   );
                 }
                 const incoming = tx.direction === "INCOMING";
-                const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
                 // Only a payment to a contact's card is paid again, at the card
                 // that contact holds now.
                 const again = !incoming && !tx.withdrawal ? payAgainOf(tx) : undefined;
-                const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
+                // A payment row with an entry key (`entryKey`) takes a label
+                // of its own, Add label or Edit label in its actions.
+                const labelKey = entryKey(tx);
+                const entryLabel = entryLabelOf(tx);
+                const labelAction = labelKey && <ActivityAction key="label" icon={EDIT_ICON} label={entryLabel ? "Edit label" : "Add label"} onClick={() => openName(tx.id)} />;
                 const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
                 let actions = null;
                 let rowPill = null;
@@ -8568,7 +8623,8 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                   if (pill) rowPill = { label: "Send again", name: `Send ${formatBtc(tx.amount)}${tx.queuedTo ? ` to ${tx.queuedTo}` : ""} again`, onClick: () => onResend(tx.queued), disabled: landing };
                 } else if (tx.gift) {
                   // One the wallet never funded has no link to share. One with
-                  // neither its link nor Take back to offer has nothing to open.
+                  // neither its link, Take back nor a label to offer has
+                  // nothing to open.
                   const received = tx.gift.status === "claimed" || tx.giftHere === false;
                   const unverified = tx.giftHere === undefined && !tx.giftRefused;
                   const linked = !received && !tx.giftRefused && tx.giftFunded;
@@ -8580,12 +8636,13 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                         onTakeBackGift(tx.gift);
                       }} />
                     </>
-                  ) : linked || tx.canTakeBack ? (
+                  ) : linked || tx.canTakeBack || labelAction ? (
                     <>
                       {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
                       {tx.canTakeBack && (
                         <ActivityAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
                       )}
+                      {labelAction}
                     </>
                   ) : null;
                 } else {
@@ -8599,6 +8656,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                     const list = [
                       tx.anchor && <ActivityAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
                       acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <ActivityAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
+                      labelAction,
                     ].filter(Boolean);
                     actions = list.length ? list : null;
                   } else {
@@ -8610,7 +8668,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                       // instructions as the coin's note, which no file handoff
                       // carries: it is handed over through the courier alone.
                       !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
-                      nameable && <ActivityAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
+                      labelAction,
                       tx.withdrawal?.needsToken && <ActivityAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
                       // An escrowed tip can be taken back, that tip alone; while
                       // its own payment is landing there is nothing to take back
@@ -8660,7 +8718,8 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                     // A claimed tip shows when it was sent, where that is
                     // kept (`receivedTip.sent`), not when it was claimed;
                     // it stays placed by its arrival.
-                    meta={[shownTime(tx) && timeAgo(shownTime(tx)), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
+                    // Its entry label goes first, before the time.
+                    meta={[entryLabel, shownTime(tx) && timeAgo(shownTime(tx)), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
                     right={right}
                     notes={
                       tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
@@ -8671,7 +8730,7 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                     actions={actions}
                     pill={rowPill}
                     below={below?.(tx) ?? null}
-                    form={naming === tx.id && <NameForm current={labelOf(tx)} field={nameField} onSave={(text) => onName(tx, text)} onDone={() => setNaming(null)} />}
+                    form={naming === tx.id && labelKey && <EntryLabelForm current={entryLabel} field={nameField} onSave={(text) => onEntryLabel(labelKey, text)} onDone={() => setNaming(null)} />}
                   />
                 );
               }))}
@@ -8960,6 +9019,7 @@ export function App() {
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [payees, rememberPayees] = usePayees();
+  const [entryLabels, giveEntryLabel] = useEntryLabels();
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet, dismissGiftNotice] = useGift(rememberPayees);
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
@@ -9000,10 +9060,6 @@ export function App() {
   const nameOfTransfer = (tx) => {
     const who = payeeOfTransfer(tx);
     return who === "faucet" ? "Faucet" : typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : book.contacts.find((c) => c.id === who)?.name;
-  };
-  const labelOfTransfer = (tx) => {
-    const who = payeeOfTransfer(tx);
-    return typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : undefined;
   };
   // The contact a transfer is named for.
   const contactOfTransfer = (tx) => book.contacts.find((c) => c.id === payeeOfTransfer(tx));
@@ -11985,13 +12041,12 @@ export function App() {
       pendingContext={pendingContext}
       transfers={shownTransfers}
       onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
-      gifts={gifts}
       requestStatus={requestStatus}
       contacts={book.contacts}
       price={price}
       nameOf={nameOfTransfer}
-      labelOf={labelOfTransfer}
-      onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
+      entryLabels={entryLabels}
+      onEntryLabel={giveEntryLabel}
       contactOf={contactOfTransfer}
       payAgainOf={payAgainOf}
       contactCards={new Set(book.contacts.map((c) => c.card))}

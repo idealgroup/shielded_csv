@@ -227,6 +227,8 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, paidIntroduced: book.paidIntroduced, publicationFailure: null }),
     backupError: () => null,
+    // Writes the browser's data into the wallet's app data.
+    syncAppData: async () => {},
     // A finalised payment's sealed handoff, prepared for its row's Proof.
     prepareHandoff: async (id, { handOver = false } = {}) => ({ id, handOver, text: "sealed" }),
     storedMnemonic: async () => "alpha beta gamma",
@@ -4987,7 +4989,7 @@ test("real App: an introduced request the balance does not cover is still paid t
   } finally { await app.close(); }
 });
 
-test("real App: a name form in the history is focused in the tap that opens it", async () => {
+test("real App: a name or label form in the history is focused in the tap that opens it", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.introductions = introducedBy([asking()]);
   app.wallet.getHistory = async () => ({ transfers: [{ id: "3", coin: "f", direction: "OUTGOING", counterparty: "stranger-address", recipientMailbox: "stranger-mailbox", status: "COMPLETED", amount: 1, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
@@ -4999,8 +5001,161 @@ test("real App: a name form in the history is focused in the tap that opens it",
     assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Name"]'), "the introduction's name field");
     await app.click("Cancel");
     await app.click([...app.host.querySelectorAll("button[aria-expanded]")].find(b => !b.textContent.includes("Payment request")));
-    await app.click("Name");
-    assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Name"]'), "a payee's name field");
+    await app.click("Add label");
+    assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Label"]'), "a payment's label field");
+  } finally { await app.close(); }
+});
+
+// Every payment row takes a label of its own, kept in this browser for that
+// entry (its coin) and shown first on its meta line; a request's row takes
+// none (web/README.md, Activity).
+const labelNames = () => ({
+  refresh: async () => [], status: async () => ({ max_bundles: 4 }), collect: async () => [], topUp: async () => {},
+  list: async () => ({ tips: [{ payment: "0", handle: "max", status: "waiting", escrow: "e".repeat(64), expires_at: 1_800_000_000 }] }),
+});
+const labelled = (id, fields) => ({ id, coin: `coin-${id}`, direction: "OUTGOING", status: "COMPLETED", amount: 2, counterparty: `address-${id}`, recipientMailbox: `mailbox-${id}`, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z", ...fields });
+const labelHistory = (app) => {
+  app.wallet.getHistory = async () => ({ transfers: [
+    labelled("0"),
+    labelled("1", { lightning: { state: "paid", kind: "invoice", to: "lnbc1" } }),
+    labelled("2", { counterparty: "stranger-address" }),
+    labelled("3", { direction: "INCOMING", counterparty: "own-address", recipientMailbox: null }),
+  ], requested: [], contacts: [], introductions: [], publicationFailure: null });
+};
+// The meta line of the row whose tap target shows `text`.
+const metaOf = (app, text) => [...app.host.querySelectorAll("button[aria-expanded]")].find(button => button.textContent.includes(text))
+  .querySelector(".min-w-0.flex-1").children[1].textContent;
+
+test("real App: a sent payment, a tip, a Lightning payment and a received payment each offer Add label", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", names: labelNames() });
+  labelHistory(app);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    for (const row of ["Tip to @max", "Paid over Lightning", "Sent to stranger-address", "Received"]) {
+      assert.ok(app.expandable(row), `${row}: opens`);
+      await app.expand(row);
+      assert.ok(app.button("Add label"), `${row}: offers Add label`);
+      assert.equal(app.button("Name"), undefined, `${row}: and no Name`);
+      await app.expand(row);
+    }
+  } finally { await app.close(); }
+});
+
+test("real App: a label is shown first on its row's meta line, edited, removed, and kept for a reload", async () => {
+  const stored = new Map();
+  const app = await harness({ initiallyActive: "wallet-a", names: labelNames(), stored });
+  labelHistory(app);
+  // Each change goes into the wallet's app data at once, not at the next cycle.
+  let syncs = 0;
+  app.wallet.syncAppData = async () => { syncs += 1; };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await app.expand("Sent to stranger-address");
+    await app.click("Add label");
+    assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Label"]'), "its field is focused in the tap");
+    await app.fill("Label", "  Rent share  ");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Save"));
+    await app.settle(() => {});
+    assert.match(metaOf(app, "Sent to stranger-address"), /^Rent share · /, "the label first, trimmed");
+    assert.ok([...app.host.querySelectorAll("button[aria-expanded]")].some(b => b.textContent.startsWith("Sent to stranger-address")), "the title is unchanged");
+    assert.doesNotMatch(metaOf(app, "Paid over Lightning"), /Rent share/, "another entry has none");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_entry_labels")), { "coin:coin-2": "Rent share" }, "kept by its coin");
+    assert.equal(syncs, 1, "a label given is written into the wallet's app data");
+    assert.ok(app.button("Edit label"), "the action is now Edit label");
+    await app.click("Edit label");
+    assert.equal(app.host.querySelector('input[aria-label="Label"]').value, "Rent share");
+    await app.fill("Label", "Rent");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Save"));
+    await app.settle(() => {});
+    assert.match(metaOf(app, "Sent to stranger-address"), /^Rent · /);
+    assert.equal(syncs, 2, "and so is one edited");
+  } finally { await app.close(); }
+
+  const reopened = await harness({ initiallyActive: "wallet-a", names: labelNames(), stored });
+  labelHistory(reopened);
+  let removals = 0;
+  reopened.wallet.syncAppData = async () => { removals += 1; };
+  try {
+    await reopened.activate("wallet-a"); await reopened.emit();
+    await reopened.click("Activity");
+    assert.match(metaOf(reopened, "Sent to stranger-address"), /^Rent · /, "kept for a reload");
+    await reopened.expand("Sent to stranger-address");
+    await reopened.click("Edit label");
+    await reopened.click([...reopened.host.querySelectorAll("form button")].find(b => b.textContent === "Remove label"));
+    await reopened.settle(() => {});
+    assert.doesNotMatch(metaOf(reopened, "Sent to stranger-address"), /Rent/, "Remove label clears it");
+    assert.ok(reopened.button("Add label"), "and offers Add label again");
+    assert.deepEqual(JSON.parse(reopened.metadata.getItem("glass_entry_labels")), {});
+    assert.equal(removals, 1, "a label removed is written into the wallet's app data at once");
+  } finally { await reopened.close(); }
+});
+
+test("real App: Activity's search finds a payment by its label", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", names: labelNames(), seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_entry_labels", JSON.stringify({ "coin:coin-3": "Bike sale" }));
+  } });
+  labelHistory(app);
+  const rows = () => [...app.host.querySelectorAll("li")].map(row => row.textContent);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.match(metaOf(app, "Received"), /^Bike sale · /);
+    await app.click("Search activity");
+    await app.fill("Search activity", "bike");
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /Received/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request's row offers no label, and a name given to a mailbox still names its payment", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:stranger-mailbox": "name:Bob" }));
+  } });
+  app.book.introductions = introducedBy([asking()]);
+  app.wallet.getHistory = async () => ({ transfers: [{ id: "3", coin: "f", direction: "OUTGOING", counterparty: "stranger-address", recipientMailbox: "stranger-mailbox", status: "COMPLETED", amount: 1, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    requested: [], contacts: [], introductions: app.book.introductions, publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.ok([...app.host.querySelectorAll("button[aria-expanded]")].some(b => b.textContent.startsWith("Paid Bob")), "the payment reads Paid Bob");
+    await app.expand("Payment request");
+    assert.equal(app.button("Add label"), undefined, "a request's row takes no label");
+    await app.expand("Payment request");
+    await app.expand("Paid Bob");
+    assert.ok(app.button("Add label"), "the payment's row does");
+  } finally { await app.close(); }
+});
+
+test("real App: an opened row shows its title and meta line whole, a closed one cuts them to a line", async () => {
+  const names = {
+    refresh: async () => [], status: async () => ({ max_bundles: 4 }), collect: async () => [], topUp: async () => {},
+    list: async () => ({ tips: [{ payment: "0", handle: "max", status: "waiting", escrow: "e".repeat(64), expires_at: 1_800_000_000 }] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getHistory = async () => ({ transfers: [{ id: "0", coin: "c", direction: "OUTGOING", status: "COMPLETED", amount: 2, counterparty: "a".repeat(64), courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    requested: [], contacts: [], introductions: [], publicationFailure: null });
+  // The tip row's title and meta line, under its tap target.
+  const lines = () => {
+    const row = [...app.host.querySelectorAll("button[aria-expanded]")].find(button => button.textContent.includes("@max"));
+    return [...row.querySelector(".min-w-0.flex-1").children];
+  };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.match(lines()[1].textContent, /Waiting for @max to claim/);
+    assert.equal(lines()[1].getAttribute("title"), lines()[1].textContent, "the meta line is its own tooltip");
+    for (const line of lines()) assert.ok(line.classList.contains("truncate"), "closed, each line is cut short");
+    await app.expand("@max");
+    for (const line of lines()) {
+      assert.ok(!line.classList.contains("truncate"), "opened, no line is cut short");
+      assert.ok(line.classList.contains("whitespace-normal"), "and each wraps");
+    }
+    await app.expand("@max");
+    for (const line of lines()) assert.ok(line.classList.contains("truncate"), "closed again, each is cut short again");
   } finally { await app.close(); }
 });
 
@@ -5188,8 +5343,11 @@ test("real App: with contact cards not accepted, a received payment that carries
     await app.settle(() => {});
     assert.equal(app.metadata.getItem("glass_accept_cards"), "false", "kept with this wallet's metadata");
     assert.match(app.host.textContent, /Received/);
-    assert.equal(app.host.querySelector("button[aria-expanded]"), null, "the card is not surfaced: the row has nothing to open");
-    assert.equal(app.button("Add as contact"), undefined);
+    // The row opens for its label alone: the card is not surfaced.
+    await app.expand("Received");
+    assert.ok(app.button("Add label"));
+    assert.equal(app.button("Add as contact"), undefined, "the card is not surfaced");
+    await app.expand("Received");
     await app.click("Settings");
     await app.click("Accept contact cards with payments");
     await app.click("Activity");
@@ -7111,13 +7269,13 @@ test("real App: Home and Activity show inline actions for one transaction at a t
       // Its proof file is being prepared, then offered: a courier
       // payment's is its real sealed handoff too.
       await act(async () => { await tick(); await tick(); });
-      assert.deepEqual(actionNames(), [["This payment's sigil in the explorer", "Pay again", "Share handoff"]]);
+      assert.deepEqual(actionNames(), [["This payment's sigil in the explorer", "Pay again", "Share handoff", "Add label"]]);
       const first = groups()[0].closest("li").querySelector("button[aria-expanded]");
       assert.equal(first.getAttribute("aria-expanded"), "true");
 
       await app.expand("RECEIVED PAYMENT");
       assert.equal(first.getAttribute("aria-expanded"), "false");
-      assert.deepEqual(actionNames(), [["The sender's sigil in the explorer"]]);
+      assert.deepEqual(actionNames(), [["The sender's sigil in the explorer", "Add label"]]);
     }
     await app.click("Contacts");
     await app.click("Alice");
@@ -7632,8 +7790,11 @@ test("real App: a gift shows the status the wallet carries for it over the one s
   try {
     await app.activate("wallet-a");
     assert.match(app.host.textContent, /Gift received/);
-    assert.equal(app.tappable("Gift received"), false, "a claimed gift has nothing to open: no link, no Take back, no Remove");
+    // A claimed gift opens for its label alone: no link, no Take back, no Remove.
+    await app.expand("Gift received");
+    assert.ok(app.button("Add label"));
     assert.equal(app.button("Gift link"), undefined, "a claimed gift's link is not offered");
+    assert.equal(app.button("Take back"), undefined);
   } finally { await app.close(); }
 });
 
@@ -8589,13 +8750,16 @@ test("real App: no Activity row offers Remove, and a row left with nothing to do
     assert.match(app.host.textContent, /The faucet is closed/);
     assert.equal(app.button("Retry"), undefined);
     assert.deepEqual(removal(), []);
-    // With nothing left to do or say, a row is no button: a claimed gift
-    // and a request that ended unpaid.
-    for (const text of ["Gift received", "Alice deleted your request"]) {
-      assert.match(app.host.textContent, new RegExp(text));
-      assert.equal(app.tappable(text), false, `${text}: not tappable`);
-      assert.equal(app.expandable(text), false, `${text}: no aria-expanded`);
-    }
+    // A claimed gift opens for its label alone.
+    await app.expand("Gift received");
+    assert.ok(app.button("Add label"));
+    assert.deepEqual(removal(), []);
+    // With nothing left to do or say, a row is no button: a request that
+    // ended unpaid.
+    const ended = "Alice deleted your request";
+    assert.match(app.host.textContent, new RegExp(ended));
+    assert.equal(app.tappable(ended), false, `${ended}: not tappable`);
+    assert.equal(app.expandable(ended), false, `${ended}: no aria-expanded`);
     assert.deepEqual(removal(), []);
   } finally { await app.close(); }
 });
