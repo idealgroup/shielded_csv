@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, confirmedRoute, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_SAVING, RESTORE_SLOW, RESTORE_SLOW_MS, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, confirmedRoute, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -7551,69 +7551,26 @@ function BackupWords() {
 // `RESTORE_KEY`): the X handles it linked, in one field, separated by
 // commas or spaces as a pasted tip list is, each with or without its `@`
 // (`typedHandles`, refused here when one is not a handle), or none. It has
-// no ×: it is answered one way or the other, or, once an answer could not
-// be saved (`onAnswer` rejects with the words to show), put off for this
-// page with Not now (`onDefer`). While an answer is pending it says it is
-// saving (`RESTORE_SAVING`), and once that has taken RESTORE_SLOW_MS (its
-// turn in the wallet waits behind work queued before it) it offers Not now
-// as well, so it is never a dead end: the answer still lands when its turn
-// comes, in the wallet it was given for (`answerRestore`). An outcome that
-// comes once the question was put off, or once this question is gone (the
-// wallet replaced: it is keyed by the wallet's generation), shows nothing.
-// `onAnswer` gets the handles, lowercase, or null. `unsaved`: the question
-// itself is held by this page, not saved, which it says.
-function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
+// no ×: it is answered one way or the other, and an answer closes it at
+// once. The page holds the answer and saves it in the wallet's turn, in the
+// wallet it was given for (`answerRestore`), so nothing here waits on work
+// queued in the wallet before it. `onAnswer` gets the handles, lowercase,
+// or null. `unsaved`: the question itself is held by this page, not saved,
+// which it says.
+function RestoreHandle({ onAnswer, unsaved = false }) {
   const [typed, setTyped] = useState("");
   const [error, setError] = useState("");
-  // An answer could not be saved: Not now puts the question off for this
-  // page, which asks it again after a reload.
-  const [deferrable, setDeferrable] = useState(false);
-  const [busy, setBusy] = useState(false);
-  // An answer pending past RESTORE_SLOW_MS.
-  const [slow, setSlow] = useState(false);
-  // Whether an outcome may still show here: not once unmounted or put off.
-  const live = useRef(true);
-  useEffect(() => {
-    live.current = true;
-    return () => void (live.current = false);
-  }, []);
-  useEffect(() => {
-    if (!busy) return;
-    const timer = setTimeout(() => live.current && setSlow(true), RESTORE_SLOW_MS);
-    return () => clearTimeout(timer);
-  }, [busy]);
-  const answer = async (handle) => {
-    setBusy(true);
-    setSlow(false);
-    setError("");
-    try {
-      await onAnswer(handle);
-    } catch (e) {
-      if (!live.current) return;
-      setError(e?.message || RESTORE_SAVE_FAILED);
-      setDeferrable(true);
-    } finally {
-      if (live.current) {
-        setBusy(false);
-        setSlow(false);
-      }
-    }
-  };
-  const defer = () => {
-    live.current = false;
-    onDefer();
-  };
   const find = () => {
     const { handles, invalid, tooMany } = typedHandles(typed);
     if (invalid.length || !handles.length) return setError(namesErrorMessage({ namesCode: "handle" }));
     if (tooMany) return setError(RESTORE_TOO_MANY);
-    answer(handles);
+    onAnswer(handles);
   };
   return (
     <div className="flex flex-col gap-3">
       <p className="text-[13px] leading-snug">If you linked X handles to this wallet, enter them so tips sent to them are found again. Separate several with commas or spaces.</p>
       {unsaved && <p className="text-[13px] leading-snug text-black/60 dark:text-white/60">{RESTORE_UNSAVED}</p>}
-      <form onSubmit={(event) => { event.preventDefault(); if (!busy) find(); }}>
+      <form onSubmit={(event) => { event.preventDefault(); find(); }}>
         <label className="flex h-10 items-center gap-1.5 rounded-[10px] border-2 border-black bg-white px-3 dark:border-white dark:bg-black">
           <XLogo className="size-[14px] shrink-0" />
           <span className="text-[14px] font-semibold">@</span>
@@ -7632,11 +7589,9 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
         </label>
       </form>
       {error && <p role="alert" className="text-center text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
-      {busy && <p role="status" className="text-center text-[13px] leading-snug">{slow ? RESTORE_SLOW : RESTORE_SAVING}</p>}
       <div className="flex gap-2">
-        <PressDepth onClick={find} disabled={busy}>Find my tips</PressDepth>
-        <PressDepth onClick={() => answer(null)} disabled={busy}>I didn't link one</PressDepth>
-        {(deferrable || slow) && <PressDepth onClick={defer} disabled={busy && !slow}>Not now</PressDepth>}
+        <PressDepth onClick={find}>Find my tips</PressDepth>
+        <PressDepth onClick={() => onAnswer(null)}>I didn't link one</PressDepth>
       </div>
     </div>
   );
@@ -9681,10 +9636,14 @@ export function App() {
   useEffect(() => {
     if (NAMES) showRestore();
   }, [walletView]);
-  // The wallet generation whose question the user put off for this page
-  // (Not now, offered once an answer could not be saved): it is shown
-  // again after a reload.
-  const [restoreDeferred, setRestoreDeferred] = useState(null);
+  // The restore's answer this page holds until it is saved
+  // (`answerRestore`): `{ handles, shown, saving }`, `shown` the wallet
+  // generation it was given in. Not kept across a reload, where a question
+  // still saved as open is asked again.
+  const heldRestore = useRef(null);
+  // The wallet generation whose question was answered here: it is not shown
+  // again in this page, whether or not its answer is saved yet.
+  const [restoreAnsweredIn, setRestoreAnsweredIn] = useState(null);
   // The profiles of the handles this wallet tipped (`PROFILES_KEY`), as
   // saved: Send's suggestions and Activity's pictures.
   const [savedProfiles, setSavedProfiles] = useState(() => (NAMES ? readJson(PROFILES_KEY, {}) : {}));
@@ -9848,29 +9807,48 @@ export function App() {
   };
   // The restore's question answered for the wallet it was shown for
   // (`shown`, the tab's wallet generation then): the handles typed, or null
-  // for none. Refused, with nothing saved, once another wallet is
-  // installed. A save that fails leaves the question open and rejects with
-  // words to show (`RESTORE_SAVE_FAILED`): `RestoreHandle` then offers Not
-  // now, which puts the question off for this page.
-  const answerRestore = async (handles, shown) => {
+  // for none. The question closes at once and the page holds the answer
+  // (`heldRestore`) until it is saved, in the wallet's turn, which may wait
+  // behind work queued before it, as a restored wallet's first sync. The
+  // first answer stands: another given while it is held (a second tap as
+  // the question closes) changes nothing.
+  const answerRestore = (handles, shown) => {
+    if (heldRestore.current?.shown === shown) return;
+    heldRestore.current = { handles, shown, saving: false };
+    setRestoreAnsweredIn(shown);
+    saveRestoreAnswer();
+  };
+  // The answer this page holds, saved in the wallet it was given for, one
+  // save at a time. Dropped, with nothing saved, once another wallet (or
+  // another copy of this one) is installed: that wallet's own question
+  // shows. A save storage refuses keeps it held, with nothing said, and
+  // every tips' check tries again (`checkTips`).
+  const saveRestoreAnswer = async () => {
+    const held = heldRestore.current;
+    if (!held || held.saving) return;
+    held.saving = true;
+    const drop = () => {
+      if (heldRestore.current === held) heldRestore.current = null;
+    };
     let session = null;
     try {
       await opened;
-      if (shown !== walletGeneration.current) return;
+      if (held.shown !== walletGeneration.current) return drop();
       session = walletSession();
       if (!session) return;
-      await updateRestore(session.view(), session.token, (saved) => restoreAnswered(saved, handles));
+      await updateRestore(session.view(), session.token, (saved) => restoreAnswered(saved, held.handles));
+      drop();
       if (!session.current()) return;
       showRestore();
       // Taken up on the next refresh, not a sync interval later.
-      if (handles?.length) {
+      if (held.handles?.length) {
         tipsChecked.current.checked = 0;
         setTimeout(() => refreshRef.current?.(), 0);
       }
     } catch (e) {
-      // Another wallet installed meanwhile: its own question shows.
-      if (!session?.current() || e?.walletChanged) return;
-      throw new Error(RESTORE_SAVE_FAILED, { cause: e });
+      if (!session?.current() || e?.walletChanged) drop();
+    } finally {
+      held.saving = false;
     }
   };
   // `token`: the view of the read that asked for it (`refresh`), else the
@@ -9892,6 +9870,8 @@ export function App() {
         await updateRestore(view(), token).catch(() => {});
         if (current()) showRestore();
       }
+      // So is an answer to it this page holds (`saveRestoreAnswer`).
+      if (heldRestore.current) await saveRestoreAnswer();
       const asking = confirmReceived(session);
       if (asking) await asking;
       const checks = tipsChecked.current;
@@ -12396,8 +12376,8 @@ export function App() {
               </Modal>
             )}
             {NAMES && (
-              <Modal open={restoreOpen(restoreAsk) && restoreDeferred !== renderedGeneration} onClose={() => {}} showClose={false} closeOnEscape={false} closeOnBackdrop={false} title="X handle">
-                <RestoreHandle key={renderedGeneration} unsaved={restoreHeld} onAnswer={(handle) => answerRestore(handle, renderedGeneration)} onDefer={() => setRestoreDeferred(renderedGeneration)} />
+              <Modal open={restoreOpen(restoreAsk) && restoreAnsweredIn !== renderedGeneration} onClose={() => {}} showClose={false} closeOnEscape={false} closeOnBackdrop={false} title="X handle">
+                <RestoreHandle key={renderedGeneration} unsaved={restoreHeld} onAnswer={(handle) => answerRestore(handle, renderedGeneration)} />
               </Modal>
             )}
             </MyCardOpen.Provider>
