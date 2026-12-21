@@ -357,16 +357,19 @@ export function receivedTipLabel(tip) {
 
 // Activity's transfers with each received tip marked (`receivedTip`, `{
 // handle, claimed }`) from its `tipVia` (`{ account, claimed }`), the
-// handle the account's in `accounts` (`accountHandles`): the transfers
-// themselves when none is.
-export function markReceivedTips(transfers, accounts = {}) {
+// handle the account's in `accounts` (`accountHandles`), and, for a claimed
+// tip whose sent time this browser keeps (`times`, `tipSentTimes`), when
+// it was sent (`sent`, ISO, `receivedTipSent`): the transfers themselves
+// when none is.
+export function markReceivedTips(transfers, accounts = {}, times = null, now = Date.now()) {
   let changed = false;
   const marked = transfers.map((tx) => {
     const via = tx.tipVia;
     if (tx.direction !== "INCOMING" || !via || !isAccountId(via.account)) return tx;
     changed = true;
     const handle = Object.hasOwn(accounts, via.account) ? accounts[via.account] : null;
-    return { ...tx, receivedTip: { handle, claimed: via.claimed === true } };
+    const sent = via.claimed === true ? receivedTipSent(times, tx, now) : null;
+    return { ...tx, receivedTip: { handle, claimed: via.claimed === true, ...(sent ? { sent } : {}) } };
   });
   return changed ? marked : transfers;
 }
@@ -837,10 +840,12 @@ export async function claim(names, handle, onState = () => {}, { linked = false,
 // payouts }`, read from a listing of its own) claimed or collected, a tip
 // arriving between the two included. Many tips from one sender are a row
 // each: every tip is an escrow of its own. A row is `{ escrow, amount,
-// state, coin?, to?, message? }`: `coin` the payout's coin (hex) once a
-// claim's answer or a listing named it, `to` the address of this wallet's
-// the claim named for the payout (hex), `message` why a `failed` row was
-// not claimed. Its state moves only by `claimRowAfter`, on these events:
+// state, coin?, to?, message?, sentAt? }`: `coin` the payout's coin (hex)
+// once a claim's answer or a listing named it, `to` the address of this
+// wallet's the claim named for the payout (hex), `message` why a `failed`
+// row was not claimed, `sentAt` when the tip was sent (Unix seconds) as
+// the service's listing says (`tipped_at`, `sentTime`), for display only.
+// Its state moves only by `claimRowAfter`, on these events:
 //
 // | event (what says it)                         | listed, claiming | failed   | arriving  | closed    | confirmed |
 // |----------------------------------------------|------------------|----------|-----------|-----------|-----------|
@@ -905,7 +910,7 @@ export function claimRows(waiting, { attempts = [], payouts = [] } = {}) {
     const tip = listed.get(escrow);
     const attempt = attempts.find((a) => a.escrow === escrow);
     const payout = payouts.find((p) => p.escrow === escrow);
-    let row = { escrow, amount: Number(attempt?.amount ?? tip?.amount ?? payout?.amount), state: "listed" };
+    let row = { escrow, amount: Number(attempt?.amount ?? tip?.amount ?? payout?.amount), state: "listed", ...sentAtOf(tip) };
     // As the service listed it: waiting, claimed by this wallet before with
     // its payout kept for it until it is in, or closed.
     if (tip?.payout) row = claimRowAfter(row, { type: "payout", payout: { ...tip.payout, state: "arriving" } });
@@ -925,7 +930,7 @@ export function claimRows(waiting, { attempts = [], payouts = [] } = {}) {
 export function withClaim(rows, waiting, { attempts = [], payouts = [] } = {}) {
   const known = new Set(rows.map((r) => r.escrow));
   const claimed = new Map(attempts.map((a) => [a.escrow, a]));
-  const moved = changedRows(withPayouts(rows, payouts), (row) => {
+  const moved = changedRows(withPayouts(withSentAt(rows, waiting), payouts), (row) => {
     const attempt = claimed.get(row.escrow);
     return attempt ? claimRowAfter(claimRowAfter(row, { type: "claiming" }), { type: "claimed", attempt }) : row;
   });
@@ -963,12 +968,14 @@ export function withListedPayouts(prev, { handle, id }, waiting, { same = false,
 // the address the claim named (`to`), which each claim issues afresh: the
 // wallet's history names a coin by another value than a payout does. This
 // decides only which row is shown, never that a payout is in (`received`).
-export function arrivingTipRows(view, transfers = []) {
+// Each row also names when its tip was sent, where the listing said so
+// (`sent`, ISO, `sentTime` checked against `now`, ms): it has not arrived.
+export function arrivingTipRows(view, transfers = [], now = Date.now()) {
   if (view?.step !== "claimed" || !Array.isArray(view.rows)) return [];
   const paid = new Set((Array.isArray(transfers) ? transfers : []).filter((tx) => tx?.direction === "INCOMING" && addressKey(tx.counterparty)).map((tx) => addressKey(tx.counterparty)));
   return view.rows
     .filter((row) => row.state === "arriving" && Number.isFinite(row.amount) && !paid.has(addressKey(row.to)))
-    .map((row) => ({ id: `arriving-tip:${row.escrow}`, amount: row.amount, arrivingTip: { handle: view.handle ?? null, escrow: row.escrow } }));
+    .map((row) => ({ id: `arriving-tip:${row.escrow}`, amount: row.amount, arrivingTip: { handle: view.handle ?? null, escrow: row.escrow, ...sentOf(row.sentAt, now) } }));
 }
 
 // Activity's transfers with each incoming payment to the address a tip of
@@ -976,19 +983,142 @@ export function arrivingTipRows(view, transfers = []) {
 // (`receivedTip`, as `markReceivedTips` marks one from the wallet's
 // history once it is credited): the row the wallet lists for a payout
 // handed over but not in the balance yet then reads "Tip via @handle",
-// and is the tip's only row (`arrivingTipRows`). The transfers themselves
-// when none is.
-export function markArrivingTips(transfers, view) {
+// and is the tip's only row (`arrivingTipRows`), with when its tip was
+// sent where the claim's listing said so (`sent`, `receivedTipSent`). The
+// transfers themselves when none is.
+export function markArrivingTips(transfers, view, now = Date.now()) {
   if (view?.step !== "claimed" || !Array.isArray(view.rows)) return transfers;
-  const arriving = new Set(view.rows.filter((row) => row.state === "arriving" && addressKey(row.to)).map((row) => addressKey(row.to)));
+  const arriving = new Map(view.rows.filter((row) => row.state === "arriving" && addressKey(row.to)).map((row) => [addressKey(row.to), row]));
   if (!arriving.size) return transfers;
   let changed = false;
   const marked = transfers.map((tx) => {
     if (tx.direction !== "INCOMING" || tx.receivedTip || !arriving.has(addressKey(tx.counterparty))) return tx;
     changed = true;
-    return { ...tx, receivedTip: { handle: view.handle ?? null, claimed: true } };
+    return { ...tx, receivedTip: { handle: view.handle ?? null, claimed: true, ...sentOf(arriving.get(addressKey(tx.counterparty)).sentAt, arrivalOf(tx, now)) } };
   });
   return changed ? marked : transfers;
+}
+
+// When a received tip was sent (web/README.md, Activity). A claimed tip's
+// row is placed by when its payout arrived, as any received payment's is,
+// but shows when its sender tipped: that is the moment the tip was made,
+// and the claim, which can come days later, only collected it. The time is
+// the tip service's word (`tipped_at` in its listing of a handle's tips),
+// read when a claim or a sync lists the handle's tips, so it is taken only
+// as display and only as it can be: a finite, positive number of Unix
+// seconds no later than the payout's own arrival (its row's `created`, or
+// `now` for one not timed yet) plus SENT_SKEW_S, allowed for the service's
+// clock running ahead of the one that timed the arrival. Anything else is
+// ignored and the arrival time is shown, as it is for a tip with no sent
+// time kept (an older tip, one claimed in another browser, a restore).
+export const SENT_SKEW_S = 10 * 60;
+export function sentTime(seconds, arrivalMs) {
+  const value = typeof seconds === "number" ? seconds : NaN;
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(arrivalMs)) return null;
+  return value <= arrivalMs / 1000 + SENT_SKEW_S ? value : null;
+}
+const sentOf = (seconds, arrivalMs) => {
+  const valid = sentTime(seconds, arrivalMs);
+  const iso = valid === null ? null : isoTime(valid);
+  return iso ? { sent: iso } : {};
+};
+const isoTime = (seconds) => {
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+// A transfer's arrival (ms): its `created`, or `now` for one not timed yet.
+const arrivalOf = (tx, now) => {
+  const at = typeof tx?.created === "string" ? Date.parse(tx.created) : NaN;
+  return Number.isFinite(at) ? at : now;
+};
+// A listed tip's `tipped_at` as a claim row keeps it (`sentAt`): any finite
+// positive number, checked against an arrival only where it is shown.
+const sentAtOf = (tip) => (Number.isFinite(tip?.tipped_at) && tip.tipped_at > 0 ? { sentAt: tip.tipped_at } : {});
+// The rows with the sent time of each listed tip (`waiting`) a row lacks.
+function withSentAt(rows, waiting) {
+  const listed = new Map((Array.isArray(waiting) ? waiting : []).filter((t) => typeof t?.escrow === "string").map((t) => [t.escrow, t]));
+  return changedRows(rows, (row) => {
+    if (row.sentAt !== undefined) return row;
+    const sent = sentAtOf(listed.get(row.escrow));
+    return sent.sentAt === undefined ? row : { ...row, ...sent };
+  });
+}
+
+// The sent times of claimed tips this browser keeps for a wallet, in its
+// browser metadata (main.jsx, `TIP_SENT_KEY`), never in its keyfile or
+// backups: `{ [payout address, hex lowercase]: { at, saved } }`, `at` when
+// the tip was sent (Unix seconds, the service's `tipped_at`), `saved` when
+// it was kept (ms). Keyed by the address the claim named for the payout,
+// which each claim issues afresh and which the wallet's history names as
+// the received payment's counterparty (the same address its `tip_via`
+// marks a claimed tip by), so the payout's row finds it from the moment
+// the wallet lists the coin, on every reload. At most TIP_SENT_KEPT, the
+// newest kept. Read from the saved value as read (JSON text, an object, or
+// null); anything that does not read as one is left out, and the object
+// has no prototype, so no key is read as something it inherits.
+export const TIP_SENT_KEPT = 100;
+// How long a sent time is kept for a payout the wallet does not list yet
+// (one still on its way): `prunedTipSentTimes` drops it after that.
+export const TIP_SENT_PENDING_MS = 24 * 3600 * 1000;
+const PAYOUT_ADDRESS = /^[0-9a-f]{1,128}$/;
+export function tipSentTimes(saved) {
+  let value = saved;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { value = null; }
+  }
+  const times = Object.create(null);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return times;
+  const kept = Object.entries(value)
+    .filter(([key, entry]) => PAYOUT_ADDRESS.test(key) && entry && typeof entry === "object" && Number.isFinite(entry.at) && entry.at > 0 && Number.isFinite(entry.saved))
+    .sort(([, a], [, b]) => b.saved - a.saved)
+    .slice(0, TIP_SENT_KEPT);
+  for (const [key, entry] of kept) times[key] = { at: entry.at, saved: entry.saved };
+  return times;
+}
+
+// The sent times with those of `rows` (a claim's, `claimRows`) kept: each
+// row with a payout address (`to`) and a sent time no later than `now`
+// (ms) allows (`sentTime`) whose address keeps none or another. `times`
+// itself when nothing changes, so nothing is written again.
+export function withTipSentTimes(times, rows, now = Date.now()) {
+  const added = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = addressKey(row?.to);
+    const at = sentTime(row?.sentAt, now);
+    if (!key || !PAYOUT_ADDRESS.test(key) || at === null) continue;
+    if (Object.hasOwn(times, key) && times[key].at === at) continue;
+    added.push([key, { at, saved: now }]);
+  }
+  if (!added.length) return times;
+  return keptTimes([...Object.entries(times).filter(([key]) => !added.some(([k]) => k === key)), ...added]);
+}
+
+// The sent times without those no row needs any more: an entry is kept
+// while the wallet lists a received payment to its address (`transfers`,
+// the latest Activity read: a payment older than those never shows again),
+// while `keep` names its address (a claim's payout still on its way), or
+// for TIP_SENT_PENDING_MS after it was saved, so a payout that has not
+// reached the wallet yet keeps it. `times` itself when nothing goes.
+export function prunedTipSentTimes(times, transfers, { keep = [], now = Date.now() } = {}) {
+  const listed = new Set((Array.isArray(transfers) ? transfers : []).filter((tx) => tx?.direction === "INCOMING").map((tx) => addressKey(tx.counterparty)).filter(Boolean));
+  for (const address of keep) if (addressKey(address)) listed.add(addressKey(address));
+  const entries = Object.entries(times);
+  const left = entries.filter(([key, entry]) => listed.has(key) || now - entry.saved < TIP_SENT_PENDING_MS);
+  return left.length === entries.length ? times : keptTimes(left);
+}
+
+function keptTimes(entries) {
+  const result = Object.create(null);
+  for (const [key, entry] of [...entries].sort(([, a], [, b]) => b.saved - a.saved).slice(0, TIP_SENT_KEPT)) result[key] = entry;
+  return result;
+}
+
+// When the received tip `tx` was sent, as `times` keeps it for the address
+// it paid (ISO), checked against its arrival (`sentTime`); null for none.
+export function receivedTipSent(times, tx, now = Date.now()) {
+  const key = addressKey(tx?.counterparty);
+  if (!key || !times || !Object.hasOwn(times, key)) return null;
+  return sentOf(times[key].at, arrivalOf(tx, now)).sent ?? null;
 }
 
 // An address as rows are compared by it (hex, any case); null for none.

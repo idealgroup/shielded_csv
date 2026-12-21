@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -98,6 +98,13 @@ const OWED_KEY = "glass_x_owed";
 // `tipProfiles`): their names and whether the tip service had a picture.
 // Saved when a tip is sent, and read for Send's suggestions and Activity.
 const PROFILES_KEY = "glass_x_profiles";
+// When each claimed tip was sent, by the address the claim named for its
+// payout (tips.js, `tipSentTimes`): the tip service's `tipped_at`, kept when
+// a claim or a sync lists the handle's tips, display only, so a received
+// tip's row shows when it was tipped rather than when it was claimed. Kept
+// with the wallet's other browser metadata, not in its keyfile or backup:
+// another browser or a restore shows the payout's arrival time instead.
+const TIP_SENT_KEY = "glass_x_tip_sent";
 // Set in this tab while an X sign-in it started is under way, to the wallet
 // it was started for (`view`: its view token, wallet-view.js, public values
 // that name its identity and its keyfile's instance) and the origin of the
@@ -235,6 +242,21 @@ function saveTipProfile(view, profile) {
     const before = tipProfiles(tx.getItem(PROFILES_KEY));
     const after = rememberProfile(before, profile);
     if (after !== before) tx.setItem(PROFILES_KEY, JSON.stringify(after));
+    return after;
+  }, view);
+}
+
+// Change the claimed tips' sent times saved for the wallet `view` names
+// (its view token): `change` (tips.js, `withTipSentTimes`,
+// `prunedTipSentTimes`) maps them as saved now, read inside that wallet's
+// metadata transaction, refused once that wallet is not the one open, so a
+// time listed for one wallet is never written into another's. Written only
+// when it changes; resolves the times saved.
+function changeTipSentTimes(view, change) {
+  return metadata.bind(view.identity).transact((tx) => {
+    const before = tipSentTimes(tx.getItem(TIP_SENT_KEY));
+    const after = change(before);
+    if (after !== before) tx.setItem(TIP_SENT_KEY, JSON.stringify(after));
     return after;
   }, view);
 }
@@ -8039,7 +8061,8 @@ function failedIncomingRow(row) {
 function arrivingTipRow(row) {
   return {
     title: receivedTipLabel(row.arrivingTip),
-    meta: ARRIVING_TIP,
+    // When it was sent, where the claim's listing said so.
+    meta: [row.arrivingTip.sent && timeAgo(row.arrivingTip.sent), ARRIVING_TIP].filter(Boolean).join(" · "),
     right: (
       <>
         {amountOf(`+${formatBtc(row.amount)}`, "text-green-700 dark:text-[#4caf50]")}
@@ -8048,6 +8071,12 @@ function arrivingTipRow(row) {
     ),
     notes: <span className="text-[12px] leading-snug">{ARRIVING_TIP_NOTE}</span>,
   };
+}
+
+// The time an Activity row shows for a transfer: a claimed tip's sent time
+// where it is kept (tips.js, `receivedTipSent`), else its own `created`.
+function shownTime(tx) {
+  return tx.receivedTip?.sent ?? tx.created ?? null;
 }
 
 // Add the sender of an introduced request as a contact under a name: Add
@@ -8609,7 +8638,10 @@ function History({ compact = false, below = null, filter = "all", types = [], qu
                     // Not sent yet: dimmed beside the payments that were.
                     muted={!!tx.queued || (!!tx.gift && !tx.giftFunded)}
                     title={<Swap id={label}>{label}</Swap>}
-                    meta={[tx.created && timeAgo(tx.created), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
+                    // A claimed tip shows when it was sent, where that is
+                    // kept (`receivedTip.sent`), not when it was claimed;
+                    // it stays placed by its arrival.
+                    meta={[shownTime(tx) && timeAgo(shownTime(tx)), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
                     right={right}
                     notes={
                       tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
@@ -9407,6 +9439,7 @@ export function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history, view });
+      pruneTipSentRef.current?.(view, history);
       setBackupFailure(wallet.backupError());
       readGiftFunding(view);
       checkGifts();
@@ -9463,11 +9496,16 @@ export function App() {
   // addresses it handed the names service (`tipVia`, durable), with the
   // handle this browser keeps for the account, else "Tip via X".
   const tipAccounts = useMemo(() => accountHandles(tipEntries), [tipEntries]);
+  // A claimed tip's row shows when it was sent, where this browser kept
+  // that for the wallet (`TIP_SENT_KEY`), else when its payout arrived.
+  const [savedTipSent, setSavedTipSent] = useState(() => (NAMES ? readJson(TIP_SENT_KEY, {}) : {}));
+  useStoredBy(TIP_SENT_KEY, setSavedTipSent, {});
+  const tipSentTimesShown = useMemo(() => tipSentTimes(savedTipSent), [savedTipSent]);
   const shownTransfers = useMemo(() => {
     const marked = transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } }
       : t.direction === "INCOMING" && t.coin && payees[`coin:${t.coin}`] === "gift" ? { ...t, giftClaimed: true } : t));
-    return NAMES ? markReceivedTips(markTips(marked, tipBook.tips), tipAccounts) : marked;
-  }, [transfers, needingToken, tipBook, tipAccounts, payees]);
+    return NAMES ? markReceivedTips(markTips(marked, tipBook.tips), tipAccounts, tipSentTimesShown) : marked;
+  }, [transfers, needingToken, tipBook, tipAccounts, payees, tipSentTimesShown]);
   const contactRequests = useMemo(
     () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, mailboxPayments: book.mailboxPayments, hidden: hiddenRequests }),
     [book.sent, book.received, shownRequested, shownTransfers, book.mailboxPayments, hiddenRequests],
@@ -9930,6 +9968,37 @@ export function App() {
     if (!coins.length) return null;
     return session.names.received(coins).then((held) => moveClaimRows(session, (rows) => withReceived(rows, held)), () => {});
   };
+  // Each claim row whose payout address and sent time are known has that
+  // time saved for the claim's wallet (`TIP_SENT_KEY`, tips.js
+  // `withTipSentTimes`) as soon as its rows name them, so the payout's own
+  // row shows it from the moment the wallet lists it, after a reload too.
+  // Written only when something is new; a failed write leaves the arrival
+  // time shown, nothing else.
+  useEffect(() => {
+    const session = claimView?.session;
+    if (!NAMES || !claimView?.rows || !session?.current()) return;
+    const rows = claimView.rows;
+    const now = Date.now();
+    const saved = tipSentTimes(readJson(TIP_SENT_KEY, {}));
+    if (withTipSentTimes(saved, rows, now) === saved) return;
+    changeTipSentTimes(session.token, (times) => withTipSentTimes(times, rows, now))
+      .then(() => { if (session.current()) setSavedTipSent(readJson(TIP_SENT_KEY, {})); }, () => {});
+  }, [claimView]);
+  // After each Activity read, the sent times no row needs any more are
+  // dropped (tips.js `prunedTipSentTimes`): those of payouts no longer
+  // among the transfers listed, unless still on their way.
+  const pruneTipSent = (view, history) => {
+    if (!NAMES) return;
+    const shown = claimViewRef.current;
+    const keep = shown?.rows && shown.session?.current() ? shown.rows.filter((r) => !rowSettled(r)).map((r) => r.to) : [];
+    const now = Date.now();
+    const saved = tipSentTimes(readJson(TIP_SENT_KEY, {}));
+    if (prunedTipSentTimes(saved, history, { keep, now }) === saved) return;
+    changeTipSentTimes(view, (times) => prunedTipSentTimes(times, history, { keep, now }))
+      .then(() => setSavedTipSent(readJson(TIP_SENT_KEY, {})), () => {});
+  };
+  const pruneTipSentRef = useRef(null);
+  pruneTipSentRef.current = pruneTipSent;
   const [backupAsked, setBackupAsked] = useState(false);
   const backupAskedRef = useRef(false);
   backupAskedRef.current = backupAsked;
