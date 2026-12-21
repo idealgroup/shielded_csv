@@ -715,6 +715,16 @@ export function typedHandles(value) {
 }
 export const RESTORE_TOO_MANY = `Enter at most ${MAX_LINKED_HANDLES} X handles.`;
 
+// The route a tip to `found` (a handle as `names.resolve` answered) is
+// confirmed for, as `GlassWallet.tip` and `tip_many` take it: escrow; the
+// kept address shown; or, for a registered handle shown with no address
+// (no bundle kept yet: the tip takes one), the account and name key shown.
+export function confirmedRoute(found) {
+  if (!found?.registered) return { route: "escrow", address: null };
+  if (found.address) return { route: "registered", address: found.address };
+  return { route: "account", address: null, user_id: found.user_id, key: found.key };
+}
+
 // The words for a restore's answer this browser could not save, which the
 // question then shows with Not now (it is asked again after a reload); and
 // for a question it could not save at all, which it shows until storage

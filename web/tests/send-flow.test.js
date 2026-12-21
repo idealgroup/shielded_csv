@@ -3467,6 +3467,24 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
   } finally { await app.close(); }
 });
 
+// A registered handle this wallet keeps no address for is shown by its
+// wallet alone: the check takes no bundle (only `resolve`, which asks the
+// tip service by `/names/key`), and the tip, confirmed for the account
+// shown, takes it.
+test("Send: @handle of a registered wallet with no kept address says the address comes with the tip, and pays the account shown", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: null, user_id: "9", key: "c".repeat(64), name: "Carol", kept: false } });
+  const app = await harness({ names, start: { address: "https://wallet.test/#tip=@carol" } });
+  try {
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "the tip link's check takes no bundle");
+    assert.match(app.host.textContent, /Their wallet · address assigned when you tip/);
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/);
+    await app.amountKey("4");
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "an amount takes none either");
+    await app.click(tipSlide);
+    assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 4, registered: true, address: null, view: SEND_VIEW, account: { user_id: "9", key: "c".repeat(64) }, profile: { state: "registered", handle: "carol", name: "Carol", picture: null } } }]), "the tip names the account shown, by its registered name");
+  } finally { await app.close(); }
+});
+
 // A tip link, or a tip's Check again, opens Send with the handle (`start`).
 // The displayed route is ready for the slide once an amount is entered.
 test("Send: @handle with no wallet says where the tip waits, and pays escrow", async () => {

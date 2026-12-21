@@ -2943,6 +2943,33 @@ test("real App: Enter resolves the edited tip handle and a completed slide funds
   } finally { await app.close(); }
 });
 
+// A registered handle whose bundle this wallet does not keep is shown by
+// its wallet with no address, and the tip names the account shown: only
+// the tip takes a bundle.
+test("real App: a tip to a registered handle with no kept address is paid by the account shown", async () => {
+  const calls = [];
+  const names = {
+    resolve: async handle => {
+      calls.push(["resolve", handle]);
+      return { registered: true, handle, address: null, user_id: "9", key: "e".repeat(64), name: "Erin", kept: false, last_resort: false, exhausted: false };
+    },
+    tip: async (handle, amount, { route, address, account }) => { calls.push(["tip", handle, amount, route, address, account]); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names });
+  app.wallet.getBalance = async () => ({ available: 20 });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
+    assert.match(app.host.textContent, /Their wallet · address assigned when you tip/);
+    await app.amountKey("4");
+    assert.deepEqual(calls, [["resolve", "erin"]], "showing the handle takes no bundle");
+    await app.click("Slide to fund tip");
+    assert.equal(JSON.stringify(calls.at(-1)), JSON.stringify(["tip", "erin", 4, "account", null, { user_id: "9", key: "e".repeat(64) }]));
+    await app.finishSendTransition();
+  } finally { await app.close(); }
+});
+
 test("real App: tips sent from Send to multiple recipients resume from the saved list after a route change, and recover after reload", async () => {
   let saved = null, paymentIds = [], sent = 0, sends = 0, linked = false, readFails = false;
   const amounts = [2, 5, 11];

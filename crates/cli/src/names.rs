@@ -14,8 +14,10 @@
 //!                                        to the signing key { outcome, account }; 409 bound,
 //!                                        409 account when I is not C's account
 //! POST /names/lookup  { handle, network } { handle, user_id, key, request, last_resort },
-//!                                        one bundle taken; 404 not_registered
+//!                                        one bundle taken (a wallet looks up only to
+//!                                        pay a confirmed tip); 404 not_registered
 //! POST /names/key     { handle, network } { handle, user_id, key }, no bundle taken
+//!                                        (what a wallet shows a handle by)
 //! POST /names/account  signed "account"  { handle, user_id, unused, last_resort, max_bundles,
 //!                                        issued }
 //! POST /names/issued   signed "issued" - { issued }: the signing key's own upload hint,

@@ -40,7 +40,8 @@ export function tipBatchTotal(recipients) {
 }
 
 // A saved list: `{ install, names?, draft: { id, recipients: [{ handle,
-// route, address, name?, amount }] } }`, each recipient tipped its own
+// route, address, user_id?, key?, name?, amount }] } }` (routes as
+// `confirmedRoute` gives them, tips.js), each recipient tipped its own
 // `amount` (a positive whole number). Older lists kept one shared amount
 // on the draft. Read those with the amount on each row and leave storage
 // alone. New saves require the current format.
@@ -59,7 +60,9 @@ export function readTipBatch(raw, { allowLegacy = true } = {}) {
       !batch.recipients.every((row) => row?.handle && normaliseHandle(row.handle) === row.handle &&
         (legacy ? !Object.hasOwn(row, "amount") : typeof row.amount === "number") &&
         (row.route === "escrow" && row.address === null ||
-         row.route === "registered" && typeof row.address === "string" && /^[0-9a-f]{64}$/.test(row.address))) ||
+         row.route === "registered" && typeof row.address === "string" && /^[0-9a-f]{64}$/.test(row.address) ||
+         row.route === "account" && row.address === null && typeof row.user_id === "string" && /^[0-9]{1,20}$/.test(row.user_id) &&
+           typeof row.key === "string" && /^[0-9a-f]{64}$/.test(row.key))) ||
       new Set(batch.recipients.map((row) => row.handle)).size !== batch.recipients.length) {
     throw new Error("Saved tip list could not be read");
   }

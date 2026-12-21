@@ -733,15 +733,30 @@ impl GlassGiftSweep {
     }
 }
 
-fn confirmed_tip_route(route: &str, address: Option<String>) -> Result<ConfirmedRoute, JsValue> {
-    Ok(match (route, address) {
-        ("escrow", None) => ConfirmedRoute::Escrow,
-        ("registered", Some(address)) => ConfirmedRoute::Registered {
+/// The route a tip was confirmed for, as `resolve_handle` showed it:
+/// `"escrow"`; `"registered"` with the `address` shown (hex); or
+/// `"account"` with the account's `user_id` and name `key` (x-only hex),
+/// for a registered handle shown with no address yet.
+fn confirmed_tip_route(
+    route: &str,
+    address: Option<String>,
+    user_id: Option<String>,
+    key: Option<String>,
+) -> Result<ConfirmedRoute, JsValue> {
+    Ok(match (route, address, user_id, key) {
+        ("escrow", None, None, None) => ConfirmedRoute::Escrow,
+        ("registered", Some(address), None, None) => ConfirmedRoute::Registered {
             address: glass_core::resource::id::Address(parse_hash32(&address)?),
+        },
+        ("account", None, Some(user_id), Some(key)) => ConfirmedRoute::Account {
+            user_id,
+            key: glass_wallet::names::parse_key(&key)
+                .ok_or_else(|| error("key must be an x-only key (64 hex chars)"))?,
         },
         _ => {
             return Err(error(
-                "route is \"escrow\", or \"registered\" with the address shown",
+                "route is \"escrow\", \"registered\" with the address shown, or \"account\" \
+                 with the user_id and key shown",
             ));
         }
     })
@@ -4650,22 +4665,28 @@ impl GlassWallet {
         to_js(&status)
     }
 
-    /// Who `handle` names, to show before paying: `{ registered: true,
-    /// handle, user_id, name, key, address, last_resort, kept }` or `{
-    /// registered: false, handle, exhausted }`. `registered` false means a
-    /// tip goes into escrow (`tip` with route `"escrow"`): `exhausted` false
-    /// when no wallet has registered the handle, true when one has but the
-    /// tip service has none of its addresses left for this wallet (the
-    /// handle's wallet claims the escrowed tip; once it refills, the handle
-    /// resolves registered again). `name` is the display name the service
-    /// keeps with the binding (X's word at the account's sign-in), bound to
-    /// `user_id` rather than the handle: whom the address pays. A registered handle's bundle is kept in the wallet
-    /// as this sender's standing address for it (looked up only the first
-    /// time, `kept` false then), so the `tip` that follows pays the same
-    /// one. A kept bundle whose account or key the service no longer names
-    /// is refused with `namesCode` `key_changed` until `forget_handle`.
-    /// A legacy shared bundle is replaced before use, and is never paid:
-    /// with no unique address to replace it, the handle is `exhausted`.
+    /// Who `handle` names, to show before paying, taking no bundle: `{
+    /// registered: true, handle, user_id, name, key, address, last_resort,
+    /// kept, exhausted: false }` or `{ registered: false, handle, exhausted
+    /// }`. A registered handle whose bundle this wallet keeps (`kept` true)
+    /// names its `address`: a tip confirmed for it is `tip` route
+    /// `"registered"` with that address. One it keeps none for has `address`
+    /// null and `kept` false: a tip confirmed for it is route `"account"`
+    /// with its `user_id` and `key`, and only that tip takes one of the
+    /// account's bundles, which this wallet then keeps for the handle.
+    /// `registered` false means a tip goes into escrow (route `"escrow"`):
+    /// `exhausted` false when no wallet has registered the handle, true when
+    /// one has but a tip of this wallet's found none of its addresses left
+    /// in the last 60 seconds, the service naming the same account and key
+    /// since (the handle's wallet claims the escrowed tip; past that the
+    /// account is shown again, and a later tip finds a bundle again once it
+    /// refilled). `name` is the display name the
+    /// service keeps with the binding (X's word at the account's sign-in),
+    /// bound to `user_id` rather than the handle: whom the address pays. A
+    /// kept bundle whose account or key the service no longer names is
+    /// refused with `namesCode` `key_changed` until `forget_handle`. A
+    /// legacy shared bundle is never paid: it is shown as `kept` false,
+    /// with no address, and replaced by the tip.
     pub async fn resolve_handle(&self, handle: String) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -4703,6 +4724,22 @@ impl GlassWallet {
                 address: Some(hex::encode(request.opening.address().to_bytes())),
                 last_resort: payee.last_resort,
                 kept,
+                exhausted: false,
+            },
+            Resolved::Named {
+                handle,
+                user_id,
+                key,
+                name,
+            } => View {
+                registered: true,
+                handle,
+                user_id: Some(user_id),
+                name: Some(name),
+                key: Some(hex::encode(key.to_bytes())),
+                address: None,
+                last_resort: false,
+                kept: false,
                 exhausted: false,
             },
             Resolved::NotRegistered { handle } => View {
@@ -4749,9 +4786,15 @@ impl GlassWallet {
     /// the handle is registered with an address for this wallet, else an
     /// escrow account of this wallet's opened for this tip. `route` is where the
     /// user confirmed the tip goes, as `resolve_handle` showed it:
-    /// `"escrow"`, or `"registered"` with that `address` (hex). If the handle
-    /// resolves anywhere else now, nothing is paid and the call fails with
-    /// `namesCode` `route_changed`: resolve and confirm again. Paid as `pay`
+    /// `"escrow"`; `"registered"` with that `address` (hex); or, for a
+    /// registered handle shown with no address, `"account"` with its
+    /// `user_id` and `key`: the tip then takes one of that account's
+    /// bundles, kept for the handle whatever becomes of the tip, but only
+    /// once the balance covers `amount` (and, for `"escrow"`, an escrow can
+    /// be opened): one refused for those takes none. If the
+    /// handle resolves anywhere else now (another account or key, no
+    /// wallet, or no bundle left for this wallet), nothing is paid and the
+    /// call fails with `namesCode` `route_changed`: resolve and confirm again. Paid as `pay`
     /// for `timeout_ms`, and failing as `pay` does (`paymentOutcome`, and
     /// `paymentIds` when coins were made). Returns `{ handle, route, address, ids, balance, landed,
     /// deliveries }`, `route` `"registered"` or `"escrow"`. The call
@@ -4766,9 +4809,11 @@ impl GlassWallet {
         timeout_ms: u32,
         route: String,
         address: Option<String>,
+        user_id: Option<String>,
+        key: Option<String>,
     ) -> Result<JsValue, JsValue> {
         // Refused before the service is asked: nothing was made.
-        let confirmed = confirmed_tip_route(&route, address)
+        let confirmed = confirmed_tip_route(&route, address, user_id, key)
             .map_err(|e| with_outcome(e, PaymentOutcome::NotMade))?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
@@ -4824,7 +4869,8 @@ impl GlassWallet {
         to_js(&self.service()?.tip_batch_ids(parse_tip_batch(&id)?))
     }
 
-    /// Pay confirmed `{ handle, route, address?, amount }` entries on a
+    /// Pay confirmed `{ handle, route, address?, user_id?, key?, amount }`
+    /// entries (routes as `tip` takes them) on a
     /// single sigil, each handle tipped its own `amount`. Repeating a saved
     /// batch returns the original payment IDs; one whose rows or amounts
     /// differ from what the batch paid is refused. Fails as `pay` does
@@ -4835,6 +4881,10 @@ impl GlassWallet {
             handle: String,
             route: String,
             address: Option<String>,
+            #[serde(default)]
+            user_id: Option<String>,
+            #[serde(default)]
+            key: Option<String>,
             amount: u64,
         }
         let not_made = |e| with_outcome(e, PaymentOutcome::NotMade);
@@ -4845,7 +4895,7 @@ impl GlassWallet {
             .map(|input| {
                 Ok((
                     input.handle,
-                    confirmed_tip_route(&input.route, input.address)?,
+                    confirmed_tip_route(&input.route, input.address, input.user_id, input.key)?,
                     Value(input.amount),
                 ))
             })

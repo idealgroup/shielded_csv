@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_SAVING, RESTORE_SLOW, RESTORE_SLOW_MS, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, confirmedRoute, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_SAVING, RESTORE_SLOW, RESTORE_SLOW_MS, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -3242,7 +3242,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         const live = (await looking) ?? { state: "unavailable", handle };
         if (read !== reads.current) return;
         const profile = tipProfile(found, live);
-        const route = { tip: found.handle, registered: found.registered, exhausted: !found.registered && found.exhausted === true, tipAddress: found.address ?? null, tipView: view, profile };
+        const route = { tip: found.handle, registered: found.registered, exhausted: !found.registered && found.exhausted === true, tipAddress: found.address ?? null, tipAccount: found.registered && !found.address ? { user_id: found.user_id, key: found.key } : null, tipView: view, profile };
         // X's own case where it says more than the lowercased handle; an
         // all-lowercase answer keeps the case the field shows (the user's,
         // a saved X contact's).
@@ -4059,8 +4059,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           const found = await names.resolve(handle);
           rows.push({
             handle,
-            route: found.registered ? "registered" : "escrow",
-            address: found.registered ? found.address : null,
+            ...confirmedRoute(found),
             name: tipProfile(found, live[i]).name || "",
           });
         } catch (e) {
@@ -4243,7 +4242,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       : handed.length ? (({ address, amount, queued, intent, tell, attach, reviewed, recipient }) => ({ address, amount, queued, intent, tell, attach, choices: { tell, attach }, reviewed, recipient }))(handed[0])
       : {};
     const tipped = tips.length
-      ? { tips: { recipients: tips.map(({ handle, route, address, name, amount }) => ({ handle, route, address, name: name || "", amount })), view: sendView } }
+      ? { tips: { recipients: tips.map(({ handle, route, address, user_id, key, name, amount }) => ({ handle, route, address, ...(route === "account" ? { user_id, key } : {}), name: name || "", amount })), view: sendView } }
       : {};
     return { list: batch, intents, payment: { ...paid, ...tipped } };
   };
@@ -4346,7 +4345,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // Its profile goes with it, kept for the suggestions and Activity once
     // the wallet has made the payment (`sendTip`).
     const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
-    return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
+    // A registered handle shown with no address is confirmed by the
+    // account shown (`account`): the tip takes its bundle.
+    const account = route.registered && !route.tipAddress && route.tipAccount ? { account: route.tipAccount } : {};
+    return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...account, ...keep } });
   };
   // Check an edited or suggested handle before enabling the slide. Lock the
   // amount during the read so the reviewed terms are stable.
@@ -4628,7 +4630,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const tipTerms = mode === "amount" && giftKind === "tip" ? [tipTo ? reads.current : null, sats, present, replaced, reading] : null;
   const slideTerms = JSON.stringify([confirmation, mode, feeCap, tipTerms, ...standing.map(p => [
     p.address, p.amount, attributionOf(p)?.contact, told(p), carries(p),
-  ]), ...(mode === "list" ? tips.map((t) => [t.handle, t.route, t.address, t.amount]) : [])]);
+  ]), ...(mode === "list" ? tips.map((t) => [t.handle, t.route, t.address, t.user_id, t.key, t.amount]) : [])]);
   const slide = useMemo(() => ({}), [slideTerms]);
   control.current = slide;
   // What a slide confirms, checked and frozen as the review shows it:
@@ -5214,7 +5216,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     const name = row.handle ? `@${displayHandle(row.handle)}` : label(row);
                     const fixed = !row.handle && Number(row.recipient?.amount) > 0;
                     const meta = row.handle
-                      ? [row.name, row.route === "registered" ? "Tip on X · Direct" : "Tip on X · Claimable"].filter(Boolean).join(" · ")
+                      ? [row.name, row.route !== "escrow" ? "Tip on X · Direct" : "Tip on X · Claimable"].filter(Boolean).join(" · ")
                       : details(row);
                     const sub = price ? formatUsd(row.amount, price) : null;
                     return (
@@ -5636,7 +5638,7 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
               {to.profile?.name && <p className="truncate">{to.profile.name}</p>}
               {/* An escrow route: no wallet linked, or a linked wallet with
                   none of its addresses left for this one (`exhausted`). */}
-              <p>{to.registered ? `Their wallet · ${shortAddress(to.tipAddress)}` : to.exhausted ? "No address free · held by the tip service until they claim it" : "No linked wallet · held by the tip service"}</p>
+              <p>{to.registered ? (to.tipAddress ? `Their wallet · ${shortAddress(to.tipAddress)}` : "Their wallet · address assigned when you tip") : to.exhausted ? "No address free · held by the tip service until they claim it" : "No linked wallet · held by the tip service"}</p>
             </div>
           )}
           {reading && handle && <p role="status" className="mt-1 text-[12px] leading-snug">Checking @{handle}…</p>}
@@ -11112,7 +11114,7 @@ export function App() {
   // the pad's): another copy installed since pays nothing and says
   // nothing, as any payment refused in a wallet changed since its review
   // (`walletChanged`).
-  const sendTip = async ({ handle, amount, registered, address, profile }, { current, beforePay, report, view, settle }) => {
+  const sendTip = async ({ handle, amount, registered, address, account, profile }, { current, beforePay, report, view, settle }) => {
     const made = () => profile && keepTipProfile(view, profile);
     // The handle as X writes it where its profile says, and its name.
     const tipped = [{ handle, shown: profile?.handle?.toLowerCase() === handle ? profile.handle : handle, name: profile?.name ?? "" }];
@@ -11121,7 +11123,9 @@ export function App() {
       await opened;
       if (!current()) return;
       attempted = true;
-      await NAMES.as(view).tip(handle, amount, { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
+      await NAMES.as(view).tip(handle, amount, registered && !address && account
+        ? { beforePay, route: "account", address: null, account }
+        : { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
       made();
       if (!current()) return;
       tipMade(view, tipped);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
 import { MAX_TIP_RECIPIENTS, parseTipAmount, parseTipList, tipBatchTotal } from "./tip-batch.js";
-import { namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
+import { confirmedRoute, namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
 
 const satsLabel = (sats) => `${sats.toLocaleString()} ${sats === 1 ? "sat" : "sats"}`;
 const fieldClass = "w-full rounded-[10px] border-2 border-black bg-white px-3 py-2 dark:border-white dark:bg-black";
@@ -104,8 +104,7 @@ export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null 
         const found = await names.resolve(handle);
         recipients.push({
           handle,
-          route: found.registered ? "registered" : "escrow",
-          address: found.registered ? found.address : null,
+          ...confirmedRoute(found),
           name: tipProfile(found, live[index]).name || "",
           amount: Number(entry.amount),
         });
@@ -305,7 +304,7 @@ export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null 
                     {address.slice(0, 8)}…{address.slice(-8)}
                   </span>}
                 </span>
-                <span className="shrink-0">{each === null ? `${satsLabel(sats)} · ` : ""}{route === "registered" ? "Direct" : "Claimable"}</span>
+                <span className="shrink-0">{each === null ? `${satsLabel(sats)} · ` : ""}{route !== "escrow" ? "Direct" : "Claimable"}</span>
               </li>
             ))}
           </ul>

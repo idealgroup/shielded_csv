@@ -1221,7 +1221,9 @@ async fn one_wallet_links_two_accounts_with_a_key_each_and_recovers_both() {
     let mut paid = Vec::new();
     for round in 0..2 {
         for (handle, amount, account) in [("ada", 10, "61"), ("ben", 20, "62")] {
-            let Resolved::Registered { key: signer, .. } =
+            // Shown by its account's key, with no bundle taken the first
+            // round, and by the kept bundle the second.
+            let (Resolved::Registered { key: signer, .. } | Resolved::Named { key: signer, .. }) =
                 alice.resolve_handle(handle).await.unwrap()
             else {
                 panic!("{handle} is registered");
@@ -1772,6 +1774,8 @@ async fn a_wallet_of_another_network_cannot_bind_upload_or_claim() {
     // tip takes no bundle, and an escrowed one opens no escrow.
     home.top_up_bundles("newuser", "7", 2).await.unwrap();
     let mut stale_sender = wallet(&previous, &clock).await;
+    // Funded, so that its tips get as far as asking the service.
+    stale_sender.mint(Value(100)).await.unwrap();
     assert!(of_another_network(
         stale_sender
             .tip(
@@ -1899,11 +1903,38 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     assert_eq!(carol.balance(), Value(30));
     // No escrow was made for carol.
     assert!(carol.waiting_tips("carol", "9").await.unwrap().is_empty());
-    // The two bundles are used. A new sender's tip goes into escrow until
-    // Carol refills, held for her wallet to claim, while Alice can resolve
-    // her existing address.
+    // The two bundles are used. A new sender is shown Carol's account,
+    // taking nothing; its tip, confirmed for it, finds no bundle left and is
+    // refused unpaid, and the handle then shows the escrow route. A tip
+    // confirmed for that goes into escrow until Carol refills, held for her
+    // wallet to claim, while Alice can resolve her existing address.
     let mut new_sender = wallet(&network, &clock).await;
     new_sender.mint(Value(1_000)).await.unwrap();
+    let Resolved::Named {
+        user_id: shown_id,
+        key: shown_key,
+        ..
+    } = new_sender.resolve_handle("carol").await.unwrap()
+    else {
+        panic!("carol is shown by her account");
+    };
+    assert_eq!(shown_id, "9");
+    assert!(matches!(
+        new_sender
+            .tip(
+                "carol",
+                Value(10),
+                Some(ConfirmedRoute::Account {
+                    user_id: shown_id,
+                    key: shown_key
+                }),
+                Duration::ZERO,
+                tokio::time::sleep
+            )
+            .await,
+        Err(Error::TipRouteChanged { .. })
+    ));
+    assert_eq!(new_sender.balance(), Value(1_000));
     assert_eq!(
         new_sender.resolve_handle("carol").await.unwrap(),
         Resolved::Exhausted {
@@ -1945,15 +1976,11 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
     let payouts = carol.collect_payouts("carol", "9").await.unwrap();
     assert_eq!(credited(&payouts), [10]);
     assert_eq!(carol.balance(), Value(40));
-    // Once Carol refills, the next resolve takes a bundle of her own, and
-    // a tip confirmed for escrow is refused unpaid.
+    // Once Carol refills, the next tip, confirmed for escrow, takes a
+    // bundle of her own and is refused unpaid, and the handle then shows
+    // that bundle's address.
     let account = carol.top_up_bundles("carol", "9", 1).await.unwrap();
     assert_eq!(account.unused, 2);
-    assert!(matches!(
-        new_sender.resolve_handle("carol").await.unwrap(),
-        Resolved::Registered { kept: false, request, .. }
-            if request.opening.address() != *a && request.opening.address() != *b
-    ));
     assert!(matches!(
         new_sender
             .tip(
@@ -1967,6 +1994,12 @@ async fn registered_handles_are_paid_directly_and_expired_tips_go_back() {
         Err(Error::TipRouteChanged { .. })
     ));
     assert_eq!(new_sender.balance(), Value(990));
+    assert!(matches!(
+        new_sender.resolve_handle("carol").await.unwrap(),
+        Resolved::Registered { kept: true, request, .. }
+            if request.opening.address() != *a && request.opening.address() != *b
+    ));
+    assert_eq!(carol.name_account("carol", "9").await.unwrap().unused, 1);
     alice.ratchet().await.unwrap();
 
     // A tip to a handle with no wallet, never claimed. Its payment names
@@ -2329,8 +2362,8 @@ async fn a_cli_sign_in_ends_at_a_page_showing_the_register_command() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A sender keeps the bundle its first lookup of a handle gave it, and tips
-/// it again without taking another; once the handle names another key, the
+/// A sender takes no bundle to show a handle, keeps the one its first
+/// confirmed tip takes, and tips it again without taking another; once the handle names another key, the
 /// kept bundle is not replaced until the sender forgets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
@@ -2351,37 +2384,21 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         2
     );
 
-    // Resolving for display takes one bundle and keeps it; resolving again
-    // and tipping use the kept one.
-    let Resolved::Registered {
-        payee,
-        request,
-        kept: false,
-        ..
-    } = alice.resolve_handle("@Carol").await.unwrap()
-    else {
+    // Resolving for display takes no bundle; the first tip, confirmed for
+    // the account shown, takes one and keeps it; resolving again and the
+    // next tip use the kept one.
+    let Resolved::Named { user_id, key, .. } = alice.resolve_handle("@Carol").await.unwrap() else {
         panic!("carol is registered and nothing was kept");
     };
-    assert_eq!(
-        (payee.handle.as_str(), payee.user_id.as_str()),
-        ("carol", "9")
-    );
-    assert_eq!(carol.name_account("carol", "9").await.unwrap().unused, 1);
-    let Resolved::Registered {
-        payee: again,
-        kept: true,
-        ..
-    } = alice.resolve_handle("carol").await.unwrap()
-    else {
-        panic!("the bundle was kept");
-    };
-    assert_eq!(again, payee);
+    assert_eq!(carol.name_account("carol", "9").await.unwrap().unused, 2);
+    let shown = ConfirmedRoute::Account { user_id, key };
+    let mut paid_to = Vec::new();
     for amount in [10, 20] {
         let tipped = alice
             .tip(
                 "carol",
                 Value(amount),
-                None,
+                Some(shown.clone()),
                 Duration::ZERO,
                 tokio::time::sleep,
             )
@@ -2390,10 +2407,28 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         let TipRoute::Registered { address, .. } = tipped.route else {
             panic!("carol is registered: {:?}", tipped.route);
         };
-        assert_eq!(address, request.opening.address());
+        paid_to.push(address);
+        assert_eq!(carol.name_account("carol", "9").await.unwrap().unused, 1);
         nodes.flush_and_scan().await;
         alice.ratchet().await.unwrap();
     }
+    assert_eq!(paid_to[0], paid_to[1]);
+    let payee = alice.wallet().payee("carol").cloned().unwrap();
+    assert_eq!(
+        (payee.handle.as_str(), payee.user_id.as_str()),
+        ("carol", "9")
+    );
+    let Resolved::Registered {
+        payee: again,
+        request,
+        kept: true,
+        ..
+    } = alice.resolve_handle("carol").await.unwrap()
+    else {
+        panic!("the bundle was kept");
+    };
+    assert_eq!(again, payee);
+    assert_eq!(request.opening.address(), paid_to[0]);
     assert_eq!(carol.name_account("carol", "9").await.unwrap().unused, 1);
     carol.receive(Origin::Courier).await.unwrap();
     assert_eq!(carol.balance(), Value(30));
@@ -2463,17 +2498,15 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
     ));
     assert_eq!(alice.wallet().payee("carol"), Some(&payee));
     assert_eq!(carol2.name_account("carol", "9").await.unwrap().unused, 2);
-    // Forgetting it takes the new wallet's bundle.
+    // Forgetting it shows the new wallet's account, and the next tip takes
+    // its bundle.
     assert!(alice.forget_handle("@carol").await.unwrap());
     assert!(!alice.forget_handle("carol").await.unwrap());
-    let Resolved::Registered {
-        key, kept: false, ..
-    } = alice.resolve_handle("carol").await.unwrap()
-    else {
+    let Resolved::Named { key, .. } = alice.resolve_handle("carol").await.unwrap() else {
         panic!("carol is registered");
     };
     assert_eq!(key, carol2.wallet().name_key("9").derive_pubkey());
-    assert_eq!(carol2.name_account("carol", "9").await.unwrap().unused, 1);
+    assert_eq!(carol2.name_account("carol", "9").await.unwrap().unused, 2);
     // The earlier tips still name the handle they tipped: it is each
     // payment's own, not the forgotten bundle's. So does one to the new
     // wallet, and a reopened wallet keeps them all.
@@ -2481,6 +2514,7 @@ async fn a_sender_keeps_the_bundle_it_was_given_until_the_key_changes() {
         .tip("carol", Value(5), None, Duration::ZERO, tokio::time::sleep)
         .await
         .unwrap();
+    assert_eq!(carol2.name_account("carol", "9").await.unwrap().unused, 1);
     let tips = |wallet: &glass_wallet::Wallet<NetworkProver>| {
         wallet
             .history()
@@ -2550,7 +2584,7 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
     .await
     .unwrap();
     second.set_clock(clock.boxed());
-    let Resolved::Registered { payee, .. } = first.resolve_handle("carol").await.unwrap() else {
+    let Resolved::Registered { payee, .. } = first.take_handle("carol", None).await.unwrap() else {
         panic!("carol is registered");
     };
     first.back_up().await.unwrap();
@@ -2587,7 +2621,9 @@ async fn a_backup_from_a_copy_that_never_saw_a_kept_bundle_does_not_hold_it() {
         "{resolved:?}"
     );
     let resolved = restored.resolve_handle("carol").await.unwrap();
-    assert!(matches!(&resolved, Resolved::Registered { payee: kept, .. } if kept.key != payee.key));
+    assert!(
+        matches!(&resolved, Resolved::Named { key, .. } if hex::encode(key.to_bytes()) != payee.key)
+    );
     drop(nodes);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -3971,7 +4007,7 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     // The balance covers each row (200) but not their sum (600).
     let costly = routes
         .iter()
-        .map(|(handle, route, _)| (handle.clone(), *route, Value(200)))
+        .map(|(handle, route, _)| (handle.clone(), route.clone(), Value(200)))
         .collect();
     assert!(matches!(
         sender.tip_many(batch, costly).await,
@@ -6026,7 +6062,9 @@ async fn a_restored_wallet_still_receives_tips_to_bundles_it_uploaded() {
     browser.join(&carol, 9, "Carol").await;
     let before = storage.0.lock().unwrap().last().cloned().unwrap();
     carol.top_up_bundles("carol", "9", 2).await.unwrap();
-    let Resolved::Registered { name, .. } = alice.resolve_handle("carol").await.unwrap() else {
+    let (Resolved::Registered { name, .. } | Resolved::Named { name, .. }) =
+        alice.resolve_handle("carol").await.unwrap()
+    else {
         panic!("carol is registered");
     };
     assert_eq!(name, "Carol (id 9)");
