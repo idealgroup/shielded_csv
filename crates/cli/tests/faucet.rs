@@ -1213,6 +1213,271 @@ async fn daily_claims_off_pays_first_tokens_and_keeps_day_tokens_for_later() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
+/// Raising `[faucet] day_key_epoch` voids the day tokens issued so far and
+/// holds every enrolled account to the sign-in rules in force: one that
+/// joined before GitHub's prior-contributions minimum existed, and has
+/// none, is turned away when it signs in again, and gets nothing more; one
+/// that has them is renewed, in a full campaign, without a new place, and
+/// gets the day tokens after its sign-in and no second first token. Its
+/// first token from before is still paid. One whose wallet never fetched
+/// its tokens, so its first token was never signed, gets it on renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raised_day_key_epoch_holds_enrolled_accounts_to_the_rules_in_force() {
+    let utc_hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 86_400
+        / 3_600;
+    // As in daily_claims_off_pays_first_tokens_and_keeps_day_tokens_for_later:
+    // the first sign-ins are on yesterday's campaign day, so that today's
+    // token is among their own.
+    if utc_hour == 23 {
+        eprintln!("skipped: no sign-in on yesterday's campaign day at 23:00 UTC");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("glass-faucet-epoch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), 10_000).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let section = |url: &str, hour: u8, epoch: Option<u32>, min_prior: Option<u64>| {
+        campaign(FaucetSection {
+            url: Some(url.into()),
+            issuer: Some("https://faucet.test/".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.join("faucet")),
+            amount: Some(230),
+            first_amount: Some(800),
+            campaign_start_hour_utc: Some(hour),
+            created_before: Some(date(today())),
+            enrolment_cap: Some(3),
+            day_key_epoch: epoch,
+            github: ProviderSection {
+                client_id: Some("faucet".into()),
+                client_secret: Some("shh".into()),
+                auth_url: Some(format!("{provider}/authorize")),
+                token_url: Some(format!("{provider}/token")),
+                userinfo_url: Some(format!("{provider}/user")),
+                graphql_url: Some(format!("{provider}/graphql")),
+                min_prior_contributions: min_prior,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    let network = nodes.network.clone();
+    let serve = |hour: u8, epoch: Option<u32>, min_prior: Option<u64>| {
+        let (network, section) = (network.clone(), &section);
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let faucet = Arc::new(
+                Faucet::open(
+                    network,
+                    PROVER,
+                    &section(&url, hour, epoch, min_prior),
+                    Some(deposit),
+                )
+                .await
+                .unwrap(),
+            );
+            let router = glass_cli::faucet::router(faucet.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let browser = Browser {
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                faucet: url,
+            };
+            (faucet, browser, server)
+        }
+    };
+    async fn stop(faucet: Arc<Faucet>, browser: Browser, server: tokio::task::JoinHandle<()>) {
+        server.abort();
+        let _ = server.await;
+        drop(browser);
+        let stopped = async {
+            while Arc::strong_count(&faucet) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("the faucet is stopped");
+    }
+    let asked = |user: u64| {
+        mock.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(asker, _)| *asker == user)
+            .count()
+    };
+    let issued = "https://app.test/?faucet=issued&provider=github";
+    for user in [2, 3] {
+        mock.contributions.lock().unwrap().insert(
+            user,
+            Contributions::Counts {
+                repositories: 1,
+                issues: 0,
+                pull_requests: 0,
+                reviews: 0,
+                commits: 0,
+            },
+        );
+    }
+
+    // Before the minimum: a farmed account (1, no contribution) and two
+    // active ones (2, and 3, whose wallet never fetches its tokens) enrol
+    // yesterday, and the campaign is full.
+    let (faucet, browser, server) = serve(23, None, None).await;
+    let before = browser.status().await;
+    assert!(before.get("day_key_epoch").is_none() && before.get("renewed").is_none());
+    let (mut farmed, mut active) = (wallet(&nodes.network).await, wallet(&nodes.network).await);
+    assert_eq!(browser.join(&farmed, 1).await, issued);
+    assert_eq!(browser.join(&active, 2).await, issued);
+    let unfetched = wallet(&nodes.network).await;
+    assert_eq!(browser.join(&unfetched, 3).await, issued);
+    let farmed_today = browser.token(&farmed, today()).await;
+    let active_first = browser.token(&active, FIRST).await;
+    let active_today = browser.token(&active, today()).await;
+    assert_eq!((asked(1), asked(2), asked(3)), (0, 0, 0));
+    stop(faucet, browser, server).await;
+
+    // The minimum is set and the epoch raised. The first key stays, every
+    // day key changes, and no day token issued before pays.
+    let (faucet, browser, server) = serve(0, Some(1), Some(1)).await;
+    let status = browser.status().await;
+    assert_eq!(status["today"], today());
+    assert_eq!(status["day_key_epoch"], 1);
+    assert_eq!(
+        (status["enrolled"].as_u64(), status["renewed"].as_u64()),
+        (Some(3), Some(0))
+    );
+    assert_eq!(status["places"], 0);
+    assert_eq!(status["token_keys"][0], before["token_keys"][0]);
+    let old: Vec<DayKey> = serde_json::from_value(before["token_keys"].clone()).unwrap();
+    let new: Vec<DayKey> = serde_json::from_value(status["token_keys"].clone()).unwrap();
+    assert_eq!(old.len(), new.len());
+    assert!(
+        old[1..]
+            .iter()
+            .zip(&new[1..])
+            .all(|(o, n)| o.day == n.day && o.key != n.key)
+    );
+    let to = request(&mut farmed).await;
+    for token in [&farmed_today, &active_today] {
+        assert_eq!(
+            browser.redeem(token, &to).await,
+            (StatusCode::BAD_REQUEST, "token".into())
+        );
+    }
+    // Nothing is signed for either until it signs in again.
+    assert!(browser.tokens(&farmed).await.is_none());
+    assert!(browser.tokens(&active).await.is_none());
+
+    // The farmed account is checked as a new one: turned away, and its
+    // stale record gets nothing.
+    assert_eq!(
+        browser.join(&farmed, 1).await,
+        "https://app.test/?faucet=inactive&provider=github"
+    );
+    assert_eq!(asked(1), 1);
+    assert!(browser.tokens(&farmed).await.is_none());
+
+    // The active one is checked, and renewed with no place free.
+    assert_eq!(browser.join(&active, 2).await, issued);
+    assert_eq!(asked(2), 1);
+    let status = browser.status().await;
+    assert_eq!(
+        (status["enrolled"].as_u64(), status["renewed"].as_u64()),
+        (Some(3), Some(1))
+    );
+    // Its answer holds the days after today and no first token.
+    let (issuer, _, published) = browser.published().await;
+    let key = active.wallet().faucet_token_key();
+    let all = faucet_tokens::requests(&key, &issuer, "github", &published).unwrap();
+    let body: serde_json::Value = browser
+        .http
+        .post(format!("{}/tokens", browser.faucet))
+        .json(&serde_json::json!({ "tokens": hex::encode(all) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (body["start"].as_u64(), body["first"].as_bool()),
+        (Some(u64::from(today())), Some(false))
+    );
+    let dailies: Vec<DayKey> = published.into_iter().filter(|k| k.day > today()).collect();
+    let responses = hex::decode(body["tokens"].as_str().unwrap()).unwrap();
+    let renewed = faucet_tokens::tokens(&key, &issuer, "github", &dailies, &responses).unwrap();
+    assert_eq!(renewed.len(), 12);
+    assert_eq!(renewed[0].day, today() + 1);
+    // Signed in at this epoch, it is not checked again.
+    assert_eq!(browser.join(&active, 2).await, issued);
+    assert_eq!(asked(2), 1);
+
+    // The account whose first token was never signed is renewed and gets
+    // it now, with the days after today, in an answer that withholds
+    // nothing.
+    assert!(browser.tokens(&unfetched).await.is_none());
+    assert_eq!(browser.join(&unfetched, 3).await, issued);
+    assert_eq!(asked(3), 1);
+    let (issuer, _, published) = browser.published().await;
+    let key = unfetched.wallet().faucet_token_key();
+    let all = faucet_tokens::requests(&key, &issuer, "github", &published).unwrap();
+    let body: serde_json::Value = browser
+        .http
+        .post(format!("{}/tokens", browser.faucet))
+        .json(&serde_json::json!({ "tokens": hex::encode(all) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body.get("first").is_none());
+    let (late, _) = browser.tokens(&unfetched).await.unwrap();
+    assert_eq!(late.len(), 13);
+    assert_eq!((late[0].day, late[1].day), (FIRST, today() + 1));
+    assert_eq!(browser.status().await["renewed"], 2);
+
+    // Its first token from before is paid, once.
+    let to = request(&mut active).await;
+    assert_eq!(
+        browser.redeem(&active_first, &to).await,
+        (StatusCode::OK, "paid".into())
+    );
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        browser.redeem(&active_first, &to).await,
+        (StatusCode::CONFLICT, "spent".into())
+    );
+    stop(faucet, browser, server).await;
+
+    // The epoch only goes up: a faucet set back to 0 refuses to start.
+    let listener_url = "http://127.0.0.1:1";
+    assert!(
+        Faucet::open(
+            nodes.network.clone(),
+            PROVER,
+            &section(listener_url, 0, None, Some(1)),
+            Some(deposit)
+        )
+        .await
+        .is_err()
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
 /// Before its first day a campaign takes no sign-in; once it is over the
 /// token secret and the records of who enrolled are deleted, and stay so.
 #[tokio::test]

@@ -21,16 +21,32 @@
 //! `[faucet] daily_claims = false`, day tokens are refused as `paused` and
 //! kept unspent while first tokens, sign-ins and issuance go on, so daily
 //! claims can be stopped and resumed on a running campaign with a restart.
+//! Raising `[faucet] day_key_epoch` (default 0; only ever raised) on a
+//! running campaign, with a restart, voids every day token issued so far:
+//! the day keys change, so those tokens are refused as `token`, while the
+//! first key, the enrolments, their limits and the spent first tokens stay
+//! as they are. An account enrolled at an earlier epoch signs in again to
+//! get day tokens that count, for the days after that sign-in, and is held
+//! to the sign-in rules in force then (the age cutoff and the activity
+//! minimums below), as a new account is; it takes no new place and gets no
+//! second first token (one whose first token was never signed, its wallet
+//! having never fetched its tokens, gets it then). One that fails them
+//! keeps its old record and gets nothing new. This is how accounts that joined before a rule existed are
+//! held to it, since the record of who enrolled holds no account to check
+//! again ([`tokens`]).
 //!
 //! ```text
 //! GET /status                         { amount, first_amount, daily_claims, balance,
 //!                                       providers, issuer, today, campaign, token_keys,
-//!                                       places, request, .. }
+//!                                       places, request, day_key_epoch, renewed, .. }
 //! GET /login/{provider}?tokens=T&first=D  to the provider's login, with PKCE and a state
 //! GET /callback/{provider}?code&state the provider's answer: put the token requests T, of
 //!                                     a sign-in on day D, on record for the account, back
 //!                                     to the app with ?faucet=<outcome>
-//! POST /tokens { tokens }             the token responses to requests on record
+//! POST /tokens { tokens }             the token responses to requests on record at
+//!                                     the current epoch; `first: false` when only day
+//!                                     tokens are (a record renewed after its first
+//!                                     token was signed)
 //! POST /redeem { token, request }     spend a token: pay the request
 //! ```
 //!
@@ -55,7 +71,8 @@
 //! request reviews given. Commits never count, since GitHub dates a commit
 //! by its author date, which can be backdated. The query is made only when
 //! its answer can matter: not for an account the cutoff turns away, nor
-//! outside a campaign window, nor for one already enrolled. Too few is
+//! outside a campaign window, nor for one already enrolled at the current
+//! day-key epoch. Too few is
 //! `inactive` too; a count GitHub will not give fails the sign-in, counted
 //! as failed. Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
@@ -1062,6 +1079,11 @@ pub struct Faucet {
     first_amount: Value,
     /// Whether a day's token is paid; first tokens are paid either way.
     daily_claims: bool,
+    /// The day-key epoch (`[faucet] day_key_epoch`): raising it voids the
+    /// day tokens issued so far, and each enrolled account signs in again,
+    /// under the sign-in rules in force, for day tokens that count
+    /// ([`tokens`]).
+    day_key_epoch: u32,
     /// What welcomes may pay in all, and what they have paid, kept in
     /// `welcomed`.
     welcome_budget: Option<u64>,
@@ -1166,15 +1188,17 @@ struct WindowRecord {
 
 /// Open `window`'s token secret and records in `files`, making what is
 /// missing (the records before the secret), and refusing records with
-/// entries and no secret. With a repeating schedule `window_file` is written
-/// first, naming the window and `welcomed`, what welcomes had paid when it
-/// opened, so a secret made after it is known to be this window's.
+/// entries and no secret. The day keys and records are at day-key `epoch`.
+/// With a repeating schedule `window_file` is written first, naming the
+/// window and `welcomed`, what welcomes had paid when it opened, so a secret
+/// made after it is known to be this window's.
 async fn open_window(
     files: &[PathBuf; 3],
     window_file: Option<&std::path::Path>,
     issuer_name: &str,
     window: Campaign,
     welcomed: u64,
+    epoch: u32,
 ) -> anyhow::Result<Live> {
     if let Some(window_file) = window_file {
         let record = WindowRecord {
@@ -1200,7 +1224,7 @@ async fn open_window(
     let made_before = key
         .try_exists()
         .with_context(|| format!("reading {}", key.display()))?;
-    let issuer = Issuer::open(FileStorage::open(issued)?).await?;
+    let issuer = Issuer::open(FileStorage::open(issued)?, epoch).await?;
     let redeemer = Redeemer::open(FileStorage::open(spent)?, issuer_name).await?;
     anyhow::ensure!(
         made_before || (issuer.is_empty().await && redeemer.is_empty()),
@@ -1209,7 +1233,7 @@ async fn open_window(
          and spent.json together",
         key.display()
     );
-    let secret = Secret::open(&FileStorage::open(key)?).await?;
+    let secret = Secret::open(&FileStorage::open(key)?, epoch).await?;
     Ok(Live {
         keys: tokens::keys(&secret, &window),
         window,
@@ -1312,8 +1336,17 @@ struct StatusBody {
     /// False when day tokens are not being paid (`/redeem` answers
     /// `paused`); `amount` still gives the configured daily amount.
     daily_claims: bool,
+    /// The day-key epoch the day keys are derived under; left out at 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    day_key_epoch: u32,
+    /// With `day_key_epoch` above 0, how many enrolled accounts have a
+    /// record at it: renewed by a sign-in since it was raised, or enrolled
+    /// since. Left out at epoch 0 or with no window open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewed: Option<u64>,
     /// The keys tokens are signed with: the first tokens' under day 0, then
-    /// one for each day a daily token can be for. Empty with no campaign.
+    /// one for each day a daily token can be for, under `day_key_epoch`.
+    /// Empty with no campaign.
     token_keys: Vec<DayKey>,
     /// How many more accounts may enrol today; `null` with no limit.
     places: Option<u32>,
@@ -1839,6 +1872,7 @@ impl Faucet {
             )),
             None => None,
         };
+        let day_key_epoch = section.day_key_epoch.unwrap_or(0);
         let token_files = ["tokens.key", "issued.json", "spent.json"].map(|name| dir.join(name));
         let window_file = dir.join("window.json");
         let today = clock.today();
@@ -1930,6 +1964,7 @@ impl Faucet {
                     issuer_name,
                     window,
                     welcomed,
+                    day_key_epoch,
                 )
                 .await?,
             )),
@@ -2025,6 +2060,7 @@ impl Faucet {
             amount,
             first_amount,
             daily_claims: section.daily_claims.unwrap_or(true),
+            day_key_epoch,
             welcome_budget: section.welcome_budget,
             welcome_spent: AtomicU64::new(welcome_spent),
             welcome_settled: AtomicU64::new(welcome_spent),
@@ -2167,6 +2203,7 @@ impl Faucet {
             &self.issuer_name,
             window,
             welcomed,
+            self.day_key_epoch,
         )
         .await
         {
@@ -2683,8 +2720,10 @@ impl Faucet {
     /// made, when the answer cannot matter: with no minimum set, for an
     /// account with no creation date or too young (the cutoff answers
     /// those), with no campaign window open for the sign-in (`closed`), and
-    /// for an account already enrolled, which is not checked again. `Err`
-    /// when the count cannot be read.
+    /// for an account enrolled at the current day-key epoch, which is not
+    /// checked again. One enrolled at an earlier epoch is checked as a new
+    /// account is: its record is renewed only if it passes. `Err` when the
+    /// count cannot be read.
     async fn prior_activity(
         &self,
         provider: &Provider,
@@ -3864,6 +3903,10 @@ fn now() -> u64 {
         .as_secs()
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
     // Before the welcome queue's lock, which is never held across an await.
     let (today, live) = faucet.live_now().await;
@@ -3871,10 +3914,13 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         Some(live) => live.keys.clone(),
         None => Vec::new(),
     };
-    // Read once, so `places` and `enrolled` agree.
-    let enrolled = match &live {
-        Some(live) => Some(live.issuer.enrolled().await as u64),
-        None => None,
+    // Read once, so `places`, `enrolled` and `renewed` agree.
+    let (enrolled, renewed) = match &live {
+        Some(live) => {
+            let (enrolled, current) = live.issuer.counts().await;
+            (Some(enrolled as u64), Some(current as u64))
+        }
+        None => (None, None),
     };
     let places = match (&live, enrolled) {
         (Some(live), Some(enrolled))
@@ -3905,6 +3951,8 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         }),
         first_amount: faucet.first_amount.0,
         daily_claims: faucet.daily_claims,
+        day_key_epoch: faucet.day_key_epoch,
+        renewed: renewed.filter(|_| faucet.day_key_epoch > 0),
         token_keys,
         places,
         created_before: faucet.cutoff.as_ref().map(|(_, date)| date.clone()),
@@ -4098,9 +4146,14 @@ async fn callback(
 }
 
 /// Answer token requests on record: `{ start, tokens }`, the day of the
-/// sign-in and the responses in hex. `404` for requests no sign-in put on
-/// record, or once the campaign is over. The responses are of use only to
-/// the wallet whose seed blinded the requests.
+/// sign-in and the responses in hex, with `first: false` when the record was
+/// renewed at a new day-key epoch after its first token was signed, which is
+/// not signed again (the responses are then the day tokens' alone, none for
+/// a renewal on the campaign's last day). `404` for requests no sign-in put
+/// on record at the current epoch, once the campaign is over, or when the
+/// first signing of a first token could not be recorded.
+/// The responses are of use only to the wallet whose seed blinded the
+/// requests.
 async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) -> Response {
     let signed = match (hex::decode(&body.tokens), faucet.live_now().await.1) {
         (Ok(requests), Some(live)) => {
@@ -4111,9 +4164,17 @@ async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) 
         _ => None,
     };
     match signed {
-        Some((start, responses)) => {
-            Json(serde_json::json!({ "start": start, "tokens": hex::encode(responses) }))
-                .into_response()
+        Some((held, responses)) => {
+            let mut answer = serde_json::json!({
+                "start": held.start,
+                "tokens": hex::encode(responses),
+            });
+            // A record whose first token is withheld is answered with its
+            // day tokens alone.
+            if !held.first {
+                answer["first"] = serde_json::Value::Bool(false);
+            }
+            Json(answer).into_response()
         }
         None => (
             StatusCode::NOT_FOUND,

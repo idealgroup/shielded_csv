@@ -4842,6 +4842,65 @@ Changing `amount` or `campaign_days` instead is no substitute: a changed
 `campaign_days` deletes the token secret and enrolment records at the next
 start, so every account could enrol again.
 
+**Raising the day-key epoch.** The record of who enrolled holds a keyed
+hash of each account and a hash of its blinded token requests, so a
+sign-in rule added during a campaign (a higher `created_before` bar, X's
+`min_followers` or `min_posts`, GitHub's `min_prior_contributions`) cannot
+be checked against accounts already enrolled, and their day tokens, issued
+blind, cannot be told apart. `day_key_epoch` in `[faucet]` (default 0)
+re-checks them instead: raising it, with a restart, derives every day key
+anew (`HMAC(secret, "glass faucet day key", day, epoch)`; epoch 0 is the
+original derivation with no epoch, so a running campaign's keys do not
+change until it is raised), and leaves the first tokens' key, the
+enrolments, their limits and `spent.json` as they are. Every day token
+issued before is then refused (`token`), and `POST /tokens` signs only
+sign-ins on record at the current epoch. An enrolled account gets day
+tokens that count again by signing in again: it is checked as a new account
+is, against the rules in force then, and if it passes, its record is
+*renewed*: replaced by one at the new epoch with that sign-in's day and
+requests, taking no place, so `enrolled` and the limits do not move. Each
+record says whether its first token has been signed: a new record's first
+request is signed only when its wallet fetches its tokens at `POST /tokens`,
+and the record is marked signed, and written out, before that answer
+leaves the faucet (a write that fails is no answer, and the wallet asks
+again). If the replaced record's first token was signed, or itself
+withheld, the renewed record withholds its first token, since the new
+requests may be another wallet's: its answer holds the day tokens alone
+(`first: false`), one for each day after that sign-in, as for any sign-in,
+and none for a renewal on the campaign's last day. Its first token from
+before, under the unchanged first key, is still paid once. If it was never
+signed (the wallet's tab closed between the sign-in and its fetch), the
+renewed record's first request is signed as a new one's is, so that
+payment is not lost. An account that fails a rule keeps
+its old record and gets nothing new, and takes no new place either; one
+that never signs in again keeps only an unspent first token. `/status` gives
+`day_key_epoch` and, above 0, `renewed`, how many enrolled accounts have a
+record at it, to watch the sign-ins come back. The epoch is only ever
+raised: going back would bring back keys whose tokens were voided, so the
+faucet refuses to start below an epoch its records hold. The record files
+gain an `epoch`, an `unsigned` and a `withheld` flag per account, each left
+out at 0 or false, so an older record reads as epoch 0 with its first token
+signed (the file never said whether it was; reading it as unsigned could
+pay a renewal a second first token), and an epoch-0 faucet writes what it
+wrote before for every record whose first token has been signed; a record
+between its sign-in and its first fetch carries `"unsigned":true`. An older
+faucet binary must not be run on records written at a raised epoch, since
+it would ignore the flags (its config parser refuses `day_key_epoch`,
+unless the key is taken out). The web app reads an entry it kept for the
+same window at an earlier epoch as a sign-in to make again, offers only its
+first token, and carries that over into the renewed answer ([the faucet in
+the web app](../web/README.md#the-faucet)).
+
+Deploy the build that knows the epoch, faucet and web app both, first, and
+raise `day_key_epoch` in a later restart. A wallet tab opened before that
+deploy runs the earlier script until it is reloaded: it cannot read a
+`first: false` answer, so a renewed sign-in fails to keep its tokens, and
+when an earlier epoch's day token is refused as `token` it forgets the
+entry it kept for that sign-in, after which, while no place is free, the
+app no longer offers that sign-in again. Pages are served `no-store`, so a
+reload before claiming avoids both, and the faucet's standalone page
+reloads itself on the way back from a sign-in.
+
 The faucet's token issuer name is `[faucet] issuer`, defaulting to `[faucet]
 url` without trailing slashes. When moving its HTTP service, set `issuer` to
 the original name and change only `url` (the OAuth callback base) and `app`
@@ -4884,13 +4943,15 @@ for the wallet's side):
   earned. It records, against the nullifier, the day of the sign-in and the
   SHA-256 of the wallet's token requests
   (`<data_dir>/wallet/issued.json`, written before the login is answered),
-  and signs requests on record whenever they are presented (`POST /tokens`).
+  with the day-key epoch it was recorded at, and signs requests on record at
+  the current epoch whenever they are presented (`POST /tokens`).
   The same wallet signing in again is let through to the same tokens and
   another wallet's requests are refused, so an account's claims go to the
   wallet it signed in from for the whole campaign. A new account needs a
   place (see Enrolment below).
 - The **redeemer** knows tokens, not accounts. It checks a token under the
-  first tokens' key or today's, and this faucet's challenge, and holds its
+  first tokens' key or today's at the current day-key epoch, and this
+  faucet's challenge, and holds its
   nonce in memory while the claim waits to be paid. Just before the coin is
   made it writes the nonce out as being paid, with the payment the coin will
   be (its id in the faucet wallet's history, and its payee), and once the
@@ -5142,7 +5203,9 @@ today; the four counted kinds are dated by GitHub when they happen. The
 query is made only when its answer can matter, so not for an account too
 young or without a creation date (the cutoff answers those), not when no
 campaign window is open for the sign-in, and not for an account already
-enrolled, which is not checked again. A refusal, an answer with `errors` or
+enrolled at the current day-key epoch, which is not checked again (one
+enrolled at an earlier epoch is checked as a new account is: see raising the
+day-key epoch above). A refusal, an answer with `errors` or
 one missing a count fails the sign-in, counted as `failed`, not `verified`,
 and logged with a bounded excerpt. The token is dropped once the query is
 answered and never kept or logged. This turns away aged but empty accounts,
