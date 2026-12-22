@@ -234,7 +234,7 @@ client_id = "GITHUB_CLIENT_ID"
 # token, no scope): turns away aged but empty accounts held or bought in
 # bulk. Commits never count: their dates can be set at will. Names
 # sign-ins are not held to it.
-min_prior_contributions = 1
+min_prior_contributions = 10
 
 [faucet.x]
 client_id = "X_CLIENT_ID"

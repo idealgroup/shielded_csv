@@ -160,7 +160,7 @@ class PublicWallet(unittest.TestCase):
         self.assertEqual(node_config.integer(config, "faucet.x", "min_posts"), 5)
         for key in ["min_followers", "min_posts"]:
             self.assertIsNone(node_config.setting(config, "faucet.github", key))
-        self.assertEqual(node_config.integer(config, "faucet.github", "min_prior_contributions"), 1)
+        self.assertEqual(node_config.integer(config, "faucet.github", "min_prior_contributions"), 10)
         self.assertIsNone(node_config.setting(config, "faucet.x", "min_prior_contributions"))
         self.assertIsNotNone(node_config.setting(config, "faucet", "created_before"))
         # Staging holds GitHub sign-ins to the same rule before mainnet does.
