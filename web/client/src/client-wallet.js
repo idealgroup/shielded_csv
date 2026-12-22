@@ -924,11 +924,15 @@ function activateMetadata(instance) {
 // A network whose proofs are MORPS's (network.json names its `morps_key`)
 // needs its key directory before any wallet is made or opened: the site
 // serves it beside the app.
+// Its download is tried as the wasm's is (`downloaded`); setting the keys is
+// not, as nothing about the connection changes how that goes.
 async function loadMorpsKeys() {
   if (!network.morps_key) return;
-  const response = await fetch(new URL("/morps-keys.bin", location.origin));
-  if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
-  const keys = new Uint8Array(await response.arrayBuffer());
+  const keys = await downloaded(async () => {
+    const response = await fetch(new URL("/morps-keys.bin", location.origin));
+    if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
+    return new Uint8Array(await response.arrayBuffer());
+  });
   GlassWallet.set_morps_keys(keys);
   // The page's own module decides the keyfiles it reads (`keyfile_identity`
   // and the like) with the network's prover, as an opened wallet would.
@@ -945,13 +949,21 @@ async function loadMorpsKeys() {
 // not compile or link (a CompileError or LinkError: a damaged or stale
 // download, as often as anything) is told as `WalletWasmFailed`, offering a
 // reload, as nothing says the browser blocks it. Known by name, since the
-// error can come from another realm. A fetch failure (a TypeError) stays as
-// it is.
+// error can come from another realm. Either comes the same way every time,
+// so neither is tried again. Anything else is taken as a download that did
+// not finish (a fetch's TypeError, a body a lossy connection aborted, a
+// response that was not OK): that is tried again after a pause, and told as
+// `WalletWasmDownloadFailed` once every try has failed. The user's next
+// action that needs the wasm starts the tries afresh.
 const WASM_POLICY_REFUSAL = /Content Security Policy|wasm-unsafe-eval|Refused to (create|compile)/i;
 const WASM_BLOCKED_MESSAGE =
   "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser.";
 const WASM_FAILED_MESSAGE =
   "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.";
+const WASM_DOWNLOAD_FAILED_MESSAGE =
+  "Could not download the wallet. Check your connection and try again.";
+// The pause before each try after the first: three tries in all.
+const DOWNLOAD_PAUSES_MS = [1000, 2000];
 
 function wasmLoadError(err) {
   const unbuilt = err?.name === "CompileError" || err?.name === "LinkError";
@@ -962,16 +974,34 @@ function wasmLoadError(err) {
   if (unbuilt) {
     return Object.assign(new Error(WASM_FAILED_MESSAGE, { cause: err }), { name: "WalletWasmFailed" });
   }
-  return err;
+  return null;
+}
+
+// What `download` gives, tried again after each pause while it fails as a
+// download does. The module's `init` keeps nothing of a failed try, so a try
+// again fetches again.
+async function downloaded(download) {
+  for (let tried = 0; ; tried++) {
+    try {
+      return await download();
+    } catch (err) {
+      const told = wasmLoadError(err);
+      if (told) throw told;
+      if (tried === DOWNLOAD_PAUSES_MS.length) {
+        throw Object.assign(new Error(WASM_DOWNLOAD_FAILED_MESSAGE, { cause: err }), { name: "WalletWasmDownloadFailed" });
+      }
+      await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_PAUSES_MS[tried]));
+    }
+  }
 }
 
 async function ensureReady() {
   if (!ready) {
-    ready = init({ module_or_path: new URL(wasmUrl, location.origin) })
+    ready = downloaded(() => init({ module_or_path: new URL(wasmUrl, location.origin) }))
       .then(loadMorpsKeys)
       .catch((err) => {
         ready = null;
-        throw wasmLoadError(err);
+        throw err;
       });
   }
   await ready;

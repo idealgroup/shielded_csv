@@ -677,8 +677,15 @@ Policy), `client-wallet.js` marks the failure `WalletWasmBlocked`, and
 Create or a restore returns to the login with a message naming Lockdown Mode or
 a browser policy and another browser as the way out. Any other module that
 does not compile or link (a `CompileError` or `LinkError`, as a damaged
-download gives) is marked `WalletWasmFailed` and offers a reload instead; a
-wasm fetch that fails stays as it is. If the app
+download gives) is marked `WalletWasmFailed` and offers a reload instead.
+Neither is tried again, since both come the same way every time. Any other
+failure to load the wasm (a fetch that fails, a body a lossy connection
+aborts, a response that is not OK) is taken as an unfinished download and
+tried again, three tries in all with pauses of about one and two seconds;
+the download of a MORPS network's proof keys is tried the
+same way. If every try fails, the failure is marked `WalletWasmDownloadFailed`
+with a message to check the connection and try again, and the next action that
+needs the wasm starts the tries afresh. If the app
 bundle fails to load for another reason (a `SecurityError` thrown elsewhere
 included), the page offers to reload, or another browser if it keeps failing.
 If Create returns to login

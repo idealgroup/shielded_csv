@@ -207,14 +207,23 @@ export default async function init(options) {
   worker = new Worker(WALLET_WORKER_URL);
   const now = entries();
   for (const [key, value] of now) sent.set(key, value);
-  await new Promise((resolve, reject) => {
-    worker.onmessage = ({ data }) => {
-      if (data.t === "ready") resolve();
-      else if (data.t === "failed") reject(unpackError(data.error));
-    };
-    worker.onerror = (event) => reject(event.error ?? new Error(event.message || "The wallet's worker did not start"));
-    worker.postMessage({ t: "init", wasm, entries: now });
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => {
+        if (data.t === "ready") resolve();
+        else if (data.t === "failed") reject(unpackError(data.error));
+      };
+      worker.onerror = (event) => reject(event.error ?? new Error(event.message || "The wallet's worker did not start"));
+      worker.postMessage({ t: "init", wasm, entries: now });
+    });
+  } catch (error) {
+    // A worker that did not start serves nothing: `init` again starts
+    // another (the page's module, once in, stays in).
+    worker.terminate();
+    worker = null;
+    sent.clear();
+    throw error;
+  }
   worker.onmessage = receive;
   worker.onerror = null;
   // The worker's module listens for the page being left (it stops a call
