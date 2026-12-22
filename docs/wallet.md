@@ -5107,7 +5107,8 @@ cutoff turns away; a provider answer without a date fails the sign-in. A fixed d
 age, cannot be met by waiting: an account made once the campaign is known
 is never paid. It does not stop someone who already holds many older
 accounts, or buys them. The faucet offers only providers whose user info
-carries the date. The date is used for this check and kept nowhere.
+carries the date. The date is used for this check and kept nowhere but in
+the sign-in record (below), to the month.
 
 **Account activity.** With `min_followers` or `min_posts` in `[faucet.x]`,
 an X account that has passed the age check must also show at least that
@@ -5153,7 +5154,33 @@ cost on farming, not a proof of a person. `min_followers` or `min_posts`
 under `[faucet.github]`, and `min_prior_contributions` under `[faucet.x]`
 or without `created_before`, are configuration errors. Like the cutoff,
 the minimums apply to campaign sign-ins only, not to names sign-ins, and
-the counts are used for this check and kept nowhere.
+the counts are kept nowhere but in the sign-in record.
+
+**Sign-in record.** So that an operator can tell how many past sign-ins a
+stricter gate would have refused, every campaign sign-in the provider
+verified and the gate answered (past it, or turned away as `inactive` or
+`young`) is logged as one line, `faucet: sign-in record provider=<github|x>
+outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM|->`
+followed by the numbers the provider's gate reads, `prior_contributions=`
+for GitHub and `followers=` and `posts=` for X, each `-` where it was not
+read. `new` is `true` when the sign-in enrolled the account, `false` when it
+was enrolled already (with this wallet or another), and `-` when the
+campaign enrolled nothing (turned away, full, later or closed, or past the
+gate but its enrolment record could not be written, which is still logged
+`outcome=verified`). The faucet
+reads X's counts on every campaign sign-in, minimums set or not, but asks
+GitHub for contributions only when `min_prior_contributions` is set and the
+answer can matter (above), so a GitHub sign-in of an account already
+enrolled logs `prior_contributions=-`. The line names no account: no id,
+handle, display name, token, wallet or client address, and the creation
+date only to the month, so a log reader learns the shape of the sign-ins,
+not who made them. The same counts are bucketed in memory under
+`/status`'s `sign_ins.providers.<provider>.activity`, separately for
+sign-ins past the gate and those turned away as `inactive`, so the monitor
+and the public see the distribution without the logs ([HTTP API](../API.md)).
+Together the two show where each minimum lies to within a bucket; that gives
+nothing away, since the minimums are configuration an operator may publish,
+and the callback's `inactive` answer still names no threshold.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

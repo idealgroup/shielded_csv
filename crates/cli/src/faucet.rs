@@ -57,7 +57,11 @@
 //! its answer can matter: not for an account the cutoff turns away, nor
 //! outside a campaign window, nor for one already enrolled. Too few is
 //! `inactive` too; a count GitHub will not give fails the sign-in, counted
-//! as failed. Enrolment can be limited
+//! as failed. Each campaign sign-in the gate answered is logged as a
+//! `sign-in record`, with the creation month and the numbers the gate read
+//! but nothing that names the account, and bucketed by those numbers in
+//! `/status` (`activity`), so a stricter gate can be judged against past
+//! sign-ins. Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
 //! bounds what the campaign can pay. When the campaign is over the token
 //! secret and the records of who enrolled are deleted. When a repeating
@@ -273,6 +277,9 @@ struct Defaults {
     /// contributions there: what `min_prior_contributions` is checked
     /// against.
     graphql_url: Option<&'static str>,
+    /// The numbers its campaign gate reads, as `/status` buckets them
+    /// ([`SignInCount::activity`]) and the sign-in record logs them.
+    gate: &'static [Scale],
     /// X takes a confidential client's credentials only in a Basic header;
     /// GitHub only in the body.
     auth_type: AuthType,
@@ -298,6 +305,7 @@ const PROVIDERS: [Defaults; 2] = [
         // Its contributions are counted with the user's own token, under no
         // scope: public activity only.
         graphql_url: Some("https://api.github.com/graphql"),
+        gate: &[PRIOR_CONTRIBUTIONS],
         auth_type: AuthType::RequestBody,
         // GitHub otherwise passes a browser signed in to an account that
         // already authorised the app straight back with that account, so
@@ -317,6 +325,7 @@ const PROVIDERS: [Defaults; 2] = [
         followers: Some("/data/public_metrics/followers_count"),
         posts: Some("/data/public_metrics/tweet_count"),
         graphql_url: None,
+        gate: &[FOLLOWERS, POSTS],
         auth_type: AuthType::BasicAuth,
         // X's authorization page documents no account-picker parameter.
         authorize_params: &[],
@@ -335,6 +344,13 @@ struct Provider {
     created: &'static str,
     handle: &'static str,
     display_name: &'static str,
+    /// Where its user info holds the account's follower and post counts,
+    /// if it says: read for every campaign sign-in, minimums set or not, so
+    /// that the sign-in record has them.
+    followers: Option<&'static str>,
+    posts: Option<&'static str>,
+    /// The numbers its campaign gate reads ([`Defaults::gate`]).
+    gate: &'static [Scale],
     /// The followers a campaign sign-in's account must have, if a minimum
     /// is set.
     min_followers: Option<Minimum>,
@@ -396,6 +412,36 @@ impl Provider {
             active &= count >= minimum.least;
         }
         Ok(active)
+    }
+
+    /// Whether `prior`, an account's contributions before the cutoff if
+    /// they were counted ([`Faucet::prior_activity`]), meets
+    /// `min_prior_contributions`: true when they were not counted.
+    fn prior_active(&self, prior: Option<u64>) -> bool {
+        match (&self.min_prior, prior) {
+            (Some(minimum), Some(count)) => count >= minimum.least,
+            _ => true,
+        }
+    }
+
+    /// The numbers its gate reads, of `account` and its contributions
+    /// before the cutoff `prior`, each `None` where it was not read.
+    fn gate_numbers(
+        &self,
+        account: &Account,
+        prior: Option<u64>,
+    ) -> Vec<(&'static Scale, Option<u64>)> {
+        self.gate
+            .iter()
+            .map(|scale| {
+                let value = match scale.number {
+                    GateNumber::PriorContributions => prior,
+                    GateNumber::Followers => account.followers,
+                    GateNumber::Posts => account.posts,
+                };
+                (scale, value)
+            })
+            .collect()
     }
 }
 
@@ -491,8 +537,10 @@ impl Started {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The account's token requests are on record: `POST /tokens` answers
-    /// them. `provider` is the login's, which the app's requests depend on.
-    Issued { provider: &'static str },
+    /// them. `provider` is the login's, which the app's requests depend on;
+    /// `new` whether this sign-in enrolled the account, not one already
+    /// enrolled with the same requests.
+    Issued { provider: &'static str, new: bool },
     /// This account is enrolled with another wallet.
     Claimed,
     /// Every place in the campaign is taken.
@@ -1337,7 +1385,7 @@ struct StatusBody {
 
 /// How sign-ins have ended at one provider, counted at the callback of
 /// both a campaign's and a names service's sign-in.
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct SignInCount {
     /// The provider verified the account, whatever the campaign or names
     /// service then answered.
@@ -1357,6 +1405,199 @@ struct SignInCount {
     young: u64,
     /// When the latest `verified` was, in Unix seconds.
     last_verified: Option<u64>,
+    /// Campaign sign-ins by bucket of each number the provider's gate
+    /// reads, as the sign-in record logs them: those past the gate and
+    /// those turned away as `inactive`, each where the number was read.
+    #[serde(skip_serializing_if = "Activity::is_empty")]
+    activity: Activity,
+}
+
+/// A number a campaign's activity gate reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateNumber {
+    /// GitHub contributions dated before the cutoff (`min_prior_contributions`).
+    PriorContributions,
+    /// X followers (`min_followers`).
+    Followers,
+    /// X posts (`min_posts`).
+    Posts,
+}
+
+/// The buckets a [`GateNumber`] is counted in: each by its lowest value
+/// and its label, ascending from 0, the last open-ended.
+#[derive(Debug)]
+struct Scale {
+    number: GateNumber,
+    /// Its key in the sign-in record and in `/status`.
+    name: &'static str,
+    buckets: &'static [(u64, &'static str)],
+}
+
+impl Scale {
+    /// The index of the bucket `value` falls in.
+    fn bucket(&self, value: u64) -> usize {
+        self.buckets
+            .iter()
+            .rposition(|(lowest, _)| value >= *lowest)
+            .unwrap_or(0)
+    }
+}
+
+const PRIOR_CONTRIBUTIONS: Scale = Scale {
+    number: GateNumber::PriorContributions,
+    name: "prior_contributions",
+    buckets: &[
+        (0, "0"),
+        (1, "1"),
+        (2, "2-4"),
+        (5, "5-9"),
+        (10, "10-19"),
+        (20, "20-29"),
+        (30, "30-49"),
+        (50, "50-99"),
+        (100, "100+"),
+    ],
+};
+
+const FOLLOWERS: Scale = Scale {
+    number: GateNumber::Followers,
+    name: "followers",
+    buckets: &[
+        (0, "0-9"),
+        (10, "10-19"),
+        (20, "20-49"),
+        (50, "50-99"),
+        (100, "100-199"),
+        (200, "200-499"),
+        (500, "500+"),
+    ],
+};
+
+const POSTS: Scale = Scale {
+    number: GateNumber::Posts,
+    name: "posts",
+    buckets: &[
+        (0, "0-4"),
+        (5, "5-9"),
+        (10, "10-19"),
+        (20, "20-49"),
+        (50, "50-99"),
+        (100, "100+"),
+    ],
+};
+
+/// How a campaign sign-in the provider verified fared at the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Old and active enough: the campaign then answered, or failed to
+    /// write the enrolment record.
+    Passed,
+    /// Turned away as `inactive`.
+    Inactive,
+    /// Turned away as `young`.
+    Young,
+}
+
+/// Sign-ins counted in the buckets of one [`Scale`]; serialized as
+/// `{ label: count }` in the scale's order.
+#[derive(Clone)]
+struct Tally {
+    scale: &'static Scale,
+    counts: Vec<u64>,
+}
+
+impl Tally {
+    fn new(scale: &'static Scale) -> Self {
+        Self {
+            scale,
+            counts: vec![0; scale.buckets.len()],
+        }
+    }
+}
+
+impl Serialize for Tally {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.counts.len()))?;
+        for ((_, label), count) in self.scale.buckets.iter().zip(&self.counts) {
+            map.serialize_entry(label, count)?;
+        }
+        map.end()
+    }
+}
+
+/// [`SignInCount::activity`]: for sign-ins past the gate (`passed`, also
+/// those whose enrolment record then could not be written) and turned away
+/// as `inactive`, a [`Tally`] by the name of each number the gate reads.
+/// Young sign-ins are not counted: the cutoff, not activity, turned them
+/// away. Together the two show where a minimum lies to within a bucket.
+#[derive(Clone, Default, Serialize)]
+struct Activity {
+    passed: BTreeMap<&'static str, Tally>,
+    inactive: BTreeMap<&'static str, Tally>,
+}
+
+impl Activity {
+    fn new(gate: &'static [Scale]) -> Self {
+        let tallies = || {
+            gate.iter()
+                .map(|scale| (scale.name, Tally::new(scale)))
+                .collect()
+        };
+        Self {
+            passed: tallies(),
+            inactive: tallies(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.passed.is_empty() && self.inactive.is_empty()
+    }
+
+    /// Count a sign-in the `gate` answered, in the bucket of each of
+    /// `numbers` that was read.
+    fn add(&mut self, gate: Gate, numbers: &[(&'static Scale, Option<u64>)]) {
+        let tallies = match gate {
+            Gate::Passed => &mut self.passed,
+            Gate::Inactive => &mut self.inactive,
+            Gate::Young => return,
+        };
+        for (scale, value) in numbers {
+            if let (Some(value), Some(tally)) = (value, tallies.get_mut(scale.name)) {
+                tally.counts[scale.bucket(*value)] += 1;
+            }
+        }
+    }
+}
+
+/// The sign-in record of a campaign sign-in at `provider` the `gate`
+/// answered ([`Faucet::record_sign_in`]): `sign-in record provider=<name>
+/// outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM|->`
+/// and then `<number>=<count|->` for each of `numbers`, `-` where a value
+/// is not known. It names no account.
+fn sign_in_record(
+    provider: &str,
+    gate: Gate,
+    new: Option<bool>,
+    created: Option<u32>,
+    numbers: &[(&'static Scale, Option<u64>)],
+) -> String {
+    let outcome = match gate {
+        Gate::Passed => "verified",
+        Gate::Inactive => "inactive",
+        Gate::Young => "young",
+    };
+    let new = new.map_or("-", |new| if new { "true" } else { "false" });
+    let created = created.map_or("-".into(), |day| date_of_day(day)[..7].to_owned());
+    let mut line =
+        format!("sign-in record provider={provider} outcome={outcome} new={new} created={created}");
+    for (scale, value) in numbers {
+        match value {
+            Some(value) => line.push_str(&format!(" {}={value}", scale.name)),
+            None => line.push_str(&format!(" {}=-", scale.name)),
+        }
+    }
+    line
 }
 
 /// Sign-ins by provider, kept in memory only, so that a monitor reading
@@ -1368,13 +1609,21 @@ struct SignIns {
 }
 
 impl SignIns {
-    fn new(providers: impl IntoIterator<Item = &'static str>) -> Self {
+    /// Counters for each of `providers`, by name, with the numbers its
+    /// campaign gate reads.
+    fn new(providers: impl IntoIterator<Item = (&'static str, &'static [Scale])>) -> Self {
         Self {
             since: now(),
             counts: std::sync::Mutex::new(
                 providers
                     .into_iter()
-                    .map(|name| (name, SignInCount::default()))
+                    .map(|(name, gate)| {
+                        let count = SignInCount {
+                            activity: Activity::new(gate),
+                            ..SignInCount::default()
+                        };
+                        (name, count)
+                    })
                     .collect(),
             ),
         }
@@ -2010,7 +2259,7 @@ impl Faucet {
             issuer_name: issuer_name.to_owned(),
             names_origin: glass_wallet::names::service_origin(url),
             logins: Default::default(),
-            sign_ins: SignIns::new(providers.iter().map(|p| p.name)),
+            sign_ins: SignIns::new(providers.iter().map(|p| (p.name, p.gate))),
             providers,
             cutoff,
             // The token and user-info calls follow no redirect, as the
@@ -2070,7 +2319,7 @@ impl Faucet {
         let mut url = self.app.clone();
         url.query_pairs_mut().append_pair("faucet", outcome.code());
         match outcome {
-            Outcome::Issued { provider } => {
+            Outcome::Issued { provider, .. } => {
                 url.query_pairs_mut().append_pair("provider", provider);
             }
             Outcome::Young => {
@@ -2493,14 +2742,18 @@ impl Faucet {
         };
         // GitHub's contributions before the cutoff are read with the user's
         // own token, after the user info; a count the faucet cannot read
-        // fails the sign-in alike.
-        let active = match (&account, active) {
-            (Ok((account, token)), Some(true)) => self
-                .prior_activity(provider, account, token, first)
-                .await
-                .inspect_err(|e| eprintln!("faucet: {} login failed: {e:#}", provider.name))
-                .ok(),
-            _ => active,
+        // fails the sign-in alike. `prior` is that count, when it was read.
+        let (active, prior) = match (&account, active) {
+            (Ok((account, token)), Some(true)) => {
+                match self.prior_activity(provider, account, token, first).await {
+                    Ok(prior) => (Some(provider.prior_active(prior)), prior),
+                    Err(e) => {
+                        eprintln!("faucet: {} login failed: {e:#}", provider.name);
+                        (None, None)
+                    }
+                }
+            }
+            _ => (active, None),
         };
         self.count_sign_in(provider, active.is_some());
         // The token is dropped here: it is never kept.
@@ -2514,18 +2767,21 @@ impl Faucet {
         let Some(active) = active else {
             return (Outcome::Failed, None);
         };
-        self.finish_faucet_for(provider, account, active, requests, first, names)
+        self.finish_faucet_for(provider, account, active, prior, requests, first, names)
             .await
     }
 
     /// [`Self::finish_faucet`] once `provider` has verified `account`,
     /// `active` if it shows the activity the provider's minimums ask
-    /// ([`Provider::active`], [`Self::prior_activity`]).
+    /// ([`Provider::active`], [`Self::prior_activity`]), `prior` its
+    /// contributions before the cutoff if they were counted.
+    #[allow(clippy::too_many_arguments)]
     async fn finish_faucet_for(
         &self,
         provider: &Provider,
         account: Account,
         active: bool,
+        prior: Option<u64>,
         requests: &[u8],
         first: u32,
         names: bool,
@@ -2551,7 +2807,7 @@ impl Faucet {
             _ => None,
         };
         let outcome = self
-            .admit_account(provider, &account, active, requests, first)
+            .admit_account(provider, &account, active, prior, requests, first)
             .await;
         let signed_in = match (service, signed_in) {
             (Some(service), Some(signed_in)) => {
@@ -2568,12 +2824,15 @@ impl Faucet {
     /// little activity for the provider's minimums (not `active`), counted
     /// as `inactive`; or [`Self::admit`]. Nothing is put on record for an
     /// account turned away, and user info without a creation date the
-    /// cutoff needs fails the sign-in.
+    /// cutoff needs fails the sign-in. Every other answer is put in the
+    /// sign-in record ([`Self::record_sign_in`]), with `prior`, the
+    /// account's contributions before the cutoff if they were counted.
     async fn admit_account(
         &self,
         provider: &Provider,
         account: &Account,
         active: bool,
+        prior: Option<u64>,
         requests: &[u8],
         first: u32,
     ) -> Outcome {
@@ -2587,18 +2846,59 @@ impl Faucet {
             };
             if created >= *cutoff {
                 self.sign_ins.count(provider.name, |count| count.young += 1);
+                self.record_sign_in(provider, account, prior, Gate::Young, None);
                 return Outcome::Young;
             }
         }
         if !active {
             self.sign_ins
                 .count(provider.name, |count| count.inactive += 1);
+            self.record_sign_in(provider, account, prior, Gate::Inactive, None);
             return Outcome::Inactive {
                 provider: provider.name,
             };
         }
-        self.admit(provider.name, &account.id, requests, first)
-            .await
+        let outcome = self
+            .admit(provider.name, &account.id, requests, first)
+            .await;
+        let new = match outcome {
+            Outcome::Issued { new, .. } => Some(new),
+            Outcome::Claimed => Some(false),
+            _ => None,
+        };
+        self.record_sign_in(provider, account, prior, Gate::Passed, new);
+        outcome
+    }
+
+    /// Log the sign-in record of a campaign sign-in `provider` verified
+    /// for `account`, past or turned away by the `gate`, and count it in
+    /// `/status`'s buckets of the gate's numbers
+    /// ([`SignInCount::activity`]): what the account looked like at the
+    /// gate, so that the effect of a stricter gate on past sign-ins can be
+    /// told. `new` is whether the sign-in enrolled the account (`false`
+    /// for one enrolled already, with this wallet or another), `None`
+    /// when the campaign enrolled nothing, including when the gate passed
+    /// the account but its enrolment record could not be written. One
+    /// line, `faucet: sign-in record` then `key=value` pairs
+    /// ([`sign_in_record`]), naming no
+    /// account: no id, handle, name, token, wallet or client address, and
+    /// the creation date only to the month.
+    fn record_sign_in(
+        &self,
+        provider: &Provider,
+        account: &Account,
+        prior: Option<u64>,
+        gate: Gate,
+        new: Option<bool>,
+    ) {
+        let numbers = provider.gate_numbers(account, prior);
+        println!(
+            "faucet: {}",
+            sign_in_record(provider.name, gate, new, account.created, &numbers)
+        );
+        self.sign_ins.count(provider.name, |count| {
+            count.activity.add(gate, &numbers);
+        });
     }
 
     /// What every way to join ends in: `requests`, of a sign-in on
@@ -2641,7 +2941,7 @@ impl Faucet {
             .admit(&nullifier, requests, first, allowed, cap)
             .await
         {
-            Ok(Ok(())) => Outcome::Issued { provider },
+            Ok(Ok(new)) => Outcome::Issued { provider, new },
             Ok(Err(Refused::Issued)) => Outcome::Claimed,
             Ok(Err(Refused::Full)) => Outcome::Full,
             Ok(Err(Refused::Later)) => Outcome::Later,
@@ -2684,19 +2984,20 @@ impl Faucet {
     /// account with no creation date or too young (the cutoff answers
     /// those), with no campaign window open for the sign-in (`closed`), and
     /// for an account already enrolled, which is not checked again. `Err`
-    /// when the count cannot be read.
+    /// when the count cannot be read. The count, when it was read, which
+    /// [`Provider::prior_active`] holds to the minimum.
     async fn prior_activity(
         &self,
         provider: &Provider,
         account: &Account,
         token: &AccessToken,
         first: u32,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<u64>> {
         let (Some(minimum), Some((cutoff, _))) = (&provider.min_prior, &self.cutoff) else {
-            return Ok(true);
+            return Ok(None);
         };
         let Some(created) = account.created.filter(|created| created < cutoff) else {
-            return Ok(true);
+            return Ok(None);
         };
         let today = self.clock.today();
         let Some(live) = self
@@ -2704,16 +3005,15 @@ impl Faucet {
             .await
             .filter(|live| live.window.runs(today) && live.window.runs(first))
         else {
-            return Ok(true);
+            return Ok(None);
         };
         let nullifier = tokens::nullifier(&live.secret, provider.name, &account.id);
         if live.issuer.enrolled_as(&nullifier).await {
-            return Ok(true);
+            return Ok(None);
         }
-        let count = self
-            .prior_contributions(&minimum.url, token, created, *cutoff)
-            .await?;
-        Ok(count >= minimum.least)
+        self.prior_contributions(&minimum.url, token, created, *cutoff)
+            .await
+            .map(Some)
     }
 
     /// How many repositories the account of `token`, made on the day
@@ -2821,17 +3121,14 @@ impl Faucet {
             .pointer(provider.display_name)
             .and_then(|name| name.as_str())
             .map(str::to_owned);
-        let count = |minimum: Option<Minimum>| {
-            info.pointer(minimum?.at)
-                .and_then(serde_json::Value::as_u64)
-        };
+        let count = |at: Option<&str>| info.pointer(at?).and_then(serde_json::Value::as_u64);
         let account = Account {
             id,
             created,
             handle,
             name,
-            followers: count(provider.min_followers),
-            posts: count(provider.min_posts),
+            followers: count(provider.followers),
+            posts: count(provider.posts),
         };
         Ok((account, token.access_token().clone()))
     }
@@ -3802,6 +4099,9 @@ fn provider(
         created: defaults.created,
         handle: defaults.handle,
         display_name: defaults.display_name,
+        followers: defaults.followers,
+        posts: defaults.posts,
+        gate: defaults.gate,
         min_followers,
         min_posts,
         min_prior,
@@ -4340,6 +4640,179 @@ mod tests {
             .to_string();
             assert!(refused.starts_with(error), "{refused}");
         }
+    }
+
+    #[test]
+    fn gate_numbers_fall_in_the_bucket_of_their_range() {
+        let label = |scale: &Scale, value: u64| scale.buckets[scale.bucket(value)].1;
+        for (value, expected) in [
+            (0, "0"),
+            (1, "1"),
+            (2, "2-4"),
+            (4, "2-4"),
+            (5, "5-9"),
+            (9, "5-9"),
+            (10, "10-19"),
+            (19, "10-19"),
+            (20, "20-29"),
+            (29, "20-29"),
+            (30, "30-49"),
+            (49, "30-49"),
+            (50, "50-99"),
+            (99, "50-99"),
+            (100, "100+"),
+            (u64::MAX, "100+"),
+        ] {
+            assert_eq!(label(&PRIOR_CONTRIBUTIONS, value), expected, "{value}");
+        }
+        for (value, expected) in [
+            (0, "0-9"),
+            (9, "0-9"),
+            (10, "10-19"),
+            (19, "10-19"),
+            (20, "20-49"),
+            (49, "20-49"),
+            (50, "50-99"),
+            (99, "50-99"),
+            (100, "100-199"),
+            (199, "100-199"),
+            (200, "200-499"),
+            (499, "200-499"),
+            (500, "500+"),
+            (u64::MAX, "500+"),
+        ] {
+            assert_eq!(label(&FOLLOWERS, value), expected, "{value}");
+        }
+        for (value, expected) in [
+            (0, "0-4"),
+            (4, "0-4"),
+            (5, "5-9"),
+            (9, "5-9"),
+            (10, "10-19"),
+            (19, "10-19"),
+            (20, "20-49"),
+            (49, "20-49"),
+            (50, "50-99"),
+            (99, "50-99"),
+            (100, "100+"),
+            (u64::MAX, "100+"),
+        ] {
+            assert_eq!(label(&POSTS, value), expected, "{value}");
+        }
+        // Every scale starts at 0 and rises.
+        for scale in [&PRIOR_CONTRIBUTIONS, &FOLLOWERS, &POSTS] {
+            assert_eq!(scale.buckets[0].0, 0);
+            assert!(scale.buckets.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+    }
+
+    /// The sign-in record names no account: provider, gate outcome,
+    /// whether it enrolled, the creation month and the gate's numbers.
+    #[test]
+    fn the_sign_in_record_is_one_line_naming_no_account() {
+        let created = day_of_date("2021-03-17");
+        let github = [(&PRIOR_CONTRIBUTIONS, Some(14))];
+        assert_eq!(
+            sign_in_record("github", Gate::Passed, Some(true), created, &github),
+            "sign-in record provider=github outcome=verified new=true created=2021-03 \
+             prior_contributions=14"
+        );
+        let x = [(&FOLLOWERS, Some(3)), (&POSTS, None)];
+        assert_eq!(
+            sign_in_record("x", Gate::Inactive, None, created, &x),
+            "sign-in record provider=x outcome=inactive new=- created=2021-03 followers=3 posts=-"
+        );
+        assert_eq!(
+            sign_in_record(
+                "github",
+                Gate::Young,
+                None,
+                None,
+                &[(&PRIOR_CONTRIBUTIONS, None)]
+            ),
+            "sign-in record provider=github outcome=young new=- created=- prior_contributions=-"
+        );
+        assert_eq!(
+            sign_in_record("x", Gate::Passed, Some(false), created, &[]),
+            "sign-in record provider=x outcome=verified new=false created=2021-03"
+        );
+    }
+
+    /// `/status` gives each provider's buckets in order, for sign-ins past
+    /// the gate and turned away as inactive; young ones and numbers not
+    /// read are not counted, and a provider whose gate reads none has no
+    /// `activity`.
+    #[test]
+    fn sign_ins_are_bucketed_by_the_numbers_their_gate_read() {
+        let sign_ins = SignIns::new([
+            ("github", &[PRIOR_CONTRIBUTIONS][..]),
+            ("x", &[FOLLOWERS, POSTS][..]),
+            ("other", &[][..]),
+        ]);
+        let add = |provider, gate, numbers: &[(&'static Scale, Option<u64>)]| {
+            sign_ins.count(provider, |count| count.activity.add(gate, numbers));
+        };
+        add("github", Gate::Passed, &[(&PRIOR_CONTRIBUTIONS, Some(14))]);
+        add("github", Gate::Passed, &[(&PRIOR_CONTRIBUTIONS, None)]);
+        add("github", Gate::Inactive, &[(&PRIOR_CONTRIBUTIONS, Some(0))]);
+        add("github", Gate::Young, &[(&PRIOR_CONTRIBUTIONS, Some(0))]);
+        add(
+            "x",
+            Gate::Inactive,
+            &[(&FOLLOWERS, Some(9)), (&POSTS, Some(300))],
+        );
+        add(
+            "x",
+            Gate::Passed,
+            &[(&FOLLOWERS, Some(1_000)), (&POSTS, None)],
+        );
+        let status = serde_json::to_value(sign_ins.status()).unwrap();
+        let providers = &status["providers"];
+        let github = serde_json::json!({
+            "passed": {"prior_contributions": {
+                "0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 1,
+                "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0,
+            }},
+            "inactive": {"prior_contributions": {
+                "0": 1, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0,
+                "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0,
+            }},
+        });
+        assert_eq!(providers["github"]["activity"], github);
+        assert_eq!(
+            providers["x"]["activity"],
+            serde_json::json!({
+                "passed": {
+                    "followers": {
+                        "0-9": 0, "10-19": 0, "20-49": 0, "50-99": 0,
+                        "100-199": 0, "200-499": 0, "500+": 1,
+                    },
+                    "posts": {"0-4": 0, "5-9": 0, "10-19": 0, "20-49": 0, "50-99": 0, "100+": 0},
+                },
+                "inactive": {
+                    "followers": {
+                        "0-9": 1, "10-19": 0, "20-49": 0, "50-99": 0,
+                        "100-199": 0, "200-499": 0, "500+": 0,
+                    },
+                    "posts": {"0-4": 0, "5-9": 0, "10-19": 0, "20-49": 0, "50-99": 0, "100+": 1},
+                },
+            })
+        );
+        // The buckets are sent in the scale's order, not sorted by label.
+        let sent = serde_json::to_string(&sign_ins.status()).unwrap();
+        assert!(
+            sent.contains(
+                r#""passed":{"prior_contributions":{"0":0,"1":0,"2-4":0,"5-9":0,"10-19":1,"20-29":0,"30-49":0,"50-99":0,"100+":0}}"#
+            ),
+            "{sent}"
+        );
+        // The existing counters are as they were, beside it.
+        assert_eq!(providers["github"]["verified"], 0);
+        assert!(providers["other"].get("activity").is_none());
+        assert_eq!(
+            providers["other"],
+            serde_json::json!({"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null})
+        );
     }
 
     #[test]
@@ -5023,7 +5496,7 @@ mod tests {
         let today = tokens::day_of(now());
         let live = faucet.live(today).await.unwrap();
         let recording = live.issuer.hold().await;
-        let older = faucet.finish_faucet_for(x, account("1"), true, b"requests", today, true);
+        let older = faucet.finish_faucet_for(x, account("1"), true, None, b"requests", today, true);
         let mut older = std::pin::pin!(older);
         let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(older.as_mut().poll(cx)));
         assert!(polled.await.is_pending());

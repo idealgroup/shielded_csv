@@ -718,9 +718,10 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
         (days[0].day, days[1].day, days[12].day),
         (FIRST, today + 1, today + 12)
     );
+    let unread = serde_json::json!({"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}});
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null}}}})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null, "activity": {"passed": unread, "inactive": unread}}}}})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -1377,7 +1378,7 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     assert_eq!(
         status["providers"],
         serde_json::json!({
-            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null}
+            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null, "activity": {"passed": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}}, "inactive": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}}}}
         })
     );
 
@@ -1503,6 +1504,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         async move {
             let mut github = browser.status().await["sign_ins"]["providers"]["github"].clone();
             github.as_object_mut().unwrap().remove("last_verified");
+            github.as_object_mut().unwrap().remove("activity");
             assert_eq!(
                 github,
                 serde_json::json!({"verified": verified, "failed": failed, "denied": 0, "inactive": inactive, "young": young})
@@ -1621,6 +1623,28 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         assert_eq!(asked(user), 1);
     }
     counted(9, 2, 2, 1).await;
+
+    // `/status` buckets the counts read: the two turned away had none, and
+    // the four enrolled one each. No count was read for the sign-ins of an
+    // account enrolled already, the young one, or those that failed.
+    let buckets = |counts: [u64; 9]| {
+        let labels = [
+            "0", "1", "2-4", "5-9", "10-19", "20-29", "30-49", "50-99", "100+",
+        ];
+        let counts: serde_json::Map<_, _> = labels
+            .iter()
+            .zip(counts)
+            .map(|(label, count)| (label.to_string(), count.into()))
+            .collect();
+        serde_json::json!({ "prior_contributions": counts })
+    };
+    assert_eq!(
+        browser.status().await["sign_ins"]["providers"]["github"]["activity"],
+        serde_json::json!({
+            "passed": buckets([0, 4, 0, 0, 0, 0, 0, 0, 0]),
+            "inactive": buckets([2, 0, 0, 0, 0, 0, 0, 0, 0]),
+        })
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

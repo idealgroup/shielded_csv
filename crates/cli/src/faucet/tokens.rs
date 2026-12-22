@@ -409,7 +409,8 @@ impl Issuer {
 
     /// Put `requests`, of a sign-in on `start`, on record for the account
     /// behind `nullifier`: written out before it counts, so a restart
-    /// cannot let the account join again with another wallet.
+    /// cannot let the account join again with another wallet. Whether the
+    /// account is newly enrolled, not already with the same requests.
     pub async fn admit(
         &self,
         nullifier: &str,
@@ -417,10 +418,10 @@ impl Issuer {
         start: u32,
         allowed: u32,
         cap: u32,
-    ) -> anyhow::Result<Result<(), Refused>> {
+    ) -> anyhow::Result<Result<bool, Refused>> {
         let mut issued = self.issued.lock().await;
         match issued.admit(nullifier, requests, start, allowed, cap) {
-            Ok(false) => Ok(Ok(())),
+            Ok(false) => Ok(Ok(false)),
             Err(refused) => Ok(Err(refused)),
             Ok(true) => {
                 let saved = async {
@@ -436,7 +437,7 @@ impl Issuer {
                     issued.forget(nullifier);
                     return Err(e.context("recording an issuance"));
                 }
-                Ok(Ok(()))
+                Ok(Ok(true))
             }
         }
     }
@@ -1086,7 +1087,15 @@ mod tests {
                 .admit("account", &asked, first, ANYONE, ANYONE)
                 .await
                 .unwrap(),
-            Ok(())
+            Ok(true)
+        );
+        // The same requests again: let through, not newly enrolled.
+        assert_eq!(
+            issuer
+                .admit("account", &asked, first, ANYONE, ANYONE)
+                .await
+                .unwrap(),
+            Ok(false)
         );
         let (start, responses) = issuer.sign(&secret, &all, &CAMPAIGN).await.unwrap();
         assert_eq!(start, first);
@@ -1203,7 +1212,7 @@ mod tests {
                 .admit("account", &asked, last, ANYONE, ANYONE)
                 .await
                 .unwrap(),
-            Ok(())
+            Ok(true)
         );
         let all = requests(&wallet, ISSUER, "x", &keys(&secret, &CAMPAIGN)).unwrap();
         let (start, responses) = issuer.sign(&secret, &all, &CAMPAIGN).await.unwrap();
@@ -1227,7 +1236,7 @@ mod tests {
                     .admit(&account, &asked, TODAY, ANYONE, ANYONE)
                     .await
                     .unwrap(),
-                Ok(())
+                Ok(true)
             );
             let (_, responses) = issuer.sign(&secret, &asked, &CAMPAIGN).await.unwrap();
             let mine = tokens(&wallet, ISSUER, "x", &days, &responses).unwrap();
@@ -1468,7 +1477,7 @@ mod tests {
                 .admit(&account, b"requests", TODAY, ANYONE, ANYONE)
                 .await
                 .unwrap(),
-            Ok(())
+            Ok(true)
         );
         drop(issuer);
         let written = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();

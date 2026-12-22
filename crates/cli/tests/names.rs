@@ -441,6 +441,7 @@ impl Browser {
             .unwrap();
         let mut x = status["sign_ins"]["providers"]["x"].clone();
         x.as_object_mut().unwrap().remove("last_verified");
+        x.as_object_mut().unwrap().remove("activity");
         x
     }
 
@@ -1115,6 +1116,37 @@ async fn campaign_sign_ins_need_the_activity_x_minimums_ask_and_names_sign_ins_d
     assert_eq!(id_of(&back), "63");
     assert!(!code_of(&back).is_empty());
     assert_eq!(browser.x_sign_ins().await, counted(9, 1, 6));
+    // `/status` buckets the counts of the campaign sign-ins: the six turned
+    // away, at (10, 4), (9, 5) and (0, 0) twice each, and the two enrolled,
+    // at (10, 5) and (5 000, 20 000). The names sign-in is not counted.
+    let status: serde_json::Value = browser
+        .http
+        .get(format!("{}/status", browser.faucet))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["sign_ins"]["providers"]["x"]["activity"],
+        serde_json::json!({
+            "passed": {
+                "followers": {
+                    "0-9": 0, "10-19": 1, "20-49": 0, "50-99": 0,
+                    "100-199": 0, "200-499": 0, "500+": 1,
+                },
+                "posts": {"0-4": 0, "5-9": 1, "10-19": 0, "20-49": 0, "50-99": 0, "100+": 1},
+            },
+            "inactive": {
+                "followers": {
+                    "0-9": 4, "10-19": 2, "20-49": 0, "50-99": 0,
+                    "100-199": 0, "200-499": 0, "500+": 0,
+                },
+                "posts": {"0-4": 4, "5-9": 2, "10-19": 0, "20-49": 0, "50-99": 0, "100+": 0},
+            },
+        })
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
