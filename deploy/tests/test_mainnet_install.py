@@ -175,7 +175,9 @@ case ${0##*/} in
       http://127.0.0.3:9561/lightning/status)
         [[ $* == *%{http_code}* ]] || exit 2
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo 503; else echo 200; fi ;;
-      http://127.0.0.3:9550/network.json) cat "$HOST/opt/glass-mainnet/app/dist/network.json" ;;
+      http://127.0.0.3:9550/network.json)
+        [[ -z ${FAIL_APP:-} ]] || exit 22
+        cat "$HOST/opt/glass-mainnet/app/dist/network.json" ;;
       http://127.0.0.3:9540/status) echo '{"providers":["github","x"]}' ;;
       http://127.0.0.3:9561/bridge/status)
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo "${PAYOUTS_CLOSED}"
@@ -260,11 +262,23 @@ class MainnetInstall(unittest.TestCase):
             'open(os.environ["HOST"] + "/key-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
             'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
         # Public proof file installation is exercised separately with a fake CLI.
-        (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
+        # Here it records what it was asked to check.
+        (self.stage / 'morps-release.py').write_text(
+            'import os, sys\nassert sys.argv[1] == "install"\n'
+            'open(os.environ["HOST"] + "/morps-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n')
         self.render('deferred')
         (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
+        self.pack()
+
+    def pack(self, files=None):
+        """The app archive: the host's dist, plus `files` beside it."""
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
-            archive.add(dist, arcname='dist')
+            archive.add(self.host / 'dist', arcname='dist')
+            for name, text in (files or {}).items():
+                path = self.host / 'app-files' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                archive.add(path, arcname=name)
 
     def render(self, mode, github='github'):
         network = self.host / 'dist/network.json'
@@ -300,8 +314,9 @@ class MainnetInstall(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr + self.calls.read_text())
             self.result = outcome.read_text()
-            self.assertIn(self.result, ('first\n', 'cutover\n', 'activation\n', 'routine\n'))
+            self.assertIn(self.result, ('first\n', 'cutover\n', 'activation\n', 'routine\n', 'web\n'))
             self.result = self.result.strip()
+        self.stdout = result.stdout
         return result.stderr
 
     def unchanged(self):
@@ -1026,6 +1041,152 @@ class MainnetInstall(unittest.TestCase):
         self.assertIn('Check glass-mainnet-payouts',
                       self.deploy(refuse=True, PAYOUTS_CLOSED=json.dumps({'bridge': '33' * 32, 'min_value': 1})))
         self.deploy()
+
+    APP_FILES = {'server.js': 'server', 'node_modules/pkg/dist/index.js': 'module'}
+
+    def launch_public(self):
+        """A launched, public host whose app holds APP_FILES beside dist."""
+        self.pack(self.APP_FILES)
+        self.launch_deferred()
+        self.app = self.host / 'opt/glass-mainnet/app'
+
+    def snapshot(self):
+        """Everything a web release may not change, and the installed app."""
+        paths = [self.binary, self.etc / CONFIG, self.site, self.mode, self.record,
+                 self.etc / 'ingress-mainnet', self.etc / 'sdk-mainnet-builds',
+                 *(self.host / 'etc/systemd/system').iterdir(),
+                 # Beside the scripts Python may leave its bytecode cache.
+                 *(path for path in (self.host / 'usr/local/lib/glass-mainnet').iterdir() if path.is_file()),
+                 *(path for path in self.app.rglob('*') if path.is_file())]
+        return {path: path.read_bytes() for path in paths}
+
+    def no_service_calls(self):
+        # The only host commands recorded besides systemctl are syncs.
+        self.assertEqual([call for call in self.calls.read_text().splitlines()
+                          if not call.startswith('sync ')], [])
+
+    def test_a_web_release_replaces_dist_alone_without_touching_a_service(self):
+        self.launch_public()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        # A native build that differs is neither run nor installed.
+        (self.stage / 'glass').write_text('#!/bin/sh\nexit 9\n')
+        before = self.snapshot()
+        self.deploy(first='web')
+        self.assertEqual(self.result, 'web')
+        self.no_service_calls()
+        self.assertEqual((self.app / 'dist/index.html').read_text(), 'new page')
+        # The new SDK module passed the payout check, and the new files were
+        # flushed, before the exchange.
+        self.assertEqual((self.host / 'payout-checks').read_text().splitlines()[-1], 'upgrade')
+        flush, exchange = self.calls.read_text().splitlines()
+        self.assertRegex(flush, r'^sync -f \S+/app/dist$')
+        self.assertTrue(exchange.endswith(f' {self.app}'), exchange)
+        after = self.snapshot()
+        self.assertEqual({path: data for path, data in after.items() if 'dist' not in path.relative_to(self.host).parts},
+                         {path: data for path, data in before.items() if 'dist' not in path.relative_to(self.host).parts})
+        self.assertEqual(after[self.app / 'node_modules/pkg/dist/index.js'], b'module')
+        self.assertIn('differs from the installed one, which stays in service', self.stdout)
+        # The installed binary and config check the app's MORPS key file.
+        self.assertEqual((self.host / 'morps-checks').read_text().splitlines()[-1],
+                         f'install {self.binary} {self.etc / CONFIG} {self.stage}/app.tar.gz')
+        # The replaced files leave with the release directory.
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+        self.assertEqual((self.etc / 'sdk-mainnet-builds').read_text(), 'abc\n')
+        # An unchanged native build is reported as such.
+        shutil.copy(self.binary, self.stage / 'glass')
+        self.deploy(first='web')
+        self.assertIn('matches the installed one', self.stdout)
+        self.no_service_calls()
+
+    def test_a_web_release_refuses_anything_beyond_the_static_files(self):
+        self.launch_public()
+        before = self.snapshot()
+        staged = lambda name: self.stage / name
+        lib = self.host / 'usr/local/lib/glass-mainnet'
+        for path in (self.config, staged('site.caddy'), staged('glass-mainnet-app.service'),
+                     staged('glasscoins-node-mainnet.service'), staged('glass-mainnet-ip-intel.timer'),
+                     staged('payouts.mjs'), staged('ingress-state.py'), staged('check-faucet-records.py'),
+                     self.app / 'withdrawals', lib / 'bitcoin-metrics.py'):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n# changed\n')
+                self.assertIn('more than web files', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+                path.write_bytes(original)
+        for files in ({**self.APP_FILES, 'server.js': 'changed'},
+                      {**self.APP_FILES, 'node_modules/pkg/dist/index.js': 'changed'},
+                      {**self.APP_FILES, 'extra.js': 'new'}, {'server.js': 'server'}):
+            with self.subTest(files=files):
+                self.pack(files)
+                self.assertIn('more than web files', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        self.pack(self.APP_FILES)
+        self.deploy(first='web')
+
+    def test_a_web_release_needs_this_installed_public_network(self):
+        self.assertIn('installed network', self.deploy(first='web', refuse=True))
+        self.no_service_calls()
+        self.pack(self.APP_FILES)
+        self.deploy(first=True)
+        self.app = self.host / 'opt/glass-mainnet/app'
+        record = self.etc / 'ingress-mainnet'
+        private = record.read_text()
+        for state in (private, private.replace('private', 'trial', 1), 'public\n'):
+            with self.subTest(state=state[:8]):
+                record.write_text(state)
+                self.assertIn('needs the public site', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+        record.write_text(private)
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        before = self.snapshot()
+        network = self.stage / 'network-id'
+        network.write_text('ef' * 32 + '\n')
+        self.assertIn('Installed network mismatch', self.deploy(first='web', refuse=True))
+        network.write_text(NETWORK + '\n')
+        installed = self.record.read_text()
+        self.record.write_text(installed.replace(NETWORK, 'ef' * 32))
+        self.assertIn('Installed network mismatch', self.deploy(first='web', refuse=True))
+        self.record.write_text(installed)
+        (self.stage / 'release.id').write_text('abc web\n')
+        self.assertIn('release commit and mode', self.deploy(first='web', refuse=True))
+        self.release(COMMIT)
+        self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        # A host from before the ingress record serves its legacy public site.
+        public = record.read_bytes()
+        record.unlink()
+        self.deploy(first='web')
+        self.site.write_text(MAINTENANCE)
+        self.assertIn('legacy public site', self.deploy(first='web', refuse=True))
+        record.write_bytes(public)
+
+    def test_a_web_release_whose_sdk_module_fails_the_payout_check_changes_nothing(self):
+        self.launch_public()
+        before = self.snapshot()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        checks = len((self.host / 'payout-checks').read_text().splitlines())
+        self.assertIn('payout check refused', self.deploy(first='web', refuse=True, FAIL_PAYOUTS='1'))
+        self.assertEqual(len((self.host / 'payout-checks').read_text().splitlines()), checks + 1)
+        self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+
+    def test_a_web_release_the_app_does_not_serve_is_swapped_back(self):
+        self.launch_public()
+        before = self.snapshot()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        self.assertIn('previous files are restored', self.deploy(first='web', refuse=True, FAIL_APP='1'))
+        self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.app / 'dist/index.html').exists())
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+        self.deploy(first='web')
+        self.assertEqual((self.app / 'dist/index.html').read_text(), 'new page')
 
 
 class FaucetRecordCheck(unittest.TestCase):

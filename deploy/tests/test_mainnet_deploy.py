@@ -3,6 +3,7 @@ rendered config with the validator's service key and the required scan start
 height."""
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -129,7 +130,7 @@ class MainnetDeploy(unittest.TestCase):
                 path.write_text('#!/bin/sh\n' + script + '\n')
                 path.chmod(0o755)
             env = {**os.environ, 'PATH': str(tools) + ':' + os.environ['PATH'], 'INPUTS': str(inputs),
-                   'ACCELERATED_X86': 'true', 'GITHUB_SHA': 'a' * 40, 'FIRST_START': 'true',
+                   'ACCELERATED_X86': 'true', 'GITHUB_SHA': 'a' * 40, 'FIRST_START': 'true', 'WEB_ONLY': 'false',
                    'GITHUB_OUTPUT': str(root / 'output')}
             subprocess.run(['/bin/bash', ROOT / 'deploy/mainnet/build-native.sh'], cwd=root, env=env,
                            check=True)
@@ -146,6 +147,22 @@ class MainnetDeploy(unittest.TestCase):
                            check=True)
             with tarfile.open(inputs / 'release.tar') as release:
                 self.assertEqual(release.extractfile('glass').read(), selected)
+                self.assertEqual(release.extractfile('release.id').read(), b'a' * 40 + b' true\n')
+            # The mode the host approval names; a web-only first start is refused.
+            for first, web, mode in [('false', 'true', 'web'), ('false', 'false', 'false'), ('true', 'true', None)]:
+                with self.subTest(first=first, web=web):
+                    shutil.rmtree(inputs / 'release')
+                    (inputs / 'release.tar').unlink(missing_ok=True)
+                    (root / 'output').write_text('')
+                    result = subprocess.run(['/bin/bash', ROOT / 'deploy/mainnet/package-release.sh'], cwd=root,
+                                            env={**env, 'FIRST_START': first, 'WEB_ONLY': web})
+                    self.assertEqual(result.returncode == 0, mode is not None)
+                    if mode is None:
+                        self.assertFalse((inputs / 'release.tar').exists())
+                        continue
+                    with tarfile.open(inputs / 'release.tar') as release:
+                        self.assertEqual(release.extractfile('release.id').read(), f'{"a" * 40} {mode}\n'.encode())
+                    self.assertIn(f'release_mode={mode}\n', (root / 'output').read_text())
 
     def test_no_host_is_named_in_the_repository(self):
         source = WORKFLOW.read_text()
