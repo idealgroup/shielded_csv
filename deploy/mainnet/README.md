@@ -710,7 +710,21 @@ which asks bitcoind a fixed set of read-only questions with its cookie on
 `127.0.0.3:9580`. Caddy forwards `/monitor/bitcoin` to it from the
 addresses in `MAINNET_MONITOR_SOURCE_IPS` only, answering 404 to every
 other. The deploy checks that its runner gets that 404. See
-[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics). Changes to the monitor
+[Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics).
+
+The same service reports this host's own health, which no public health
+URL shows, also while bitcoind cannot be read (its 503 carries it): the
+root filesystem's free and total bytes, and the names of the network's
+units systemd holds as failed (any `glass-mainnet-*` unit and
+`glasscoins-node-mainnet.service`, so the ip-intel timer and service,
+payouts and the ingress rollback unit too). The monitor alerts on a disk
+below `MONITOR_MIN_DISK_FREE_PERCENT` free (`disk`) and on any failed unit
+(`units`), and on either fact the host could not read, so the
+`systemctl --failed` and `df -h` checks before an upgrade can be read
+from the monitor instead of over SSH. An inactive oneshot (ip-intel between
+runs, the ingress rollback after boot) is not failed. To list units the
+metrics unit may open Unix sockets (systemctl asks systemd over D-Bus); its
+IP rules still keep it on the loopback. Changes to the monitor
 on `main` deploy its timer to the staging host after the one-time setup in
 the [monitor deployment guide][monitor-guide]. The node release adds
 `publication` to the explorer's `/status`, which enables the validator and

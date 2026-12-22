@@ -45,6 +45,17 @@ class Fake:
         self.chain = 'main'
         self.no_wallet = False      # the DA watch wallet is not loaded
         self.confirmed, self.pending = 2_000_000, 0
+        # The host's own facts in the metrics: its root filesystem's free and
+        # total bytes and its failed units; None with an error: unreadable.
+        # host False: a host released before it reports them.
+        self.host = True
+        self.disk = {'free': 120 * 2 ** 30, 'total': 160 * 2 ** 30}
+        self.disk_error = None
+        self.failed_units = []
+        self.units_error = None
+        # bitcoind cannot be read: the metrics answer 503 with `error` and
+        # the host's facts (only `error` with host False).
+        self.bitcoind_down = False
         self.scanned = 100
         self.sequencing = 'validator'
         self.queued = 0
@@ -54,6 +65,7 @@ class Fake:
         self.short = set()          # paths whose answer stops short of its length
         self.drip = set()           # paths answering a byte every 0.1 s
         self.raw = {}               # '/x/status', '/x/pending' or '/m/bitcoin' -> answer
+        self.raw_503 = {}           # path -> the body of a 503 it answers
         self.blocks_requests = 0    # /x/blocks requests, which the monitor never makes
         self.hook_status = 200
         self.hook_hang = None       # an Event: a POST arriving sets hook_reached, then waits on it
@@ -172,6 +184,8 @@ def handler(fake):
                 return self.answer(200, b'OK')
             if path == '/x/blocks':
                 fake.blocks_requests += 1
+            if path in fake.raw_503:
+                return self.answer(503, fake.raw_503[path])
             if path in fake.raw:
                 return self.answer(200, fake.raw[path])
             if path == '/m/bitcoin':
@@ -179,11 +193,21 @@ def handler(fake):
                             'listunspent: Requested wallet does not exist or is not loaded'}
                            if fake.no_wallet else
                            {'da_balance': {'confirmed': fake.confirmed, 'pending': fake.pending}})
+                host = {}
+                if fake.host:
+                    host = {'disk': fake.disk, 'failed_units': fake.failed_units}
+                    if fake.disk_error is not None:
+                        host['disk_error'] = fake.disk_error
+                    if fake.units_error is not None:
+                        host['units_error'] = fake.units_error
+                if fake.bitcoind_down:
+                    return self.answer(503, {'error': 'bitcoind unreadable: getblockchaininfo: '
+                                                      'Loading block index...', **host})
                 return self.answer(200, {
                     'chain': fake.chain, 'blocks': fake.tip,
                     'headers': fake.tip if fake.headers is None else fake.headers,
                     'initial_block_download': fake.ibd,
-                    'tip_time': int(time.time()) - fake.tip_age, **balance})
+                    'tip_time': int(time.time()) - fake.tip_age, **balance, **host})
             if path == '/x/status':
                 return self.answer(200, {'marker': 'ab', 'scanned_height': fake.scanned,
                                          'shielded_blocks': len(fake.blocks), 'publisher': True,
@@ -339,7 +363,7 @@ class MainnetMonitor(unittest.TestCase):
         result = self.run_monitor()
         self.assertEqual(self.fake.posts, [])
         self.assertNotIn('FAIL', result.stdout)
-        for key in ['endpoint', 'bitcoind', 'balance', 'explorer', 'scan lag', 'sequencing',
+        for key in ['endpoint', 'bitcoind', 'balance', 'disk', 'units', 'explorer', 'scan lag', 'sequencing',
                     'validator', 'unconfirmed', 'admission', 'welcome caps', 'welcome network']:
             self.assertIn(f'ok   {key}', result.stdout)
         for provider in ['github', 'x']:
@@ -448,6 +472,171 @@ class MainnetMonitor(unittest.TestCase):
         text = self.sent()
         self.assertIn('RESOLVED balance', text)
         self.assertIn('RESOLVED scan lag', text)
+
+    def test_a_nearly_full_disk_alerts_and_resolves(self):
+        self.fake.disk = {'free': 20 * 2 ** 30, 'total': 160 * 2 ** 30}
+        text = self.sent()
+        self.assertIn("ALERT disk: the mainnet host's root filesystem has 20.0 GiB free of 160.0 GiB "
+                      '(12%; alert at 15%)', text)
+        self.assertNotIn('ALERT units', text)
+        self.assertNotIn('ALERT bitcoind', text)
+        # The public history keeps the reading, not the threshold.
+        row = json.loads((self.state / 'history.jsonl').read_text().splitlines()[-1])
+        self.assertIn('(12%)', row['checks']['disk'])
+        self.assertNotIn('alert at', row['checks']['disk'])
+        # Exactly the threshold's share free is enough.
+        self.fake.disk = {'free': 24 * 2 ** 30, 'total': 160 * 2 ** 30}
+        self.assertIn('RESOLVED disk', self.sent())
+        self.assertIn('ALERT disk', self.sent(MONITOR_MIN_DISK_FREE_PERCENT='16'))
+
+    def test_a_failed_unit_alerts_and_resolves(self):
+        self.fake.failed_units = ['glass-mainnet-payouts.service', 'glass-mainnet-ip-intel.service']
+        text = self.sent()
+        self.assertIn('ALERT units: systemd on the mainnet host holds 2 units of the network as failed: '
+                      'glass-mainnet-ip-intel.service, glass-mainnet-payouts.service.', text)
+        self.assertNotIn('ALERT disk', text)
+        self.fake.failed_units = ['glass-mainnet-ingress-rollback.service']
+        self.assertIn('STILL FAILING units: systemd on the mainnet host holds 1 unit of the network as '
+                      'failed: glass-mainnet-ingress-rollback.service.', self.sent(MONITOR_REPEAT_SECONDS='0'))
+        self.fake.failed_units = []
+        self.assertIn('RESOLVED units', self.sent())
+
+    def test_host_facts_the_host_could_not_read_alert_as_unknown(self):
+        self.fake.disk, self.fake.disk_error = None, 'statvfs failed (PermissionError)'
+        self.fake.failed_units = None
+        self.fake.units_error = 'systemctl could not be run (FileNotFoundError)'
+        text = self.sent()
+        self.assertIn("ALERT disk: the mainnet host's root filesystem space is unknown: the host could not "
+                      'read it (statvfs failed (PermissionError))', text)
+        self.assertIn('ALERT units: whether a unit of the mainnet network failed is unknown: the host could '
+                      'not list them (systemctl could not be run (FileNotFoundError))', text)
+        self.assertNotIn('ALERT bitcoind', text)
+        self.assertNotIn('ALERT balance', text)
+
+    def test_host_facts_in_the_wrong_shape_fail_their_check_only(self):
+        good = {'chain': 'main', 'blocks': 100, 'headers': 100, 'initial_block_download': False,
+                'tip_time': int(time.time()), 'da_balance': {'confirmed': 10 ** 7, 'pending': 0},
+                'disk': {'free': 1, 'total': 2}, 'failed_units': []}
+        for key, bad in [('disk', None), ('disk', {'free': 3, 'total': 2}), ('disk', {'free': 0, 'total': 0}),
+                         ('disk', {'free': -1, 'total': 2}), ('disk', [1, 2]),
+                         ('failed_units', None), ('failed_units', 'glass-mainnet-app.service'),
+                         ('failed_units', ['sshd.service']), ('failed_units', ['glass-mainnet-app.service x']),
+                         ('failed_units', ['glass-mainnet-app.service'] * 101)]:
+            self.fake.raw['/m/bitcoin'] = {**good, key: bad}
+            result = self.run_monitor('--dry-run')
+            check = 'disk' if key == 'disk' else 'units'
+            self.assertIn(f'FAIL {check}: bitcoin metrics {self.base}/m/bitcoin give the', result.stdout, bad)
+            self.assertIn('ok   bitcoind', result.stdout, bad)
+            self.assertIn('ok   ' + ('units' if key == 'disk' else 'disk'), result.stdout, bad)
+
+    def test_a_host_released_before_the_host_checks_leaves_them_unjudged(self):
+        self.fake.failed_units = ['glass-mainnet-payouts.service']
+        self.assertIn('ALERT units', self.sent())
+        # An older release on the host gives neither key: no recovery, no
+        # alert, and the run says why.
+        self.fake.host = False
+        self.fake.disk = {'free': 0, 'total': 1}
+        self.assertIsNone(self.sent(MONITOR_REPEAT_SECONDS='0'))
+        result = self.run_monitor('--dry-run')
+        self.assertIn('skip disk: not judged this run: the mainnet host does not report its disk yet',
+                      result.stdout)
+        self.assertIn('skip units: not judged this run: the mainnet host does not report its failed units '
+                      'yet', result.stdout)
+        self.assertIn('ok   bitcoind', result.stdout)
+        self.fake.host = True
+        self.fake.failed_units = []
+        text = self.sent()
+        self.assertIn('RESOLVED units', text)
+        self.assertIn('ALERT disk', text)
+
+    def test_unreadable_metrics_judge_no_host_check(self):
+        self.fake.failed_units = ['glass-mainnet-payouts.service']
+        self.assertIn('ALERT units', self.sent())
+        self.fake.failed_units = []
+        self.fake.down.add('m')
+        text = self.sent()
+        self.assertIn('ALERT bitcoind', text)
+        self.assertNotIn('units', text)
+        self.fake.down.clear()
+        self.assertIn('RESOLVED units', self.sent())
+
+    def test_a_503_from_the_metrics_still_judges_the_host_checks(self):
+        # bitcoind is down, and the service's 503 still gives the host's facts.
+        self.fake.bitcoind_down = True
+        self.fake.failed_units = ['glass-mainnet-payouts.service']
+        self.fake.disk = {'free': 20 * 2 ** 30, 'total': 160 * 2 ** 30}
+        text = self.sent()
+        self.assertIn(f'ALERT bitcoind: bitcoin metrics {self.base}/m/bitcoin unreachable: HTTP 503', text)
+        self.assertIn('ALERT units: systemd on the mainnet host holds 1 unit of the network as failed: '
+                      'glass-mainnet-payouts.service.', text)
+        self.assertIn("ALERT disk: the mainnet host's root filesystem has 20.0 GiB free", text)
+        self.assertNotIn('ALERT balance', text)
+        self.assertNotIn('scan lag', text)
+        # Facts the host could not read alert as unknown from a 503 too.
+        self.fake.disk, self.fake.disk_error = None, 'statvfs failed (PermissionError)'
+        result = self.run_monitor('--dry-run')
+        self.assertIn("FAIL disk: the mainnet host's root filesystem space is unknown", result.stdout)
+        # A 503 that lists no failed unit and enough space resolves both.
+        self.fake.disk, self.fake.disk_error = {'free': 120 * 2 ** 30, 'total': 160 * 2 ** 30}, None
+        self.fake.failed_units = []
+        text = self.sent()
+        self.assertIn('RESOLVED units', text)
+        self.assertIn('RESOLVED disk', text)
+        self.assertNotIn('bitcoind', text)
+        self.fake.bitcoind_down = False
+        self.assertIn('RESOLVED bitcoind', self.sent())
+
+    def test_an_older_hosts_503_leaves_the_host_checks_unjudged(self):
+        self.fake.failed_units = ['glass-mainnet-payouts.service']
+        self.assertIn('ALERT units', self.sent())
+        # A host released before the host checks answers its 503 with
+        # `error` alone: neither alert nor recovery.
+        self.fake.host = False
+        self.fake.failed_units = []
+        self.fake.bitcoind_down = True
+        text = self.sent()
+        self.assertIn(f'ALERT bitcoind: bitcoin metrics {self.base}/m/bitcoin unreachable: HTTP 503', text)
+        self.assertNotIn('units', text)
+        self.assertNotIn('disk', text)
+        result = self.run_monitor('--dry-run')
+        self.assertIn('skip disk: not judged this run: the mainnet host does not report its disk yet',
+                      result.stdout)
+        self.assertIn('skip units: not judged this run: the mainnet host does not report its failed units '
+                      'yet', result.stdout)
+
+    def test_a_503_body_that_is_not_an_object_judges_no_host_check(self):
+        self.fake.failed_units = ['glass-mainnet-payouts.service']
+        self.assertIn('ALERT units', self.sent())
+        url = f'{self.base}/m/bitcoin'
+        for body in [b'Service Unavailable', b'[]', b'"error"', b'null', b'[' * 30_000 + b']' * 30_000,
+                     b'{"error": "x", "failed_units": []}' + b' ' * (64 * 1024)]:
+            self.fake.raw_503['/m/bitcoin'] = body
+            result = self.run_monitor('--dry-run')
+            self.assertIn(f'FAIL bitcoind: bitcoin metrics {url} unreachable: HTTP 503', result.stdout, body[:40])
+            self.assertNotIn(' units', result.stdout, body[:40])
+            self.assertNotIn(' disk', result.stdout, body[:40])
+        # A 503 cut short of its length gives no facts either.
+        self.fake.raw_503.clear()
+        self.fake.bitcoind_down = True
+        self.fake.failed_units = []
+        self.fake.short = {'/m/bitcoin'}
+        text = self.sent()
+        self.assertIn(f'ALERT bitcoind: bitcoin metrics {url} unreachable: HTTP 503', text)
+        self.assertNotIn('units', text)
+        # Read whole, the same answer resolves the unit.
+        self.fake.short = set()
+        self.assertIn('RESOLVED units', self.sent())
+
+    def test_the_disk_threshold_0_turns_the_check_off(self):
+        self.fake.disk = {'free': 1, 'total': 100}
+        self.assertIn('ALERT disk', self.sent())
+        result = self.run_monitor(MONITOR_MIN_DISK_FREE_PERCENT='0')
+        self.assertNotIn(' disk', result.stdout)
+        self.assertEqual(len(self.fake.posts), 1, 'turning it off drops its record without a message')
+        self.assertNotIn('"disk"', (self.state / 'state.json').read_text())
+        self.assertIn('ok   units', result.stdout)
+        result = self.run_monitor(code=2, MONITOR_MIN_DISK_FREE_PERCENT='101')
+        self.assertIn('MONITOR_MIN_DISK_FREE_PERCENT must be at most 100', result.stderr)
 
     def test_metrics_in_the_wrong_shape_fail_bitcoind_only(self):
         good = {'chain': 'main', 'blocks': 100, 'headers': 100, 'initial_block_download': False,

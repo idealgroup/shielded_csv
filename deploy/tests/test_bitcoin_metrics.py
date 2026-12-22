@@ -1,5 +1,6 @@
 """deploy/mainnet/bitcoin-metrics.py against a fake bitcoind JSON-RPC."""
 import base64
+import fnmatch
 import json
 import os
 import re
@@ -21,6 +22,14 @@ SCRIPT = ROOT / 'deploy/mainnet/bitcoin-metrics.py'
 COOKIE = b'__cookie__:not-a-real-secret'
 ADDRESS = 'bc1p' + 'q' * 58      # the publisher's address now
 OLD = 'bc1p' + 'z' * 58          # an earlier DA key's, still in the wallet
+# A stand-in for systemctl: it records its arguments and prints the listing
+# and exits with the status the test leaves beside it.
+SYSTEMCTL = """#!/bin/sh
+here=$(dirname "$0")
+printf '%s\\n' "$@" > "$here/arguments"
+cat "$here/listing"
+exit "$(cat "$here/status")"
+"""
 
 
 class Bitcoind:
@@ -96,10 +105,20 @@ class BitcoinMetrics(unittest.TestCase):
         cookie.write_bytes(COOKIE + b'\n')
         self.address = Path(temporary.name) / 'publisher-address'
         self.address.write_text(ADDRESS + '\n')
+        self.systemctl = Path(temporary.name) / 'systemctl'
+        self.systemctl.write_text(SYSTEMCTL)
+        self.systemctl.chmod(0o755)
+        self.listing(b'', 0)
         self.args = ['--wallet', 'glass-coins-watch', '--rpc', f'http://127.0.0.1:{server.server_address[1]}',
-                     '--cookie', str(cookie), '--address-file', str(self.address)]
+                     '--cookie', str(cookie), '--address-file', str(self.address),
+                     '--systemctl', str(self.systemctl), '--disk', temporary.name]
         self.start()
         self.addCleanup(self.stop)
+
+    def listing(self, text, status):
+        """What the stand-in systemctl prints, and its exit status."""
+        self.systemctl.with_name('listing').write_bytes(text)
+        self.systemctl.with_name('status').write_text(str(status))
 
     def start(self):
         port = free_port()
@@ -135,9 +154,14 @@ class BitcoinMetrics(unittest.TestCase):
     def test_metrics_report_the_tip_and_the_da_balance_in_sats(self):
         status, metrics = self.get()
         self.assertEqual(status, 200)
+        disk = metrics.pop('disk')
         self.assertEqual(metrics, {
             'chain': 'main', 'blocks': 880000, 'headers': 880001, 'initial_block_download': False,
-            'tip_time': 1765900000, 'da_balance': {'confirmed': 1_500_000, 'pending': 1}})
+            'tip_time': 1765900000, 'da_balance': {'confirmed': 1_500_000, 'pending': 1},
+            'failed_units': []})
+        self.assertEqual(sorted(disk), ['free', 'total'])
+        self.assertTrue(all(isinstance(value, int) for value in disk.values()))
+        self.assertTrue(0 < disk['free'] <= disk['total'])
         self.assertEqual([(path, method) for path, method, _ in self.fake.calls], [
             ('/', 'getblockchaininfo'), ('/', 'getblockheader'),
             ('/wallet/glass-coins-watch', 'listunspent')])
@@ -245,11 +269,108 @@ class BitcoinMetrics(unittest.TestCase):
         self.assertIn('not loaded', metrics['da_error'])
         self.assertEqual(metrics['blocks'], 880000)
 
+    def test_failed_units_are_listed_by_name_alone(self):
+        self.listing(('glass-mainnet-payouts.service loaded failed failed Shielded CSV mainnet: payouts\n'
+                      '\u25cf glass-mainnet-ip-intel.service loaded failed failed Refresh the lists\n'
+                      'glasscoins-node-mainnet.service loaded failed failed Node\n').encode(), 0)
+        status, metrics = self.get()
+        self.assertEqual(status, 200)
+        self.assertEqual(metrics['failed_units'], ['glass-mainnet-ip-intel.service', 'glass-mainnet-payouts.service',
+                                                   'glasscoins-node-mainnet.service'])
+        self.assertNotIn('units_error', metrics)
+        # Failed units alone, of the network's: what the unit patterns match.
+        arguments = self.systemctl.with_name('arguments').read_text().split('\n')
+        self.assertEqual(arguments[:6], ['list-units', '--state=failed', '--plain', '--no-legend',
+                                         '--no-pager', '--full'])
+        self.assertEqual(arguments[6:-1], ['glass-mainnet-*', 'glasscoins-node-mainnet.service'])
+
+    def test_a_listing_that_cannot_be_read_is_unknown_and_the_chain_stays(self):
+        for text, status, error in [
+                (b'', 1, 'exited with 1'),
+                (b'sshd.service loaded failed failed OpenSSH\n', 0, 'unexpected form'),
+                (b'glass-mainnet-app.service; rm -rf / loaded failed failed\n', 0, 'unexpected form'),
+                (None, 0, 'could not be run')]:
+            if text is None:
+                self.args[self.args.index('--systemctl') + 1] = str(self.systemctl.with_name('missing'))
+            else:
+                self.listing(text, status)
+            self.restart()
+            code, metrics = self.get()
+            self.assertEqual(code, 200, text)
+            self.assertIsNone(metrics['failed_units'], text)
+            self.assertIn(error, metrics['units_error'], text)
+            self.assertNotIn('sshd', json.dumps(metrics))
+            self.assertNotIn('rm -rf', json.dumps(metrics))
+            self.assertEqual(metrics['blocks'], 880000)
+            self.assertEqual(metrics['da_balance'], {'confirmed': 1_500_000, 'pending': 1})
+
+    def test_a_disk_that_cannot_be_measured_is_unknown_and_the_chain_stays(self):
+        self.args[self.args.index('--disk') + 1] = str(self.address.with_name('gone'))
+        self.restart()
+        status, metrics = self.get()
+        self.assertEqual(status, 200)
+        self.assertIsNone(metrics['disk'])
+        self.assertEqual(metrics['disk_error'], 'statvfs failed (FileNotFoundError)')
+        self.assertEqual(metrics['failed_units'], [])
+        self.assertEqual(metrics['blocks'], 880000)
+
+    def test_the_unit_patterns_cover_every_unit_of_the_network(self):
+        # Every unit the mainnet install puts in place, the node's included,
+        # is one the listing asks for and one whose name is passed on; the
+        # monitor accepts the same names.
+        metrics = SCRIPT.read_text()
+        patterns = eval(re.search(r'^UNIT_PATTERNS = (\(.+\))$', metrics, re.M)[1])
+        unit = re.search(r'^UNIT = re\.compile\((r".+")\)$', metrics, re.M)[1]
+        monitor = (ROOT / 'deploy/mainnet-monitor/mainnet-monitor.py').read_text()
+        self.assertEqual(re.search(r'^HOST_UNIT = re\.compile\((r".+")\)$', monitor, re.M)[1], unit)
+        names = [path.name for path in [*(ROOT / 'deploy/mainnet').glob('*.service'),
+                                        *(ROOT / 'deploy/mainnet').glob('*.timer'),
+                                        ROOT / 'deploy/glasscoins-node-mainnet.service']]
+        install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
+        for name in ['glass-mainnet-ip-intel.timer', 'glass-mainnet-ingress-rollback.service',
+                     'glass-mainnet-payouts.service', 'glasscoins-node-mainnet.service']:
+            self.assertIn(name, names)
+        for name in names:
+            self.assertIn(name.rsplit('.', 1)[0], install, name)
+            self.assertTrue(any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns), name)
+            self.assertTrue(re.fullmatch(eval(unit), name), name)
+
+    def test_the_metrics_unit_may_reach_systemd_but_no_network(self):
+        unit = (ROOT / 'deploy/mainnet/glass-mainnet-metrics.service').read_text()
+        self.assertIn('\nRestrictAddressFamilies=AF_INET AF_UNIX\n', unit)
+        self.assertIn('\nIPAddressDeny=any\nIPAddressAllow=localhost\n', unit)
+        self.assertIn('\nProtectSystem=strict\n', unit)
+
     def test_an_unreadable_chain_answers_503(self):
         self.fake.chain_down = True
         status, answer = self.get()
         self.assertEqual(status, 503)
         self.assertIn('Loading block index', answer['error'])
+        self.assertTrue(answer['error'].startswith('bitcoind unreadable: '), answer)
+
+    def test_an_unreadable_chain_still_reports_the_host(self):
+        # A full disk or a failed unit is still reported while bitcoind is down.
+        self.fake.chain_down = True
+        self.listing(b'glass-mainnet-payouts.service loaded failed failed Shielded CSV mainnet: payouts\n', 0)
+        status, answer = self.get()
+        self.assertEqual(status, 503)
+        self.assertEqual(sorted(answer), ['disk', 'error', 'failed_units'])
+        self.assertIn('Loading block index', answer['error'])
+        self.assertEqual(answer['failed_units'], ['glass-mainnet-payouts.service'])
+        disk = answer['disk']
+        self.assertEqual(sorted(disk), ['free', 'total'])
+        self.assertTrue(all(isinstance(value, int) for value in disk.values()))
+        self.assertTrue(0 < disk['free'] <= disk['total'])
+        # Neither fact readable: null with why, and still a 503.
+        self.listing(b'', 1)
+        self.args[self.args.index('--disk') + 1] = str(self.systemctl.with_name('missing'))
+        self.restart()
+        status, answer = self.get()
+        self.assertEqual(status, 503)
+        self.assertIsNone(answer['disk'])
+        self.assertEqual(answer['disk_error'], 'statvfs failed (FileNotFoundError)')
+        self.assertIsNone(answer['failed_units'])
+        self.assertEqual(answer['units_error'], 'systemctl list-units exited with 1')
 
 
 if __name__ == '__main__':

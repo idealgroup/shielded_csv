@@ -18,7 +18,11 @@ RestartSec=5
 # monitor's address only (site.caddy).
 IPAddressDeny=any
 IPAddressAllow=localhost
-RestrictAddressFamilies=AF_INET
+# AF_UNIX for systemctl alone, which lists the network's failed units by
+# asking systemd over the D-Bus system socket (a listing any user may make);
+# the IP rules above still keep it off the network. ProtectSystem=strict
+# leaves the root filesystem's free space as statvfs reports it.
+RestrictAddressFamilies=AF_INET AF_UNIX
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
