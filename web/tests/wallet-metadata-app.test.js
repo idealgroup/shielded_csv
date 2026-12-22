@@ -14,7 +14,7 @@ import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { makeView, requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
-import { FAUCET_AFTER_LINK, RESTORE_SLOW_MS, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
+import { FAUCET_AFTER_LINK, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createScreenHistory } from "../client/src/screen-history.js";
 import { activityTabLabel } from "../client/src/activity-view.js";
@@ -9143,34 +9143,9 @@ test("real App: I didn't link one still recovers the accounts the keyfile saved,
   } finally { await app.close(); }
 });
 
-// An answer the browser cannot save is not swallowed: the question says
-// so and offers Not now, which puts it off for this page while it stays
-// saved as asked, so a reload asks again.
-test("real App: an answer that cannot be saved is shown, and the question can be put off", async () => {
-  const calls = [];
-  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
-  let reloaded = null;
-  try {
-    await app.activate("wallet-a"); await app.emit();
-    app.blockRestoreWrites();
-    await app.click("I didn't link one");
-    assert.match(app.host.textContent, /This browser could not save your answer\. Free some browser storage, then try again\./);
-    assert.ok(askedAboutHandle(app), "still asked");
-    await app.click("Not now");
-    assert.equal(askedAboutHandle(app), false, "put off for this page");
-    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
-    await app.close();
-    app.recover();
-    reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
-    await reloaded.activate("wallet-a"); await reloaded.emit();
-    assert.ok(askedAboutHandle(reloaded), "asked again after a reload");
-  } finally { await reloaded?.close(); }
-});
-
-// An answer whose save waits for its turn in the wallet (the wallet's lock
-// held by work queued before it, as after a restore) is never a dead end:
-// the question says it is saving, and past RESTORE_SLOW_MS offers Not now,
-// which puts it off for this page while the answer still lands.
+// An answer's save is a turn in the wallet's queue, behind work queued
+// before it (the wallet's lock, as after a restore). `transact` here holds
+// the next metadata transaction after `hold` is set until `release`.
 const holdingTransact = () => {
   const turn = { hold: false, release: null };
   turn.transact = (apply) => {
@@ -9181,7 +9156,9 @@ const holdingTransact = () => {
   return turn;
 };
 
-test("real App: an answer waiting for the wallet says it is saving, and offers Not now once it takes a while", async () => {
+// An answer closes the question at once, whatever its save waits behind:
+// the page holds it, and it lands when the wallet's turn comes.
+test("real App: an answer closes the question at once and lands when the wallet's turn comes", async () => {
   const calls = [];
   const turn = holdingTransact();
   const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a"), transact: turn.transact });
@@ -9191,19 +9168,14 @@ test("real App: an answer waiting for the wallet says it is saving, and offers N
     turn.hold = true;
     await app.click("I didn't link one");
     assert.ok(turn.release, "the answer's save waits its turn");
-    assert.match(app.host.querySelector('[role="status"]')?.textContent ?? "", /^Saving your answer…$/, "announced as saving");
-    assert.equal(app.button("I didn't link one").disabled, true);
-    assert.equal(app.button("Find my tips").disabled, true);
-    assert.ok(!app.button("Not now"), "no way out offered at once");
-    await app.emit({ type: "balance_update" }, RESTORE_SLOW_MS + 100);
-    assert.match(app.host.textContent, /The wallet is still busy\. Not now closes this/);
-    assert.equal(app.button("Not now")?.disabled, false, "Not now once it takes a while");
-    assert.equal(app.button("I didn't link one").disabled, true, "the answer is not given twice");
-    await app.click("Not now");
-    assert.equal(askedAboutHandle(app), false, "put off for this page");
+    assert.equal(askedAboutHandle(app), false, "closed at once");
+    assert.ok(!app.host.querySelector('[role="status"]') && !app.button("Not now"), "nothing waits on screen");
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask", "not saved yet");
+    await app.emit();
+    assert.equal(askedAboutHandle(app), false, "not asked again while held");
     await app.settle(() => turn.release());
     await app.emit();
-    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "none", "the answer still lands");
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "none", "the answer lands");
     assert.equal(askedAboutHandle(app), false);
     await app.close();
     reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
@@ -9212,36 +9184,73 @@ test("real App: an answer waiting for the wallet says it is saving, and offers N
   } finally { turn.release?.(); if (reloaded) await reloaded.close(); else await app.close(); }
 });
 
-test("real App: an answer put off while saving that then fails shows nothing, and is asked again after a reload", async () => {
+// Handles typed are taken up as soon as their answer lands, not a sync
+// interval later.
+test("real App: typed handles held for the wallet's turn are recovered once they land", async () => {
   const calls = [];
   const turn = holdingTransact();
   const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a"), transact: turn.transact });
-  let reloaded = null;
   try {
     await app.activate("wallet-a"); await app.emit();
     await app.fill("X handles", "max");
     turn.hold = true;
     await app.click("Find my tips");
-    await app.emit({ type: "balance_update" }, RESTORE_SLOW_MS + 100);
-    await app.click("Not now");
-    app.blockRestoreWrites();
+    assert.equal(askedAboutHandle(app), false, "closed at once");
+    assert.equal(calls.some(([call]) => call === "ownAccount"), false, "nothing recovered before it lands");
     await app.settle(() => turn.release());
     await app.emit();
-    assert.equal(askedAboutHandle(app), false, "still put off");
-    assert.doesNotMatch(app.host.textContent, /could not save your answer/, "no error on a question put off");
-    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask");
-    assert.equal(app.metadata.getItem("glass_x_handle"), null);
+    assert.deepEqual(calls.filter(([call]) => call === "ownAccount"), [["ownAccount", "max"]], "recovered on the next refresh");
+    assert.equal(app.metadata.getItem(RESTORE_KEY), null, "done");
+  } finally { turn.release?.(); await app.close(); }
+});
+
+// An answer storage refuses says nothing: the page keeps it and each
+// refresh tries again until it lands.
+test("real App: an answer storage refuses shows nothing and lands on a later refresh", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    app.blockRestoreWrites();
+    await app.click("I didn't link one");
+    assert.equal(askedAboutHandle(app), false, "closed at once");
+    assert.ok(!app.host.querySelector('[role="alert"]'), "nothing said");
+    await app.emit();
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "ask", "not saved while storage refuses");
+    assert.equal(askedAboutHandle(app), false, "not asked again while held");
+    app.recover();
+    await app.emit();
+    assert.equal(savedState(app.metadata.getItem(RESTORE_KEY)), "none", "lands once storage takes it");
+    assert.equal(askedAboutHandle(app), false);
+  } finally { await app.close(); }
+});
+
+// The page holds the answer, not the wallet: a reload before it lands
+// asks again.
+test("real App: a reload before a held answer lands asks again", async () => {
+  const calls = [];
+  const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-a") });
+  let reloaded = null;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    app.blockRestoreWrites();
+    await app.fill("X handles", "max");
+    await app.click("Find my tips");
+    assert.equal(askedAboutHandle(app), false);
     await app.close();
     app.recover();
     reloaded = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), stored: app.stored });
     await reloaded.activate("wallet-a"); await reloaded.emit();
     assert.ok(askedAboutHandle(reloaded), "asked again after a reload");
-  } finally { turn.release?.(); if (reloaded) await reloaded.close(); else await app.close(); }
+    assert.equal(savedState(reloaded.metadata.getItem(RESTORE_KEY)), "ask");
+    assert.equal(calls.some(([call]) => call === "ownAccount"), false, "nothing recovered for the dropped answer");
+  } finally { await reloaded?.close(); }
 });
 
-// A slow answer for one wallet shows nothing on the next wallet's question
-// once that wallet is installed.
-test("real App: a slow answer that lands after the wallet is replaced shows nothing on the new wallet's question", async () => {
+// An answer held for one wallet is never written once another is
+// installed, whether its turn was pending or storage refused it: the new
+// wallet's question shows as ever.
+test("real App: an answer held for a replaced wallet is never written", async () => {
   const calls = [];
   const turn = holdingTransact();
   const app = await harness({ initiallyActive: "wallet-a", names: restoringNames(calls), seed: seedAsked("wallet-b", "wallet-a"), transact: turn.transact });
@@ -9249,19 +9258,29 @@ test("real App: a slow answer that lands after the wallet is replaced shows noth
     await app.activate("wallet-a"); await app.emit();
     turn.hold = true;
     await app.click("I didn't link one");
-    await app.emit({ type: "balance_update" }, RESTORE_SLOW_MS + 100);
+    assert.equal(askedAboutHandle(app), false);
     await app.activate("wallet-b");
     await app.emit();
     assert.ok(askedAboutHandle(app), "wallet B is asked");
-    assert.equal(app.button("I didn't link one").disabled, false, "its question is fresh");
-    assert.doesNotMatch(app.host.textContent, /Saving your answer|still busy/);
-    app.blockRestoreWrites();
     await app.settle(() => turn.release());
     await app.emit();
-    assert.doesNotMatch(app.host.textContent, /could not save your answer/, "wallet A's outcome is not shown on B's question");
-    assert.ok(!app.button("Not now"));
-    assert.equal(savedState(app.stored.get(metadataKey("wallet-b", RESTORE_KEY))), "ask");
-  } finally { await app.close(); }
+    // Installing B dropped A's metadata: a write of A's answer would
+    // make it again.
+    assert.equal(app.stored.has(metadataKey("wallet-a", RESTORE_KEY)), false, "not written to A in its turn");
+    assert.equal(savedState(app.stored.get(metadataKey("wallet-b", RESTORE_KEY))), "ask", "nor to B");
+    assert.ok(askedAboutHandle(app), "B's question still shows");
+    app.blockRestoreWrites();
+    await app.fill("X handles", "max");
+    await app.click("Find my tips");
+    assert.equal(askedAboutHandle(app), false);
+    await app.activate("wallet-a");
+    await app.emit();
+    app.recover();
+    await app.emit();
+    await app.emit();
+    assert.equal(app.stored.has(metadataKey("wallet-a", RESTORE_KEY)), false, "B's refused answer is not retried into A");
+    assert.equal(calls.some(([call]) => call === "ownAccount"), false, "nor recovered");
+  } finally { turn.release?.(); await app.close(); }
 });
 
 // A question the restore could not save is held by the page for the

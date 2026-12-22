@@ -2826,18 +2826,16 @@ between:
   the page for that copy of the wallet, shown with "This browser could not
   save this question, so it is not asked again after you leave. Free some
   browser storage.", and written by each refresh as soon as storage takes
-  it. An answer that cannot be saved leaves the question open and says "This
-  browser could not save your answer. Free some browser storage, then try
-  again.", with Not now, which puts the question off until the page is
-  loaded again. An answer is saved in a turn of the wallet's queue, behind
-  whatever holds the wallet's lock (a restored wallet's first sync, its
-  courier pull and proofs, or a hidden tab's call): while it waits the
-  question says "Saving your answer…", and after 4 s also "The wallet is
-  still busy. Not now closes this: your answer is saved once the wallet is
-  free, or, if it cannot be, you are asked again after a reload." with Not
-  now. The answer still lands in its turn, in the wallet it was given for;
-  an outcome that comes once the question was put off, or once another
-  wallet was installed, shows nothing. The handles entered (at most five, each read once as on
+  it. An answer closes the question at once and is never waited on: the
+  page holds it for the copy of the wallet it was given for and saves it
+  in a turn of the wallet's queue, behind whatever holds the wallet's lock
+  (a restored wallet's first sync, its courier pull and proofs, or a
+  hidden tab's call), and the question is not shown again in that page
+  meanwhile. A save that storage refuses says nothing: the page keeps the
+  answer and each refresh tries again until it lands; a reload before then
+  drops it, and the question, still saved as open, is asked again. Once
+  another wallet, or another copy of this one, is installed, the answer
+  held is dropped unsaved. The handles entered (at most five, each read once as on
   Tip on X: one leading `@` allowed and anything else — a second `@`, one
   too long — refused, never read as a shorter or other handle) are saved
   as owed recovery. Every tip check (every 20 s at most)
