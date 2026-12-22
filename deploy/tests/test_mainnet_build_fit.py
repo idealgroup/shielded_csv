@@ -78,7 +78,8 @@ class FitTest(unittest.TestCase):
                "dist/sdk/manifest.json": json.dumps(manifest).encode(),
                "dist/sdk/" + manifest["glue"]: glue, "dist/sdk/" + manifest["wasm"]: wasm}
         members = dict.fromkeys(receiver.FILES, b"fixture")
-        members.update({"release.id": (commit + " true\n").encode(), "network-id": b"fixture-id"})
+        formats = load("release-formats").formats(ROOT).encode()
+        members.update({"release.id": (commit + " true\n").encode(), "network-id": b"fixture-id", "formats": formats})
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             path = Path(directory)
             (path / "glass").write_bytes(members["glass"])
@@ -92,6 +93,11 @@ class FitTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Packaged CLI"):
                 verifier.verify(path, commit)
             (path / "glass").write_bytes(members["glass"])
+            members["formats"] = formats.replace(b" 1\n", b" 2\n", 1)
+            (path / "release.tar").write_bytes(tar_bytes(members))
+            with self.assertRaisesRegex(SystemExit, "Packaged formats"):
+                verifier.verify(path, commit)
+            members["formats"] = formats
             app["dist/sdk/" + manifest["wasm"]] = b"wrong"
             members["app.tar.gz"] = tar_bytes(app, "w:gz")
             (path / "release.tar").write_bytes(tar_bytes(members))

@@ -25,7 +25,7 @@ FILES = {
     "glass-mainnet-faucet.service", "glass-mainnet-ip-intel.service",
     "glass-mainnet-ip-intel.timer", "glass-mainnet-payouts.service",
     "bitcoin-metrics.py", "glass-mainnet-metrics.service",
-    "ingress-state.py", "glass-mainnet-ingress-rollback.service",
+    "ingress-state.py", "glass-mainnet-ingress-rollback.service", "formats",
 }
 
 

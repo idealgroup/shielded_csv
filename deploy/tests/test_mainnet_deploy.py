@@ -3,8 +3,10 @@ rendered config with the validator's service key and the required scan start
 height."""
 import os
 import re
+import runpy
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -148,6 +150,15 @@ class MainnetDeploy(unittest.TestCase):
             with tarfile.open(inputs / 'release.tar') as release:
                 self.assertEqual(release.extractfile('glass').read(), selected)
                 self.assertEqual(release.extractfile('release.id').read(), b'a' * 40 + b' true\n')
+                formats = release.extractfile('formats').read().decode()
+            # Every format constant, read from the source, one line each.
+            table = runpy.run_path(str(ROOT / 'deploy/mainnet/release-formats.py'))['FORMATS']
+            self.assertEqual([line.split(' ')[0] for line in formats.splitlines()],
+                             [f'{path}:{name}' for path, name, _ in table])
+            self.assertEqual(len(table), 18)
+            for line in formats.splitlines():
+                self.assertRegex(line, r'^[A-Za-z0-9_./:-]+ [A-Za-z0-9]+$')
+            self.assertIn('crates/wallet/src/wallet.rs:KEYFILE_FORMAT 1', formats.splitlines())
             # The mode the host approval names; a web-only first start is refused.
             for first, web, mode in [('false', 'true', 'web'), ('false', 'false', 'false'), ('true', 'true', None)]:
                 with self.subTest(first=first, web=web):
@@ -163,6 +174,23 @@ class MainnetDeploy(unittest.TestCase):
                     with tarfile.open(inputs / 'release.tar') as release:
                         self.assertEqual(release.extractfile('release.id').read(), f'{"a" * 40} {mode}\n'.encode())
                     self.assertIn(f'release_mode={mode}\n', (root / 'output').read_text())
+
+    def test_a_missing_format_constant_fails_the_build(self):
+        formats = runpy.run_path(str(ROOT / 'deploy/mainnet/release-formats.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path, _, _ in formats['FORMATS']:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / path, root / path)
+            self.assertEqual(formats['formats'](root), formats['formats'](ROOT))
+            wallet = root / 'crates/wallet/src/wallet.rs'
+            wallet.write_text(wallet.read_text().replace('const KEYFILE_FORMAT: u32', 'const KEYFILE_FMT: u32'))
+            with self.assertRaisesRegex(SystemExit, 'KEYFILE_FORMAT not found'):
+                formats['formats'](root)
+            result = subprocess.run([sys.executable, '-I', ROOT / 'deploy/mainnet/release-formats.py', root],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, '')
 
     def test_no_host_is_named_in_the_repository(self):
         source = WORKFLOW.read_text()

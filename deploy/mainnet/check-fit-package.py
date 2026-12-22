@@ -21,6 +21,7 @@ def sha256(stream):
 
 def verify(inputs, commit):
     receiver = runpy.run_path(str(Path(__file__).with_name("receive-release.py")))
+    formats = runpy.run_path(str(Path(__file__).with_name("release-formats.py")))
     archive = inputs / "release.tar"
     require(0 < archive.stat().st_size <= receiver["MAX_BYTES"], "Release exceeds the receiver size limit")
     with tarfile.open(archive, "r:") as release:
@@ -33,6 +34,9 @@ def verify(inputs, commit):
                 "Wrong rehearsal revision or first-start mode")
         require(release.extractfile("network-id").read() == (inputs / "network-id").read_bytes(),
                 "Packaged network ID differs from the verified native build")
+        require(release.extractfile("formats").read().decode() ==
+                formats["formats"](Path(__file__).resolve().parents[2]),
+                "Packaged formats differ from this checkout's")
         with release.extractfile("glass") as packaged, (inputs / "glass").open("rb") as selected:
             require(sha256(packaged) == sha256(selected), "Packaged CLI differs from the selected native build")
         with tarfile.open(fileobj=release.extractfile("app.tar.gz"), mode="r:gz") as app:

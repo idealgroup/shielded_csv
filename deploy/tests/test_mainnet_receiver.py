@@ -104,6 +104,13 @@ class Receiver(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.receive(data)
 
+    def test_a_release_carries_its_formats(self):
+        # The rollback compares them; a receiver and a release from either
+        # side of this file refuse each other.
+        self.assertIn('formats', receiver.FILES)
+        with self.assertRaises(ValueError):
+            self.receive(package(skip='formats'))
+
     def test_reports_only_the_result_the_installer_wrote(self):
         # The installer writes its result into the private stage. A
         # received file of that name is refused.
