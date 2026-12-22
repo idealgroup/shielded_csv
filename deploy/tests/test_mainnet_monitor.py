@@ -1842,6 +1842,201 @@ class MainnetMonitor(unittest.TestCase):
         self.assertNotIn('welcome rate', result.stdout)
         self.assertEqual(self.welcomes(), [])
 
+    def enrolments(self, readings=None):
+        """The enrolment check's readings as [seconds ago, enrolled,
+        {provider: verified}]; given `readings` in that form, they replace
+        the saved ones first, under the fake faucet's `since` and
+        campaign."""
+        path = self.state / 'state.json'
+        state = json.loads(path.read_text())
+        now = int(time.time())
+        if readings is not None:
+            state['enrolments'] = [[now - ago, self.fake.sign_ins_since, self.fake.campaign, enrolled, verified]
+                                   for ago, enrolled, verified in readings]
+            path.write_text(json.dumps(state))
+        return [[now - entry[0], entry[3], entry[4]] for entry in state['enrolments']]
+
+    def enrol(self, enrolled, github, x):
+        """Set the fake faucet's enrolments and verified sign-ins."""
+        self.fake.enrolled = enrolled
+        self.fake.sign_ins = {'github': (github, 0, 0), 'x': (x, 0, 0)}
+
+    def test_enrolments_alert_at_each_window(self):
+        self.enrol(5, 0, 0)
+        first = self.run_monitor()
+        for provider in ['github', 'x']:
+            self.assertIn(f"skip enrolment {provider}: not judged this run: no two readings of the "
+                          "faucet's enrolments since its counters started", first.stdout)
+        self.assertIsNone(self.sent())
+        # 60 minutes: X's 20, from a reading 50 minutes ago; nothing newer
+        # than this run's in the shorter windows.
+        self.enrolments([[3000, 5, {'github': 0, 'x': 0}]])
+        self.enrol(25, 0, 20)
+        text = self.sent()
+        self.assertEqual(text, '[test net] ALERT enrolment x: X sign-ins enrolled accounts fast: up to 20 '
+                               'in the last 60 min (alert at 20). They may be farmed accounts. Each count is '
+                               'the lesser of new enrolments and verified X sign-ins in the faucet\'s '
+                               '/status; the monitor changes nothing on the faucet.')
+        # The public history leaves the limit out.
+        row = json.loads((self.state / 'history.jsonl').read_text().splitlines()[-1])
+        self.assertTrue(row['checks']['enrolment x'].startswith(
+            'X sign-ins enrolled accounts fast: up to 20 in the last 60 min. They may be'), row)
+        self.assertNotIn('alert at', row['checks']['enrolment x'])
+        self.assertEqual(row['checks']['enrolment github'], 'ok')
+        self.assertIsNone(self.sent(), 'still failing, not repeated yet')
+        # 30 minutes: 15 since a reading 28 minutes ago, which the 60
+        # minute window also counts from (15, under its 20).
+        self.enrolments([[1700, 10, {'github': 0, 'x': 5}]])
+        self.assertIn('FAIL enrolment x: X sign-ins enrolled accounts fast: up to 15 in the last 30 min '
+                      '(alert at 15). They', self.run_monitor('--dry-run').stdout)
+        # 10 minutes: a reading one window and a few seconds ago counts.
+        self.enrolments([[3000, 0, {'github': 0, 'x': 0}], [610, 19, {'github': 0, 'x': 14}]])
+        result = self.run_monitor('--dry-run')
+        self.assertIn('FAIL enrolment x: X sign-ins enrolled accounts fast: up to 6 in the last 10 min '
+                      '(alert at 6), up to 20 in the last 60 min (alert at 20). They', result.stdout)
+        # GitHub's limits are its own: 5 in 10 minutes.
+        self.enrolments([[600, 20, {'github': 0, 'x': 20}]])
+        self.enrol(25, 5, 20)
+        result = self.run_monitor('--dry-run')
+        self.assertIn('FAIL enrolment github: GitHub sign-ins enrolled accounts fast: up to 5 in the last '
+                      '10 min (alert at 5)', result.stdout)
+        self.assertIn('ok   enrolment x', result.stdout)
+        # One under every limit resolves it; a reminder follows
+        # MONITOR_REPEAT_SECONDS meanwhile.
+        self.enrolments([[3000, 5, {'github': 0, 'x': 0}]])
+        self.enrol(25, 0, 20)
+        self.assertIn('STILL FAILING enrolment x: X sign-ins enrolled accounts fast: up to 20',
+                      self.sent(MONITOR_REPEAT_SECONDS='0'))
+        self.enrolments([[3000, 6, {'github': 0, 'x': 1}]])
+        self.assertIn('[test net] RESOLVED enrolment x (failing since ', self.sent())
+
+    def test_logins_without_enrolments_do_not_alert(self):
+        self.enrol(5, 0, 0)
+        self.run_monitor()
+        # Fifty X sign-ins by accounts already enrolled: no enrolment.
+        self.enrolments([[300, 5, {'github': 0, 'x': 0}]])
+        self.enrol(5, 0, 50)
+        result = self.run_monitor('--dry-run')
+        self.assertIn('ok   enrolment x', result.stdout)
+        self.assertIn('ok   enrolment github', result.stdout)
+        # 30 enrolments, 28 of them GitHub's: X's estimate stays at its own
+        # verified sign-ins.
+        self.enrol(35, 28, 52)
+        self.enrolments([[300, 5, {'github': 0, 'x': 50}]])
+        text = self.sent()
+        self.assertIn('ALERT enrolment github: GitHub sign-ins enrolled accounts fast: up to 28 in the last '
+                      '10 min (alert at 5), up to 28 in the last 30 min (alert at 10), up to 28 in the '
+                      'last 60 min (alert at 15).', text)
+        self.assertNotIn('enrolment x', text)
+
+    def test_enrolment_readings_start_again_after_a_reset(self):
+        self.enrol(5, 0, 0)
+        self.run_monitor()
+        self.enrolments([[300, 5, {'github': 0, 'x': 0}]])
+        self.enrol(6, 0, 1)
+        self.assertIn('ok   enrolment x', self.run_monitor().stdout)
+        # A faucet restart: its counters start at zero, so the new counts
+        # are never compared with the old ones, and the check waits for a
+        # second reading.
+        for reset in ['since', 'down', 'campaign', 'provider', 'enrolled down']:
+            self.enrolments([[300, 6, {'github': 0, 'x': 40}]])
+            if reset == 'provider':
+                # A provider the last reading does not have has no count
+                # to grow from.
+                self.enrolments([[300, 6, {'github': 0}]])
+                self.enrol(40, 0, 40)
+            elif reset == 'since':
+                self.fake.sign_ins_since += 100
+                self.enrol(40, 0, 0)
+            elif reset == 'down':
+                self.enrol(40, 0, 30)
+            elif reset == 'campaign':
+                self.fake.campaign += 1
+                self.enrol(40, 0, 40)
+            else:
+                self.enrol(1, 0, 40)
+            result = self.run_monitor()
+            self.assertIn("skip enrolment x: not judged this run: no two readings of the faucet's enrolments "
+                          'since its counters started', result.stdout, reset)
+            self.assertEqual(len(self.enrolments()), 1, reset)
+            self.assertEqual(self.fake.posts, [], reset)
+        # From the reading after the reset, it counts again.
+        self.enrol(7, 0, 46)
+        self.assertIn('ALERT enrolment x: X sign-ins enrolled accounts fast: up to 6 in the last 10 min',
+                      self.sent())
+        # No campaign window open: nobody can enrol, so it passes.
+        self.fake.enrolled = None
+        self.assertIn('RESOLVED enrolment x', self.sent())
+        self.assertEqual(self.enrolments(), [])
+        # A faucet that cannot be read, or gives no counts, leaves a failing
+        # check as it was.
+        self.enrol(7, 0, 0)
+        self.run_monitor()
+        self.enrol(13, 0, 6)
+        self.assertIn('ALERT enrolment x', self.sent())
+        self.fake.down.add('f')
+        self.assertIn("skip enrolment x: not judged this run: the faucet's /status could not be read",
+                      self.run_monitor().stdout)
+        self.fake.down.clear()
+        self.fake.sign_ins = None
+        self.assertIn('skip enrolment x: not judged this run: the faucet does not report its enrolments',
+                      self.run_monitor().stdout)
+        self.assertEqual(len(self.fake.posts), 3, 'nothing resolved')
+
+    def test_enrolments_judge_missed_runs_by_time(self):
+        self.enrol(5, 0, 0)
+        self.run_monitor()
+        # The last reading is 25 minutes old: the 10 minute window has
+        # nothing but this run's, so 10 enrolments count only against the
+        # 30 and 60 minute limits.
+        self.enrolments([[1500, 5, {'github': 0, 'x': 0}]])
+        self.enrol(15, 0, 10)
+        self.assertIn('ok   enrolment x', self.run_monitor('--dry-run').stdout)
+        self.enrolments([[1500, 5, {'github': 0, 'x': 0}]])
+        self.enrol(20, 0, 15)
+        result = self.run_monitor('--dry-run')
+        self.assertIn('FAIL enrolment x: X sign-ins enrolled accounts fast: up to 15 in the last 30 min '
+                      '(alert at 15). They', result.stdout)
+        # A reading older than the longest window (and its minute of
+        # grace) is dropped: with no other, the check is not judged.
+        self.enrolments([[3700, 0, {'github': 0, 'x': 0}]])
+        self.assertIn("skip enrolment x: not judged this run: no two readings",
+                      self.run_monitor().stdout)
+        self.assertEqual(len(self.enrolments()), 1)
+        # Readings are kept for the longest window and its grace only.
+        self.enrolments([[3700, 0, {'github': 0, 'x': 0}], [3500, 20, {'github': 0, 'x': 15}],
+                         [300, 20, {'github': 0, 'x': 15}]])
+        self.run_monitor()
+        self.assertEqual([enrolled for _, enrolled, _ in self.enrolments()], [20, 20, 20])
+
+    def test_enrolment_limits_are_settings(self):
+        self.enrol(5, 0, 0)
+        self.run_monitor()
+        self.enrolments([[300, 5, {'github': 0, 'x': 0}]])
+        self.enrol(7, 2, 0)
+        self.assertIsNone(self.sent())
+        self.enrolments([[300, 5, {'github': 0, 'x': 0}]])
+        self.assertIn('ALERT enrolment github: GitHub sign-ins enrolled accounts fast: up to 2 in the last '
+                      '10 min (alert at 2)', self.sent(MONITOR_ENROLMENT_RATE_GITHUB='600:2'))
+        # Empty or 0 turns a provider's check off, dropping its record
+        # without a message; the other keeps its readings.
+        for off in ['', '0']:
+            result = self.run_monitor(MONITOR_ENROLMENT_RATE_GITHUB=off)
+            self.assertNotIn('enrolment github', result.stdout)
+            self.assertIn('enrolment x', result.stdout)
+            state = json.loads((self.state / 'state.json').read_text())
+            self.assertNotIn('enrolment github', state['checks'])
+            self.assertTrue(state['enrolments'])
+        self.assertEqual(len(self.fake.posts), 1)
+        # Both off, or no faucet: no readings are kept.
+        result = self.run_monitor(MONITOR_ENROLMENT_RATE_GITHUB='0', MONITOR_ENROLMENT_RATE_X='')
+        self.assertNotIn('enrolment', result.stdout)
+        self.assertEqual(self.enrolments(), [])
+        for bad in ['600', '600:0', '0:5', '600:5 600:6', '86401:5', 'ten:5']:
+            refused = self.run_monitor(code=2, MONITOR_ENROLMENT_RATE_X=bad)
+            self.assertIn('MONITOR_ENROLMENT_RATE_X must be space-separated WINDOW_SECONDS:LIMIT pairs',
+                          refused.stderr, bad)
+
     def test_a_state_file_from_before_the_welcome_checks_loads(self):
         self.fake.confirmed = 1
         self.assertIn('ALERT balance', self.sent())
