@@ -284,20 +284,24 @@ unapproved releases on a disposable host. Keep operator login separate.
 ### Authorize each build once
 
 1. Dispatch [Build the Bitcoin mainnet release](../../.github/workflows/build-mainnet.yml)
-   from the frozen main tip with the intended `first_start` value. Leave
+   from the frozen main tip with the intended `first_start` value, and
+   `web_only` on only for a [web-only release](#web-only-releases). The
+   build refuses both together. Leave
    `accelerated_x86` off for portable builds. Enable it only if **every**
    builder and target CPU supports PCLMULQDQ, SSE4.1, SSSE3 and SSE3.
    Build and install check CPU support. Install a portable release before
    moving to different CPUs. An upgrade executes the old binary to verify
    the installed network.
-2. Wait for a successful first attempt. Record the full commit, mode,
+2. Wait for a successful first attempt. Record the full commit, mode
+   (`true`, `false` or `web`),
    build run ID, artifact ID and raw `release.tar` SHA-256 from its
    summary. Verify that the successful first-attempt build used the
    standard GitHub-hosted `ubuntu-24.04` x64 runner. Download the exact
    artifact by ID. It expires after one day.
    On a trusted machine, as an unprivileged user, inspect the release
    offline against trusted source and public configuration. Verify
-   `release.id`, native and wallet network IDs, MORPS family and wallet
+   `release.id`, `formats` (against `deploy/mainnet/release-formats.py`
+   run on the trusted source), native and wallet network IDs, MORPS family and wallet
    sidecars, binaries, scripts, Caddy policy, metrics and systemd units.
    Check the CPU guard in accelerated packages. The installer runs as root.
    Calculate `shasum -a 256 release.tar` locally and compare with the
@@ -305,12 +309,13 @@ unapproved releases on a disposable host. Keep operator login separate.
 3. After explicit approval for that release, use the independent admin
    session to create root-owned mode 0600 `/etc/glasscoins/release.allow`
    atomically without overwriting any existing approval. Its single line
-   contains the full lowercase commit, literal `true` or `false`, and the
-   locally computed lowercase raw tar SHA-256, separated by spaces. Only
+   contains the full lowercase commit, the literal mode (`true` for a
+   first start, `false` for a full upgrade, `web` for a web-only release),
+   and the locally computed lowercase raw tar SHA-256, separated by spaces. Only
    the host admin may write it.
 4. Manually dispatch [Deploy the Bitcoin mainnet network](../../.github/workflows/deploy-mainnet.yml)
    at the same frozen tip with `build_run_id`, `artifact_id`, the locally
-   computed `release_sha256` and matching `first_start`. The deploy checks
+   computed `release_sha256` and matching `first_start` and `web_only`. The deploy checks
    the completed build and artifact by ID, both repository IDs, actor,
    workflow, event, branch, attempt, SHA, artifact ownership and expiry.
    It verifies the raw bytes, release identity, network and sidecars and
@@ -320,10 +325,16 @@ unapproved releases on a disposable host. Keep operator login separate.
 The forced SSH command accepts only the reviewed receiver's framed
 `install` request. The receiver checks the digest before parsing the tar,
 verifies the exact file set and release identity, and consumes approval
-before installation. For first start and cutover it waits for external
+before installation. Approvals name the mode `true`, `false` or `web`.
+For first start and cutover it waits for external
 acceptance within the same session. Keep the reviewed receiver in sync
 with the build
 (including `ingress.sh` and the Bitcoin metrics service).
+Each release carries `formats`, the persisted formats its build reads and
+writes, for the [rollback](#rollback). The receiver's file list names it,
+so install the reviewed receiver from this version before approving the
+first release built from it: a receiver and a release from different sides
+of that change refuse each other.
 
 If a release expires, changes, is cancelled, fails, or is retried, cancel
 any pending deploy and inspect the host privately. As host admin remove
@@ -332,6 +343,55 @@ A consumed approval cannot be replayed. Require a fresh build, offline
 review and one-use approval. Never repeat first start on an initialized
 ledger. Check `/var/log/scsv-mainnet-install.log` for the installation
 result before choosing a recovery action.
+
+### Web-only releases
+
+Use a web-only release when the change since the installed release touches
+only the browser wallet's static files, the ones the build writes to
+`dist` (pages, scripts, styles and the wallet and SDK WebAssembly).
+Build and deploy with `web_only` on and `first_start` off, and approve the
+mode `web`. The archive is the same complete release as any other.
+
+The installer replaces `/opt/glass-mainnet/app/dist` alone and stops,
+restarts or reloads no service, Caddy included: the app reads `dist` from
+disk on each request, and its working directory stays in place. Before
+changing anything it requires an installed network whose ingress record
+is `public` (or, on a host from before the record, the legacy public
+site), the staged network ID equal to the installed record's and to the
+installed binary's, and the app's MORPS key file equal to the installed
+one, checked by the installed binary. It then refuses, with "This release
+changes more than web files. Install it as a routine release.", any
+difference outside `dist`: the Caddy site, the config (with the installed
+faucet recipient filled in), each service and timer unit, the scripts in
+`/usr/local/lib/glass-mainnet` (the installer and its helpers included),
+`payouts.mjs`, the app's `withdrawals` mode, and
+everything else the app archive holds (server, handlers, `node_modules`,
+package files). The release's `formats` may differ: a change to the
+wallet's keyfile or browser storage format ships in the WebAssembly, and
+the install records the new formats before it serves the new files, which
+then refuse its rollback.
+Earlier SDK builds are kept as in any release. The new
+`dist` takes the old one's place in one atomic directory exchange. If the
+app does not then serve the new `network.json`, the directories are
+exchanged back and the install fails with the previous files in service.
+Otherwise the replaced `dist` is kept for a [rollback](#rollback).
+The receiver reports `install=web`, and the deploy runs the routine public
+check, which compares the served `network.json`, MORPS keys and SDK
+manifest with the build's.
+
+The native binary is not compared as a gate, since the build is not
+guaranteed to be bit-reproducible, and it is never installed: the install
+log notes whether it matched the installed one. The reviewer is
+responsible for the Rust side being unchanged; the WebAssembly in `dist`
+is a web file. `glass-mainnet-payouts` loads the SDK module named by
+`dist/sdk/manifest.json` when it starts and keeps it until its next
+restart, so it moves to a new module only then. Pages open before the
+release may still ask for the previous build's hashed assets, exactly as
+after a routine release. The host's receiver must know the `web` mode,
+which an older receiver refuses: install the reviewed receiver from a
+release that has it before the first `web` approval. A web release is
+refused until a routine install has put the installer and its helpers in
+`/usr/local/lib/glass-mainnet`, since it compares them too.
 
 ### Maintenance ingress
 
@@ -774,8 +834,92 @@ refused.
 A partial install or exit 65, 66, 77 or 78 needs operator inspection.
 Preserve pending signed state. Never reissue a permit, start with an empty
 directory, or roll back a signed log. If an upgrade fails after activation,
-inspect the installed release and journal before retrying. The job restores
-a rejected Caddy file but does not automatically roll back service state.
+inspect the installed release and journal before retrying. The installer
+restores a rejected Caddy file but never rolls back service state on its
+own: the administrator's [rollback](#rollback) does that on request.
+
+### Rollback
+
+As host admin, in your own root session, run:
+
+```sh
+/usr/local/sbin/glass-mainnet-rollback
+```
+
+It takes no arguments and restores what the last install replaced. It
+holds the receiver's lock on `/etc/glasscoins`, so it refuses while an
+install runs and no install starts during it, and it writes to the terminal
+and appends to `/var/log/scsv-mainnet-install.log`. Routine and first-start
+installs put the command in place and a copy of the installer, with its
+helpers, in `/usr/local/lib/glass-mainnet`; the command runs that copy, so
+the rollback code is the one the release being rolled back installed.
+
+**What is kept.** One slot, `/opt/glass-mainnet/previous` (root only, mode
+0700), holding what the last install replaced. A routine install, before it
+stops any service, copies the installed binary, filled config, the unit and
+timer files it is about to replace, the scripts in
+`/usr/local/lib/glass-mainnet`, the Caddy site, the whole app directory
+(copied while it still serves), the payout mode record, the SDK build list,
+the installed formats (`/usr/local/lib/glass-mainnet/formats`) and the
+installed release record (`/etc/glasscoins/release-mainnet`, the commit and
+mode). The copy takes the slot's place once the faucet's recipient is
+verified, just before the first file is replaced: a release refused before
+that leaves the earlier slot, and a failed or half-done upgrade can be
+rolled back too. A web install keeps the replaced `dist`, the formats, the
+SDK build list and the release record. Each install replaces the previous
+slot, a retry included: after a failed upgrade, roll back before retrying
+if the earlier release may be wanted, since the retry keeps the half-done
+installation instead. A first start and a cutover keep nothing and remove
+the slot. The app copy needs as much free space under `/opt/glass-mainnet`
+again as the installed app, on top of the release being unpacked.
+
+**What is restored.** For a kept web install, `dist` is exchanged back in
+one step and checked as the web install checks it; no service stops,
+restarts or reloads. For a kept routine install, it checks that the kept
+binary and config name the recorded network, stops the faucet, checks that
+the kept binary derives the recorded faucet address (if not, it starts the
+faucet again and changes nothing), stops the other services in the
+installer's order, restores the binary, scripts, config, units and app
+directory (the replaced app is moved aside, not deleted), reloads systemd,
+starts and checks every service as an install does, then reloads Caddy only
+if the kept site differs, restoring the installed site if Caddy refuses it.
+The payout mode record, formats, SDK build list and release record follow.
+On success the slot is removed, since a rollback is not itself rolled back,
+and the last line names the commit installed again.
+
+**What it refuses.** It changes nothing when it is not run as root, the
+lock is held, there is no complete slot, the ingress record is not `public`
+(or, on a host from before the record, the legacy public site is missing),
+or a first-start permit is in place, and also:
+
+- when the release being rolled back changed a storage, keyfile or
+  consensus format: the kept `formats` must be byte-identical to the
+  installed ones. The message names each format that differs, with both
+  values. A keyfile, store or signed log written by the newer build may not
+  be readable by the older one, and a signed log is never rolled back: the
+  fix is a new release. A slot from a release that predates the formats
+  record is refused as unknown;
+- when the installed payout mode is `providers` and the kept one
+  `deferred`: a provider activation is never rolled back, as an install
+  never removes payout recovery routes. Likewise when the kept mode is
+  `deferred` and the installed site is a provider site whose record was
+  never written (an activation that stopped after Caddy loaded it);
+- when the release being rolled back added a unit the kept release did not
+  install.
+
+**What it never touches.** `/var/lib/glasscoins`, `/var/lib/glass-mainnet-faucet`,
+the validator's key file and leaf stores, `node-mainnet.env` and its pin, the
+root network record and the ingress record. It restores executables,
+configuration and static files only; signed logs, ledgers, wallets and
+queues stay as the newer build left them, which is why the formats gate it.
+
+If it fails after services stopped it does not try to recover a second
+time: it says which parts were restored and which were not, keeps the slot
+and the replaced app (in `/opt/glass-mainnet/.rollback.*`), and the host
+needs inspection. A rollback cut short by a reboot leaves the same mixed
+state, with the units restored so far starting at boot. Afterwards check
+`systemctl --failed`, the node and faucet journals, both public origins,
+and that `/etc/glasscoins/release-mainnet` names the commit you expect.
 
 Test the release locally with `python3 -m unittest discover -s deploy/tests`,
 `scripts/build-wasm.sh web/client/pkg` and

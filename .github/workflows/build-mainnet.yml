@@ -9,6 +9,10 @@ on:
         description: Package for first ledger creation on a new mainnet host
         type: boolean
         default: false
+      web_only:
+        description: Package for a web-only install, which replaces the static app files alone
+        type: boolean
+        default: false
       accelerated_x86:
         description: Use PCLMULQDQ and SSE4.1 for native MORPS on a supported x86-64 host
         type: boolean
@@ -35,7 +39,14 @@ jobs:
     timeout-minutes: 60
     env:
       ACCELERATED_X86: ${{ inputs.accelerated_x86 }}
+      WEB_ONLY: ${{ inputs.web_only }}
     steps:
+      - name: Refuse a web-only first start
+        env:
+          FIRST_START: ${{ inputs.first_start }}
+        run: |
+          [[ "$FIRST_START" == false || "$WEB_ONLY" == false ]]
+
       - name: Require the standard GitHub-hosted Linux x64 image
         env:
           HOST_ENV: ${{ runner.environment }}
@@ -106,9 +117,9 @@ jobs:
         env:
           RELEASE_SHA256: ${{ steps.package.outputs.release_sha256 }}
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          FIRST_START: ${{ inputs.first_start }}
+          RELEASE_MODE: ${{ steps.package.outputs.release_mode }}
         run: |
-          echo "Commit \`$GITHUB_SHA\`, first start \`$FIRST_START\`, build run \`$GITHUB_RUN_ID\`, artifact \`$ARTIFACT_ID\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit \`$GITHUB_SHA\`, mode \`$RELEASE_MODE\`, build run \`$GITHUB_RUN_ID\`, artifact \`$ARTIFACT_ID\`." >> "$GITHUB_STEP_SUMMARY"
           echo "Raw release.tar SHA-256: \`$RELEASE_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Withdrawals: $MAINNET_WITHDRAWALS" >> "$GITHUB_STEP_SUMMARY"
           echo "Accelerated native build: $ACCELERATED_X86" >> "$GITHUB_STEP_SUMMARY"

@@ -22,6 +22,8 @@ CONFIG = 'glass_coins_mainnet.toml'
 NETWORK, RECIPIENT = 'ab' * 32, 'cd' * 32
 COMMIT, OTHER = '1f' * 20, '2e' * 20
 DEFERRED = json.dumps({'withdrawals': 'deferred'})
+FORMATS = subprocess.run([sys.executable, '-I', DEPLOY / 'mainnet/release-formats.py'],
+                         capture_output=True, text=True, check=True).stdout
 MAINTENANCE = 'wallet.example, faucet.example {\n\trespond "Maintenance" 503\n}\n'
 
 # Every path used by a service points into HOST. The real rendered TOML is
@@ -29,7 +31,9 @@ MAINTENANCE = 'wallet.example, faucet.example {\n\trespond "Maintenance" 503\n}\
 COMMAND = r'''#!/usr/bin/env bash
 set -eu
 case ${0##*/} in
-  getent|id|sleep) ;;
+  getent|sleep) ;;
+  # Root unless told otherwise; the installer asks only for its own id.
+  id) if [[ ${1:-} == -u ]]; then echo "${USER_ID:-0}"; fi ;;
   sync)
     echo "sync $*" >> "$HOST/calls"
     # Stops the installer abruptly once a replaced site is in place.
@@ -175,7 +179,9 @@ case ${0##*/} in
       http://127.0.0.3:9561/lightning/status)
         [[ $* == *%{http_code}* ]] || exit 2
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo 503; else echo 200; fi ;;
-      http://127.0.0.3:9550/network.json) cat "$HOST/opt/glass-mainnet/app/dist/network.json" ;;
+      http://127.0.0.3:9550/network.json)
+        [[ -z ${FAIL_APP:-} ]] || exit 22
+        cat "$HOST/opt/glass-mainnet/app/dist/network.json" ;;
       http://127.0.0.3:9540/status) echo '{"providers":["github","x"]}' ;;
       http://127.0.0.3:9561/bridge/status)
         if [[ -n ${PAYOUTS_CLOSED:-} ]]; then echo "${PAYOUTS_CLOSED}"
@@ -212,7 +218,7 @@ class MainnetInstall(unittest.TestCase):
         caddy = self.host / 'etc/caddy'
         dist = self.host / 'dist'
         for path in (self.stage, commands, self.etc, self.binary.parent, caddy / 'conf.d',
-                     self.host / 'etc/systemd/system', dist / 'sdk/abc'):
+                     self.host / 'etc/systemd/system', dist / 'sdk/abc', self.host / 'var/log'):
             path.mkdir(parents=True)
         self.site.write_text(MAINTENANCE)
         (self.host / 'live-site').write_text(MAINTENANCE)
@@ -221,6 +227,7 @@ class MainnetInstall(unittest.TestCase):
         self.policy = self.etc / 'payouts-mainnet.json'
         self.policy.write_text(json.dumps({'network_id': NETWORK, 'withdrawals': 'deferred'}))
         (self.stage / 'network-id').write_text(NETWORK + '\n')
+        (self.stage / 'formats').write_text(FORMATS)
         self.release(COMMIT)
         self.publisher = self.etc / 'node-mainnet.env'
         self.pin = self.etc / 'node-mainnet.env.sha256'
@@ -242,7 +249,7 @@ class MainnetInstall(unittest.TestCase):
         source = (DEPLOY / 'install-mainnet-node.sh').read_text()
         self.script = self.stage / 'install-mainnet-node.sh'
         source = source.replace('/usr/bin/node', str(commands / 'node'))
-        source = re.sub(r'(?<!\w)/(etc|var/lib|usr/local|opt)/', rf'{self.host}/\1/', source)
+        source = re.sub(r'(?<!\w)/(etc|var/lib|var/log|usr/local|opt)/', rf'{self.host}/\1/', source)
         self.script.write_text(source)
         for path in (DEPLOY / 'keep-sdk-builds.sh', DEPLOY / 'node_config.py',
                      DEPLOY / 'glasscoins-node-mainnet.service', DEPLOY / 'mainnet/identity.py',
@@ -260,11 +267,23 @@ class MainnetInstall(unittest.TestCase):
             'open(os.environ["HOST"] + "/key-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
             'sys.exit("the validator\'s key is not in place" if os.environ.get("FAIL_KEY") else 0)\n')
         # Public proof file installation is exercised separately with a fake CLI.
-        (self.stage / 'morps-release.py').write_text('import sys\nassert sys.argv[1] == "install"\n')
+        # Here it records what it was asked to check.
+        (self.stage / 'morps-release.py').write_text(
+            'import os, sys\nassert sys.argv[1] == "install"\n'
+            'open(os.environ["HOST"] + "/morps-checks", "a").write(" ".join(sys.argv[1:]) + "\\n")\n')
         self.render('deferred')
         (dist / 'sdk/manifest.json').write_text('{"glue":"abc/glass_wallet.js"}')
+        self.pack()
+
+    def pack(self, files=None):
+        """The app archive: the host's dist, plus `files` beside it."""
         with tarfile.open(self.stage / 'app.tar.gz', 'w:gz') as archive:
-            archive.add(dist, arcname='dist')
+            archive.add(self.host / 'dist', arcname='dist')
+            for name, text in (files or {}).items():
+                path = self.host / 'app-files' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                archive.add(path, arcname=name)
 
     def render(self, mode, github='github'):
         network = self.host / 'dist/network.json'
@@ -300,8 +319,9 @@ class MainnetInstall(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr + self.calls.read_text())
             self.result = outcome.read_text()
-            self.assertIn(self.result, ('first\n', 'cutover\n', 'activation\n', 'routine\n'))
+            self.assertIn(self.result, ('first\n', 'cutover\n', 'activation\n', 'routine\n', 'web\n'))
             self.result = self.result.strip()
+        self.stdout = result.stdout
         return result.stderr
 
     def unchanged(self):
@@ -1026,6 +1046,422 @@ class MainnetInstall(unittest.TestCase):
         self.assertIn('Check glass-mainnet-payouts',
                       self.deploy(refuse=True, PAYOUTS_CLOSED=json.dumps({'bridge': '33' * 32, 'min_value': 1})))
         self.deploy()
+
+    APP_FILES = {'server.js': 'server', 'node_modules/pkg/dist/index.js': 'module'}
+
+    def launch_public(self):
+        """A launched, public host whose app holds APP_FILES beside dist."""
+        self.pack(self.APP_FILES)
+        self.launch_deferred()
+        self.app = self.host / 'opt/glass-mainnet/app'
+
+    def snapshot(self):
+        """Everything a web release may not change, and the installed app."""
+        paths = [self.binary, self.etc / CONFIG, self.site, self.mode, self.record,
+                 self.etc / 'ingress-mainnet', self.etc / 'sdk-mainnet-builds',
+                 *(self.host / 'etc/systemd/system').iterdir(),
+                 *(self.host / 'usr/local/lib/glass-mainnet').iterdir(),
+                 *(path for path in self.app.rglob('*') if path.is_file())]
+        return {path: path.read_bytes() for path in paths}
+
+    def no_service_calls(self):
+        # The only host commands recorded besides systemctl are syncs.
+        self.assertEqual([call for call in self.calls.read_text().splitlines()
+                          if not call.startswith('sync ')], [])
+
+    def test_a_web_release_replaces_dist_alone_without_touching_a_service(self):
+        self.launch_public()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        # A native build that differs is neither run nor installed.
+        (self.stage / 'glass').write_text('#!/bin/sh\nexit 9\n')
+        before = self.snapshot()
+        self.deploy(first='web')
+        self.assertEqual(self.result, 'web')
+        self.no_service_calls()
+        self.assertEqual((self.app / 'dist/index.html').read_text(), 'new page')
+        after = self.snapshot()
+        self.assertEqual({path: data for path, data in after.items() if 'dist' not in path.relative_to(self.host).parts},
+                         {path: data for path, data in before.items() if 'dist' not in path.relative_to(self.host).parts})
+        self.assertEqual(after[self.app / 'node_modules/pkg/dist/index.js'], b'module')
+        self.assertIn('differs from the installed one, which stays in service', self.stdout)
+        # The installed binary and config check the app's MORPS key file.
+        self.assertEqual((self.host / 'morps-checks').read_text().splitlines()[-1],
+                         f'install {self.binary} {self.etc / CONFIG} {self.stage}/app.tar.gz')
+        # The replaced files leave with the release directory.
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+        self.assertEqual((self.etc / 'sdk-mainnet-builds').read_text(), 'abc\n')
+        # An unchanged native build is reported as such.
+        shutil.copy(self.binary, self.stage / 'glass')
+        self.deploy(first='web')
+        self.assertIn('matches the installed one', self.stdout)
+        self.no_service_calls()
+
+    def test_a_web_release_refuses_anything_beyond_the_static_files(self):
+        self.launch_public()
+        before = self.snapshot()
+        staged = lambda name: self.stage / name
+        lib = self.host / 'usr/local/lib/glass-mainnet'
+        for path in (self.config, staged('site.caddy'), staged('glass-mainnet-app.service'),
+                     staged('glasscoins-node-mainnet.service'), staged('glass-mainnet-ip-intel.timer'),
+                     staged('payouts.mjs'), staged('ingress-state.py'), staged('check-faucet-records.py'),
+                     self.app / 'withdrawals', lib / 'bitcoin-metrics.py'):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n# changed\n')
+                self.assertIn('more than web files', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+                path.write_bytes(original)
+        for files in ({**self.APP_FILES, 'server.js': 'changed'},
+                      {**self.APP_FILES, 'node_modules/pkg/dist/index.js': 'changed'},
+                      {**self.APP_FILES, 'extra.js': 'new'}, {'server.js': 'server'}):
+            with self.subTest(files=files):
+                self.pack(files)
+                self.assertIn('more than web files', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        self.pack(self.APP_FILES)
+        self.deploy(first='web')
+
+    def test_a_web_release_needs_this_installed_public_network(self):
+        self.assertIn('installed network', self.deploy(first='web', refuse=True))
+        self.no_service_calls()
+        self.pack(self.APP_FILES)
+        self.deploy(first=True)
+        self.app = self.host / 'opt/glass-mainnet/app'
+        record = self.etc / 'ingress-mainnet'
+        private = record.read_text()
+        for state in (private, private.replace('private', 'trial', 1), 'public\n'):
+            with self.subTest(state=state[:8]):
+                record.write_text(state)
+                self.assertIn('needs the public site', self.deploy(first='web', refuse=True))
+                self.no_service_calls()
+        record.write_text(private)
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        before = self.snapshot()
+        network = self.stage / 'network-id'
+        network.write_text('ef' * 32 + '\n')
+        self.assertIn('Installed network mismatch', self.deploy(first='web', refuse=True))
+        network.write_text(NETWORK + '\n')
+        installed = self.record.read_text()
+        self.record.write_text(installed.replace(NETWORK, 'ef' * 32))
+        self.assertIn('Installed network mismatch', self.deploy(first='web', refuse=True))
+        self.record.write_text(installed)
+        (self.stage / 'release.id').write_text('abc web\n')
+        self.assertIn('release commit and mode', self.deploy(first='web', refuse=True))
+        self.release(COMMIT)
+        self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        # A host from before the ingress record serves its legacy public site.
+        public = record.read_bytes()
+        record.unlink()
+        self.deploy(first='web')
+        self.site.write_text(MAINTENANCE)
+        self.assertIn('legacy public site', self.deploy(first='web', refuse=True))
+        record.write_bytes(public)
+
+    def test_a_web_release_the_app_does_not_serve_is_swapped_back(self):
+        self.launch_public()
+        before = self.snapshot()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        self.assertIn('previous files are restored', self.deploy(first='web', refuse=True, FAIL_APP='1'))
+        self.no_service_calls()
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.app / 'dist/index.html').exists())
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+        self.deploy(first='web')
+        self.assertEqual((self.app / 'dist/index.html').read_text(), 'new page')
+
+    # glass-mainnet-rollback, as installed, against the same fake host.
+
+    def rollback(self, refuse=False, **env):
+        self.calls.write_text('')
+        env.setdefault('PAYOUTS_CLOSED', DEFERRED)
+        command = self.host / 'usr/local/sbin/glass-mainnet-rollback'
+        self.assertEqual(command.stat().st_mode & 0o777, 0o700)
+        result = subprocess.run([command], env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode != 0, refuse, result.stdout + result.stderr + self.calls.read_text())
+        # The terminal and the install log get the same lines.
+        self.assertTrue((self.host / 'var/log/scsv-mainnet-install.log').read_text().endswith(result.stdout))
+        self.assertEqual(result.stderr, '')
+        return result.stdout
+
+    @property
+    def slot(self):
+        return self.host / 'opt/glass-mainnet/previous'
+
+    def state(self):
+        """The node's and faucet's state and the publisher credential, which nothing rolls back."""
+        paths = [self.publisher, self.pin, *sorted((self.host / 'var/lib').rglob('*'))]
+        return {path: (path.read_bytes() if path.is_file() else None, path.stat().st_mode, path.stat().st_mtime_ns)
+                for path in paths}
+
+    def upgrade(self, commit=OTHER, **env):
+        """A routine release with another native build."""
+        self.release(commit)
+        (self.stage / 'glass').write_text(COMMAND + f'# build {commit}\n')
+        self.deploy(**env)
+        self.assertEqual(self.result, 'routine')
+
+    def assert_refused(self, message, **env):
+        slot = {path: path.read_bytes() for path in self.slot.rglob('*') if path.is_file()}
+        self.assertIn(message, self.rollback(refuse=True, **env))
+        self.assertEqual([call for call in self.calls.read_text().splitlines() if not call.startswith('sync ')], [])
+        self.assertEqual({path: path.read_bytes() for path in self.slot.rglob('*') if path.is_file()}, slot)
+
+    def test_a_routine_install_keeps_what_it_replaces_and_rolls_back(self):
+        self.launch_public()
+        release = self.etc / 'release-mainnet'
+        lib = self.host / 'usr/local/lib/glass-mainnet'
+        self.assertEqual(release.read_text(), f'{COMMIT} true\n')
+        self.assertEqual((lib / 'formats').read_text(), FORMATS)
+        # A first start and a cutover keep nothing.
+        self.assertFalse(self.slot.exists())
+        self.assertIn('No kept installation', self.rollback(refuse=True))
+        units = self.host / 'etc/systemd/system'
+        installed = {path: path.read_bytes() for path in
+                     [self.binary, self.etc / CONFIG, self.site, self.mode, self.etc / 'sdk-mainnet-builds',
+                      *units.iterdir(), *lib.iterdir(), *(p for p in self.app.rglob('*') if p.is_file())]}
+        # The release changes the app beside dist and a unit, besides the binary.
+        self.pack({**self.APP_FILES, 'server.js': 'next server'})
+        unit = self.stage / 'glass-mainnet-app.service'
+        unit.write_text(unit.read_text() + '# next\n')
+        self.upgrade()
+        self.assertEqual((self.app / 'server.js').read_text(), 'next server')
+        self.assertTrue((units / unit.name).read_text().endswith('# next\n'))
+        self.assertEqual(release.read_text(), f'{OTHER} false\n')
+        self.assertEqual(self.slot.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.slot / 'manifest').read_text(), f'kind routine\nreplaced {COMMIT}\nby {OTHER}\n')
+        kept = {self.binary: 'glass', self.etc / CONFIG: CONFIG, self.site: 'site.caddy',
+                self.mode: 'payouts-mainnet-mode', self.etc / 'sdk-mainnet-builds': 'sdk-mainnet-builds',
+                **{path: f'units/{path.name}' for path in units.iterdir()},
+                **{path: f'lib/{path.name}' for path in lib.iterdir() if path.name != 'formats'},
+                lib / 'formats': 'formats',
+                **{path: f'app/{path.relative_to(self.app)}' for path in self.app.rglob('*') if path.is_file()}}
+        self.assertEqual((self.slot / 'release-mainnet').read_text(), f'{COMMIT} true\n')
+        for path, name in kept.items():
+            with self.subTest(kept=name):
+                self.assertEqual((self.slot / name).read_bytes(), installed[path])
+        self.assertNotEqual(self.binary.read_bytes(), installed[self.binary])
+        self.assertEqual(list(self.app.parent.glob('.release.*')), [])
+
+        state = self.state()
+        output = self.rollback()
+        self.assertIn(f'Rolled back: {COMMIT} is installed again.', output)
+        self.assertEqual(self.state(), state)
+        self.assertFalse(self.slot.exists())
+        self.assertEqual(list(self.app.parent.glob('.rollback.*')), [])
+        for path, data in installed.items():
+            with self.subTest(restored=path.name):
+                self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(release.read_text(), f'{COMMIT} true\n')
+        calls = self.calls.read_text().splitlines()
+        # The faucet stops first and the kept build derives its recipient;
+        # the rest stop and start in the installer's order. The site is
+        # unchanged, so Caddy is not reloaded.
+        services = [call for call in calls if call.split()[0] in ('stop', 'start')]
+        self.assertEqual(services, ['stop glass-mainnet-faucet',
+                                    'stop glass-mainnet-ip-intel.timer glass-mainnet-ip-intel glass-mainnet-app '
+                                    'glass-mainnet-payouts glasscoins-node-mainnet glass-mainnet-metrics',
+                                    'start glasscoins-node-mainnet',
+                                    'start glass-mainnet-faucet glass-mainnet-app glass-mainnet-ip-intel.timer '
+                                    'glass-mainnet-payouts glass-mainnet-metrics'])
+        self.assertIn('daemon-reload', calls)
+        self.assertNotIn('reload caddy', calls)
+        # A rollback is not itself rolled back; the next release installs as usual.
+        self.assertIn('No kept installation', self.rollback(refuse=True))
+        self.upgrade()
+
+    def test_a_web_install_keeps_dist_and_rolls_back_without_a_service(self):
+        self.launch_public()
+        self.upgrade()
+        before = self.snapshot()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        self.release(COMMIT)
+        (self.stage / 'release.id').write_text(f'{COMMIT} web\n')
+        self.deploy(first='web')
+        self.assertEqual(self.result, 'web')
+        # The web install replaces the routine install's slot.
+        self.assertEqual(sorted(path.name for path in self.slot.iterdir()),
+                         ['dist', 'formats', 'manifest', 'release-mainnet', 'sdk-mainnet-builds'])
+        self.assertEqual((self.slot / 'manifest').read_text(), f'kind web\nreplaced {OTHER}\nby {COMMIT}\n')
+        self.assertFalse((self.slot / 'dist/index.html').exists())
+        self.assertEqual((self.slot / 'release-mainnet').read_text(), f'{OTHER} false\n')
+        self.assertEqual((self.etc / 'release-mainnet').read_text(), f'{COMMIT} web\n')
+        state = self.state()
+        self.assertIn(f'Rolled back: {OTHER} is installed again.', self.rollback())
+        self.no_service_calls()
+        self.assertEqual(self.state(), state)
+        self.assertFalse((self.app / 'dist/index.html').exists())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.etc / 'release-mainnet').read_text(), f'{OTHER} false\n')
+        self.assertFalse(self.slot.exists())
+
+    def test_a_web_rollback_the_app_does_not_serve_is_swapped_back(self):
+        self.launch_public()
+        (self.host / 'dist/index.html').write_text('new page')
+        self.pack(self.APP_FILES)
+        (self.stage / 'release.id').write_text(f'{COMMIT} web\n')
+        self.deploy(first='web')
+        self.assertIn('installed files are served again', self.rollback(refuse=True, FAIL_APP='1'))
+        self.no_service_calls()
+        self.assertEqual((self.app / 'dist/index.html').read_text(), 'new page')
+        self.assertTrue((self.slot / 'manifest').exists())
+        self.rollback()
+
+    def test_a_changed_format_refuses_the_rollback(self):
+        self.launch_public()
+        changed = FORMATS.replace('wallet.rs:KEYFILE_FORMAT 1', 'wallet.rs:KEYFILE_FORMAT 2')
+        self.assertNotEqual(changed, FORMATS)
+        (self.stage / 'formats').write_text(changed)
+        self.upgrade()
+        binary = self.binary.read_bytes()
+        output = self.rollback(refuse=True)
+        self.assertIn('crates/wallet/src/wallet.rs:KEYFILE_FORMAT: installed 2, kept 1', output)
+        self.assertIn('A signed log is never rolled back', output)
+        self.assert_refused('changed a storage, keyfile or consensus format')
+        self.assertEqual(self.binary.read_bytes(), binary)
+        # A web release may change a format in the wasm; its rollback is refused the same way.
+        (self.stage / 'formats').write_text(FORMATS)
+        self.upgrade(COMMIT)
+        (self.stage / 'formats').write_text(changed)
+        (self.stage / 'release.id').write_text(f'{COMMIT} web\n')
+        self.deploy(first='web')
+        self.assertEqual((self.host / 'usr/local/lib/glass-mainnet/formats').read_text(), changed)
+        self.assert_refused('KEYFILE_FORMAT: installed 2, kept 1')
+        # A slot from a release before format records is refused as unknown.
+        (self.slot / 'formats').unlink()
+        self.assert_refused('its formats are unknown')
+
+    def test_a_rollback_needs_root_the_lock_a_public_site_and_no_permit(self):
+        self.launch_public()
+        self.upgrade()
+        self.assert_refused('as root', USER_ID='1000')
+        lock = os.open(self.etc, os.O_RDONLY)
+        self.addCleanup(os.close, lock)
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assert_refused('An install or rollback is running')
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        record = self.etc / 'ingress-mainnet'
+        public = record.read_text()
+        record.write_text(public.replace('public', 'private', 1))
+        self.assert_refused('A rollback needs the public site')
+        record.write_text(public)
+        self.permit.write_text('permit')
+        self.assert_refused('first-start permit')
+        self.permit.unlink()
+        # A unit the release being rolled back added has no kept copy.
+        unit = self.slot / 'units/glass-mainnet-metrics.service'
+        data = unit.read_bytes()
+        unit.unlink()
+        self.assert_refused('added glass-mainnet-metrics.service')
+        unit.write_bytes(data)
+        (self.slot / 'app').rename(self.host / 'app-aside')
+        self.assert_refused('incomplete')
+        (self.host / 'app-aside').rename(self.slot / 'app')
+        self.rollback()
+
+    def test_a_provider_activation_is_never_rolled_back(self):
+        self.launch_public()
+        self.stage_providers()
+        self.deploy()
+        self.assertEqual(self.result, 'activation')
+        self.assertEqual((self.slot / 'payouts-mainnet-mode').read_text(), 'deferred\n')
+        self.assert_refused('Cannot remove payout recovery routes after activation.', PAYOUTS_CLOSED='{}')
+
+    def test_a_provider_site_without_its_record_is_never_rolled_back(self):
+        self.launch_public()
+        self.upgrade()
+        # An activation stopped after Caddy loaded its site, before the record.
+        self.stage_providers()
+        shutil.copy(self.stage / 'site.caddy', self.site)
+        self.assertEqual(self.mode.read_text(), 'deferred\n')
+        self.assert_refused('The installed site may have exposed payout routes. Nothing was rolled back')
+
+    def test_a_refused_upgrade_leaves_the_kept_installation(self):
+        self.launch_public()
+        self.upgrade()
+        manifest = (self.slot / 'manifest').read_text()
+        kept = (self.slot / 'glass').read_bytes()
+        # Refused before anything is replaced: the faucet's recipient differs.
+        self.release(COMMIT)
+        (self.stage / 'glass').write_text(COMMAND.replace('cat "$wallet" ;;', f'echo {"ef" * 32} ;;'))
+        self.assertIn('Unable to verify the original faucet recipient', self.deploy(refuse=True))
+        self.assertEqual((self.slot / 'manifest').read_text(), manifest)
+        self.assertEqual((self.slot / 'glass').read_bytes(), kept)
+        self.assertEqual((self.etc / 'release-mainnet').read_text(), f'{OTHER} false\n')
+        self.assertIn(f'Rolled back: {COMMIT} is installed again.', self.rollback())
+
+    def test_a_web_release_the_app_does_not_serve_keeps_the_recorded_formats(self):
+        self.launch_public()
+        self.upgrade()
+        manifest = (self.slot / 'manifest').read_text()
+        (self.stage / 'formats').write_text(FORMATS.replace('wallet.rs:KEYFILE_FORMAT 1', 'wallet.rs:KEYFILE_FORMAT 2'))
+        self.release(COMMIT)
+        (self.stage / 'release.id').write_text(f'{COMMIT} web\n')
+        self.assertIn('previous files are restored', self.deploy(first='web', refuse=True, FAIL_APP='1'))
+        self.assertEqual((self.host / 'usr/local/lib/glass-mainnet/formats').read_text(), FORMATS)
+        self.assertEqual((self.slot / 'manifest').read_text(), manifest)
+        self.rollback()
+
+    def test_a_kept_build_that_derives_another_recipient_changes_nothing(self):
+        self.launch_public()
+        self.upgrade()
+        binary = self.binary.read_bytes()
+        (self.slot / 'glass').write_text(COMMAND.replace('cat "$wallet" ;;', f'echo {"ef" * 32} ;;'))
+        state = self.state()
+        self.assertIn('Unable to verify the original faucet recipient', self.rollback(refuse=True))
+        self.assertEqual([call for call in self.calls.read_text().splitlines() if call.split()[0] in ('stop', 'start')],
+                         ['stop glass-mainnet-faucet', 'start glass-mainnet-faucet'])
+        self.assertEqual(self.binary.read_bytes(), binary)
+        self.assertEqual(self.state(), state)
+        self.assertTrue((self.slot / 'manifest').exists())
+        self.assertEqual(list(self.app.parent.glob('.rollback.*')), [])
+
+    def test_a_changed_site_is_restored_through_caddys_reload(self):
+        self.launch_public()
+        staged = self.stage / 'site.caddy'
+        original = staged.read_text()
+        staged.write_text(original + '# older\n')
+        self.upgrade(COMMIT)
+        older = self.site.read_bytes()
+        staged.write_text(original)
+        self.upgrade()
+        newer = self.site.read_bytes()
+        # A refused reload keeps the installed site and reports what was restored.
+        output = self.rollback(refuse=True, FAIL_RELOAD_MATCH='# older')
+        self.assertIn('Caddy refused the mainnet site.', output)
+        self.assertIn('Restored: binary scripts config units app services. Not restored: site payout-mode '
+                      'formats release-record sdk-list. No further recovery was attempted', output)
+        self.assertEqual(self.site.read_bytes(), newer)
+        self.assertEqual((self.host / 'live-site').read_bytes(), newer)
+        self.assertEqual(len(list(self.app.parent.glob('.rollback.*'))), 1)
+        # The administrator inspects the host; a new release sets it right.
+        shutil.rmtree(self.slot)
+        self.upgrade(COMMIT)
+        staged.write_text(original + '# older\n')
+        self.upgrade()
+        self.rollback()
+        self.assertIn('reload caddy', self.calls.read_text().splitlines())
+        self.assertEqual(self.site.read_bytes(), self.host.joinpath('live-site').read_bytes())
+        self.assertNotIn(b'# older', self.site.read_bytes())
+
+    def test_a_failed_upgrade_rolls_back(self):
+        self.launch_public()
+        installed = self.binary.read_bytes()
+        self.release(OTHER)
+        (self.stage / 'glass').write_text(COMMAND + '# broken build\n')
+        self.assertIn('Check glass-mainnet-app', self.deploy(refuse=True, FAIL_APP='1'))
+        self.assertTrue(self.binary.read_text().endswith('# broken build\n'))
+        self.assertEqual((self.slot / 'manifest').read_text(), f'kind routine\nreplaced {COMMIT}\nby {OTHER}\n')
+        state = self.state()
+        self.assertIn(f'{COMMIT} is installed again', self.rollback())
+        self.assertEqual(self.binary.read_bytes(), installed)
+        self.assertEqual(self.state(), state)
 
 
 class FaucetRecordCheck(unittest.TestCase):
