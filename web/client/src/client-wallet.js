@@ -923,13 +923,16 @@ function activateMetadata(instance) {
 
 // A network whose proofs are MORPS's (network.json names its `morps_key`)
 // needs its key directory before any wallet is made or opened: the site
-// serves it beside the app.
+// serves it beside the app. A build names it by its content under assets/
+// (`MORPS_KEYS_URL`, build.mjs), so a browser keeps it across deploys;
+// unbuilt, the app reads it at /morps-keys.bin.
 // Its download is tried as the wasm's is (`downloaded`); setting the keys is
 // not, as nothing about the connection changes how that goes.
 async function loadMorpsKeys() {
   if (!network.morps_key) return;
   const keys = await downloaded(async () => {
-    const response = await fetch(new URL("/morps-keys.bin", location.origin));
+    const keysUrl = typeof MORPS_KEYS_URL === "string" ? MORPS_KEYS_URL : "/morps-keys.bin";
+    const response = await fetch(new URL(keysUrl, location.origin));
     if (!response.ok) throw new Error(`The network's proof keys did not load (${response.status})`);
     return new Uint8Array(await response.arrayBuffer());
   });

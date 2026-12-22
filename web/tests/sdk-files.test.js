@@ -18,6 +18,10 @@ async function server(t) {
   fs.writeFileSync(path.join(dir, "dist/sdk/manifest.json"), JSON.stringify({ glue: "0123abcd/glass_wallet.js", wasm: "0123abcd/glass_wallet_bg.wasm", network: { network: "staging" } }));
   fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/glass_wallet.js"), "export default 1;\n");
   fs.writeFileSync(path.join(dir, "dist/sdk/0123abcd/glass_wallet_bg.wasm"), Buffer.from([0, 97, 115, 109]));
+  // A MORPS network's proof keys, at their fixed address and under their content name (build.mjs).
+  fs.mkdirSync(path.join(dir, "dist/assets"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "dist/morps-keys.bin"), Buffer.from([1, 2, 3]));
+  fs.writeFileSync(path.join(dir, "dist/assets/morps-keys-0123456789abcdef.bin"), Buffer.from([1, 2, 3]));
   const child = spawn(process.execPath, [path.join(WEB, "server.js")], {
     cwd: dir,
     env: { PATH: process.env.PATH, HOST: "127.0.0.1", PORT: "0" },
@@ -68,4 +72,15 @@ test("sdk/ is served to any origin: the manifest revalidated, the pair it names 
   assert.equal(own.headers.get("access-control-allow-origin"), null);
   assert.equal(own.headers.get("cache-control"), "no-cache");
   await own.arrayBuffer();
+});
+
+test("the proof keys under their content name in assets/ are kept for good; at /morps-keys.bin they are revalidated", async (t) => {
+  const url = await server(t);
+  for (const [file, cache] of [["/assets/morps-keys-0123456789abcdef.bin", "public, max-age=31536000, immutable"], ["/morps-keys.bin", "no-cache"]]) {
+    const res = await fetch(`${url}${file}`);
+    assert.equal(res.status, 200, file);
+    assert.equal(res.headers.get("cache-control"), cache, file);
+    assert.equal(res.headers.get("content-type"), "application/octet-stream", file);
+    assert.deepEqual([...new Uint8Array(await res.arrayBuffer())], [1, 2, 3], file);
+  }
 });
