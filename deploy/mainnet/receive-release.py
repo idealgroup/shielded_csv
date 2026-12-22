@@ -15,7 +15,7 @@ import tempfile
 
 APPROVAL = Path("/etc/glasscoins/release.allow")
 MAX_BYTES = 512 * 1024 * 1024
-RESULTS = (b"first\n", b"cutover\n", b"activation\n", b"routine\n")
+RESULTS = (b"first\n", b"cutover\n", b"activation\n", b"routine\n", b"web\n")
 FILES = {
     "release.id", "glass", "app.tar.gz", "glass_coins_mainnet.toml", "site.caddy",
     "network-id", "install-mainnet-node.sh", "glasscoins-node-mainnet.service",
@@ -36,7 +36,8 @@ def require(ok):
 
 def receive(source, stage, approval):
     commit, mode, digest = approval.split()
-    require(re.fullmatch("[0-9a-f]{40}", commit) and mode in ("true", "false")
+    # true: first start; false: full upgrade; web: the static app files only.
+    require(re.fullmatch("[0-9a-f]{40}", commit) and mode in ("true", "false", "web")
             and re.fullmatch("[0-9a-f]{64}", digest))
     # No parsing or execution before checking the exact operator-approved bytes.
     sha = hashlib.sha256()
@@ -109,7 +110,7 @@ def authorized_install(directory, source, temp_root, log_path):
 
 def run(command, stage, log, lock):
     """Run the installer writing straight to the log, then return the result
-    it wrote last into the private stage: first, cutover, activation or routine. The
+    it wrote last into the private stage: first, cutover, activation, routine or web. The
     public cutover needs a separate decision on the same connection."""
     # Only the controlled pending/final records travel on SSH stdout. All
     # service diagnostics remain in the host log.

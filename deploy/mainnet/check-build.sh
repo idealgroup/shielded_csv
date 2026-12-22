@@ -2,7 +2,8 @@
 # Verify the issuing workflow, operator, artifact and revision before using this release.
 set -euo pipefail
 [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
-[[ "$RELEASE_SHA256" =~ ^[0-9a-f]{64}$ && "$FIRST_START" =~ ^(true|false)$ ]] || exit 1
+# A web-only release cannot be a first start.
+[[ "$RELEASE_SHA256" =~ ^[0-9a-f]{64}$ && "$FIRST_START $WEB_ONLY" =~ ^(true\ false|false\ (true|false))$ ]] || exit 1
 api="repos/$GITHUB_REPOSITORY/actions"
 workflow_id=$(gh api "$api/workflows/build-mainnet.yml" --jq .id)
 [[ "$workflow_id" =~ ^[1-9][0-9]*$ ]] || exit 1

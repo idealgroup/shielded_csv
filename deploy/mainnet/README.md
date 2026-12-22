@@ -284,13 +284,16 @@ unapproved releases on a disposable host. Keep operator login separate.
 ### Authorize each build once
 
 1. Dispatch [Build the Bitcoin mainnet release](../../.github/workflows/build-mainnet.yml)
-   from the frozen main tip with the intended `first_start` value. Leave
+   from the frozen main tip with the intended `first_start` value, and
+   `web_only` on only for a [web-only release](#web-only-releases). The
+   build refuses both together. Leave
    `accelerated_x86` off for portable builds. Enable it only if **every**
    builder and target CPU supports PCLMULQDQ, SSE4.1, SSSE3 and SSE3.
    Build and install check CPU support. Install a portable release before
    moving to different CPUs. An upgrade executes the old binary to verify
    the installed network.
-2. Wait for a successful first attempt. Record the full commit, mode,
+2. Wait for a successful first attempt. Record the full commit, mode
+   (`true`, `false` or `web`),
    build run ID, artifact ID and raw `release.tar` SHA-256 from its
    summary. Verify that the successful first-attempt build used the
    standard GitHub-hosted `ubuntu-24.04` x64 runner. Download the exact
@@ -305,12 +308,13 @@ unapproved releases on a disposable host. Keep operator login separate.
 3. After explicit approval for that release, use the independent admin
    session to create root-owned mode 0600 `/etc/glasscoins/release.allow`
    atomically without overwriting any existing approval. Its single line
-   contains the full lowercase commit, literal `true` or `false`, and the
-   locally computed lowercase raw tar SHA-256, separated by spaces. Only
+   contains the full lowercase commit, the literal mode (`true` for a
+   first start, `false` for a full upgrade, `web` for a web-only release),
+   and the locally computed lowercase raw tar SHA-256, separated by spaces. Only
    the host admin may write it.
 4. Manually dispatch [Deploy the Bitcoin mainnet network](../../.github/workflows/deploy-mainnet.yml)
    at the same frozen tip with `build_run_id`, `artifact_id`, the locally
-   computed `release_sha256` and matching `first_start`. The deploy checks
+   computed `release_sha256` and matching `first_start` and `web_only`. The deploy checks
    the completed build and artifact by ID, both repository IDs, actor,
    workflow, event, branch, attempt, SHA, artifact ownership and expiry.
    It verifies the raw bytes, release identity, network and sidecars and
@@ -320,7 +324,8 @@ unapproved releases on a disposable host. Keep operator login separate.
 The forced SSH command accepts only the reviewed receiver's framed
 `install` request. The receiver checks the digest before parsing the tar,
 verifies the exact file set and release identity, and consumes approval
-before installation. For first start and cutover it waits for external
+before installation. Approvals name the mode `true`, `false` or `web`.
+For first start and cutover it waits for external
 acceptance within the same session. Keep the reviewed receiver in sync
 with the build
 (including `ingress.sh` and the Bitcoin metrics service).
@@ -332,6 +337,47 @@ A consumed approval cannot be replayed. Require a fresh build, offline
 review and one-use approval. Never repeat first start on an initialized
 ledger. Check `/var/log/scsv-mainnet-install.log` for the installation
 result before choosing a recovery action.
+
+### Web-only releases
+
+Use a web-only release when the change since the installed release touches
+only the browser wallet's static files, the ones the build writes to
+`dist` (pages, scripts, styles and the wallet and SDK WebAssembly).
+Build and deploy with `web_only` on and `first_start` off, and approve the
+mode `web`. The archive is the same complete release as any other.
+
+The installer replaces `/opt/glass-mainnet/app/dist` alone and stops,
+restarts or reloads no service, Caddy included: the app reads `dist` from
+disk on each request, and its working directory stays in place. Before
+changing anything it requires an installed network whose ingress record
+is `public` (or, on a host from before the record, the legacy public
+site), the staged network ID equal to the installed record's and to the
+installed binary's, and the app's MORPS key file equal to the installed
+one, checked by the installed binary. It then refuses, with "This release
+changes more than web files. Install it as a routine release.", any
+difference outside `dist`: the Caddy site, the config (with the installed
+faucet recipient filled in), each service and timer unit, the scripts in
+`/usr/local/lib/glass-mainnet`, `payouts.mjs`, the app's `withdrawals` mode, and
+everything else the app archive holds (server, handlers, `node_modules`,
+package files). Earlier SDK builds are kept as in any release. The new
+`dist` takes the old one's place in one atomic directory exchange. If the
+app does not then serve the new `network.json`, the directories are
+exchanged back and the install fails with the previous files in service.
+The receiver reports `install=web`, and the deploy runs the routine public
+check, which compares the served `network.json`, MORPS keys and SDK
+manifest with the build's.
+
+The native binary is not compared as a gate, since the build is not
+guaranteed to be bit-reproducible, and it is never installed: the install
+log notes whether it matched the installed one. The reviewer is
+responsible for the Rust side being unchanged; the WebAssembly in `dist`
+is a web file. `glass-mainnet-payouts` loads the SDK module named by
+`dist/sdk/manifest.json` when it starts and keeps it until its next
+restart, so it moves to a new module only then. Pages open before the
+release may still ask for the previous build's hashed assets, exactly as
+after a routine release. The host's receiver must know the `web` mode,
+which an older receiver refuses: install the reviewed receiver from a
+release that has it before the first `web` approval.
 
 ### Maintenance ingress
 

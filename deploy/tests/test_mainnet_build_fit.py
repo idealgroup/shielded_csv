@@ -63,7 +63,7 @@ class FitTest(unittest.TestCase):
             self.assertGreater(workflow.index("measure-build-fit.py report"), workflow.index(steps[-1]))
         self.assertGreater(FIT.index("check-fit-package.py"), FIT.index(steps[-1]))
         for fixture in ["wallet.example.invalid", "faucet.example.invalid", "192.0.2.7",
-                        "MAINNET_WITHDRAWALS: deferred", "FIRST_START: 'true'"]:
+                        "MAINNET_WITHDRAWALS: deferred", "FIRST_START: 'true'", "WEB_ONLY: 'false'"]:
             self.assertIn(fixture, FIT)
 
     def test_receiver_and_sdk_identity(self):

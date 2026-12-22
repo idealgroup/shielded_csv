@@ -22,6 +22,11 @@ on:
         type: boolean
         default: false
         required: true
+      web_only:
+        description: Install the static app files alone, stopping no service
+        type: boolean
+        default: false
+        required: true
 
 permissions:
   actions: read
@@ -45,10 +50,15 @@ jobs:
     environment: bitcoin-mainnet
     env:
       FIRST_START: ${{ inputs.first_start }}
+      WEB_ONLY: ${{ inputs.web_only }}
       BUILD_RUN_ID: ${{ inputs.build_run_id }}
       ARTIFACT_ID: ${{ inputs.artifact_id }}
       RELEASE_SHA256: ${{ inputs.release_sha256 }}
     steps:
+      - name: Refuse a web-only first start
+        run: |
+          [[ "$FIRST_START" == false || "$WEB_ONLY" == false ]]
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -76,7 +86,12 @@ jobs:
           set -euo pipefail
           cd "$INPUTS"
           printf '%s  release.tar\n' "$RELEASE_SHA256" | sha256sum -c -
-          tar -xOf release.tar release.id | cmp - <(printf '%s %s\n' "$GITHUB_SHA" "$FIRST_START")
+          case "$FIRST_START $WEB_ONLY" in
+            "true false"|"false false") mode=$FIRST_START ;;
+            "false true") mode=web ;;
+            *) exit 1 ;;
+          esac
+          tar -xOf release.tar release.id | cmp - <(printf '%s %s\n' "$GITHUB_SHA" "$mode")
           tar -xOf release.tar network-id | cmp - network-id
           for file in network.json morps-keys.bin; do
             tar -xOf release.tar app.tar.gz | tar -xzOf - "dist/$file" | cmp - "$file"

@@ -23,13 +23,13 @@ spec.loader.exec_module(receiver)
 COMMIT = 'a' * 40
 
 
-def package(extra=(), skip=None):
+def package(extra=(), skip=None, mode='false'):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w') as tar:
         for name in [*receiver.FILES, *extra]:
             if name == skip:
                 continue
-            content = (COMMIT + ' false\n').encode() if name == 'release.id' else b'file'
+            content = f'{COMMIT} {mode}\n'.encode() if name == 'release.id' else b'file'
             info = tarfile.TarInfo(name)
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
@@ -49,6 +49,18 @@ class Receiver(unittest.TestCase):
             self.receive(data, 'true')
         with self.assertRaises(ValueError):
             self.receive(data, digest='0' * 64)
+
+    def test_each_release_mode_binds_its_identity(self):
+        # A web release ships the same file set as any other.
+        for mode in ('true', 'false', 'web'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.receive(package(mode=mode), mode), mode)
+                for other in {'true', 'false', 'web'} - {mode}:
+                    with self.assertRaises(ValueError):
+                        self.receive(package(mode=mode), other)
+        for mode in ('Web', 'routine', 'web-only'):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.receive(package(mode=mode), mode)
 
     def test_missing_and_consumed_approval_refuse_before_install(self):
         data = package()
@@ -106,7 +118,7 @@ class Receiver(unittest.TestCase):
             self.addCleanup(os.close, lock)
             write = 'echo "Payout providers activated."; echo detail >&2; printf "$0" > "$1/install-result"'
             for written, reported in [('first\\n', 'first'), ('cutover\\n', 'cutover'), ('activation\\n', 'activation'),
-                                      ('routine\\n', 'routine')]:
+                                      ('routine\\n', 'routine'), ('web\\n', 'web')]:
                 with self.subTest(written=written), log.open('ab') as out:
                     result.unlink(missing_ok=True)
                     self.assertEqual(receiver.run(['/bin/sh', '-c', write, written, stage], stage, out, lock),
