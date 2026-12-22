@@ -108,6 +108,33 @@ The node requires ledger sidecar format 1 and refuses an incompatible
 directory with exit status 65.
 See [Consensus version](docs/consensus.md#consensus-version).
 
+## Restarts
+
+The mainnet and staging sites put every service behind Caddy
+(`deploy/mainnet/site.caddy`, `deploy/staging/site.caddy`). While a
+service is down, as during an upgrade, Caddy answers a request for it in
+its place, instead of with its own bare `502`, `503` or `504`:
+
+| | |
+|---|---|
+| Status | `503` |
+| Headers | `X-Maintenance: restart`, `Retry-After: 60`, `Cache-Control: no-store`, `Access-Control-Allow-Origin: *`, `Access-Control-Expose-Headers: Retry-After, x-maintenance` |
+| Body, request whose `Accept` names `text/html` | a short HTML page, "Back in a minute", that reloads itself after 20 s |
+| Body, any other request | `{"maintenance":"restart","retry_after":60}` (`application/json`) |
+
+A CORS preflight that meets the restart is allowed (`204`, any method, the
+`Authorization` header and any other), as the services' own CORS allows
+it, so a page on another origin reads the answer to the request itself.
+Only that marker tells the answer apart: a `503` a service gives itself (a
+timeout, `503 no-receipt`, a faucet or names refusal with its word) or that
+a route answers deliberately (deferred withdrawals) carries none and keeps
+its meaning. A request answered so did not reach the service when it was
+down before the request came; one in flight when the service stopped may
+have been handled, as with any lost answer, so a client keeps its own
+rules for what it resends (a wallet resends a signed transaction only as
+[pending state](docs/wallet.md) allows). The browser wallet shows "back in
+a minute" for it ([web app: Restarts](web/README.md#restarts)).
+
 ## Publisher
 
 | Route | Returns |

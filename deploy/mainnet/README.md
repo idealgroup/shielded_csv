@@ -798,3 +798,23 @@ deployment, verify both public origins, the names login return, a fresh
 wallet, welcome, backup and restore, confirmation and deferred discovery.
 Verify provider gates and payout/refund reconciliation when activating
 providers. Live spending needs separate approval.
+
+### Restarts
+
+An upgrade stops the node, faucet, app and payout status services while
+Caddy keeps serving both origins. Each site block of the public site (and
+of staging's, so the rehearsal shows the same) imports one `handle_errors`
+snippet that answers Caddy's own 502, 503 or 504, a service not listening
+or not answering, with `503`, `Retry-After: 60`, `Cache-Control: no-store`
+and the marker `X-Maintenance: restart`, readable from any origin: a short
+self-reloading "Back in a minute" page for a navigation, JSON for anything
+else ([HTTP API: Restarts](../../API.md#restarts)). The wallet and faucet
+page show that in place of a failed payment or claim
+([web app: Restarts](../../web/README.md#restarts)). Only errors Caddy
+raises reach the snippet: the deferred payout routes' `503`, a service's
+own `503` and the `404`s keep their answers and carry no marker, and the
+site's first line still names its withdrawal mode. The answer names no
+host, port or service. The site never contains the word the maintenance
+include answers with, which the installer's tests tell the two apart by.
+The monitor and `check-public.sh` read any non-`200` from a health route
+as down, this answer included.
