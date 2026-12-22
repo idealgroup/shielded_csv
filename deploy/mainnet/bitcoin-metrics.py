@@ -11,7 +11,9 @@ name comes from it.
 
     {"chain": "main", "blocks": 880000, "headers": 880000,
      "initial_block_download": false, "tip_time": 1765900000,
-     "da_balance": {"confirmed": 2000000, "pending": 0}}
+     "da_balance": {"confirmed": 2000000, "pending": 0},
+     "disk": {"free": 120000000000, "total": 160000000000},
+     "failed_units": []}
 
 `blocks` is the tip height and `tip_time` its header's time (Unix seconds).
 `da_balance` is what the publisher can spend, in sats: the unspent outputs
@@ -24,10 +26,28 @@ the current one. The node writes its address to ADDRESS_FILE at each
 start (it is public, on chain); this service never reads the key. When the address is not
 written yet or bitcoind cannot list the outputs (the node has not loaded the
 wallet yet), `da_balance` is null and `da_error` says why.
-A failure to read the chain itself answers 503. Answers are kept for
-CACHE_SECONDS from when each is ready, so no request rate reaches bitcoind
-faster than that. GET /health, for the installer on this host only (Caddy
-forwards /metrics alone), answers the chain from getblockchaininfo.
+The same document reports this host's own health, for the faults no
+public health URL shows: `disk` is the root filesystem's space in bytes,
+{"free": ..., "total": ...}, `free` being what an unprivileged writer can
+still use (df's Avail), and `failed_units` the units of the mainnet network
+systemd holds as failed, by name: those matching UNIT_PATTERNS, as
+`systemctl list-units --state=failed` lists them. A unit that is merely
+inactive (a oneshot between its timer's runs, the ingress rollback after
+boot) is not failed. When either cannot be read, it is null and
+`disk_error` or `units_error` says why; neither changes the Bitcoin answers.
+No path but / is measured and no text of systemd's but unit names is passed
+on: a listing in any other form is reported as unreadable.
+
+A failure to read the chain itself answers 503 with `error` and the host's
+facts alone, so a full disk or a failed unit is still reported while
+bitcoind is down:
+
+    {"error": "bitcoind unreadable: ...", "disk": {...}, "failed_units": [...]}
+
+Answers are kept for CACHE_SECONDS from when each is ready, so no request
+rate reaches bitcoind faster than that. GET /health, for the installer on
+this host only (Caddy forwards /metrics alone), answers the chain from
+getblockchaininfo.
 
 It authenticates with bitcoind's cookie file, read afresh for each call (a
 restarted bitcoind writes a new one), and never prints it. Python 3.10+,
@@ -44,6 +64,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -61,6 +82,12 @@ WALLET = "glass-coins-watch"
 ADDRESS_FILE = "/run/glasscoins-node-mainnet/publisher-address"
 # A Taproot address, the only kind the publisher has: bech32m, lower case.
 ADDRESS = re.compile(r"(bc|tb|bcrt)1p[02-9ac-hj-np-z]{58}")
+# The units of the mainnet network (deploy/install-mainnet-node.sh installs
+# them): the node's, whose name lacks the prefix, and every other. A name
+# outside UNIT is never passed on.
+UNIT_PATTERNS = ("glass-mainnet-*", "glasscoins-node-mainnet.service")
+UNIT = re.compile(r"(glass-mainnet-[a-z0-9@_.-]{1,80}|glasscoins-node-mainnet)\.[a-z]{1,16}")
+SYSTEMCTL = "/usr/bin/systemctl"
 LISTEN = ("127.0.0.3", 9580)
 CACHE_SECONDS = 10
 TIMEOUT = 10
@@ -139,8 +166,58 @@ def publisher_address(options):
     return address
 
 
+def disk(options):
+    """The root filesystem's space in bytes. ProtectSystem=strict mounts /
+    read-only for this service, which changes no count statvfs gives."""
+    usage = os.statvfs(options.disk)
+    return {"free": usage.f_bavail * usage.f_frsize, "total": usage.f_blocks * usage.f_frsize}
+
+
+def failed_units(options):
+    """The names of the network's failed units, or RpcError. systemctl asks
+    systemd over the D-Bus system socket, which any user may for a
+    listing."""
+    try:
+        listing = subprocess.run(
+            [options.systemctl, "list-units", "--state=failed", "--plain", "--no-legend",
+             "--no-pager", "--full", *UNIT_PATTERNS],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT,
+            env={"LC_ALL": "C", "SYSTEMD_COLORS": "0"})
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RpcError(f"systemctl could not be run ({type(error).__name__})") from None
+    if listing.returncode != 0:
+        raise RpcError(f"systemctl list-units exited with {listing.returncode}")
+    names = []
+    for line in listing.stdout.decode("utf-8", "replace").splitlines():
+        words = line.split()
+        # A failed unit may be marked with a bullet ahead of its name.
+        while words and words[0] in ("\u25cf", "*"):
+            words.pop(0)
+        if not words:
+            continue
+        if not UNIT.fullmatch(words[0]):
+            raise RpcError("systemctl listed the units in an unexpected form")
+        names.append(words[0])
+    return sorted(set(names))
+
+
+def host_facts(document, options):
+    """Add this host's disk and failed units to `document`, or why not.
+    They are served with the chain's answer and with the 503 alike: neither
+    depends on bitcoind."""
+    try:
+        document["disk"] = disk(options)
+    except OSError as error:
+        document["disk"], document["disk_error"] = None, f"statvfs failed ({type(error).__name__})"
+    try:
+        document["failed_units"] = failed_units(options)
+    except RpcError as error:
+        document["failed_units"], document["units_error"] = None, str(error)
+
+
 def metrics(options):
-    """The document, or RpcError when bitcoind cannot give the chain."""
+    """The Bitcoin answers, or RpcError when bitcoind cannot give the
+    chain. The host's facts are added by the caller (host_facts())."""
     info = call(options, "getblockchaininfo")
     header = call(options, "getblockheader", [info["bestblockhash"]])
     document = {
@@ -193,13 +270,17 @@ def handler(options):
 
         def refresh(self):
             if cache["at"] is None or time.monotonic() - cache["at"] >= CACHE_SECONDS:
+                # Served whether or not bitcoind answers: a full disk or a
+                # failed unit is reported while bitcoind is down too.
+                host = {}
+                host_facts(host, options)
                 try:
-                    cache["status"], cache["body"] = 200, json.dumps(metrics(options)).encode()
+                    cache["status"], cache["body"] = 200, json.dumps({**metrics(options), **host}).encode()
                 except (RpcError, KeyError, TypeError) as error:
                     message = str(error) if isinstance(error, RpcError) else "an unexpected answer"
                     print(f"bitcoind unreadable: {message}", file=sys.stderr)
                     cache["status"] = 503
-                    cache["body"] = json.dumps({"error": f"bitcoind unreadable: {message}"}).encode()
+                    cache["body"] = json.dumps({"error": f"bitcoind unreadable: {message}", **host}).encode()
                 # From when the answer is ready: a slow one is still kept
                 # CACHE_SECONDS, so bitcoind is never asked back to back.
                 cache["at"] = time.monotonic()
@@ -223,6 +304,8 @@ def main():
     parser.add_argument("--cookie", default=COOKIE)
     parser.add_argument("--wallet", default=WALLET)
     parser.add_argument("--address-file", default=ADDRESS_FILE)
+    parser.add_argument("--systemctl", default=SYSTEMCTL)
+    parser.add_argument("--disk", default="/")
     options = parser.parse_args()
     host, _, port = options.listen.rpartition(":")
     # Caddy and the installer are the only clients; /metrics asks bitcoind at

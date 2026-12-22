@@ -5,11 +5,12 @@ group or a webhook.
 One run checks the node once and exits; a systemd timer runs it every few
 minutes (glass-mainnet-monitor.timer). It holds no key: it reads the node's
 public endpoints and the mainnet host's read-only Bitcoin metrics (what its
-own bitcoind reports), and sends alerts through a Telegram bot or to an
-incoming webhook. It also watches for welcome coins being farmed, from the
-wallet server's hourly admission counts and the faucet's /status (see
-check_admission() and check_welcome_rate()), and for campaign sign-ins
-being farmed, from how fast accounts enrol (see check_enrolments()). Every
+own bitcoind reports, with the host's free disk and failed units), and
+sends alerts through a Telegram bot or to an incoming webhook. It also
+watches for welcome coins being farmed, from the wallet server's hourly
+admission counts and the faucet's /status (see check_admission() and
+check_welcome_rate()), and for campaign sign-ins being farmed, from how
+fast accounts enrol (see check_enrolments()). Every
 MONITOR_DIGEST_SECONDS it also sends a DIGEST: new wallets, enrolments and
 how sign-ins ended at each provider (from the faucet's /status), ledger
 blocks, and what the publisher spent (see track()). Every host, URL and
@@ -77,6 +78,9 @@ STATE_FILE = "state.json"
 STATE_VERSION = 6
 USER_AGENT = "shielded-csv-mainnet-monitor/1"
 MAX_BODY = 4 * 1024 * 1024
+# The most of an HTTP 503's body read (fetch()'s `keep_503`): the metrics
+# service's own 503 is a short JSON object.
+MAX_503_BODY = 64 * 1024
 # Bodies are read this much at a time, the run's deadline checked between.
 CHUNK = 16 * 1024
 # Undelivered messages kept for the next run (see the module docstring).
@@ -121,6 +125,11 @@ MAX_SIGN_IN_SAMPLES = 1000
 ENROLMENT_RATE_DEFAULTS = {"github": "600:5 1800:10 3600:15", "x": "600:6 1800:15 3600:20"}
 # The longest window a limit may have, which bounds the readings kept.
 MAX_ENROLMENT_WINDOW = 86400
+# A failed unit's name as the mainnet host's metrics give it (UNIT in
+# deploy/mainnet/bitcoin-metrics.py), and the most a listing holds.
+HOST_UNIT = re.compile(r"(glass-mainnet-[a-z0-9@_.-]{1,80}|glasscoins-node-mainnet)\.[a-z]{1,16}")
+MAX_FAILED_UNITS = 100
+GIB = 1024 ** 3
 
 
 class ConfigError(Exception):
@@ -128,7 +137,10 @@ class ConfigError(Exception):
 
 
 class FetchError(Exception):
-    pass
+    """A failed request. `body` is an HTTP 503's body when fetch() was asked
+    to keep it and could read it whole (see fetch()), else None."""
+
+    body = None
 
 
 class BudgetSpent(FetchError):
@@ -224,6 +236,9 @@ def load_config(need_sink):
         "max_unconfirmed": env_int("MONITOR_MAX_UNCONFIRMED_BLOCKS", 6),
         "stall_seconds": env_int("MONITOR_STALL_SECONDS", 600),
         "max_scan_lag": env_int("MONITOR_MAX_SCAN_LAG_BLOCKS", 6),
+        # The `disk` check's threshold, a percentage of the root
+        # filesystem's size (see check_host()); 0 turns it off.
+        "min_disk_free_percent": env_int("MONITOR_MIN_DISK_FREE_PERCENT", 15),
         "repeat_seconds": env_int("MONITOR_REPEAT_SECONDS", 3600),
         # The sign-in check's window (0: no check) and the failures in it
         # that can fail it (see check_sign_ins()).
@@ -280,6 +295,8 @@ def load_config(need_sink):
             if not url_valid(url, base):
                 raise ConfigError(f"{setting}: {url!r} is not an http or https URL with a host "
                                   "and a numeric port" + (", and no query or fragment" if base else ""))
+    if config["min_disk_free_percent"] > 100:
+        raise ConfigError("MONITOR_MIN_DISK_FREE_PERCENT must be at most 100")
     if config["run_seconds"] <= config["timeout"] + RESERVE_SECONDS:
         raise ConfigError(f"MONITOR_RUN_SECONDS must be more than MONITOR_TIMEOUT_SECONDS "
                           f"+ {RESERVE_SECONDS}: the run keeps that long for saving and the POST")
@@ -387,13 +404,38 @@ def exchange(opener, request, timeout, budget_end, *, check_length):
         raise
 
 
-def fetch(url, config, *, follow_redirects):
+def error_body(error, deadline):
+    """Up to MAX_503_BODY bytes of `error`'s body, read before `deadline`
+    (time.monotonic()), or None: on any trouble reading it, a larger body,
+    or one shorter than its Content-Length."""
+    try:
+        with error:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            with wall_clock_limit(left):
+                body = error.read(MAX_503_BODY + 1)
+            if len(body) > MAX_503_BODY:
+                return None
+            declared = error.headers.get("Content-Length")
+            if declared is not None and int(declared.strip()) != len(body):
+                return None
+            return body
+    except Exception:  # noqa: BLE001 -- any trouble reading it: no body
+        return None
+
+
+def fetch(url, config, *, follow_redirects, keep_503=False):
     """GET `url` and return its body; FetchError on anything but a 2xx,
     including a malformed URL, a body larger than MAX_BODY, a response cut
     off mid-body and one not complete within MONITOR_TIMEOUT_SECONDS;
     BudgetSpent when the checks' share of the run's time runs out first.
     Without `follow_redirects` a 3xx is a failure: the node's own routes must
-    answer 2xx themselves, not send the reader to some other page."""
+    answer 2xx themselves, not send the reader to some other page. With
+    `keep_503`, an HTTP 503's FetchError carries the 503's body (`body`),
+    read within the same deadline; None when it could not be read whole."""
+    # One deadline for the whole request: a 503's body is read within it too.
+    deadline = min(time.monotonic() + config["timeout"], config["checks_end"])
     try:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         opener = (urllib.request.build_opener() if follow_redirects
@@ -404,7 +446,10 @@ def fetch(url, config, *, follow_redirects):
     except urllib.error.HTTPError as error:
         if 300 <= error.code < 400:
             raise FetchError(f"HTTP {error.code} (redirects are not followed)") from None
-        raise FetchError(f"HTTP {error.code}") from None
+        failure = FetchError(f"HTTP {error.code}")
+        if keep_503 and error.code == 503:
+            failure.body = error_body(error, deadline)
+        raise failure from None
     except urllib.error.URLError as error:
         raise FetchError(str(error.reason)) from None
     except http.client.HTTPException as error:
@@ -413,10 +458,10 @@ def fetch(url, config, *, follow_redirects):
         raise FetchError(type(error).__name__ + (f": {error}" if str(error) else "")) from None
 
 
-def fetch_json(url, config):
+def fetch_json(url, config, *, keep_503=False):
     """A JSON answer from the mainnet host (its explorer or its Bitcoin
-    metrics), which must answer directly."""
-    body = fetch(url, config, follow_redirects=False)
+    metrics), which must answer directly. `keep_503` as for fetch()."""
+    body = fetch(url, config, follow_redirects=False, keep_503=keep_503)
     try:
         return json.loads(body)
     # Nesting past the decoder's limit raises RecursionError: not JSON either.
@@ -844,21 +889,36 @@ def check_bitcoind(config, now, results, observed):
     height, or None when the metrics could not be read. The monitor has no
     other view of Bitcoin: a bitcoind that stops receiving blocks shows as
     a tip older than MONITOR_MAX_TIP_AGE_SECONDS (a gap of two hours comes
-    about once in 160,000 blocks), or one behind the headers it knows."""
+    about once in 160,000 blocks), or one behind the headers it knows.
+    Metrics that can be read and are in shape also judge the host checks
+    (check_host()), as does a 503 from the metrics service whose body is a
+    JSON object: the service answers 503 when bitcoind cannot be read, with
+    the host's facts still in it. Other metrics leave them unjudged."""
     if not config["metrics"]:
         return None
     url = config["metrics"]
     try:
-        metrics = fetch_json(url, config)
+        metrics = fetch_json(url, config, keep_503=True)
     except BudgetSpent as error:
-        skip(results, ["bitcoind", "balance"], str(error))
+        skip(results, ["bitcoind", "balance", *host_keys(config)], str(error))
         return None
     except FetchError as error:
         results["bitcoind"] = f"bitcoin metrics {url} unreachable: {error}"
+        facts = None
+        if error.body is not None:
+            try:
+                facts = json.loads(error.body)
+            # Nesting past the decoder's limit raises RecursionError.
+            except (ValueError, RecursionError):
+                pass
+        if isinstance(facts, dict):
+            # An older host's 503 has `error` alone: both checks skip.
+            check_host(config, facts, results)
         return None
     if not valid_metrics(metrics):
         results["bitcoind"] = f"bitcoin metrics {url} answered in the wrong shape"
         return None
+    check_host(config, metrics, results)
     blocks, headers = metrics["blocks"], metrics["headers"]
     if metrics["chain"] != "main":
         # Not mainnet's chain: its balance and tip say nothing of mainnet's,
@@ -897,6 +957,68 @@ def check_bitcoind(config, now, results, observed):
             f"DA balance {btc(total)} is below {btc(config['min_balance'])} "
             f"({balance['confirmed']} sats confirmed, {balance['pending']} sats unconfirmed)")
     return blocks
+
+
+def disk_on(config):
+    """Whether the `disk` check runs: it needs the metrics and a threshold."""
+    return bool(config["metrics"]) and config["min_disk_free_percent"] > 0
+
+
+def host_keys(config):
+    """The host checks that run (see check_host())."""
+    return [key for key, on in [("disk", disk_on(config)), ("units", bool(config["metrics"]))] if on]
+
+
+def check_host(config, metrics, results):
+    """The mainnet host's own health, from its metrics (`metrics`: a JSON
+    object, valid_metrics() or the metrics service's 503 when bitcoind cannot
+    be read), for what no public health URL shows. `disk` fails when
+    the root filesystem has less than MONITOR_MIN_DISK_FREE_PERCENT of its
+    size free (`disk`: free and total bytes, free as an unprivileged writer
+    sees it); `units` when systemd holds a unit of the mainnet network as
+    failed (`failed_units`, by name), a service or timer behind no health
+    URL included. Inactive units (a oneshot between its timer's runs) are
+    not failed. Each fails too, saying it is unknown, when the host could
+    not read it (null, with `disk_error` or `units_error`) or reports it in
+    the wrong shape. A host released before it reports neither key: the
+    check is not judged and keeps its status. Without MONITOR_METRICS_URL
+    neither runs, nor `disk` with the threshold 0 (see watched())."""
+    url = config["metrics"]
+    if disk_on(config):
+        disk = metrics.get("disk")
+        percent = config["min_disk_free_percent"]
+        if "disk" not in metrics:
+            results["disk"] = Skipped("the mainnet host does not report its disk yet "
+                                      "(a release before the host checks)")
+        elif disk is None and isinstance(metrics.get("disk_error"), str):
+            results["disk"] = ("the mainnet host's root filesystem space is unknown: the host could "
+                               f"not read it ({metrics['disk_error'][:200]})")
+        elif not (isinstance(disk, dict) and is_count(disk.get("free")) and is_count(disk.get("total"))
+                  and 0 < disk["total"] and disk["free"] <= disk["total"]):
+            results["disk"] = f"bitcoin metrics {url} give the disk in the wrong shape"
+        else:
+            free, total = disk["free"], disk["total"]
+            results["disk"] = None if free * 100 >= percent * total else (
+                f"the mainnet host's root filesystem has {free / GIB:.1f} GiB free of "
+                f"{total / GIB:.1f} GiB ({free * 100 // total}%; alert at {percent}%): a full root "
+                "filesystem stops the services that write to it. Free space before it runs out "
+                "(df -h, journalctl --disk-usage).")
+    if config["metrics"]:
+        units = metrics.get("failed_units")
+        if "failed_units" not in metrics:
+            results["units"] = Skipped("the mainnet host does not report its failed units yet "
+                                       "(a release before the host checks)")
+        elif units is None and isinstance(metrics.get("units_error"), str):
+            results["units"] = ("whether a unit of the mainnet network failed is unknown: the host "
+                                f"could not list them ({metrics['units_error'][:200]})")
+        elif not (isinstance(units, list) and len(units) <= MAX_FAILED_UNITS
+                  and all(isinstance(name, str) and HOST_UNIT.fullmatch(name) for name in units)):
+            results["units"] = f"bitcoin metrics {url} give the failed units in the wrong shape"
+        else:
+            results["units"] = None if not units else (
+                f"systemd on the mainnet host holds {len(units)} unit{'s' if len(units) > 1 else ''} "
+                f"of the network as failed: {', '.join(sorted(units))}. Each one's journal says why "
+                "(journalctl -u NAME); systemctl reset-failed clears the state once fixed.")
 
 
 def explorer_get(config, path):
@@ -2805,7 +2927,8 @@ footer { margin: 24px 0; font-size: 12px; }
 <div class="bar" id="ranges" role="group" aria-label="Time range"></div>
 <div id="charts"></div>
 <footer class="muted">Times are US Central Time (America/Chicago); wallet counts are per UTC day.
-Everything here is public: readings of the node's public endpoints and of the publisher's balance on chain.
+Everything here is public: readings of the node's public endpoints, of the publisher's balance on chain,
+and whether the host's disk and services are healthy.
 Rows marked back-filled were rebuilt from the monitor's journal, state or digests, or the faucet's journal
 (welcomes paid, welcome sigils and failed sign-ins per hour).</footer>
 </main>
@@ -3204,8 +3327,8 @@ window.addEventListener("resize", () => { clearTimeout(resizing); resizing = set
 
 def watched(config, key):
     """Whether the check `key` is still configured: an endpoint of
-    MONITOR_HEALTH_URLS, or a sign-in, enrolment, admission or welcome
-    rate check while it runs."""
+    MONITOR_HEALTH_URLS, or a sign-in, enrolment, admission, welcome rate
+    or host check while it runs."""
     if key.startswith("endpoint "):
         return key[len("endpoint "):] in config["health_urls"]
     if key.startswith("sign-in "):
@@ -3216,6 +3339,10 @@ def watched(config, key):
         return admission_on(config, key)
     if key == "welcome rate":
         return welcome_rate_on(config)
+    if key == "disk":
+        return disk_on(config)
+    if key == "units":
+        return bool(config["metrics"])
     return True
 
 
@@ -3226,8 +3353,8 @@ def transitions(config, state, results, now):
     messages = []
     checks = state["checks"]
     # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in,
-    # enrolment, admission or welcome rate check turned off, is no longer
-    # watched.
+    # enrolment, admission, welcome rate or host check turned off, is no
+    # longer watched.
     for key in [key for key in checks if not watched(config, key)]:
         del checks[key]
     for key, failure in sorted(results.items()):
