@@ -178,12 +178,12 @@ changes the run's exit status.
   a note when that run is more than 15 minutes old. A range selector (24 h,
   7 d, 30 d, all) sets every chart: the publisher's balance; sats spent per
   hour (the [digest](#digest)'s rule: a drop is spent, a rise of 50,000 sats
-  or more is funding, a smaller rise comes off the hour's spend) and spent
-  since the history began; ledger blocks in all and per hour; blocks
-  awaiting L1 confirmation and sigils queued; enrolments and places left
-  today; welcomes paid in all and per hour, and welcome sigils per hour
-  (known only from a back-filled [faucet journal](#back-fill), blank
-  elsewhere); each provider's sign-ins per hour
+  or more is funding, a smaller rise comes off the hour's spend); ledger
+  blocks in all and per hour; blocks awaiting L1 confirmation and sigils
+  queued; enrolments and places left today; welcomes paid in all and per
+  hour, and welcome sigils per hour (known only from a back-filled
+  [faucet journal](#back-fill), blank elsewhere); each provider's sign-ins
+  per hour
   (verified, failed, cancelled, turned away for low activity, counted
   between readings as the `sign-in` check counts them, so a faucet restart
   hides sign-ins but never invents any); the wallet server's admission

@@ -1573,9 +1573,9 @@ MAX_HOURLY_SECONDS = 5 * 366 * 86400
 WALLET_MILESTONES = ("wallet_created", "first_coin_received", "first_payment_sent", "backup_restored")
 MAX_WALLET_DAYS = 20_000
 DAY = re.compile(r"\d{4}-\d\d-\d\d")
-# The level series the page draws, read off each row (spent_total derived).
+# The level series the page draws, read off each row.
 LEVELS = ("balance", "tip", "shielded_blocks", "scanned_height", "newest", "open", "queued",
-          "welcomes", "enrolled", "places", "spent_total")
+          "welcomes", "enrolled", "places")
 ROW_COUNTS = ("balance", "tip", "shielded_blocks", "scanned_height", "newest", "open", "queued",
               "enrolled", "places")
 SIGN_IN_FIELDS = ("verified", "failed", "denied", "inactive")
@@ -1858,7 +1858,6 @@ class PageData:
         self.welcome_spans = []          # [from, to, grown] between totals of which one is back-filled
         self.sign_in_cover = set()       # (hour, provider) a recorded or digest sign-in count touches
         self.faucet = {}                 # hour start -> a faucet-journal row's figures
-        self.spent_total = 0
 
     def hour(self, t):
         return self.hours.setdefault(t - t % HOUR, {})
@@ -1895,7 +1894,6 @@ class PageData:
             bucket = self.hour(t - digest["seconds"] // 2)
             bucket["spent"] = bucket.get("spent", 0) + digest["spent"]
             bucket["funded"] = bucket.get("funded", 0) + digest.get("funded", 0)
-            self.spent_total += digest["spent"]
             for name, counts in digest.get("sign_ins", {}).items():
                 self.add_sign_ins(bucket, name, counts)
                 self.sign_in_cover.update((hour, name) for hour in self.touched(t - digest["seconds"], t))
@@ -1908,11 +1906,8 @@ class PageData:
                 bucket["funded"] += change
             else:
                 bucket["spent"] -= change
-                self.spent_total = max(self.spent_total - change, 0)
         if balance is not None:
             self.balance = balance
-        if balance is not None or digest is not None:
-            levels["spent_total"] = self.spent_total
 
         blocks = levels.get("shielded_blocks")
         if blocks is not None:
@@ -2978,7 +2973,6 @@ function render() {
     line("Publisher balance", L.t, [{name: "balance", v: L.balance}], {unit: "sats", zero: false, digits: 0}),
     bars("Sats spent per hour", Hr.t, [{name: "spent", v: Hr.spent || []}], {unit: "sats", digits: 0,
       extra: [{name: "funded", v: Hr.funded || []}]}),
-    line("Sats spent since the history began", L.t, [{name: "spent", v: L.spent_total}], {unit: "sats", digits: 0}),
   ]);
   section("Ledger", [
     line("L2 blocks in all", L.t, [{name: "blocks", v: L.shielded_blocks}], {zero: false, digits: 0}),
