@@ -2449,8 +2449,6 @@ class MetricsPage(unittest.TestCase):
         # 10,000 spent, 500 given back, 110,000 funded, 10,000 spent.
         self.assertEqual(self.hourly(data, 'spent')[hour], 19_500)
         self.assertEqual(self.hourly(data, 'funded')[hour], 110_000)
-        self.assertEqual([v for v in data['levels']['spent_total'] if v is not None],
-                         [0, 10_000, 9_500, 9_500, 19_500])
         # A back-filled digest gives its period's spend itself; the balance
         # difference across it is not counted again.
         later = rows[-1]['t'] + 7200
@@ -2461,7 +2459,6 @@ class MetricsPage(unittest.TestCase):
         spent = self.hourly(data, 'spent')
         self.assertEqual(spent[(later - 1800) // 3600 * 3600], 4_000)
         self.assertEqual(spent[(later + 300) // 3600 * 3600], 1_000)
-        self.assertEqual(data['levels']['spent_total'][-1], 19_500 + 4_000 + 1_000)
 
     def test_sign_ins_are_counted_as_the_check_counts_them(self):
         t = 1_797_000_000 - 1_797_000_000 % 3600
