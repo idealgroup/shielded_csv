@@ -8,12 +8,13 @@ public endpoints and the mainnet host's read-only Bitcoin metrics (what its
 own bitcoind reports), and sends alerts through a Telegram bot or to an
 incoming webhook. It also watches for welcome coins being farmed, from the
 wallet server's hourly admission counts and the faucet's /status (see
-check_admission() and check_welcome_rate()). Every MONITOR_DIGEST_SECONDS it
-also sends a DIGEST: new
-wallets, enrolments and how sign-ins ended at each provider (from the
-faucet's /status), ledger blocks, and what the publisher spent (see track()).
-Every host, URL and address comes from the environment (monitor.env.example
-lists them; README.md says what each check means). Python 3.10+, stdlib only.
+check_admission() and check_welcome_rate()), and for campaign sign-ins
+being farmed, from how fast accounts enrol (see check_enrolments()). Every
+MONITOR_DIGEST_SECONDS it also sends a DIGEST: new wallets, enrolments and
+how sign-ins ended at each provider (from the faucet's /status), ledger
+blocks, and what the publisher spent (see track()). Every host, URL and
+address comes from the environment (monitor.env.example lists them;
+README.md says what each check means). Python 3.10+, stdlib only.
 
     mainnet-monitor.py              check, alert on changes, save state
     mainnet-monitor.py --dry-run    check and print what would be sent;
@@ -114,6 +115,12 @@ PROVIDER_LABELS = {"github": "GitHub", "x": "X"}
 # The most readings of the faucet's sign-in counters kept (see
 # check_sign_ins()); past it the oldest go.
 MAX_SIGN_IN_SAMPLES = 1000
+# The enrolment rate check's limits for each provider it watches when its
+# setting (MONITOR_ENROLMENT_RATE_<PROVIDER>) is unset: space-separated
+# WINDOW_SECONDS:LIMIT pairs (see check_enrolments()).
+ENROLMENT_RATE_DEFAULTS = {"github": "600:5 1800:10 3600:15", "x": "600:6 1800:15 3600:20"}
+# The longest window a limit may have, which bounds the readings kept.
+MAX_ENROLMENT_WINDOW = 86400
 
 
 class ConfigError(Exception):
@@ -152,6 +159,26 @@ def env_int(name, default):
 
 def env_list(name):
     return os.environ.get(name, "").split()
+
+
+def env_rate_limits(name, default):
+    """The [(window seconds, limit)] pairs of setting `name`, shortest
+    window first: `default` when it is unset, none (no check) when it is
+    empty or 0."""
+    raw = os.environ.get(name)
+    raw = default if raw is None else raw.strip()
+    if raw in ("", "0"):
+        return []
+    limits = {}
+    for pair in raw.split():
+        match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,9})", pair)
+        window, limit = (int(match[1]), int(match[2])) if match else (0, 0)
+        if not 0 < window <= MAX_ENROLMENT_WINDOW or limit == 0 or window in limits:
+            raise ConfigError(f"{name} must be space-separated WINDOW_SECONDS:LIMIT pairs, each window "
+                              f"once and from 1 to {MAX_ENROLMENT_WINDOW} seconds, each limit above 0 "
+                              "(empty or 0: no check)")
+        limits[window] = limit
+    return sorted(limits.items())
 
 
 def url_valid(url, base=False):
@@ -202,6 +229,12 @@ def load_config(need_sink):
         # that can fail it (see check_sign_ins()).
         "sign_in_window": env_int("MONITOR_SIGN_IN_WINDOW_SECONDS", 3600),
         "sign_in_min_failures": env_int("MONITOR_SIGN_IN_MIN_FAILURES", 3),
+        # Each provider's enrolment rate limits, [(window, limit)]; none:
+        # no check for it (see check_enrolments()).
+        "enrolment_rate": {
+            "github": env_rate_limits("MONITOR_ENROLMENT_RATE_GITHUB", ENROLMENT_RATE_DEFAULTS["github"]),
+            "x": env_rate_limits("MONITOR_ENROLMENT_RATE_X", ENROLMENT_RATE_DEFAULTS["x"]),
+        },
         "timeout": env_int("MONITOR_TIMEOUT_SECONDS", 15) or 15,
         "run_seconds": env_int("MONITOR_RUN_SECONDS", 180),
         "webhook": os.environ.get("MONITOR_WEBHOOK_URL", "").strip(),
@@ -640,7 +673,11 @@ def empty_state():
             "sign_ins": [],
             # Readings of the faucet's `welcomed`, [time, welcomed], oldest
             # first (see check_welcome_rate()).
-            "welcomes": []}
+            "welcomes": [],
+            # Readings of the faucet's enrolments and verified sign-ins
+            # since its counters last started, oldest first (see
+            # check_enrolments()).
+            "enrolments": []}
 
 
 DIGEST_COUNTS = ("since", "started", "spent", "funded", "spent_total", "funded_total")
@@ -681,6 +718,19 @@ def valid_history(history):
         for entry in history)
 
 
+def valid_enrolment_readings(readings):
+    """Whether `readings` is a list of [time, since, campaign, enrolled,
+    {provider: verified}] (see check_enrolments()), campaign a count or
+    null."""
+    return isinstance(readings, list) and all(
+        isinstance(entry, list) and len(entry) == 5 and is_count(entry[0]) and is_count(entry[1])
+        and (entry[2] is None or is_count(entry[2])) and is_count(entry[3])
+        and isinstance(entry[4], dict)
+        and all(isinstance(name, str) and PROVIDER_NAME.fullmatch(name) and is_count(verified)
+                for name, verified in entry[4].items())
+        for entry in readings)
+
+
 def load_state(path):
     if path is None or not path.exists():
         return empty_state()
@@ -711,6 +761,8 @@ def load_state(path):
     # Kept as the unconfirmed record is: pairs of counts.
     if not valid_history(state["welcomes"]):
         state["welcomes"] = []
+    if not valid_enrolment_readings(state["enrolments"]):
+        state["enrolments"] = []
     hold = state["hold"]
     state["hold"] = {key: hold[key] if isinstance(hold, dict) and is_count(hold.get(key)) else None
                      for key in ("height",)}
@@ -1379,6 +1431,110 @@ def check_welcome_rate(config, state, faucet, now, results):
         "refusing it too.")
 
 
+# --- Enrolments -------------------------------------------------------------
+# Whether campaign sign-ins are being farmed: a burst of aged GitHub or X
+# accounts enrolling, each paid its tokens. The faucet's /status gives
+# `enrolled` (accounts enrolled in the campaign window under way) and each
+# provider's `verified` sign-ins, but not which provider an enrolment came
+# through, so the check estimates it.
+
+# A reading up to this much older than a window's start still counts as
+# within it: runs start 5 minutes after the last one began, up to 30 s
+# later (the timer's AccuracySec), so a reading from one window ago is
+# usually a few seconds too old to fall inside it.
+ENROLMENT_GRACE_SECONDS = 60
+# The most enrolment readings kept; MAX_ENROLMENT_WINDOW at one run in five
+# minutes needs 289.
+MAX_ENROLMENT_READINGS = 400
+
+
+def enrolment_on(config, provider):
+    """Whether the enrolment rate check runs for `provider`: it needs the
+    faucet and at least one limit."""
+    return bool(config["faucet"]) and bool(config["enrolment_rate"].get(provider))
+
+
+def enrolments_continue(before, after):
+    """Whether reading `after` continues the counts of reading `before`: the
+    same faucet process (`since`), the same campaign window, the same
+    providers, and no count gone down. A faucet restart starts its sign-in
+    counters at zero, and a new window starts `enrolled` at zero; across
+    either, a difference says nothing, and a provider one reading lacks has
+    no count to grow from."""
+    return (after[1] == before[1] and after[2] == before[2] and after[3] >= before[3]
+            and after[4].keys() == before[4].keys()
+            and all(after[4][name] >= verified for name, verified in before[4].items()))
+
+
+def check_enrolments(config, state, faucet, now, results):
+    """`enrolment <provider>` fails when new accounts enrol through one
+    provider faster than its limits (MONITOR_ENROLMENT_RATE_GITHUB,
+    MONITOR_ENROLMENT_RATE_X): WINDOW_SECONDS:LIMIT pairs, failing when the
+    estimate over any window reaches its limit. The estimate is the lesser
+    of how much `enrolled` and the provider's `verified` grew between this
+    run's reading and the oldest kept reading within the window (or up to
+    ENROLMENT_GRACE_SECONDS older): every enrolment through the provider is
+    one of its verified sign-ins and one more enrolled, while a verified
+    sign-in by an account already enrolled raises neither `enrolled` nor the
+    estimate. Readings are picked by their time, so missed runs shorten the
+    span a window is judged over (with none older than this run's, it
+    counts nothing) and never stretch it past the window. Readings are kept
+    only since the counters last started: a faucet restart (`since`
+    changed), a new campaign window, or a count gone down starts them again
+    from that reading, and the check is not judged until it has two. With
+    no campaign window open (`enrolled` null) nobody can enrol, and it
+    passes. A faucet that cannot be read, or gives no `enrolled` or sign-in
+    counters, or gives them in the wrong shape, leaves it unjudged. Alert
+    only: the monitor changes nothing on the faucet."""
+    providers = [provider for provider in config["enrolment_rate"] if enrolment_on(config, provider)]
+    keys = sorted(key for key in state["checks"] if key.startswith("enrolment "))
+    if not providers:
+        state["enrolments"] = []
+        return
+    if faucet is None or "error" in faucet:
+        skip(results, keys, f"the faucet's /status could not be read: {(faucet or {}).get('error', '')[:120]}")
+        return
+    sign_ins, enrolled = faucet_sign_ins(faucet), faucet.get("enrolled", False)
+    if not sign_ins or not (enrolled is None or is_count(enrolled)):
+        skip(results, keys, "the faucet does not report its enrolments and sign-ins in the expected shape")
+        return
+    readings = state["enrolments"]
+    if enrolled is None:
+        readings.clear()
+        for provider in providers:
+            results[f"enrolment {provider}"] = None
+        return
+    campaign = faucet.get("campaign")
+    campaign = campaign.get("start") if isinstance(campaign, dict) and is_count(campaign.get("start")) else None
+    since, counts = sign_ins
+    reading = [now, since, campaign, enrolled, {name: entry[0] for name, entry in counts.items()}]
+    if readings and not enrolments_continue(readings[-1], reading):
+        readings.clear()
+    readings.append(reading)
+    longest = max(window for provider in providers for window, _ in config["enrolment_rate"][provider])
+    readings[:] = [entry for entry in readings
+                   if entry[0] >= now - longest - ENROLMENT_GRACE_SECONDS][-MAX_ENROLMENT_READINGS:]
+    for provider in providers:
+        key = f"enrolment {provider}"
+        if provider not in counts:
+            # A provider the faucet no longer offers enrols nobody.
+            results[key] = None
+            continue
+        if len(readings) < 2:
+            results[key] = Skipped("no two readings of the faucet's enrolments since its counters started")
+            continue
+        over = []
+        for window, limit in config["enrolment_rate"][provider]:
+            base = next(entry for entry in readings if entry[0] >= now - window - ENROLMENT_GRACE_SECONDS)
+            estimate = min(enrolled - base[3], counts[provider][0] - base[4][provider])
+            if estimate >= limit:
+                over.append(f"up to {estimate} in the last {span(window)} (alert at {limit})")
+        results[key] = None if not over else (
+            f"{label(provider)} sign-ins enrolled accounts fast: " + ", ".join(over) + ". They may be "
+            f"farmed accounts. Each count is the lesser of new enrolments and verified {label(provider)} "
+            "sign-ins in the faucet's /status; the monitor changes nothing on the faucet.")
+
+
 def run_checks(config, state, now):
     """The checks' results, and what the digest and the history read from
     the same answers: `balance`, the DA balance (confirmed and unconfirmed)
@@ -1393,6 +1549,7 @@ def run_checks(config, state, now):
     check_explorer(config, state, tip, now, results, observed)
     observed["faucet"] = fetch_faucet(config)
     check_sign_ins(config, state, observed["faucet"], now, results)
+    check_enrolments(config, state, observed["faucet"], now, results)
     check_admission(config, results, observed)
     check_welcome_rate(config, state, observed["faucet"], now, results)
     observed["wallets"] = fetch_wallet_metrics(config)
@@ -3053,12 +3210,14 @@ window.addEventListener("resize", () => { clearTimeout(resizing); resizing = set
 
 def watched(config, key):
     """Whether the check `key` is still configured: an endpoint of
-    MONITOR_HEALTH_URLS, or a sign-in, admission or welcome rate check
-    while it runs."""
+    MONITOR_HEALTH_URLS, or a sign-in, enrolment, admission or welcome
+    rate check while it runs."""
     if key.startswith("endpoint "):
         return key[len("endpoint "):] in config["health_urls"]
     if key.startswith("sign-in "):
         return sign_ins_on(config)
+    if key.startswith("enrolment "):
+        return enrolment_on(config, key[len("enrolment "):])
     if key in ADMISSION_KEYS:
         return admission_on(config, key)
     if key == "welcome rate":
@@ -3072,8 +3231,9 @@ def transitions(config, state, results, now):
     message is {"kind", "key", "text"}. A Skipped check changes nothing."""
     messages = []
     checks = state["checks"]
-    # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in, admission
-    # or welcome rate check turned off, is no longer watched.
+    # An endpoint taken out of MONITOR_HEALTH_URLS, or a sign-in,
+    # enrolment, admission or welcome rate check turned off, is no longer
+    # watched.
     for key in [key for key in checks if not watched(config, key)]:
         del checks[key]
     for key, failure in sorted(results.items()):
