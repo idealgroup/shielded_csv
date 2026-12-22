@@ -64,6 +64,7 @@ function mount(fetch, { cache = { transfers: [] }, hash = "", any = true } = {})
       if (name === "react-dom/client") return reactDom;
       if (name === "./explorer-data.js") return require("../client/src/explorer-data.js");
       if (name === "./explorer-witness.js") return require("../client/src/explorer-witness.js");
+      if (name === "./maintenance.js") return require("../client/src/maintenance.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, useReducedMotion: () => true,
         motion: new Proxy({}, { get: (_, tag) => element(tag) }) };
       if (name === "./shell.jsx") return { TEXT_ACTION: "", formatDigits: String };
@@ -197,6 +198,23 @@ test("a failed poll keeps the status, blocks and pending already shown", async (
   assert.equal(page().includes("Block 3"), true);
   assert.equal(page().includes("Loading…"), false);
   assert.equal(page().includes("900"), true, "the status is kept");
+});
+
+test("a poll the site answers for while the explorer restarts says so, and the next one clears it", async () => {
+  const restart = { ok: false, status: 503, statusText: "Service Unavailable", headers: new Headers({ "X-Maintenance": "restart" }) };
+  const api = service({ "/status": STATUS, "/blocks": [BLOCK], "/pending": PENDING });
+  let restarting = false;
+  const fetch = (url, options) => (restarting ? Promise.resolve(restart) : api.fetch(url, options));
+  const { poll, page } = mount(fetch);
+  await until(() => page().includes("Block 3"), "the first poll");
+  restarting = true;
+  poll();
+  await until(() => page().includes("The service is restarting. Back in a minute."), "the restart notice");
+  assert.equal(page().includes("did not answer"), false);
+  assert.equal(page().includes("Block 3"), true);
+  restarting = false;
+  poll();
+  await until(() => !page().includes("restarting"), "the next poll");
 });
 
 test("a page restored from the back/forward cache polls afresh instead of waiting on its old request", async () => {

@@ -13,6 +13,32 @@ pub(crate) fn publisher_code(error: &glass_wallet::service::Error) -> Option<&'s
     }
 }
 
+/// Whether `error` comes from a `503` one of the wallet's services answered,
+/// as its client kept it (`serviceUnavailable`): the answer the public site
+/// gives in a stopped service's place is one. A failure after coins were
+/// saved, or a contact left in place, is told by its cause. A `503` the
+/// client read as the service's own word (the names service's `exhausted`)
+/// is not one, nor is a request that got no answer, another status, or a
+/// local failure.
+pub(crate) fn service_unavailable(error: &glass_wallet::service::Error) -> bool {
+    use glass_wallet::service::Error;
+    use glass_wallet::{bridge, courier, lightning, names, publisher, rpc};
+    match error {
+        // What `publish` makes of a `503` to its sigil.
+        Error::PublisherBehind
+        | Error::Publisher(publisher::ClientError::Rejected { status: 503, .. })
+        | Error::Rpc(rpc::ClientError::Status(503))
+        | Error::Courier(courier::ClientError::Rejected { status: 503, .. })
+        | Error::Bridge(bridge::ClientError::Rejected { status: 503, .. })
+        | Error::Payout(lightning::ClientError::Rejected { status: 503, .. }) => true,
+        Error::Names(names::ClientError::Refused { status: 503, error }) => error != "exhausted",
+        Error::PaymentAfterSpend { cause, .. }
+        | Error::WithdrawalAfterSpend { cause, .. }
+        | Error::ContactNotRemoved { cause, .. } => service_unavailable(cause),
+        _ => false,
+    }
+}
+
 /// A names-service failure as a fixed code (`namesCode`). A refusal maps
 /// only when its HTTP status and the service's error word are a pair the
 /// service documents (API.md, Names); any other refusal is `refused`, and a

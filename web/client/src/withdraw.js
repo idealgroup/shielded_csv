@@ -1,3 +1,4 @@
+import { isRestarting, restartingError } from "./maintenance.js";
 import { newIntentId } from "./payment-intent.js";
 
 // Withdrawing to Bitcoin from Send (web/README.md, Withdraw): what is kept
@@ -109,6 +110,7 @@ export function createWithdrawRails({ url, fetch = globalThis.fetch, timeout = W
       if (!url) throw new Error("This network names no bridge to withdraw through");
       const limit = AbortSignal.timeout(timeout);
       const response = await fetch(`${String(url).replace(/\/+$/, "")}/status`, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      if (isRestarting(response)) throw restartingError();
       if (!response.ok) throw new Error("The bridge did not answer");
       const body = await boundedText(response, MAX_BRIDGE_STATUS_BYTES);
       if (body == null || !(await usable(body))) throw new Error("The bridge names no usable Lightning payout service");

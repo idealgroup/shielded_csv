@@ -18,6 +18,7 @@
 
 import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingKeys, pendingState, standsOpen, readPublications, walletPublication, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { witnessMatches } from "./explorer-witness.js";
+import { RESTARTING, isRestarting, restarted, restartingError } from "./maintenance.js";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -84,9 +85,13 @@ async function get(path, signal) {
   const timeout = AbortSignal.timeout(REQUEST_MS);
   const res = await fetch(`${API}${path}`, { signal: signal ? either(signal, timeout) : timeout });
   if (res.status === 404) return null;
+  if (isRestarting(res)) throw restartingError();
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
 }
+
+// What a failed read shows; the explorer polls again on its own.
+const explorerFailure = (e) => (restarted(e) ? RESTARTING : `The explorer service did not answer (${e.message})`);
 
 function sigils(n) {
   return `${n} ${n === 1 ? "sigil" : "sigils"}`;
@@ -208,7 +213,7 @@ function useExplorer() {
       });
       if (!signal.aborted) setError("");
     } catch (e) {
-      if (!signal.aborted) setError(`The explorer service did not answer (${e.message})`);
+      if (!signal.aborted) setError(explorerFailure(e));
     } finally {
       if (polling.current === run) {
         polling.current = null;
@@ -256,7 +261,7 @@ function useExplorer() {
       setBlocksRead(true);
       setMore(page.length > 0 && page.at(-1).number > 1);
     } catch (e) {
-      if (!run.signal.aborted) setError(`The explorer service did not answer (${e.message})`);
+      if (!run.signal.aborted) setError(explorerFailure(e));
     } finally {
       if (loading.current === run) loading.current = null;
     }

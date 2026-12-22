@@ -57,6 +57,15 @@
 //! progress and holds the wallet, so a listener should defer, or use the async
 //! calls, rather than call a plain method straight away.
 //!
+//! A failure whose cause is a `503` one of the wallet's services answered
+//! (the publisher, a proof service, a courier, the bridge, the Lightning
+//! payout service, the names service) carries `serviceUnavailable: true`;
+//! any other has no such property. The public site answers `503` in a
+//! stopped service's place, so a host that sees that answer can tell the
+//! failure it caused from one that only ran at the same time. A `503` the
+//! client read as the service's own word (the names service's `exhausted`)
+//! is not one.
+//!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
 //! uniqueness_window, max_anchor_age, sequencing?, marker?, names? }`,
@@ -566,6 +575,18 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+/// The failure of a call that classifies nothing else: the plain error,
+/// with `serviceUnavailable` when a service's `503` caused it
+/// ([`errors::service_unavailable`]) and none of the payment codes
+/// [`service_error`] gives.
+fn network_error(e: glass_wallet::service::Error) -> JsValue {
+    let value = error(&e);
+    if errors::service_unavailable(&e) {
+        let _ = js_sys::Reflect::set(&value, &"serviceUnavailable".into(), &true.into());
+    }
+    value
+}
+
 /// The keyfile `bytes` as an import stores them: checked to be a wallet
 /// made on `network`, and re-encoded with a fresh instance.
 fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
@@ -684,6 +705,12 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     | glass_wallet::service::Error::NameKeyChanged { handle } = &e
     {
         let _ = js_sys::Reflect::set(&value, &"tipHandle".into(), &handle.as_str().into());
+    }
+    // Caused by a service's `503` (`serviceUnavailable`), which the public
+    // site answers for a stopped service: the browser tells a failure that
+    // met the site's restart answer from one that merely ran meanwhile.
+    if errors::service_unavailable(&e) {
+        let _ = js_sys::Reflect::set(&value, &"serviceUnavailable".into(), &true.into());
     }
     value.into()
 }
@@ -1893,7 +1920,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             let wallet = GlassWallet::new(service, storage);
             let result = js_sys::Object::new();
             js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
@@ -1947,7 +1974,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             storage
                 .claim(&hex::encode(service.wallet().identity()))
                 .map_err(error)?;
@@ -1965,7 +1992,7 @@ impl GlassWallet {
             .borrow()
             .reopen(Box::new(self.storage.clone()))
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         Ok(GlassWallet::new(reopened, self.storage.clone()))
     }
 
@@ -1995,7 +2022,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             storage
                 .replace_sync(&restored.wallet().to_keyfile(), replace)
                 .map_err(error)?;
@@ -2030,7 +2057,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             if let Some(storage) = storage {
                 storage.may_replace(false).map_err(error)?;
             }
@@ -2735,7 +2762,11 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let address = service.borrow_mut().new_address().await.map_err(error)?;
+        let address = service
+            .borrow_mut()
+            .new_address()
+            .await
+            .map_err(network_error)?;
         Ok(hex::encode(address.to_bytes()))
     }
 
@@ -2769,7 +2800,7 @@ impl GlassWallet {
             .borrow_mut()
             .new_request(amount.map(Value), memo)
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         request.encode().map_err(error)
     }
 
@@ -2882,7 +2913,11 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let card = service.borrow_mut().public_card().await.map_err(error)?;
+        let card = service
+            .borrow_mut()
+            .public_card()
+            .await
+            .map_err(network_error)?;
         card.encode().map_err(error)
     }
 
@@ -2896,7 +2931,7 @@ impl GlassWallet {
             .borrow_mut()
             .rotate_public_card()
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         card.encode().map_err(error)
     }
 
@@ -2987,7 +3022,7 @@ impl GlassWallet {
             .borrow_mut()
             .rename_contact(id, name)
             .await
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Remove contact `id`. The open requests sent to them are cancelled
@@ -3008,7 +3043,7 @@ impl GlassWallet {
             .remove_contact(id)
             .await
             .map(|_| ())
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Whether payments to payees that are no contact carry a card of this
@@ -3182,7 +3217,7 @@ impl GlassWallet {
             .borrow_mut()
             .dismiss_introduction(mailbox, &hashes)
             .await
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Dismiss the introduction from the card with mailbox `mailbox` if it
@@ -3207,7 +3242,7 @@ impl GlassWallet {
             .borrow_mut()
             .dismiss_settled_introduction(mailbox, &hashes)
             .await
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Ask contact `id` to pay `amount` (`undefined`: any amount) with an
@@ -3267,7 +3302,7 @@ impl GlassWallet {
             .borrow_mut()
             .dismiss_request(hash)
             .await
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Name `courier` (`undefined` for none) in this wallet's cards for
@@ -3319,7 +3354,7 @@ impl GlassWallet {
             .borrow_mut()
             .mint(Value(amount))
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         Ok(balance.0)
     }
 
@@ -3559,7 +3594,7 @@ impl GlassWallet {
             prover,
         )
         .await
-        .map_err(error)?;
+        .map_err(network_error)?;
         #[derive(Serialize)]
         struct View {
             status: &'static str,
@@ -3605,7 +3640,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             let swept = account
                 .resume_sweep(std::time::Duration::from_millis(timeout_ms.into()), |d| {
                     sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
@@ -3654,7 +3689,7 @@ impl GlassWallet {
                 prover,
             )
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
             let prepared = account.prepare_gift_sweep().await;
             if matches!(
                 &prepared,
@@ -3702,7 +3737,7 @@ impl GlassWallet {
             .borrow_mut()
             .create_outgoing_coin(&to, Value(amount))
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         #[derive(Serialize)]
         struct View {
             code: String,
@@ -3805,7 +3840,7 @@ impl GlassWallet {
             .borrow_mut()
             .update_ledger_state()
             .await
-            .map_err(error)?;
+            .map_err(network_error)?;
         to_js(&LedgerStateView::from(advance))
     }
 
@@ -3818,7 +3853,7 @@ impl GlassWallet {
             .borrow_mut()
             .refresh_publications()
             .await
-            .map_err(error)
+            .map_err(network_error)
     }
 
     /// Prepare a sent payment's recipient-sealed handoff, without marking it
@@ -3838,7 +3873,7 @@ impl GlassWallet {
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let result = service.borrow_mut().record_detached_share(payment).await;
-        result.map_err(error)
+        result.map_err(network_error)
     }
 
     /// Maximum file size of a supported detached handoff in bytes.
@@ -3870,7 +3905,10 @@ impl GlassWallet {
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
-        to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
+        to_js(&DeliveredView::new(
+            payment,
+            Ok(delivered.map_err(network_error)?),
+        ))
     }
 
     /// What the network's bridge pays: `{ min_value, max_value?, scripts,
@@ -4556,7 +4594,7 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        service.borrow_mut().back_up().await.map_err(error)
+        service.borrow_mut().back_up().await.map_err(network_error)
     }
 
     /// Hand the pending sigil's payments to their payees' couriers as coins
@@ -4591,7 +4629,11 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let receipts = service.borrow_mut().receive(origin).await.map_err(error)?;
+        let receipts = service
+            .borrow_mut()
+            .receive(origin)
+            .await
+            .map_err(network_error)?;
         #[derive(Serialize)]
         struct ReceivedView {
             from: Option<u32>,
@@ -5394,7 +5436,7 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let status = service.borrow().status().await.map_err(error)?;
+        let status = service.borrow().status().await.map_err(network_error)?;
         to_js(&status)
     }
 }

@@ -4,6 +4,8 @@
 // before it are saved. `serve` takes the module's exports and a port, so the
 // page runs the same code in place of a worker where it has none.
 
+import { duringRestart, restartsSeen, watchRestarts } from "./maintenance.js";
+
 // The instance methods that take no argument and are read synchronously on
 // the page: each call's answer carries them (`snapshot`). `mnemonic` and
 // `export_keyfile` are secrets and are asked for only when wanted.
@@ -56,6 +58,10 @@ export function serve({ glass, port, entries, scope }) {
     setItem: (key, value) => write(key, String(value)),
     removeItem: (key) => write(key, null),
   });
+  // A call that failed on a service's `503` (`serviceUnavailable`, set by
+  // the module) while the site gave its restart answer fails as
+  // `restarting` (maintenance.js); any other failure stays the module's.
+  watchRestarts(scope);
   // No request leaves before the writes made before it are saved: the
   // wallet saves a signed state before it submits it.
   const fetch = scope.fetch.bind(scope);
@@ -150,6 +156,7 @@ export function serve({ glass, port, entries, scope }) {
         return;
       case "call": {
         const { id, h, m, a } = data;
+        const since = restartsSeen();
         let reply;
         try {
           let value;
@@ -191,7 +198,7 @@ export function serve({ glass, port, entries, scope }) {
             reply = members ? { id, ok: true, value, members } : { id, ok: true, value };
           }
         } catch (error) {
-          reply = { id, ok: false, error: packError(error) };
+          reply = { id, ok: false, error: packError(duringRestart(error, since)) };
         }
         reply.t = "done";
         reply.upTo = written;

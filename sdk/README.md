@@ -573,6 +573,17 @@ slow lookups can take minutes; its failure comes as `sync:error
   refused with that reason.
 - **A listener's errors are its own.** One that throws, or an async one
   that rejects, is logged and does not stop the wallet.
+- **A restart is a `503` with a marker.** While a service of the network
+  restarts, its site answers for it `503` with `X-Maintenance: restart` and
+  `Retry-After: 60`, readable from any origin
+  ([HTTP API: Restarts](../API.md#restarts)). The module sees only the
+  `503`, so a call fails, or `sync:error` fires, as for any refusal; the
+  sync tries again on its next round and a signed transfer stays pending
+  as ever. A failure a service's `503` caused carries
+  `serviceUnavailable: true`, and any other none. To say "back in a
+  minute" instead, watch the responses your page's `fetch` gets for that
+  header, and show it for a failure that carries the mark: the wallet
+  app does so ([web app: Restarts](../web/README.md#restarts)).
 
 ## Hosting
 

@@ -690,6 +690,31 @@ test("a first token left from an earlier campaign is not offered in the next", a
   assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20771, WINDOW), { provider: "github", token: "github-0", day: 0 });
 });
 
+// The site answers for the faucet while it restarts: a claim that meets
+// that answer keeps its token and says to claim again if no coins came,
+// and a sign-in that meets it says the faucet is restarting too.
+test("a claim or sign-in that meets the site's restart answer keeps its token and says the faucet is restarting", async () => {
+  const restart = { ok: false, status: 503, headers: new Headers({ "X-Maintenance": "restart", "Retry-After": "60" }),
+    json: async () => ({ maintenance: "restart", retry_after: 60 }) };
+  const calls = faucetApi({ recorded: new Set(["ask:github:3"]) });
+  const api = globalThis.fetch;
+  let restarting = "/redeem";
+  globalThis.fetch = async (url, options) => (url.endsWith(restarting) ? (calls.push({ url }), restart) : api(url, options));
+  const app = claims();
+  await app.actions.resume("github");
+  assert.deepEqual(app.results.at(-1), { title: "The faucet is restarting", description: "Back in a minute. If the coins have not arrived by then, claim again.", error: true });
+  assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20771, WINDOW), { provider: "github", token: "github-0", day: 0 });
+  // Back, the faucet pays the claim kept.
+  restarting = "/nowhere";
+  await app.actions.claim();
+  assert.equal(app.results.at(-1).title, "Coins on the way");
+  restarting = "/status";
+  await app.actions.signIn("x");
+  assert.equal(app.results.at(-1).title, "Could not start sign-in");
+  assert.equal(app.results.at(-1).description, "The service is restarting. Back in a minute.");
+  assert.deepEqual(app.destinations, []);
+});
+
 // While the faucet pays no daily claims a day's token is not offered or
 // spent, and stays kept for when it pays them again; a first token is.
 test("with daily claims off only a first token is claimable, and day tokens stay kept", async () => {

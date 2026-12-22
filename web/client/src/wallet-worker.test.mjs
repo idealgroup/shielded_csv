@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { RESTARTING } from "./maintenance.js";
 import { serve, unpackError } from "./wallet-worker.js";
 
 function fakeModule(log) {
@@ -23,12 +24,34 @@ function fakeModule(log) {
       return "done";
     }
     async fail() { throw Object.assign(new Error("no"), { paymentOutcome: "not-made" }); }
+    // A publish the site answered for while the publisher restarted: the
+    // module sees only a 503, and says a service's 503 caused it.
+    async publish() {
+      const answer = await scope.fetch("/restarting");
+      throw Object.assign(new Error(`publisher rejected transaction: status ${answer.status}`), {
+        paymentOutcome: "not-made",
+        serviceUnavailable: true,
+      });
+    }
+    // A call that met the restart answer (the wallet's background cycle
+    // does) and failed for its own reason.
+    async spend() {
+      await scope.fetch("/restarting");
+      throw Object.assign(new Error("insufficient funds"), { paymentOutcome: "not-made" });
+    }
+    // A service's own 503, with no restart answer met.
+    async busy() {
+      throw Object.assign(new Error("courier returned 503: busy"), { serviceUnavailable: true });
+    }
     free() {}
   }
   for (const name of ["address", "addresses", "app_data", "contacts", "contacts_courier", "escrow_capacity", "failed_incoming", "history", "holds_receipt", "incoming", "instance", "introductions", "named_accounts", "paid_introduced_requests", "pending_nullifier", "ratchet_pending", "received_requests", "requests", "sent_requests", "share_card", "tips", "withdrawal_states"]) {
     GlassWallet.prototype[name] = () => null;
   }
-  const scope = { fetch: async (url) => { log.push(`fetch ${url}`); return url; } };
+  const scope = { fetch: async (url) => {
+    log.push(`fetch ${url}`);
+    return url === "/restarting" ? { status: 503, headers: new Headers({ "X-Maintenance": "restart" }) } : url;
+  } };
   return { glass: { GlassWallet }, scope };
 }
 
@@ -108,5 +131,35 @@ test("a wallet an answer carries as a member is held and named by its handle", a
   const paid = await h.call(handle, "pay", [3]);
   assert.equal(paid.value, "done");
   assert.equal(paid.snapshots[handle].values.balance.value, 3n);
+  h.close();
+});
+
+test("a call a service's 503 failed while the site gave its restart answer fails as restarting, keeping its outcome", async () => {
+  const h = harness();
+  const w = (await h.call(null, "open", [])).instance.handle;
+  const failed = unpackError((await h.call(w, "publish")).error);
+  assert.equal(failed.message, RESTARTING);
+  assert.equal(failed.restarting, true);
+  assert.equal(failed.paymentOutcome, "not-made");
+  assert.equal(failed.serviceUnavailable, true);
+  // A later failure that met no such answer is the module's own.
+  const other = unpackError((await h.call(w, "fail")).error);
+  assert.equal(other.message, "no");
+  assert.equal(other.restarting, undefined);
+  h.close();
+});
+
+test("a failure not caused by a service's 503 keeps its own words through a restart", async () => {
+  const h = harness();
+  const w = (await h.call(null, "open", [])).instance.handle;
+  const spent = unpackError((await h.call(w, "spend")).error);
+  assert.equal(spent.message, "insufficient funds");
+  assert.equal(spent.restarting, undefined);
+  assert.equal(spent.paymentOutcome, "not-made");
+  // A service's 503 with no restart answer met is that service's answer.
+  const busy = unpackError((await h.call(w, "busy")).error);
+  assert.equal(busy.message, "courier returned 503: busy");
+  assert.equal(busy.restarting, undefined);
+  assert.equal(busy.serviceUnavailable, true);
   h.close();
 });

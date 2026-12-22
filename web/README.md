@@ -937,6 +937,46 @@ apart. The server takes it, and the issue's Network row, from the `network`
 of the `dist/network.json` it serves, never from the client. Check with `curl https://<host>/report`, then file one report from the
 wallet and look for its issue, labels and contacts line.
 
+## Restarts
+
+An upgrade stops the node, faucet, app and payout services for a short
+while, and Caddy keeps serving the public origins meanwhile. Where it cannot
+reach a service it answers in the service's place `503` with
+`X-Maintenance: restart`, `Retry-After: 60` and `Cache-Control: no-store`:
+a page load gets a small "Back in a minute" page that reloads itself, any
+other request `{"maintenance":"restart","retry_after":60}`
+([HTTP API](../API.md#restarts)). A `503` a service gives itself carries
+no marker.
+
+The app tells that answer apart in one place,
+[`maintenance.js`](client/src/maintenance.js), and shows "The service is
+restarting. Back in a minute." where it would show the failure. The app's
+own requests read the answer directly: the welcome, faucet sign-ins and
+claims (a claim that met it keeps its token and says to claim again if
+the coins have not arrived, since a faucet that stopped mid-claim may have
+paid: the claim again is then answered `spent`), the faucet's
+payment check, the bridge and Lightning lookups before a withdrawal or a
+Lightning payment, the explorer (which keeps polling) and issue reports. A
+report's proofed post is the exception: answered so, it stays unconfirmed
+with Check status, as any lost answer does, since a post can be filed
+before the site answers for a service that stopped mid-request.
+
+The wallet module makes its own requests in the worker, and sees the answer
+only as a `503`: it marks a failure a service's `503` caused
+(`serviceUnavailable`), the worker counts restart answers through its
+`fetch`, and a marked call that ran while one arrived fails with
+`restarting` set and that message, keeping its `paymentOutcome` and error
+codes ([worker](../docs/wallet-worker.md#3-calls)). So a payment, a
+receive, a restore, a backup, a tip or name call that a stopped service
+failed shows the message, and so does the Not backed up notice until the
+next cycle backs up. A failure not caused by a service's `503` (no funds,
+a bad address, a coin already received, no backup for the words) keeps
+its own words, even while the background cycle meets restart answers. Nothing is sent again on that account: a signed payment
+stays pending and the background cycle retries it under the usual rules
+([wallet lifecycle](../docs/wallet.md)), and a background tip claim counts
+the attempt as it does any refusal. A browser without workers runs the
+module on the page, where its failures read as the module words them.
+
 ## Bitcoin mainnet launch
 
 The wallet and courier use main-chain requests (`scsv1…`). The

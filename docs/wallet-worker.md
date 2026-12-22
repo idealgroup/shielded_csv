@@ -42,12 +42,24 @@ once and compiled twice.
 directory (transferred, not copied), and answers `{id, target, method,
 args}` with `{id, ok, value}` or `{id, ok: false, error}`, the error's
 `message` and `name` kept so the page's classification of errors does not
-change. `target` is a static name or an instance handle: the worker keeps
-its instances in a table, and an `instance` result is returned as its
-handle. So is one a result carries as a member: `create` answers
-`{ wallet, address, mnemonic }`, and its `wallet` crosses as a handle
-(`members`) that the page adopts, since a posted copy of it would have no
-methods.
+change. One exception: a call whose failure the module marks as caused
+by a service's `503` (`serviceUnavailable: true`), and during which the
+public site gave its restart answer (`503` with `X-Maintenance: restart`,
+[web app: Restarts](../web/README.md#restarts)), fails with
+`restarting: true` and the app's "back in a minute" message in place of
+the module's, which the module cannot tell from any other `503`; every
+other property, `paymentOutcome`, `serviceUnavailable` and the error codes
+included, is kept. The worker counts those answers through the global's
+`fetch`, a count its calls share, so it cannot tell which `503` a call
+failed on: a failure without the mark keeps the module's message whatever
+else met a restart answer meanwhile. The module's own handling of the
+request, its retries and pending state included, is unchanged.
+
+`target` is a static name or an instance handle: the worker keeps its
+instances in a table, and an `instance` result is returned as its handle.
+So is one a result carries as a member: `create` answers `{ wallet,
+address, mnemonic }`, and its `wallet` crosses as a handle (`members`)
+that the page adopts, since a posted copy of it would have no methods.
 
 `web/client/src/wallet-proxy.js` is the page's `GlassWallet`: the same
 names, each a call to the worker. The instance's 47 synchronous methods
