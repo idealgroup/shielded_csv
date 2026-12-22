@@ -27,7 +27,7 @@ export function faucetPageState({ offers, asks = [], welcomed, busy, coordinatio
       ({ provider, state, step, note, created, amount, recovery, auto, claim, refused })),
     welcomed, busy, coordinationAvailable,
     claims: claims && { claimable: claims.claimable, first: claims.first, provider: claims.provider,
-      enrolled: claims.enrolled, signable: claims.signable, tokens: claims.tokens, covered: claims.covered },
+      enrolled: claims.enrolled, signable: claims.signable, tokens: claims.tokens, covered: claims.covered, renew: claims.renew },
     notice: notice && { title: notice.title, description: notice.description, error: notice.error },
   };
 }

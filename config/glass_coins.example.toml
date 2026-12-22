@@ -451,6 +451,15 @@ data_dir = ".data/faucet"
 # unspent, while first claims, sign-ins and token issuance go on; switch it
 # with a restart, at any time in a campaign, and back again.
 #daily_claims = false
+# Void every day token issued so far in the running campaign (default 0):
+# raise it by one, with a restart, and every enrolled account must sign in
+# again, under the sign-in rules in force then (created_before and the
+# [faucet.x] and [faucet.github] minimums), to get day tokens that count, for
+# the days after that sign-in. Enrolments, their limits, the first key and
+# spent first tokens are kept: no account takes a new place or is paid a
+# first token twice, and one that fails a rule now gets nothing new. Only
+# ever raise it; the faucet refuses to start below an epoch its records hold.
+#day_key_epoch = 1
 # An account must have been made before this date to sign in, by the creation
 # date its provider reports (GitHub created_at, X data.created_at); unset: any
 #created_before = "2026-02-01"

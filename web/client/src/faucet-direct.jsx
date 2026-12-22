@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FaucetClaimForm } from "./faucet-claim-form.jsx";
 import { FaucetAmount, readFaucetOutcome, renewsOn } from "./faucet.jsx";
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
-import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, dailyClaimsOff, discoverFaucetActions, running } from "./get-coins.js";
 import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
 import { faucetNamesReturn, faucetOffer } from "./tips.js";
 
@@ -146,9 +146,14 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
       const look = async () => {
         const tokens = {};
         let enrolled = false;
+        // A sign-in kept from before the faucet raised its day-key epoch:
+        // its day tokens no longer pay until the account signs in again.
+        const stale = new Set(), current = new Set();
         for (const entry of readKeys()) {
           const view = await claimer(entry.key).view(status, [entry.provider]);
           enrolled ||= view.enrolled;
+          if (view.renew.includes(entry.provider)) stale.add(entry.provider);
+          if (view.covered.includes(entry.provider)) current.add(entry.provider);
           if (tokens[entry.provider]) continue;
           const kind = view.tokens[entry.provider];
           if (kind) tokens[entry.provider] = { key: entry.key, kind };
@@ -156,7 +161,8 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
         const kinds = providers.map(provider => tokens[provider]?.kind).filter(Boolean);
         const first = amounts?.first ?? amounts?.claim;
         const amount = kinds.length && !kinds.includes("first") ? amounts?.claim : first;
-        return { offered: providers, tokens, first, amount: providers.length ? amount : null, renews: enrolled ? renewsOn(status) : null };
+        return { offered: providers, tokens, first, amount: providers.length ? amount : null, renews: enrolled ? renewsOn(status) : null,
+          renew: !dailyClaimsOff(status) && [...stale].some(provider => !current.has(provider)) };
       };
       // One at a time, in the order asked: an answer from before the day
       // turned must not land on top of one from after.
@@ -275,7 +281,10 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
             for (const { key, provider, at } of checked) {
               if (!(await claimer(key).restore(asked, [provider], { force: true, timeout: 15_000 }))) { answered = false; continue; }
               if (Date.now() - at < UNUSED_KEY_MS || running(asked) === null) continue;
-              if ((await claimer(key).view(asked, [provider])).covered.includes(provider)) continue;
+              // A sign-in of an earlier day-key epoch has nothing on
+              // record at this one, and may still hold its first token.
+              const kept = await claimer(key).view(asked, [provider]);
+              if (kept.covered.includes(provider) || kept.renew.includes(provider)) continue;
               await changeKeys(list => list.filter(entry => entry.key !== key));
               checked = checked.filter(entry => entry.key !== key);
             }
@@ -340,6 +349,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
         {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
           disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
         {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}
+        {claims?.renew && !pending && <p className="text-[13px]">Sign in again to keep getting daily coins.</p>}
         {claims?.renews && !pending && <p className="text-[13px]">Next reward on {claims.renews}.</p>}
       </FaucetClaimForm>
     </>

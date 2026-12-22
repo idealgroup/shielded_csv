@@ -23,7 +23,12 @@
 //! requests, which the faucet refuses for an account already enrolled.
 //!
 //! Requests, responses and tokens cross the HTTP API as the RFC's own
-//! structures, concatenated in the order of the day keys.
+//! structures, concatenated in the order of the day keys. Each token's
+//! request and finishing state depend on its own key alone, so [`tokens`]
+//! can finish any subset of the keys asked for: a faucet that raised its
+//! day-key epoch answers a renewed sign-in whose first token it signed
+//! before with its day tokens only, and the wallet finishes those under the
+//! day keys, without the first.
 //!
 //! [RFC 9578]: https://www.rfc-editor.org/rfc/rfc9578
 //! [RFC 9497]: https://www.rfc-editor.org/rfc/rfc9497

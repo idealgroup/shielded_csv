@@ -12,7 +12,9 @@
 // offers Claim today's coins, with no sign-in. A new window has new keys,
 // so the pane offers sign-in again once it starts. While the faucet pays no
 // daily claims (`daily_claims` false), only a first token is offered and the
-// pane says the faucet pays each account once.
+// pane says the faucet pays each account once. A faucet that raised its
+// day-key epoch voided the day tokens it issued: the pane offers sign-in
+// again to a wallet signed in before, to keep its daily coins coming.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
 import { dailyClaimsOff, discoverFaucetActions } from "./get-coins.js";
@@ -181,6 +183,9 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   // before or without its callback, has no other place, so it stays,
   // under its sign-in's name, like a welcome's refusal.
   const renews = renewsOn(offers.status);
+  // A sign-in made before the faucet raised its day-key epoch, whose day
+  // tokens it voided: signing in again renews them.
+  const stale = !dailyOff && Boolean(claims?.renew?.some((provider) => signIns.includes(provider)));
   const listed = states.filter(({ entry, line }) => !(entry.provider && entry.state === "failed" && entry.refused && !line));
   const welcome = states.find(({ entry }) => !entry.provider);
   const waiting = states.some((state) => state.waiting);
@@ -195,7 +200,9 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
       : claimable
         ? `${dailyOff ? "Your" : "Today's"} coins are ready. No sign-in needed.`
       : signIns.length
-        ? (renews
+        ? (stale
+          ? "Sign in again to keep getting daily coins."
+          : renews
           ? "Sign in to claim coins."
           : dailyOff ? "Sign in to ask: the faucet pays each account once."
             : "Sign in to ask: the faucet pays each account once a day while its campaign runs.")

@@ -296,7 +296,7 @@ const pane = props => renderToStaticMarkup(React.createElement(components().Fauc
 const allButtons = html => (html.match(/<button[^>]*>[^<]*/g) ?? []).map(b => ({ label: b.replace(/<button[^>]*>/, "").replaceAll("&#x27;", "'"), off: /<button[^>]*\sdisabled/.test(b) }));
 const buttons = html => allButtons(html).filter(b => !b.off).map(b => b.label);
 // What the view said before each sign-in had a button of its own.
-const summary = ({ tokens, covered, daily, ...rest }) => rest;
+const summary = ({ tokens, covered, renew, daily, ...rest }) => rest;
 const greyed = html => allButtons(html).filter(b => b.off).map(b => b.label);
 
 test("every sign-in keeps its button, greyed out when there is nothing to press it for", () => {
@@ -1362,4 +1362,132 @@ test("a failed provider refresh does not discard previously discovered logins", 
     onProvidersError: () => { shown.failed = true; }, onWelcome() {} });
   assert.deepEqual(shown.providers, ["github"]);
   assert.equal(shown.failed, true);
+});
+
+// A faucet that raised its day-key epoch voided the day tokens it issued,
+// and kept its enrolments and first key. A sign-in kept from before is not
+// one for the new epoch: sign-in is offered again, its day tokens are never
+// offered, and its unspent first token, still good, stays claimable and is
+// carried over by the new epoch's answer, which brings no first token.
+test("a sign-in kept from an earlier day-key epoch is offered again and keeps only its first token", () => {
+  const storage = memory();
+  const store = createTokenStore({ storage });
+  const RAISED = { ...WINDOW, epoch: 1 };
+  store.save("w", STATUS.issuer, "github", [{ day: 0, token: "f" }, { day: 20772, token: "d2" }], 20771, WINDOW);
+  // Kept as before epochs: no epoch is written at 0.
+  assert.equal("epoch" in JSON.parse(storage.getItem("glass_faucet_tokens")).held.github, false);
+  assert.equal(store.covers("w", STATUS.issuer, "github", WINDOW), true);
+  assert.equal(store.covers("w", STATUS.issuer, "github", RAISED), false);
+  assert.equal(store.stale("w", STATUS.issuer, "github", RAISED), true);
+  assert.equal(store.stale("w", STATUS.issuer, "github", WINDOW), false);
+  // The first token is claimable at the new epoch; the old day's is not.
+  assert.deepEqual(store.today("w", STATUS.issuer, 20772, RAISED), { provider: "github", token: "f", day: 0 });
+  const spentFirst = createTokenStore({ storage: memory() });
+  spentFirst.save("w", STATUS.issuer, "github", [{ day: 0, token: "f" }, { day: 20772, token: "d2" }], 20771, WINDOW);
+  spentFirst.spend("w", STATUS.issuer, "github", 0, 20771, RAISED);
+  assert.equal(spentFirst.today("w", STATUS.issuer, 20772, RAISED), null);
+  assert.deepEqual(spentFirst.today("w", STATUS.issuer, 20772, WINDOW), { provider: "github", token: "d2", day: 20772 });
+
+  // The renewed answer, of day tokens alone: the first token is carried
+  // over, unspent, and the day tokens are the new epoch's.
+  assert.equal(store.save("w", STATUS.issuer, "github", [{ day: 20772, token: "n2" }], 20771, RAISED), true);
+  assert.equal(store.covers("w", STATUS.issuer, "github", RAISED), true);
+  assert.equal(store.stale("w", STATUS.issuer, "github", RAISED), false);
+  assert.deepEqual(store.today("w", STATUS.issuer, 20771, RAISED), { provider: "github", token: "f", day: 0 });
+  store.spend("w", STATUS.issuer, "github", 0, 20771, RAISED);
+  assert.deepEqual(store.today("w", STATUS.issuer, 20772, RAISED), { provider: "github", token: "n2", day: 20772 });
+  // The answer fetched again keeps the first spent.
+  store.save("w", STATUS.issuer, "github", [{ day: 20772, token: "n2" }], 20771, RAISED);
+  assert.deepEqual(store.today("w", STATUS.issuer, 20771, RAISED), null);
+  // A spent first stays spent across the renewal, and an answer of an
+  // earlier epoch than the one kept is not kept.
+  spentFirst.save("w", STATUS.issuer, "github", [{ day: 20772, token: "n2" }], 20771, RAISED);
+  assert.equal(spentFirst.today("w", STATUS.issuer, 20771, RAISED), null);
+  assert.equal(spentFirst.save("w", STATUS.issuer, "github", [{ day: 0, token: "f" }, { day: 20772, token: "d2" }], 20771, WINDOW), false);
+  assert.deepEqual(spentFirst.today("w", STATUS.issuer, 20772, RAISED), { provider: "github", token: "n2", day: 20772 });
+});
+
+test("back from a renewed sign-in the day tokens alone are finished and the kept first token is claimed", async () => {
+  const RAISED = { ...STATUS, day_key_epoch: 1, token_keys: [{ day: 0, key: "k0" }, { day: 20771, key: "e1" }, { day: 20772, key: "e2" }] };
+  const finished = [];
+  const app = claims({});
+  app.tokens.finish = async (issuer, provider, keys, responses) => {
+    finished.push(keys.map(key => key.day));
+    return keys.map(({ day }) => ({ day, token: `${provider}-${day}-e1` }));
+  };
+  // Signed in before the epoch was raised; the first claim did not go
+  // through, so its token is kept.
+  app.store.save("wallet-1", STATUS.issuer, "github", [{ day: 0, token: "github-0" }, { day: 20772, token: "github-20772" }], 20771, WINDOW);
+  const before = await app.actions.view(RAISED, ["github"]);
+  assert.deepEqual({ renew: before.renew, signable: before.signable, enrolled: before.enrolled, first: before.first, claimable: before.claimable },
+    { renew: ["github"], signable: ["github"], enrolled: false, first: true, claimable: true });
+  // With every place taken: it holds one, and is offered sign-in all the
+  // same; a provider not used before is not.
+  const full = await app.actions.view({ ...RAISED, places: 0 }, ["github", "x"]);
+  assert.deepEqual(full.signable, ["github"]);
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    calls.push({ url, body });
+    if (url.endsWith("/status")) return { ok: true, status: 200, json: async () => RAISED };
+    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => ({ start: 20771, tokens: "answer", first: false }) };
+    if (url.endsWith("/redeem")) return { ok: true, status: 200, json: async () => ({ outcome: "paid" }) };
+    throw new Error(`unexpected ${url}`);
+  };
+  await app.actions.resume("github");
+  assert.deepEqual(finished, [[20772]]);
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["github-0"]);
+  const after = await app.actions.view({ ...RAISED, today: 20772 }, ["github"]);
+  assert.deepEqual({ renew: after.renew, signable: after.signable, enrolled: after.enrolled, tokens: after.tokens },
+    { renew: [], signable: [], enrolled: true, tokens: { github: "day" } });
+  assert.deepEqual(app.store.today("wallet-1", STATUS.issuer, 20772, windowOf({ ...RAISED, today: 20772 })), { provider: "github", token: "github-20772-e1", day: 20772 });
+});
+
+test("back from a renewed sign-in on the campaign's last day the empty answer is kept with the first token", async () => {
+  // The campaign's last day: a sign-in has no day tokens.
+  const RAISED = { ...STATUS, today: 20772, day_key_epoch: 1, token_keys: [{ day: 0, key: "k0" }, { day: 20771, key: "e1" }, { day: 20772, key: "e2" }] };
+  const raised = windowOf(RAISED);
+  let answer = { start: 20772, tokens: "junk", first: false };
+  const finished = [];
+  const app = claims({});
+  app.tokens.finish = async (issuer, provider, keys) => {
+    finished.push(keys.map(key => key.day));
+    throw new Error("no keys to finish with");
+  };
+  app.store.save("wallet-1", STATUS.issuer, "github", [{ day: 0, token: "github-0" }, { day: 20772, token: "github-20772" }], 20771, WINDOW);
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    calls.push({ url, body });
+    if (url.endsWith("/status")) return { ok: true, status: 200, json: async () => RAISED };
+    if (url.endsWith("/tokens")) return { ok: true, status: 200, json: async () => answer };
+    if (url.endsWith("/redeem")) return { ok: true, status: 200, json: async () => ({ outcome: "paid" }) };
+    throw new Error(`unexpected ${url}`);
+  };
+  // An answer that holds responses where there can be none is not read,
+  // and nothing is kept or claimed.
+  await app.actions.resume("github");
+  assert.equal(app.results.at(-1).title, "Could not get coins");
+  assert.equal(app.store.stale("wallet-1", STATUS.issuer, "github", raised), true);
+  assert.equal(calls.filter(call => call.url.endsWith("/redeem")).length, 0);
+
+  // The empty answer moves what is kept to the new epoch and claims the
+  // kept first token; nothing is finished.
+  answer = { start: 20772, tokens: "", first: false };
+  await app.actions.resume("github");
+  assert.deepEqual(finished, []);
+  assert.equal(app.store.covers("wallet-1", STATUS.issuer, "github", raised), true);
+  assert.equal(app.store.stale("wallet-1", STATUS.issuer, "github", raised), false);
+  assert.deepEqual(calls.filter(call => call.url.endsWith("/redeem")).map(call => call.body.token), ["github-0"]);
+  assert.equal(app.results.at(-1).title, "Coins on the way");
+  assert.equal(app.store.today("wallet-1", STATUS.issuer, 20772, raised), null);
+});
+
+test("the pane asks a wallet signed in before a raised day-key epoch to sign in again", () => {
+  const view = extra => ({ claimable: false, first: false, provider: null, enrolled: false, signable: ["github"], tokens: {}, covered: [], renew: ["github"], ...extra });
+  const html = pane({ offers: offers({ providers: ["github"], amounts: { welcome: null, claim: 230, first: 800 } }), claims: view() });
+  assert.deepEqual(buttons(html), ["Ask with GitHub"]);
+  assert.match(html, /Sign in again to keep getting daily coins\./);
+  // Without an old sign-in the usual words.
+  assert.doesNotMatch(pane({ offers: offers({ providers: ["github"] }), claims: view({ renew: [] }) }), /Sign in again/);
 });

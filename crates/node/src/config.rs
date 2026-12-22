@@ -503,6 +503,13 @@ pub struct FaucetSection {
     /// and on again on a running campaign with a restart, and tokens held
     /// for later days work again once it is back on.
     pub daily_claims: Option<bool>,
+    /// The day-key epoch the faucet's day tokens are signed under (default
+    /// 0). Raising it, with a restart, voids every day token issued so far
+    /// in the running campaign; each enrolled account signs in again, under
+    /// the sign-in rules in force then, to get day tokens that count, with
+    /// no new place taken and no second first token. Only ever raised: the
+    /// faucet refuses to start below an epoch its records hold.
+    pub day_key_epoch: Option<u32>,
     /// An account must have been made before this date (`YYYY-MM-DD`), by
     /// its provider's creation date, to sign in. Unset: any account.
     pub created_before: Option<String>,
@@ -1165,6 +1172,7 @@ mod tests {
         assert!(full.faucet.campaign_repeat.is_some());
         assert!(full.faucet.first_amount.is_some());
         assert!(full.faucet.daily_claims.is_some());
+        assert!(full.faucet.day_key_epoch.is_some());
         assert!(full.faucet.created_before.is_some());
         assert!(full.faucet.enrolment_cap.is_some());
         assert!(full.faucet.enrolments_first_day.is_some());

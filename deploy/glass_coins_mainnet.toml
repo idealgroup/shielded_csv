@@ -199,14 +199,17 @@ courier = "https://DEPLOY_HOST/courier"
 local_delivery = true
 welcome_addr = "127.0.0.3:9541"
 welcome_amount = 2
-# Daily claims are off: first claims and sign-ins go on, day tokens are
-# refused unspent ("paused"), and records and keys are untouched. Removing
-# this line and restarting the faucet pays each day's token on its own day
-# again; the days it was off are not made up. Do not change amount,
+# Daily claims are paid again, under a raised day-key epoch: the day tokens
+# issued before it are void, and an enrolled account signs in again, under
+# the rules below ([faucet] created_before and the [faucet.github] and
+# [faucet.x] minimums), to get day tokens for the days after that sign-in.
+# Enrolments, their limits and first tokens are kept. Only ever raise it.
+# To stop daily claims again, add daily_claims = false and restart: day
+# tokens are then refused unspent ("paused"). Do not change amount,
 # campaign_days or the keys instead: changing campaign_days deletes the token
 # secret and enrolment records at the next start, so every account could
 # enrol again.
-daily_claims = false
+day_key_epoch = 1
 amount = 230
 first_amount = 800
 campaign_start = "2026-12-18"
@@ -222,8 +225,7 @@ welcome_budget = 210000
 # whatever it holds ([publisher] fees, above), so 100 a day is at most some
 # 42,000 vB a day, 42,000 sats at the fee floor. Under load one welcome
 # sigil about every 14 minutes carries everyone waiting. A claim's sigil
-# can carry them sooner, but with daily claims off (above) only first
-# claims publish one.
+# can carry them sooner.
 welcome_sigils_per_day = 100
 
 [faucet.github]

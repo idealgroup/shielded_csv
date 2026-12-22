@@ -316,6 +316,12 @@ async fn sign_in(
             .bytes()
             .await?,
     )?;
+    // A record renewed at a raised day-key epoch, after its first token was
+    // signed, has its day tokens signed and not its first again: there is
+    // no first token to give.
+    if body["first"] == false {
+        bail!("user {user}'s first token was signed before a new day-key epoch: it is not again");
+    }
     let responses = hex::decode(body["tokens"].as_str().context("no tokens")?)?;
     let tokens = faucet_tokens::tokens(&key, &keys.issuer, SLOT, &keys.mine, &responses)?;
     tokens
