@@ -31,8 +31,11 @@ const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "
 // Another tab of the same browser is a harness given the first one's
 // `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
 // where the test has one, `sharedDb` (the keyfile store shared between
-// tabs; none: the browser has no IndexedDB).
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, desktop = false, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false, initError = null } = {}) {
+// tabs; none: the browser has no IndexedDB). `morps`: the network's
+// `morps_key`, with `keysUrl`, the key directory's address a build defines
+// (`MORPS_KEYS_URL`; none: the app runs unbuilt); the keys it installs are
+// recorded in `morpsKeys`.
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, desktop = false, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false, initError = null, runTimers = [], morps = null } = {}) {
   const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
@@ -66,7 +69,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const imports = [];
   let reviseNext = false;
   const locks = [];
-  const courierCalls = [], contactCouriers = [], fetched = [];
+  const courierCalls = [], contactCouriers = [], fetched = [], morpsKeys = [];
   const nameCalls = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
   if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map(), keyfileCopies: new Map(), appData: new Map(), walletCalls: [] });
@@ -224,6 +227,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   let giftDeps = null;
   const GlassWallet = {
     exists: () => values.has(KEYFILE),
+    set_morps_keys: (keys) => morpsKeys.push(keys),
+    load_prover() {},
     // Whose wallet the keyfile `stored` is, whatever network it was made on.
     keyfile_identity: (stored) => {
       if (!wasmIn) throw new TypeError("wasm is not loaded");
@@ -290,12 +295,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   const pageListeners = {};
   const context = {
-    fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
+    fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK", arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }; }, AbortSignal,
+    ...(morps?.keysUrl ? { MORPS_KEYS_URL: morps.keysUrl } : {}),
     module: { exports: {} }, URL, crypto: globalThis.crypto, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
     // Shown, unless a test hides it (`page.show`): a hidden tab's calls
     // wait until it is shown (wallet-lock.js).
-    document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
+    document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}), ...(morps ? { morps_key: morps.key } : {}) }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: {
@@ -308,7 +314,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     navigator: { locks: { request(name, ...args) { if (failLocks) return Promise.reject(failLocks()); locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) },
     matchMedia: (query) => ({ matches: query === "(pointer: coarse)" && !desktop }), addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
     // Timers are recorded, never run: `timers` holds each one's delay.
-    setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout() {},
+    // `runTimers`: the delays whose timers run at once, as if waited out.
+    setTimeout: (fn, ms) => { timers.push(ms); if (runTimers.includes(ms)) setImmediate(fn); return timers.length; }, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
     // `failReads` count makes that many reads fail, and its `failOpens`
     // count that many opens. Without it the browser has no IndexedDB.
@@ -381,7 +388,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return pending;
     } } : undefined,
     require(name) {
-      if (name === "./wallet-proxy.js") return { __esModule: true, default: async () => { if (initError) throw initError(); wasmIn = true; }, GlassWallet };
+      if (name === "./wallet-proxy.js") return { __esModule: true, default: async () => { const error = initError?.(); if (error) throw error; wasmIn = true; }, GlassWallet };
       if (name.endsWith(".wasm")) return { __esModule: true, default: "/fixture.wasm" };
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
@@ -437,7 +444,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   vm.runInContext(code, context);
   return {
     downloads,
-    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers, nameCalls, lock, sharedDb,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, morpsKeys, requestOwners, metadataWrites, runLocked, fixture, timers, nameCalls, lock, sharedDb,
     receivedHandoffs,
     isLocked: () => lock.holding,
     // The tab shown or hidden, as the browser tells it.
@@ -3704,7 +3711,7 @@ test("client-wallet fails to load with a blocked-storage error where the browser
   );
 });
 
-test("a browser whose policy refuses the wasm (an EvalError, or a CompileError naming the policy) fails Create with what to do; a module that does not compile offers a reload; a failed fetch stays as it is", async () => {
+test("a browser whose policy refuses the wasm (an EvalError, or a CompileError naming the policy) fails Create with what to do; a module that does not compile offers a reload; neither is tried again", async () => {
   // `initError`: what loading the wasm rejects with, every time.
   const cases = [
     [() => new EvalError("Refused to create a WebAssembly object"), "WalletWasmBlocked", "This browser would not start the wallet’s WebAssembly. Safari’s Lockdown Mode or a browser policy can block it: turn Lockdown Mode off for this site, or open the wallet in another browser."],
@@ -3714,19 +3721,75 @@ test("a browser whose policy refuses the wasm (an EvalError, or a CompileError n
     [() => new WebAssembly.CompileError("WebAssembly.Module doesn't parse"), "WalletWasmFailed", "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing."],
     [() => new WebAssembly.LinkError("import object field is not a Function"), "WalletWasmFailed", "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing."],
   ];
-  for (const [initError, name, message] of cases) {
-    const app = harness({ sharedDb: new Map(), stored: false, initError });
+  for (const [makeError, name, message] of cases) {
+    let loads = 0;
+    const initError = () => (loads += 1, makeError());
+    const app = harness({ sharedDb: new Map(), stored: false, initError, runTimers: [1000, 2000] });
     let caught;
     await assert.rejects(app.adapter.createWallet({ mint: false }), (error) => (caught = error, true));
     assert.equal(caught.name, name);
     assert.equal(caught.message, message);
-    assert.equal(caught.cause?.name, initError().name);
+    assert.equal(caught.cause?.name, makeError().name);
+    assert.equal(loads, 1, "Create waits on the load the app started, tried once");
+    assert.ok(!app.timers.includes(1000), "no pause for another try");
     // Restoring by words or from a file waits on the same wasm.
     await assert.rejects(app.adapter.initialize("abandon ".repeat(12).trim()), { name });
     await assert.rejects(app.adapter.restoreKeyfile({ arrayBuffer: async () => new ArrayBuffer(0) }), { name });
+    assert.equal(loads, 3, "each action loads afresh, once");
   }
-  const offline = harness({ sharedDb: new Map(), stored: false, initError: () => new TypeError("Failed to fetch") });
-  await assert.rejects(offline.adapter.createWallet({ mint: false }), (error) => error.name === "TypeError" && error.message === "Failed to fetch");
+});
+
+const DOWNLOAD_FAILED = "Could not download the wallet. Check your connection and try again.";
+
+test("a wasm download that fails is tried again after a pause, and Create goes on once it comes in", async () => {
+  let loads = 0;
+  // Safari's words for a body a lossy connection aborted.
+  const app = harness({
+    sharedDb: new Map(), stored: false, runTimers: [1000, 2000],
+    initError: () => (++loads === 1 ? new TypeError("WebAssembly compilation aborted: Network error: Response body loading was aborted") : null),
+  });
+  await app.adapter.createWallet({ mint: false });
+  assert.equal(loads, 2);
+  assert.ok(app.timers.includes(1000), "paused before the second try");
+  assert.ok(!app.timers.includes(2000));
+  assert.equal(app.values.get(KEYFILE), "fixture-created-keyfile");
+});
+
+test("a wasm download that fails three times is told plainly, keeps its cause, and the next action tries again", async () => {
+  let loads = 0;
+  const app = harness({
+    sharedDb: new Map(), stored: false, runTimers: [1000, 2000],
+    initError: () => (++loads <= 3 ? new TypeError("Failed to fetch") : null),
+  });
+  // Create waits on the load the app started, which tries three times.
+  let caught;
+  await assert.rejects(app.adapter.createWallet({ mint: false }), (error) => (caught = error, true));
+  assert.equal(caught.name, "WalletWasmDownloadFailed");
+  assert.equal(caught.message, DOWNLOAD_FAILED);
+  assert.equal(caught.cause?.name, "TypeError");
+  assert.equal(caught.cause?.message, "Failed to fetch");
+  assert.equal(loads, 3);
+  assert.deepEqual(app.timers.filter((ms) => ms === 1000 || ms === 2000), [1000, 2000]);
+  // Create again loads the wasm afresh.
+  await app.adapter.createWallet({ mint: false });
+  assert.equal(loads, 4);
+  assert.equal(app.values.get(KEYFILE), "fixture-created-keyfile");
+});
+
+test("a MORPS network's proof keys are read from the address the build names by their content, or /morps-keys.bin unbuilt", async () => {
+  const key = "ab".repeat(32);
+  const keysFetched = (app) => app.fetched.map(String).filter((url) => url.includes("morps-keys"));
+  const built = harness({ sharedDb: new Map(), stored: false, morps: { key, keysUrl: "/assets/morps-keys-0123456789abcdef.bin" } });
+  await built.adapter.createWallet({ mint: false });
+  assert.deepEqual(keysFetched(built), ["https://wallet.test/assets/morps-keys-0123456789abcdef.bin"]);
+  assert.deepEqual(built.morpsKeys.map((keys) => [...keys]), [[1, 2, 3]]);
+  const unbuilt = harness({ sharedDb: new Map(), stored: false, morps: { key } });
+  await unbuilt.adapter.createWallet({ mint: false });
+  assert.deepEqual(keysFetched(unbuilt), ["https://wallet.test/morps-keys.bin"]);
+  // A network without MORPS fetches none.
+  const mock = harness({ sharedDb: new Map(), stored: false });
+  await mock.adapter.createWallet({ mint: false });
+  assert.deepEqual(keysFetched(mock), []);
 });
 
 test("a SecurityError thrown inside a wallet call keeps its original error shape", async () => {

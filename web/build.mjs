@@ -50,6 +50,27 @@ const CAPTCHA_WORKER_URL = await buildWorker(
   `${notice("altcha-lib", "node_modules/altcha-lib/LICENSE.txt")}\n${notice("hash-wasm", "node_modules/hash-wasm/LICENSE")}`,
 );
 
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+// A MORPS network's key directory (network.json names its `morps_key`),
+// which the app needs before any wallet is made or opened. Its bytes never
+// change for a network, so the app reads it from assets/ under a name made
+// of the first 16 hex digits of their SHA-256, kept for good like the other
+// hashed files, and a deploy that rebuilds it costs no returning browser a
+// download. The family key is not that name: it is MORPS's commitment to the
+// directory's manifest, which more than one file can carry (one with the
+// prover keys and one without both have it). The site also serves the file
+// at /morps-keys.bin and sdk/morps-keys.bin, for the deploy, the native
+// services and the wallet SDK.
+const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+let MORPS_KEYS_URL = null;
+if (morpsKey) {
+  const keys = prepareMorpsKeys(morpsKey);
+  fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
+  fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
+  MORPS_KEYS_URL = `/assets/morps-keys-${sha256(fs.readFileSync(keys)).slice(0, 16)}.bin`;
+  fs.copyFileSync(path.join(DIST, "morps-keys.bin"), path.join(DIST, MORPS_KEYS_URL));
+}
+
 const { metafile } = await esbuild.build({
   entryPoints: [ENTRY, EXPLORER_ENTRY, FAUCET_ENTRY],
   bundle: true,
@@ -70,6 +91,7 @@ const { metafile } = await esbuild.build({
     QR_WORKER_URL: JSON.stringify(QR_WORKER_URL),
     CAPTCHA_WORKER_URL: JSON.stringify(CAPTCHA_WORKER_URL),
     WALLET_WORKER_URL: JSON.stringify(WALLET_WORKER_URL),
+    MORPS_KEYS_URL: JSON.stringify(MORPS_KEYS_URL),
   },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
@@ -182,12 +204,6 @@ for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
 
-const { morps_key: morpsKey } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
-if (morpsKey) {
-  const keys = prepareMorpsKeys(morpsKey);
-  fs.copyFileSync(keys, path.join(DIST, "morps-keys.bin"));
-  fs.chmodSync(path.join(DIST, "morps-keys.bin"), 0o644);
-}
 // The wallet for other sites' pages and for servers (the wallet SDK), which
 // the server lets any origin read: the wasm-bindgen pair as built, in a
 // directory of sdk/ named by its content, kept by its readers for good, and
@@ -200,7 +216,6 @@ if (morpsKey) {
 // move from one to the other under the same name. A deploy checks the builds
 // it keeps against it (deploy/keep-sdk-builds.sh).
 const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
-const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
 fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
 fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
