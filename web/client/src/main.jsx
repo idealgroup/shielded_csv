@@ -66,7 +66,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, confirmedRoute, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
+import { afterBackgroundClaim, confirmedRoute, ARRIVING_TIP, ARRIVING_TIP_NOTE, arrivingTipRows, markArrivingTips, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, TOP_UP_MS, claim as claimTips, claimingLine, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, beginSignIn, takeSignInBegun, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withListedPayouts, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, prunedTipSentTimes, tipSentTimes, withTipSentTimes, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles, changedXContactBook, contactHandle, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -8217,6 +8217,28 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
       {label}
     </PressDepth>
   );
+  // A claim's tips, one a row: while they are claimed and once they are.
+  const rows = (list) => list.length > 0 && (
+    <ul className="rounded-[12px] border border-black dark:border-white">
+      {list.map((row) => (
+        <li key={row.escrow} className="flex items-center justify-between gap-3 border-b border-black px-3 py-2 last:border-b-0 dark:border-white">
+          {closedClaimRow(row) ? (
+            <span className="min-w-0 text-[14px] leading-snug">{closedClaimRow(row)}</span>
+          ) : (
+            <>
+              <span className="min-w-0">
+                <span className="block text-[14px] font-medium tabular-nums">{formatBtc(row.amount)}</span>
+                {row.message && <span className="block text-[12px] leading-snug">{row.message}</span>}
+              </span>
+              <span className="shrink-0 text-[12px]">
+                <Swap id={row.state}>{CLAIM_ROW_STATES[row.state] ?? row.state}</Swap>
+              </span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
   return (
     <div className="flex flex-col gap-3">
       {step === "start" && (
@@ -8250,31 +8272,16 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
       {step === "declined" && line(handle ? `@${handle} stays linked as it was.` : "Nothing was linked.")}
       {(step === "linked" || step === "full") && line(state.message, step === "full" ? "alert" : "status")}
       {step === "changed" && line(state.message, "alert")}
-      {step === "claiming" && line(`Looking for tips to @${handle}…`, "status")}
+      {step === "claiming" && (
+        <>
+          {line(claimingLine(handle, state.rows), "status")}
+          {rows(state.rows ?? [])}
+        </>
+      )}
       {step === "claimed" && (
         <>
           <p className="text-[15px] font-semibold">{claimSummary(handle, state.rows, formatBtc)}</p>
-          {state.rows.length > 0 && (
-            <ul className="rounded-[12px] border border-black dark:border-white">
-              {state.rows.map((row) => (
-                <li key={row.escrow} className="flex items-center justify-between gap-3 border-b border-black px-3 py-2 last:border-b-0 dark:border-white">
-                  {closedClaimRow(row) ? (
-                    <span className="min-w-0 text-[14px] leading-snug">{closedClaimRow(row)}</span>
-                  ) : (
-                    <>
-                      <span className="min-w-0">
-                        <span className="block text-[14px] font-medium tabular-nums">{formatBtc(row.amount)}</span>
-                        {row.message && <span className="block text-[12px] leading-snug">{row.message}</span>}
-                      </span>
-                      <span className="shrink-0 text-[12px]">
-                        <Swap id={row.state}>{CLAIM_ROW_STATES[row.state] ?? row.state}</Swap>
-                      </span>
-                    </>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+          {rows(state.rows)}
           {claimActivityNote(state.rows) && line(claimActivityNote(state.rows))}
           {claimLanded(state.rows) && (
             <>

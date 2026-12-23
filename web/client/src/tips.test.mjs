@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  claim, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
+  claim, claimingLine, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
   notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLinkHandle, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
   afterBackgroundClaim, arrivingTipRows, markArrivingTips, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, TIP_WATCH_FOR_MS, TIP_WATCH_MS, withClaim, withListedPayouts,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
@@ -251,8 +251,13 @@ test("the claim links the account, then claims every waiting tip and lists the r
   ];
   const names = fakeNames({ waiting, claims: { e5: { escrow: "e5", amount: 3, address: "addr-e5", claimed: null, error: "gone", namesCode: "taken_back" } } });
   const states = [];
-  const done = await linkAndClaim(names, { code: "c0de", handle: "carol", id: "9" }, (s) => states.push(s.step));
-  assert.deepEqual(states, ["linking", "claiming", "claimed"]);
+  const entered = [];
+  const done = await linkAndClaim(names, { code: "c0de", handle: "carol", id: "9" }, (s) => (states.push(s.step), entered.push(s)));
+  assert.deepEqual(states, ["linking", "claiming", "claiming", "claimed"]);
+  assert.equal(entered[1].rows, undefined, "nothing is listed yet");
+  assert.deepEqual(entered[2].rows.map((r) => r.state), ["claiming", "claiming", "expired", "taken_back", "claiming"], "the tips listed show while they are claimed");
+  assert.equal(claimingLine("carol", entered[1].rows), "Looking for tips to @carol…");
+  assert.equal(claimingLine("carol", entered[2].rows), "Claiming 3 tips to @carol…");
   assert.deepEqual(names.calls.map((c) => c[0]), ["register", "topUp", "waitingTips", "claimTips"], "a failed top-up does not hold the claim up");
   assert.deepEqual(names.kept, [["carol", "9", true]], "the registered handle is saved as linked first, with its account");
   assert.ok(names.calls.slice(1).every((c) => c[2] === "9"), "every call after the registration names the account");
