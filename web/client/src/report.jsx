@@ -17,6 +17,7 @@ import { PressDepth } from "./components/interior/press-depth";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FlatClose } from "./shell.jsx";
 import { solve } from "./captcha.js";
+import { RESTARTING, isRestarting } from "./maintenance.js";
 import { useBackSteps } from "./screen-history.js";
 import { LIMITS, cleanContext, formatIssue, reportRef, reportText } from "./report-format.js";
 
@@ -75,6 +76,7 @@ const FAILURES = {
   network: "Couldn't reach the server. Check your connection and try again.",
   invalid: "Something's wrong with this report.",
   unavailable: "Reports aren't being accepted right now.",
+  restarting: RESTARTING,
   unknown: "We couldn't confirm whether your report was filed. Check status to look again, or copy it to send another way.",
   forgotten: "The server has no record of this report. Send report files it again, under a new reference; check the issue tracker first if you can.",
 };
@@ -106,6 +108,7 @@ async function newChallenge() {
     throw failure("network");
   }
   const answer = await res.json().catch(() => null);
+  if (isRestarting(res, answer)) throw failure("restarting");
   if (res.status === 429) throw failure("rate_limited", retryAfter(res));
   if (!res.ok || !answer?.challenge) throw failure("unavailable");
   return answer.challenge;
@@ -116,12 +119,14 @@ async function newChallenge() {
 // throws the failure otherwise. Only the answers report-handler.js gives
 // read as said: `429` rate limited, `400 invalid` or `413` invalid, `415`
 // and `503 unavailable` unavailable (all filing nothing), and `503 unknown`
-// unknown, the server unable to tell whether the issue was created.
-// Anything else (no answer, one that does not parse, a 2xx without an
-// integer `issue`, a gateway's or crashed server's answer of any other
-// status or shape) is `lost`: after a proofed post the report may have been
-// filed all the same, so it is `unknown` there; a post without proof files
-// nothing, so it is `network`.
+// unknown, the server unable to tell whether the issue was created. The
+// site's restart answer (maintenance.js) is `restarting` for a post without
+// proof, which files nothing either way, and `lost` like any other after a
+// proofed one. Anything else (no answer, one that does not parse, a 2xx
+// without an integer `issue`, a gateway's or crashed server's answer of any
+// other status or shape) is `lost`: after a proofed post the report may have
+// been filed all the same, so it is `unknown` there; a post without proof
+// files nothing, so it is `network`.
 async function post(body, lost) {
   let res;
   try {
@@ -142,6 +147,7 @@ async function post(body, lost) {
   if ((res.status === 400 && error === "invalid") || res.status === 413) throw failure("invalid");
   if (res.status === 415 || (res.status === 503 && error === "unavailable")) throw failure("unavailable");
   if (res.status === 503 && error === "unknown") throw failure("unknown");
+  if (lost === "network" && isRestarting(res, answer)) throw failure("restarting");
   throw failure(lost);
 }
 
@@ -352,9 +358,9 @@ export function ReportPage({ screen, onDone }) {
           <PressDepth onClick={edit} disabled={sending}>Edit</PressDepth>
           {checking ? (
             <PressDepth onClick={check} disabled={sending}>{sending ? "Checking…" : "Check status"}</PressDepth>
-          ) : (!problem || problem.kind === "network" || problem.kind === "forgotten") && (
+          ) : (!problem || problem.kind === "network" || problem.kind === "restarting" || problem.kind === "forgotten") && (
             <PressDepth onClick={send} disabled={sending || !ref}>
-              {sending ? "Sending…" : problem?.kind === "network" ? "Try again" : "Send report"}
+              {sending ? "Sending…" : problem?.kind === "network" || problem?.kind === "restarting" ? "Try again" : "Send report"}
             </PressDepth>
           )}
         </div>

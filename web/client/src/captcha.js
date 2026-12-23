@@ -14,6 +14,7 @@
 // (`welcome`).
 
 import { busyRetry, faucetReceipt } from "./get-coins.js";
+import { isRestarting, restartingError } from "./maintenance.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 export const CAPTCHA = network.captcha ?? null;
@@ -55,6 +56,7 @@ async function createAnswer(solved, request, url = CAPTCHA) {
   } catch {
     throw new Error("Could not reach the server");
   }
+  if (isRestarting(res, answer)) throw restartingError();
   if (res.status === 429) throw new Error("The server is busy. Try again in a minute.");
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
     throw new Error("Could not reach the server");

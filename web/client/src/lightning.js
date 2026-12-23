@@ -7,6 +7,7 @@
 // is involved. The wallet (client-wallet.js) makes the payment; main.jsx
 // draws it.
 
+import { isRestarting, restartingError } from "./maintenance.js";
 import { ownerOf, requireView } from "./wallet-view.js";
 
 // How long a lookup of the Lightning payout service (its terms, an
@@ -54,6 +55,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ to, sats }), signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), credentials: "omit", redirect: "error",
       });
+      if (isRestarting(response)) throw restartingError();
       if (!response.ok) throw new Error(await quoteRefusal(response));
       const { fee_cap_sats: cap } = await response.json();
       if (!Number.isSafeInteger(cap) || cap < 0) throw new Error("Invalid routing fee quote");

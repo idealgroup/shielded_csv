@@ -1,4 +1,5 @@
 import { isFaucetProvider } from "./faucet-providers.js";
+import { isRestarting, restartingError } from "./maintenance.js";
 const PAYMENT_STATUSES = new Set(["new", "pending", "redelivering"]);
 const MAX_PAYMENT_COINS = 10_000;
 
@@ -46,6 +47,7 @@ export async function readFaucetStatus(request, url = "/welcome-status", solveCh
       });
       return { res, answer: res.status === 429 ? await res.json().catch(() => null) : null };
     });
+    if (isRestarting(res)) throw restartingError();
     if (!res.ok) throw new Error("Could not check the faucet payment. Retry welcome when the faucet status service is available.");
     return answer ?? res.json();
   };
@@ -244,6 +246,7 @@ const REDEEMED = {
   request: { title: "Could not get coins", description: "The faucet could not pay this wallet's request.", error: true },
   empty: { title: "The faucet is empty", description: "It has too few coins left to pay you. The claim is kept for when it is refilled.", error: true },
   busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
+  restarting: { title: "The faucet is restarting", description: "Back in a minute. If the coins have not arrived by then, claim again.", error: true },
   failed: { title: "Could not get coins", description: "The payment failed. Try again.", error: true },
   first: { title: "Already claimed", description: "This sign-in's first claim was made already. If that was not to this address, nothing was paid here.", error: true },
   // A day's token while the faucet pays no daily claims, to a client whose
@@ -258,6 +261,7 @@ export const offersSignInClaims = status => typeof status?.issuer === "string" &
 
 async function faucetStatus(faucet) {
   const res = await fetch(`${faucet.replace(/\/$/, "")}/status`, { signal: AbortSignal.timeout(8000) });
+  if (isRestarting(res)) throw restartingError();
   if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
   const status = await res.json();
   if (!offersSignInClaims(status)) throw new Error("This faucet does not offer sign-in claims.");
@@ -326,6 +330,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     const at = Date.now();
     const res = await post(`${base()}/tokens`, { tokens: asked }, timeout);
     if (res.status === 404) return false;
+    if (isRestarting(res)) throw restartingError();
     if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
     const { start, tokens: answered } = await res.json();
     const days = signedIn(status, start);
@@ -367,7 +372,11 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     if (!held && dailyClaimsOff(status)) return onResult({ title: "Nothing to claim", description: "The faucet is not paying daily coins now.", error: true });
     if (!held) return onResult({ title: "Nothing to claim today", description: "Choose a sign-in from the Faucet.", error: true });
     const res = await post(`${base()}/redeem`, { token: held.token, request: await request() });
-    const outcome = (await res.json().catch(() => null))?.outcome;
+    const answer = await res.json().catch(() => null);
+    // The token is kept. A faucet that stopped mid-claim may have paid
+    // all the same: the claim again is then answered `spent`.
+    if (isRestarting(res, answer)) return onResult(REDEEMED.restarting);
+    const outcome = answer?.outcome;
     if (typeof outcome === "string") await onAnswer(outcome);
     if (outcome === "paid" || outcome === "spent") store.spend(owner, status.issuer, held.provider, held.day, status.today, window);
     const made = outcome === "paid" || (again && (outcome === "spent" || outcome === "pending"));

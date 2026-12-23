@@ -4,7 +4,63 @@
 # a host of its own. The workflow puts the wallet's host name in place of
 # DEPLOY_HOST and the faucet's (FAUCET_HOST in its env) in place of
 # FAUCET_HOST.
+
+# The answer Caddy gives in place of its own 502, 503 or 504 when a
+# service behind either staging origin is not listening or not answering,
+# as while an upgrade has stopped it: 503 with `Retry-After: 60` and the
+# fixed marker `x-maintenance: restart`, readable from any origin, and a
+# short page for a navigation or JSON for anything else (API.md, Restarts).
+# An answer a service or a `respond` directive gives itself is no error here
+# and passes unchanged, without the marker. A preflight is allowed as the
+# services' own CORS allows it, so a page on another origin reads the answer
+# itself.
+(glass-staging-restarting) {
+	handle_errors {
+		@restarting expression `{err.status_code} in [502, 503, 504]`
+		handle @restarting {
+			header Access-Control-Allow-Origin *
+			header Cache-Control no-store
+			@preflight {
+				method OPTIONS
+				header Access-Control-Request-Method *
+			}
+			handle @preflight {
+				header Access-Control-Allow-Methods *
+				header Access-Control-Allow-Headers "Authorization, *"
+				respond 204
+			}
+			handle {
+				header Retry-After 60
+				header x-maintenance restart
+				header Access-Control-Expose-Headers "Retry-After, x-maintenance"
+				@navigation header Accept *text/html*
+				handle @navigation {
+					header Content-Type "text/html; charset=utf-8"
+					respond `<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<noscript><meta http-equiv="refresh" content="20"></noscript>
+<script>setTimeout(location.reload.bind(location), 20000)</script>
+<title>Back in a minute</title>
+<body style="font-family: system-ui, sans-serif; max-width: 28rem; margin: 20vh auto 0; padding: 0 1.5rem; text-align: center">
+<h1 style="font-size: 1.4rem">Back in a minute</h1>
+<p>This service is restarting. This page reloads by itself.</p>
+</body>
+</html>
+` 503
+				}
+				handle {
+					header Content-Type application/json
+					respond `{"maintenance":"restart","retry_after":60}` 503
+				}
+			}
+		}
+	}
+}
+
 DEPLOY_HOST {
+	import glass-staging-restarting
 	handle_path /publisher/* {
 		reverse_proxy 127.0.0.1:9480
 	}
@@ -57,6 +113,7 @@ DEPLOY_HOST {
 # the faucet page and static assets are served here; wallet state remains
 # under the wallet's separate origin.
 FAUCET_HOST {
+	import glass-staging-restarting
 	header X-Robots-Tag noindex
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:9540

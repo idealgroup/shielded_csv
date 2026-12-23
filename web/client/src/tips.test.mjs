@@ -164,6 +164,8 @@ test("names-service failures read as the app's words, by their code alone", () =
   assert.equal(namesErrorMessage({ namesCode: "network", message: "the names service is on another network" }, "carol"), NETWORK_CHANGED);
   assert.match(NETWORK_CHANGED, /another network.*Nothing was sent, linked or claimed/);
   assert.equal(namesErrorMessage(new Error("plain")), "plain");
+  // A call that met the site's restart answer, whatever code it came with.
+  assert.equal(namesErrorMessage({ namesCode: "refused", restarting: true }, "carol"), "The service is restarting. Back in a minute.");
 });
 
 test("a sent tip's label and state, as Activity shows them", () => {

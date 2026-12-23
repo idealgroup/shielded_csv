@@ -58,6 +58,10 @@ function load(network) {
 const NETWORK = { report: "https://wallet.test/report", network: "staging", build: "65d3149" };
 let { ReportPage, ReportScreen, REPORT } = load(NETWORK);
 
+// The site's answer while the app server restarts (maintenance.js).
+const RESTART_HEADERS = { "X-Maintenance": "restart", "Retry-After": "60" };
+const RESTART_BODY = { maintenance: "restart", retry_after: 60 };
+
 // The server: `GET /report` says whether reports are taken (`enabled`; the
 // string "offline" fails the request) and whether a contact is kept;
 // challenges and reports answer as `answers` says, one per POST /report
@@ -77,6 +81,7 @@ function server({ enabled = true, contact = true, answers = [{ status: 200, body
     if (url === "https://wallet.test/report/challenge") {
       challenges++;
       if (challenge.status === "offline") throw new TypeError("Failed to fetch");
+      if (challenge.status === "restarting") return new Response(JSON.stringify(RESTART_BODY), { status: 503, headers: RESTART_HEADERS });
       if (challenge.status !== 200) return new Response(JSON.stringify({ error: "busy" }), { status: challenge.status, headers: { "Retry-After": "600" } });
       return new Response(JSON.stringify({ challenge: { parameters: { nonce: `n${challenges}` } } }));
     }
@@ -226,6 +231,28 @@ test("report page: a challenge that cannot be fetched is a network error: Try ag
     await again.click("Send report");
     await keepsDraft(again);
   } finally { await again.close(); }
+});
+
+test("report page: the site's restart answer says back in a minute: Try again before a proofed post, Check status after one", async () => {
+  const challenge = { status: "restarting" };
+  const net = server({ answers: [{ status: 503, body: RESTART_BODY, headers: RESTART_HEADERS }, { status: 200, body: { issue: 8 } }], challenge });
+  const app = await page(React.createElement(ReportPage, { screen: "send" }));
+  try {
+    await draft(app);
+    await app.click("Review");
+    await app.click("Send report");
+    assert.match(app.text(), /The service is restarting\. Back in a minute\./);
+    assert.equal(net.posts.length, 0, "nothing was posted");
+    challenge.status = 200;
+    // A proofed post the site answered for may still have been filed: it
+    // is unconfirmed, as any lost answer.
+    await app.click("Try again");
+    assert.equal(net.posts.length, 1);
+    assert.ok(app.button("Check status"));
+    assert.equal(app.button("Send report"), undefined);
+    await app.click("Check status");
+    assert.match(app.text(), /Thanks, report #8 sent\./);
+  } finally { await app.close(); }
 });
 
 test("report page: a send whose answer is lost is unconfirmed: Check status and Copy report, never a second send", async () => {

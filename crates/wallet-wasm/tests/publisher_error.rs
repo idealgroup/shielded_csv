@@ -95,3 +95,81 @@ fn names_codes_come_from_documented_status_and_word_pairs_only() {
     );
     assert_eq!(errors::names_code(&Error::AlreadySwept), None);
 }
+
+#[test]
+fn only_a_services_503_is_service_unavailable() {
+    use glass_wallet::{bridge, courier, lightning, names, rpc};
+    let message = || "{\"maintenance\":\"restart\",\"retry_after\":60}".to_string();
+    for unavailable in [
+        Error::PublisherBehind,
+        Error::Publisher(ClientError::Rejected {
+            status: 503,
+            message: message(),
+        }),
+        Error::Rpc(rpc::ClientError::Status(503)),
+        Error::Courier(courier::ClientError::Rejected {
+            status: 503,
+            message: message(),
+        }),
+        Error::Bridge(bridge::ClientError::Rejected {
+            status: 503,
+            message: message(),
+        }),
+        Error::Payout(lightning::ClientError::Rejected {
+            status: 503,
+            message: message(),
+        }),
+        Error::Names(names::ClientError::Refused {
+            status: 503,
+            error: String::new(),
+        }),
+    ] {
+        assert!(errors::service_unavailable(&unavailable), "{unavailable:?}");
+        // A failure after the payment's coins were saved is told by its cause.
+        let after = Error::PaymentAfterSpend {
+            ids: vec![1],
+            cause: Box::new(unavailable),
+        };
+        assert!(errors::service_unavailable(&after));
+    }
+    assert!(errors::service_unavailable(&Error::WithdrawalAfterSpend {
+        id: 1,
+        key: [0; 32],
+        cause: Box::new(Error::Rpc(rpc::ClientError::Status(503))),
+    }));
+
+    for other in [
+        // No answer was read.
+        Error::Publisher(ClientError::Http("connection refused".into())),
+        Error::Rpc(rpc::ClientError::Http("timed out".into())),
+        Error::Courier(courier::ClientError::Http("connection refused".into())),
+        Error::Names(names::ClientError::Http("connection refused".into())),
+        // Another status.
+        Error::Rpc(rpc::ClientError::Status(502)),
+        Error::Courier(courier::ClientError::Rejected {
+            status: 500,
+            message: message(),
+        }),
+        Error::Publisher(ClientError::Rejected {
+            status: 429,
+            message: "backlogged".into(),
+        }),
+        Error::Payout(lightning::ClientError::Refused("no route".into())),
+        // The service's own word for its 503.
+        Error::Names(names::ClientError::Refused {
+            status: 503,
+            error: "exhausted".into(),
+        }),
+        Error::Names(names::ClientError::Exhausted),
+        // Local failures.
+        Error::NoBackup,
+        Error::NotOnLedger,
+        Error::PublisherBacklogged,
+        Error::PaymentAfterSpend {
+            ids: vec![1],
+            cause: Box::new(Error::NotOnLedger),
+        },
+    ] {
+        assert!(!errors::service_unavailable(&other), "{other:?}");
+    }
+}

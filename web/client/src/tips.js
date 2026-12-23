@@ -4,6 +4,7 @@
 // claiming through the network's names service; main.jsx draws it.
 
 import { offersSignInClaims, running } from "./get-coins.js";
+import { RESTARTING, restarted } from "./maintenance.js";
 
 // An X handle: 1 to 15 letters, digits or _. The service reads it lowercase.
 const HANDLE = /^[A-Za-z0-9_]{1,15}$/;
@@ -218,6 +219,9 @@ export function namesErrorMessage(error, handle = "") {
   const who = handle ? `@${handle}` : "This handle";
   // Refused before anything was asked: begun for a wallet not installed now.
   if (error?.walletChanged) return WALLET_CHANGED;
+  // The site answered for the tip service while it restarts
+  // (maintenance.js), whatever code the module gave that answer.
+  if (restarted(error)) return RESTARTING;
   switch (error?.namesCode) {
     case "unreachable": return "The tip service cannot be reached. Try again in a moment.";
     case "handle": return "Not an X handle: 1 to 15 letters, digits or _";
