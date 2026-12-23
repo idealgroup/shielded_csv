@@ -62,7 +62,7 @@ class MainnetDispatch(unittest.TestCase):
             'PATH': os.environ['PATH'], 'GITHUB_REPOSITORY': 'example/project', 'GITHUB_SHA': SHA,
             'RUNNER_TEMP': str(self.stage), 'GITHUB_ENV': str(self.stage / 'env'),
             'GITHUB_REPOSITORY_ID': str(REPOSITORY_ID), 'GITHUB_ACTOR_ID': str(ACTOR),
-            'BUILD_RUN_ID': '31', 'ARTIFACT_ID': '45', 'FIRST_START': 'false',
+            'BUILD_RUN_ID': '31', 'ARTIFACT_ID': '45', 'FIRST_START': 'false', 'WEB_ONLY': 'false',
             'INPUTS': str(self.stage), 'RELEASE_SHA256': '0' * 64, 'TIP': SHA,
             'RUN_JSON': json.dumps(RUN), 'ARTIFACT_JSON': json.dumps(ARTIFACT),
             'MAINNET_WALLET_HOST': 'wallet.example', 'MAINNET_FAUCET_HOST': 'faucet.example',
@@ -90,9 +90,26 @@ class MainnetDispatch(unittest.TestCase):
             with self.subTest(artifact=change):
                 self.step(name, ARTIFACT_JSON=json.dumps({**ARTIFACT, **change}))
         for change in [{'BUILD_RUN_ID': '31/'}, {'ARTIFACT_ID': '45,46'},
-                       {'RELEASE_SHA256': 'bad'}, {'FIRST_START': ''}]:
+                       {'RELEASE_SHA256': 'bad'}, {'FIRST_START': ''}, {'WEB_ONLY': ''},
+                       {'FIRST_START': 'true', 'WEB_ONLY': 'true'}]:
             with self.subTest(input=change):
                 self.step(name, **change)
+        self.step(name, ok=True, WEB_ONLY='true')
+
+    def test_a_web_only_first_start_is_refused_first(self):
+        for workflow in ('deploy-mainnet.yml', 'build-mainnet.yml'):
+            source = (ROOT / '.github/workflows' / workflow).read_text()
+            steps = source.split('    steps:\n', 1)[1]
+            self.assertTrue(steps.startswith('      - name: Refuse a web-only first start\n'), workflow)
+            self.assertIn('web_only:\n', source)
+            self.assertIn('WEB_ONLY: ${{ inputs.web_only }}', source)
+            for first, web, ok in [('false', 'false', True), ('true', 'false', True),
+                                   ('false', 'true', True), ('true', 'true', False)]:
+                with self.subTest(workflow=workflow, first=first, web=web):
+                    result = subprocess.run(['bash', '-c', workflow_step('Refuse a web-only first start', workflow)],
+                                            env={'PATH': os.environ['PATH'], 'FIRST_START': first, 'WEB_ONLY': web},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
 
     def release(self, mode, withdrawals):
         stage = self.stage
@@ -134,6 +151,15 @@ class MainnetDispatch(unittest.TestCase):
                 file.write_bytes(old)
         self.step(name, FIRST_START='true', MAINNET_WITHDRAWALS='providers',
                   RELEASE_SHA256=self.release('true', 'providers'))
+        # A web-only release binds `web`, and only a web-only dispatch takes it.
+        for withdrawals in ('deferred', 'providers'):
+            inputs = {'RELEASE_SHA256': self.release('web', withdrawals), 'WEB_ONLY': 'true',
+                      'MAINNET_WITHDRAWALS': withdrawals}
+            self.step(name, ok=True, **inputs)
+            for change in [{'WEB_ONLY': 'false'}, {'FIRST_START': 'true'}, {'WEB_ONLY': ''}]:
+                with self.subTest(change=change, withdrawals=withdrawals):
+                    self.step(name, **{**inputs, **change})
+        self.step(name, WEB_ONLY='true', RELEASE_SHA256=self.release('false', 'deferred'))
 
     def test_stale_tip_refused_before_sender(self):
         name = 'Install one approved release and verify the public origins'
@@ -181,10 +207,10 @@ for line in os.environ['REPLIES'].split():
         self.sender.PUBLIC_CHECK.write_text('echo "$1" >> "$INPUTS/checks"\n'
                                             '[[ "$1" != "$FAIL" ]]\n')
 
-    def invoke(self, first, withdrawals, replies, fail=''):
+    def invoke(self, first, withdrawals, replies, fail='', web=False):
         with patch.dict(os.environ, {'PATH': str(self.stage) + ':' + os.environ['PATH'],
                                      'INPUTS': str(self.stage), 'REPLIES': replies, 'FAIL': fail}):
-            return self.sender.install(self.stage, first, withdrawals)
+            return self.sender.install(self.stage, first, withdrawals, web)
 
     def test_each_install_runs_its_public_check(self):
         for first, withdrawals, phase, check in [(False, 'providers', 'activation', 'activation'),
@@ -195,6 +221,10 @@ for line in os.environ['REPLIES'].split():
             self.assertEqual(self.invoke(first, 'deferred', f'{phase}=pending install={phase}'), phase)
             self.assertEqual((self.stage / 'ack').read_bytes(), b'accept\n')
             self.assertEqual((self.stage / 'checks').read_text().splitlines()[-1], check)
+        # A web install is checked as routine: the served sidecars are this build's.
+        for withdrawals in ('deferred', 'providers'):
+            self.assertEqual(self.invoke(False, withdrawals, 'install=web', web=True), 'web')
+            self.assertEqual((self.stage / 'checks').read_text().splitlines()[-1], 'routine')
 
     def test_failed_acceptance_closes_the_channel_without_approving(self):
         for first, phase, check in [(True, 'first', 'maintenance'), (False, 'cutover', 'cutover')]:
@@ -210,9 +240,21 @@ for line in os.environ['REPLIES'].split():
             (True, 'deferred', 'install=routine'), (False, 'providers', 'install=first'),
             (False, 'deferred', 'cutover=pending install=routine'),
             (True, 'deferred', 'install=first unexpected'),
+            (False, 'deferred', 'install=web'), (False, 'providers', 'install=web'),
         ]:
             with self.subTest(replies=replies), self.assertRaises(ValueError):
                 self.invoke(first, mode, replies)
+        # A web-only dispatch takes only a web install, and is never a first
+        # start. No public check runs for any of these.
+        (self.stage / 'checks').unlink(missing_ok=True)
+        for first, mode, replies in [
+            (False, 'deferred', 'install=routine'), (False, 'providers', 'install=activation'),
+            (False, 'deferred', 'cutover=pending install=cutover'), (False, 'deferred', 'install=web extra'),
+            (True, 'deferred', 'install=web'), (True, 'deferred', 'first=pending install=first'),
+        ]:
+            with self.subTest(replies=replies, web=True), self.assertRaises(ValueError):
+                self.invoke(first, mode, replies, web=True)
+        self.assertFalse((self.stage / 'checks').exists())
 
 
 class ExternalAcceptance(unittest.TestCase):
@@ -298,6 +340,7 @@ print(f'install={result}')
         installer = b"""set -eu
 stage=$1
 etc=$stage
+if [[ "$2" == web ]]; then echo installed-web; echo web > "$stage/install-result"; exit; fi
 source "$stage/ingress.sh"
 fail() { echo rejected; exit 1; }
 phase=cutover
@@ -312,6 +355,7 @@ echo "$phase" > "$stage/install-result"
         approval = self.stage / 'release.allow'
         for mode, phase, code, ok in [('true', 'first', '503', True),
                                       ('false', 'cutover', '200', True),
+                                      ('web', 'web', '200', True),
                                       ('true', 'first', '200', False)]:
             with self.subTest(phase=phase, code=code):
                 replacements = {'release.id': f'{SHA} {mode}\n'.encode(),
@@ -325,7 +369,8 @@ echo "$phase" > "$stage/install-result"
                 approval.chmod(0o600)
                 env = {**os.environ, 'PATH': str(self.stage) + ':' + os.environ['PATH'],
                        'TEST_RECEIVER': str(public / 'receive-release.py'), 'INPUTS': str(self.stage),
-                       'FIRST_START': mode, 'MAINNET_WITHDRAWALS': 'deferred', 'BAD_ORIGIN': '',
+                       'FIRST_START': str(mode == 'true').lower(), 'WEB_ONLY': str(mode == 'web').lower(),
+                       'MAINNET_WITHDRAWALS': 'deferred', 'BAD_ORIGIN': '',
                        'MAINNET_WALLET_HOST': 'wallet.example', 'MAINNET_FAUCET_HOST': 'faucet.example',
                        'ROOT_CODE': code}
                 result = subprocess.run([sys.executable, '-I', public / 'send-release.py'], env=env,
@@ -337,7 +382,7 @@ echo "$phase" > "$stage/install-result"
                 self.assertNotIn('accepted', result.stdout)
                 self.assertFalse(approval.exists())
                 log = (self.stage / 'install.log').read_text().splitlines()
-                self.assertEqual(log[-1], 'accepted' if ok else 'rejected')
+                self.assertEqual(log[-1], ('installed-web' if mode == 'web' else 'accepted') if ok else 'rejected')
 
 
 if __name__ == '__main__':

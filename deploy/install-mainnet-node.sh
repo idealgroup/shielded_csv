@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Install one matched mainnet release. The second argument permits an empty
-# host's first start only. There is no reset, rescan or wallet rotation path.
+# host's first start only (true), or replaces the static web files alone
+# (web). There is no reset, rescan or wallet rotation path.
 set -euo pipefail
 stage=$1
 first=$2
-[[ $first == true || $first == false ]] || exit 2
+[[ $first == true || $first == false || $first == web ]] || exit 2
 etc=/etc/glasscoins
 config=glass_coins_mainnet.toml
 node=glasscoins-node-mainnet
@@ -22,7 +23,121 @@ records=$faucet_dir/faucet/wallet
 campaign_marker=$etc/faucet-mainnet-campaign
 lib=/usr/local/lib/glass-mainnet
 binary=/usr/local/bin/glass-mainnet
+sdk_list=$etc/sdk-mainnet-builds
+# Installed in $lib, where the units and the rollback timer run them.
+lib_files=(check-publisher-key.py check-faucet-records.py check-validator-key.py node_config.py
+  bitcoin-metrics.py ingress-state.py)
 fail() { echo "$*" >&2; exit 1; }
+# The config as installed: the faucet's recipient in place of its placeholder.
+fill_recipient() { sed "s/^recipient = \"FAUCET_ADDRESS\"$/recipient = \"$1\"/" "$2"; }
+http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
+app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
+# Unpack the release's app beside the installed one, with the earlier SDK
+# builds the installed app serves. `record` follows once it is in service.
+unpack_app() {
+  install -d -m 755 "$root"
+  release=$(mktemp -d "$root/.release.XXXXXXXXXX")
+  trap 'rm -rf -- "$release"' EXIT
+  install -d -m 755 "$release/app"
+  tar xzf "$stage/app.tar.gz" --no-same-owner -C "$release/app"
+  sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
+  sh "$stage/keep-sdk-builds.sh" save "$root/app" "$release/kept" "$sdk_list"
+  sh "$stage/keep-sdk-builds.sh" restore "$release/app" "$release/kept" "$sdk_list" "$sdk_build"
+}
+
+if [[ $first == web ]]; then
+  # Only dist changes: no service stops, restarts or reloads, Caddy
+  # included. The app reads dist from disk on each request, under its
+  # unchanged working directory. The release still ships every file, and
+  # all but the static files must match what is installed.
+  commit=$(sed -n 's/^\([0-9a-f]\{40\}\) web$/\1/p' "$stage/release.id" 2>/dev/null) || commit=
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Missing the release commit and mode."
+  [[ -d $root/app/dist && ! -L $root/app/dist && -f $etc/network-mainnet ]] ||
+    fail "A web release needs an installed network. Install a routine release."
+  source "$stage/ingress.sh"
+  if [[ -f $ingress_record ]]; then
+    [[ $(cat "$ingress_record") =~ ^public\ [0-9a-f]{40}(\ [0-9a-f]{64}){3}$ ]] ||
+      fail "A web release needs the public site. Finish the launch first."
+  elif [[ ! -f $site ]] || ! grep -qF 'reverse_proxy 127.0.0.3:9480' "$site"; then
+    fail "Missing the installed ingress record or legacy public site."
+  fi
+  network=$(cat "$stage/network-id")
+  [[ $network == "$(sed -n 1p "$etc/network-mainnet")" &&
+     $("$binary" faucet --config "$etc/$config" network) == "$network" ]] || fail "Installed network mismatch."
+  # The installed binary checks the app's MORPS key file against the
+  # installed one, which it never replaces.
+  python3 -I "$stage/morps-release.py" install "$binary" "$etc/$config" "$stage/app.tar.gz"
+  recipient=$(tail -1 "$etc/network-mainnet")
+  [[ $recipient =~ ^[0-9a-f]{64}$ ]] || fail "Restore the installed network record."
+  unpack_app
+  # Each entry of an app directory beside the files a release adds.
+  entries() { (cd "$1" && find . -mindepth 1 -maxdepth 1 ! -name dist "${@:2}" | LC_ALL=C sort); }
+  unchanged_outside_dist() {
+    local file entry
+    cmp -s "$stage/site.caddy" "$site" &&
+      fill_recipient "$recipient" "$stage/$config" | cmp -s - "$etc/$config" &&
+      cmp -s "$stage/payouts.mjs" "$root/app/payouts.mjs" &&
+      [[ $(sed -n '1s/^# withdrawals=//p' "$stage/site.caddy") == "$(cat "$root/app/withdrawals")" ]] &&
+      [[ $(entries "$release/app") == "$(entries "$root/app" ! -name payouts.mjs ! -name withdrawals)" ]] ||
+      return 1
+    for file in "$stage/"*.service "$stage/$timer"; do
+      cmp -s "$file" "$units/${file##*/}" || return 1
+    done
+    for file in "${lib_files[@]}"; do
+      cmp -s "$stage/$file" "$lib/$file" || return 1
+    done
+    while IFS= read -r entry; do
+      diff -r -- "$release/app/$entry" "$root/app/$entry" > /dev/null || return 1
+    done < <(entries "$release/app")
+  }
+  unchanged_outside_dist || fail "This release changes more than web files. Install it as a routine release."
+  # The native build need not be bit-reproducible, so it does not gate a
+  # web release. The reviewer vouches that its Rust side is unchanged.
+  if cmp -s "$stage/glass" "$binary"; then
+    echo "The release's native binary matches the installed one, which stays in service."
+  else
+    echo "The release's native binary differs from the installed one, which stays in service."
+  fi
+  # The payout check loads the SDK module dist names when it next starts,
+  # which may be long after this release. Check the new module now, as a
+  # routine release does, beside the installed check and its mode.
+  install -m 644 "$root/app/payouts.mjs" "$root/app/withdrawals" "$release/app/"
+  chmod 755 "$release"
+  (cd "$release/app" && runuser -u glass-mainnet-status -- /usr/bin/node ./payouts.mjs --check upgrade) ||
+    fail "The payout check refused the new SDK module. Nothing was changed."
+  # The new files reach the disk before the exchange that names them does.
+  sync -f "$release/app/dist"
+  # Exchange the two directories in one step (renameat2 RENAME_EXCHANGE).
+  # Without it (macOS) three renames leave dist missing for a moment.
+  exchange() {
+    python3 -I -c '
+import ctypes, errno, os, sys
+new, old = map(os.fsencode, sys.argv[1:])
+renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+if renameat2 is not None:
+    if renameat2(-100, new, -100, old, 2) == 0:
+        sys.exit()
+    if ctypes.get_errno() not in (errno.ENOSYS, errno.EINVAL):
+        raise OSError(ctypes.get_errno(), "renameat2", new)
+os.rename(old, new + b".exchange")
+os.rename(new, old)
+os.rename(new + b".exchange", new)
+' "$1" "$2"
+    sync "${1%/*}" "${2%/*}"
+  }
+  exchange "$release/app/dist" "$root/app/dist"
+  for ((attempt=0; attempt<10; attempt++)); do
+    if app_ready 2>/dev/null; then
+      sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
+      printf 'web\n' > "$stage/install-result"
+      exit 0
+    fi
+    sleep 1
+  done
+  # The previous files are served again. Nothing else changed.
+  exchange "$release/app/dist" "$root/app/dist"
+  fail "The app did not serve the new web files. The previous files are restored."
+fi
 # The faucet's campaign records must be ones it could have left, and once
 # the root marker records that the window opened, all of them. The faucet's
 # unit runs the same check, installed in $lib, before every start.
@@ -155,7 +270,6 @@ for entry in 9480:$node 9490:$node 9500:$node 9510:$node 9520:$node 9530:$node 9
   done <<< "$listeners"
 done
 
-http() { curl --noproxy '*' -fsS --max-time 6 "http://127.0.0.3:$1"; }
 ready() {
   local unit=$1 check=$2
   for ((attempt=0; attempt<120; attempt++)); do
@@ -169,7 +283,6 @@ node_ready() {
   [[ -s $node_dir/archive/state.bin && ! -e $node_dir/first-start ]] || return 1
   for port in 9480 9490 9500 9510 9520 9530; do http "$port/health" > /dev/null || return 1; done
 }
-app_ready() { http 9550/network.json | cmp -s - "$root/app/dist/network.json"; }
 # The chain alone: the DA wallet may be slow, or not loaded yet.
 metrics_ready() { http 9580/health | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["chain"] != "main")'; }
 faucet_ready() { http 9540/status | python3 -c 'import json,sys; sys.exit(set(json.load(sys.stdin)["providers"]) != {"github","x"})'; }
@@ -195,17 +308,9 @@ fi
 
 # Unpack and validate before a service is stopped. Only the public candidate
 # is readable by the faucet user. The SSH stage and secrets remain private.
-install -d -m 755 "$root"
-release=$(mktemp -d "$root/.release.XXXXXXXXXX")
-trap 'rm -rf -- "$release"' EXIT
-install -d -m 755 "$release/app"
-tar xzf "$stage/app.tar.gz" --no-same-owner -C "$release/app"
+unpack_app
 install -m 644 "$stage/payouts.mjs" "$release/app/payouts.mjs"
 printf '%s\n' "$withdrawals" > "$release/app/withdrawals"
-sdk_list=$etc/sdk-mainnet-builds
-sdk_build=$(sh "$stage/keep-sdk-builds.sh" release "$stage/app.tar.gz")
-sh "$stage/keep-sdk-builds.sh" save "$root/app" "$release/kept" "$sdk_list"
-sh "$stage/keep-sdk-builds.sh" restore "$release/app" "$release/kept" "$sdk_list" "$sdk_build"
 install -m 755 "$stage/glass" "$release/glass"
 install -m 644 "$stage/$config" "$release/$config"
 chmod 755 "$release"
@@ -238,7 +343,7 @@ verify_wallet() {
   if [[ $first == false ]]; then
     [[ $recipient == "$(tail -1 "$etc/network-mainnet")" ]] || return 1
   fi
-  sed "s/^recipient = \"FAUCET_ADDRESS\"$/recipient = \"$recipient\"/" "$release/$config" > "$release/filled.toml" || return 1
+  fill_recipient "$recipient" "$release/$config" > "$release/filled.toml" || return 1
   grep -qxF "recipient = \"$recipient\"" "$release/filled.toml" || return 1
   printf '%s\n%s\n%s\n' "$network" "$deposit" "$recipient" > "$release/record"
 }
@@ -268,8 +373,7 @@ fi
 install -m 755 "$release/glass" "$binary.new"
 mv -f "$binary.new" "$binary"
 install -d -m 755 "$lib"
-install -m 644 "$stage/check-publisher-key.py" "$stage/check-faucet-records.py" "$stage/check-validator-key.py" "$stage/node_config.py" \
-  "$stage/bitcoin-metrics.py" "$stage/ingress-state.py" "$lib/"
+install -m 644 "${lib_files[@]/#/$stage/}" "$lib/"
 install -m 644 "$release/filled.toml" "$etc/$config.new"
 mv -f "$etc/$config.new" "$etc/$config"
 install -m 644 "$stage/"*.service "$stage/$timer" "$units/"

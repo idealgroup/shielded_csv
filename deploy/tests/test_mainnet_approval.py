@@ -51,8 +51,11 @@ class JobSelection(unittest.TestCase):
         self.assertIn('digest=$(sha256sum "$INPUTS/release.tar")', package)
         self.assertIn('steps.package.outputs.release_sha256', BUILD)
         self.assertIn('steps.upload.outputs.artifact-id', BUILD)
+        # The mode the host approval names: true, false or web.
+        self.assertIn('RELEASE_MODE: ${{ steps.package.outputs.release_mode }}', BUILD)
+        self.assertIn('echo "release_mode=$mode" >> "$GITHUB_OUTPUT"', package)
         summary = workflow_step('Record identifiers for operator review', 'build-mainnet.yml')
-        for name in ['GITHUB_SHA', 'FIRST_START', 'MAINNET_WITHDRAWALS', 'ACCELERATED_X86',
+        for name in ['GITHUB_SHA', 'RELEASE_MODE', 'MAINNET_WITHDRAWALS', 'ACCELERATED_X86',
                      'GITHUB_RUN_ID', 'ARTIFACT_ID', 'RELEASE_SHA256']:
             self.assertRegex(summary, rf'\${name}.*GITHUB_STEP_SUMMARY')
         self.assertIn('retention-days: 1', BUILD)
