@@ -10,6 +10,15 @@
 //! `load/attacks.sh` need. They bound what one address can do, not what many
 //! can: an attacker with many addresses is not stopped here.
 //!
+//! Submissions are the exception, since each accepted sigil can cost the
+//! publisher Bitcoin fees: `POST /tx` also has a slow budget per caller, 20
+//! refilled at one every two minutes, and one per network
+//! ([`Caller::network`]), 60 refilled at three every two minutes. A script
+//! that keeps paying is held to about one payment every two minutes once
+//! its burst is spent. They are closer to what people do, so wallets
+//! sharing an address or a network can reach them. The answer is a delay:
+//! the wallet keeps the refused sigil and sends it again.
+//!
 //! Not limited: requests with no peer address (a router served without
 //! [`crate::rpc::serve`], as tests do), requests from a loopback peer without
 //! `X-Forwarded-For` (processes on this host reaching a service directly, or
@@ -45,8 +54,11 @@ enum Budget {
     SignedReads,
     /// Mailboxes in `POST /list`, each a signature check and a sealed list.
     Listed,
-    /// `POST /tx`.
+    /// `POST /tx`, over seconds.
     Submits,
+    /// `POST /tx` over minutes, from one caller and from one network.
+    SubmitsSustained,
+    SubmitsNetwork,
     /// Every other write: courier posts, backups, bridge and faucet calls.
     Writes,
     /// KiB a caller stores at the courier, posts and backups.
@@ -58,12 +70,14 @@ enum Budget {
 
 impl Budget {
     /// Every budget, in declaration order: [`LIMITERS`]' order.
-    const ALL: [Budget; 9] = [
+    const ALL: [Budget; 11] = [
         Budget::Reads,
         Budget::Proofs,
         Budget::SignedReads,
         Budget::Listed,
         Budget::Submits,
+        Budget::SubmitsSustained,
+        Budget::SubmitsNetwork,
         Budget::Writes,
         Budget::Stored,
         Budget::Mailbox,
@@ -71,13 +85,15 @@ impl Budget {
     ];
 
     /// Its burst, refilled at a rate per second.
-    fn quota(self) -> (u32, f64) {
+    fn rate(self) -> (u32, f64) {
         match self {
             Budget::Reads => (400, 100.0),
             Budget::Proofs => (20, 4.0),
             Budget::SignedReads => (200, 30.0),
             Budget::Listed => (512, 64.0),
             Budget::Submits => (20, 2.0),
+            Budget::SubmitsSustained => (20, 1.0 / 120.0),
+            Budget::SubmitsNetwork => (60, 3.0 / 120.0),
             Budget::Writes => (30, 2.0),
             // 32 MiB, refilled in an hour.
             Budget::Stored => (32 * 1024, 32.0 * 1024.0 / 3600.0),
@@ -85,31 +101,41 @@ impl Budget {
             Budget::MailboxDay => (32, 32.0 / 86400.0),
         }
     }
+
+    /// [`Self::rate`] as `governor` takes it.
+    fn quota(self) -> Quota {
+        let (burst, per_second) = self.rate();
+        Quota::with_period(Duration::from_secs_f64(1.0 / per_second))
+            .expect("a positive period")
+            .allow_burst(NonZeroU32::new(burst).expect("a positive burst"))
+    }
+
+    /// Who `caller`'s requests are counted against.
+    fn payer(self, caller: Caller) -> Caller {
+        match self {
+            Budget::SubmitsNetwork => caller.network(),
+            _ => caller,
+        }
+    }
 }
 
-/// What a request spends: an amount of a budget, kept per caller, or per
-/// caller and mailbox for the mailbox budgets.
+/// What a request spends: an amount of a budget, kept per caller, per
+/// caller and mailbox for the mailbox budgets, or per network for
+/// [`Budget::SubmitsNetwork`].
 type Cost = (Budget, Option<[u8; 32]>, u32);
 
 type Limiter = DefaultKeyedRateLimiter<(Caller, Option<[u8; 32]>)>;
 
 /// A limiter per budget, indexed by it.
-static LIMITERS: LazyLock<[Limiter; 9]> = LazyLock::new(|| {
-    Budget::ALL.map(|budget| {
-        let (burst, per_second) = budget.quota();
-        let quota = Quota::with_period(Duration::from_secs_f64(1.0 / per_second))
-            .expect("a positive period")
-            .allow_burst(NonZeroU32::new(burst).expect("a positive burst"));
-        RateLimiter::keyed(quota)
-    })
-});
+static LIMITERS: LazyLock<[Limiter; 11]> =
+    LazyLock::new(|| Budget::ALL.map(|budget| RateLimiter::keyed(budget.quota())));
 
 /// Spend `cost` for `caller`; the seconds to wait if its budget is spent. An
 /// amount above the budget's burst is charged the burst: it goes through
 /// once the budget is full.
 fn spend(caller: Caller, (budget, mailbox, amount): Cost) -> Result<(), u64> {
     let amount = NonZeroU32::new(amount.max(1)).expect("at least 1");
-    match LIMITERS[budget as usize].check_key_n(&(caller, mailbox), amount) {
+    match LIMITERS[budget as usize].check_key_n(&(budget.payer(caller), mailbox), amount) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(not_until)) => Err(not_until
             .wait_time_from(DefaultClock::default().now())
@@ -197,7 +223,15 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
         .any(|s| matches!(*s, "non-inclusion-range" | "consistency-roots" | "window"));
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match (method, segments.as_slice()) {
-        (&Method::POST, ["tx"]) => vec![(Budget::Submits, None, 1)],
+        // The slow budgets first, so that `Retry-After` is their wait even
+        // for a caller that is also over the short one. The caller's before
+        // its network's: a caller past its own spends nothing its
+        // neighbours could use.
+        (&Method::POST, ["tx"]) => vec![
+            (Budget::SubmitsSustained, None, 1),
+            (Budget::SubmitsNetwork, None, 1),
+            (Budget::Submits, None, 1),
+        ],
         // The faucet's names service: a key is read from memory, and a tip
         // to 25 handles asks one for each besides a lookup, a write since
         // it hands out one of the handle's addresses.
@@ -271,7 +305,7 @@ pub async fn limit(request: Request, next: Next) -> Response {
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".into()),
             (header::ACCESS_CONTROL_EXPOSE_HEADERS, "retry-after".into()),
         ],
-        format!("rate limited: too many requests from this address; retry in {wait} s"),
+        format!("rate limited: too many requests from this address or network; retry in {wait} s"),
     )
         .into_response();
     // A connection whose request body is left unread cannot serve another
@@ -324,6 +358,101 @@ mod tests {
         assert!(spend(caller(3), (Budget::Listed, None, 1)).is_err());
     }
 
+    /// `POST /tx` from `address`, charged as the middleware does.
+    fn submit(address: &str) -> Result<(), u64> {
+        let caller = Caller::at(address.parse().unwrap());
+        costs(&Method::POST, "/tx", &HeaderMap::new())
+            .into_iter()
+            .try_for_each(|cost| spend(caller, cost))
+    }
+
+    #[test]
+    fn submissions_are_held_to_a_slow_budget_per_caller() {
+        for _ in 0..20 {
+            submit("192.0.2.1").unwrap();
+        }
+        // Refused with the slow budget's wait however often it asks, past
+        // the short budget too.
+        for _ in 0..30 {
+            let wait = submit("192.0.2.1").unwrap_err();
+            assert!((110..=121).contains(&wait), "{wait}");
+        }
+        // Its refused requests spent nothing of its network's 60.
+        for address in ["192.0.2.2", "192.0.2.3"] {
+            for _ in 0..20 {
+                submit(address).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn submissions_from_one_network_share_a_slow_budget() {
+        for (network, elsewhere) in [
+            (
+                ["100.64.1.1", "100.64.1.2", "100.64.1.3", "100.64.1.4"],
+                "100.64.2.1",
+            ),
+            (
+                [
+                    "2001:db8:1:1::1",
+                    "2001:db8:1:2::1",
+                    "2001:db8:1:3::1",
+                    "2001:db8:1:4::1",
+                ],
+                "2001:db8:2:1::1",
+            ),
+        ] {
+            for address in &network[..3] {
+                for _ in 0..20 {
+                    submit(address).unwrap();
+                }
+            }
+            let wait = submit(network[3]).unwrap_err();
+            assert!((30..=41).contains(&wait), "{wait}");
+            submit(elsewhere).unwrap();
+        }
+    }
+
+    /// The faucet and other services on this host pay the publisher over
+    /// loopback, as many as they like.
+    #[tokio::test]
+    async fn local_submissions_have_no_budget() {
+        use axum::Router;
+        use axum::routing::post;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/tx", post(|| async { "ok" }));
+        tokio::spawn(crate::rpc::serve(listener, app));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = b"POST /tx HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nbody";
+        for _ in 0..80 {
+            let head = exchange(&mut stream, request).await;
+            assert!(head.starts_with("http/1.1 200"), "{head}");
+        }
+    }
+
+    #[test]
+    fn slow_budgets_refill_at_their_rate() {
+        use governor::clock::FakeRelativeClock;
+        for (budget, burst, period) in [
+            (Budget::SubmitsSustained, 20, 120),
+            (Budget::SubmitsNetwork, 60, 40),
+        ] {
+            let clock = FakeRelativeClock::default();
+            let limiter = RateLimiter::direct_with_clock(budget.quota(), clock.clone());
+            for _ in 0..burst {
+                limiter.check().unwrap();
+            }
+            for _ in 0..3 {
+                limiter.check().unwrap_err();
+                clock.advance(Duration::from_secs(period - 1));
+                limiter.check().unwrap_err();
+                clock.advance(Duration::from_secs(1));
+                limiter.check().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn shared_public_writes_stay_limited_independently_of_local_deliveries() {
         let peer = Some("127.0.0.1:9510".parse().unwrap());
@@ -366,7 +495,11 @@ mod tests {
         let id = "ab".repeat(32);
         assert_eq!(
             costs(&Method::POST, "/tx", &headers),
-            vec![(Budget::Submits, None, 1)]
+            vec![
+                (Budget::SubmitsSustained, None, 1),
+                (Budget::SubmitsNetwork, None, 1),
+                (Budget::Submits, None, 1),
+            ]
         );
         assert_eq!(
             costs(&Method::GET, "/status", &headers),
@@ -492,7 +625,13 @@ mod tests {
         }
         let refused = exchange(&mut stream, small).await;
         assert!(refused.starts_with("http/1.1 429"), "{refused}");
-        assert!(refused.contains("retry-after: "));
+        // The slow budget's wait, a refill every two minutes.
+        let wait: u64 = refused
+            .lines()
+            .find_map(|l| l.strip_prefix("retry-after: "))
+            .and_then(|l| l.trim().parse().ok())
+            .unwrap();
+        assert!((110..=121).contains(&wait), "{refused}");
         assert!(!refused.contains("connection: close"), "{refused}");
         // The same connection serves the next request.
         assert!(

@@ -25,6 +25,8 @@ request would exceed one of its budgets, before any work is done for it
 | Signed courier reads and deletes | 200 | 30/s |
 | Mailboxes in `POST /list` | 512 | 64/s |
 | `POST /tx` | 20 | 2/s |
+| `POST /tx`, sustained | 20 | 1 per 2 min |
+| `POST /tx`, sustained, per network (IPv4 `/24`, IPv6 `/48`) | 60 | 3 per 2 min |
 | Other writes (courier posts, backups, bridge, faucet and its sign-ins' `GET`s and `HEAD`s) | 30 | 2/s |
 | Bytes stored at the courier (at least 4 KiB a post) | 32 MiB | 32 MiB/hour |
 | Posts to one mailbox | 8 | 1 per 5 s |
@@ -39,11 +41,25 @@ without a length (chunked) is charged as the largest its endpoint accepts:
 counts as an unsigned read, and the `Authorization: Mailbox` header moves
 only a `GET` or `DELETE` to signed reads.
 
-A wallet treats a `429` from the publisher as it does `429 backlogged`:
-resend later. A courier delivery refused with `429` or `507 mailbox full`
+Each accepted sigil can cost the publisher Bitcoin fees, so `POST /tx` is
+held to all three of its budgets: past their burst, the sustained two hold a
+script that pays in a loop to about one payment every two minutes. A
+payment is one `POST /tx` whatever its number of recipients, receiving makes
+none, and taking back or claiming a gift or tip is one per gift or tip.
+Every request counts, a resend of the same sigil too. One refused by the
+caller's own sustained budget spends nothing; one refused by the network's
+has spent one of the caller's.
+
+A wallet treats any `429` from the publisher as it does `429 backlogged`:
+resend later, without reading `Retry-After`. Under validator sequencing the
+web wallet resends about every 1 s while its tab is visible, and the CLI's
+`pay` every 1 s until its timeout (60 s by default), after which the sigil
+stays pending for the next `pay` or `publish`. A courier delivery refused
+with `429` or `507 mailbox full`
 is retried by the wallet's automatic delivery passes after a backoff, 15 s
-doubling to an hour. The budgets are per address, so they bound what one
-address can do and not what many can. Not limited: processes on the node's
+doubling to an hour. The budgets are per address, and one per network, so
+they bound what one address or network can do and not what many can. Not
+limited: processes on the node's
 host, whether they reach a service on loopback without `X-Forwarded-For`
 (through any local proxy that does not set it, too) or through the public
 proxy from the host's own outbound address exactly. A host behind NAT appears as
