@@ -22,12 +22,13 @@ SCRIPT = ROOT / 'deploy/mainnet/bitcoin-metrics.py'
 COOKIE = b'__cookie__:not-a-real-secret'
 ADDRESS = 'bc1p' + 'q' * 58      # the publisher's address now
 OLD = 'bc1p' + 'z' * 58          # an earlier DA key's, still in the wallet
-# A stand-in for systemctl: it records its arguments and prints the listing
-# and exits with the status the test leaves beside it.
+# A stand-in for systemctl: it records its arguments, prints the listing and
+# the error output, and exits with the status the test leaves beside it.
 SYSTEMCTL = """#!/bin/sh
 here=$(dirname "$0")
 printf '%s\\n' "$@" > "$here/arguments"
 cat "$here/listing"
+cat "$here/stderr" >&2
 exit "$(cat "$here/status")"
 """
 
@@ -115,9 +116,10 @@ class BitcoinMetrics(unittest.TestCase):
         self.start()
         self.addCleanup(self.stop)
 
-    def listing(self, text, status):
-        """What the stand-in systemctl prints, and its exit status."""
+    def listing(self, text, status, stderr=b''):
+        """What the stand-in systemctl prints, its exit status and its error output."""
         self.systemctl.with_name('listing').write_bytes(text)
+        self.systemctl.with_name('stderr').write_bytes(stderr)
         self.systemctl.with_name('status').write_text(str(status))
 
     def start(self):
@@ -304,6 +306,32 @@ class BitcoinMetrics(unittest.TestCase):
             self.assertEqual(metrics['blocks'], 880000)
             self.assertEqual(metrics['da_balance'], {'confirmed': 1_500_000, 'pending': 1})
 
+    def test_a_failed_listing_carries_systemctls_own_message_bounded_and_clean(self):
+        prefix = 'systemctl list-units exited with 1'
+        for stderr, expected in [
+                (b'', prefix),
+                (b' \n\t\n', prefix),
+                (b'Failed to list units: Transport endpoint is not connected\n',
+                 prefix + ': Failed to list units: Transport endpoint is not connected'),
+                ('Failed\r\n\n to\tlist \x1b[31munits\x00 \u25cf caf\u00e9'.encode() + b' \xff\n',
+                 prefix + ': Failed to list ?[31munits? ? caf? ?'),
+                (b'long line\n' * 1000, prefix + ': ' + ('long line ' * 16))]:
+            with self.subTest(stderr=stderr[:80]):
+                self.listing(b'', 1, stderr)
+                self.restart()
+                code, metrics = self.get()
+                self.assertEqual(code, 200)
+                self.assertIsNone(metrics['failed_units'])
+                self.assertEqual(metrics['units_error'], expected)
+                self.assertLessEqual(len(metrics['units_error']), len(prefix + ': ') + 160)
+                self.assertEqual(metrics['blocks'], 880000)
+        # What systemctl warns of on a listing it could make is not passed on.
+        self.listing(b'', 0, b'a warning\n')
+        self.restart()
+        _, metrics = self.get()
+        self.assertEqual(metrics['failed_units'], [])
+        self.assertNotIn('warning', json.dumps(metrics))
+
     def test_a_disk_that_cannot_be_measured_is_unknown_and_the_chain_stays(self):
         self.args[self.args.index('--disk') + 1] = str(self.address.with_name('gone'))
         self.restart()
@@ -337,9 +365,26 @@ class BitcoinMetrics(unittest.TestCase):
 
     def test_the_metrics_unit_may_reach_systemd_but_no_network(self):
         unit = (ROOT / 'deploy/mainnet/glass-mainnet-metrics.service').read_text()
-        self.assertIn('\nRestrictAddressFamilies=AF_INET AF_UNIX\n', unit)
-        self.assertIn('\nIPAddressDeny=any\nIPAddressAllow=localhost\n', unit)
-        self.assertIn('\nProtectSystem=strict\n', unit)
+        for lines in ['RestrictAddressFamilies=AF_INET AF_UNIX', 'IPAddressDeny=any\nIPAddressAllow=localhost',
+                      'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'ProtectSystem=strict', 'ProtectHome=yes',
+                      'PrivateTmp=yes', 'PrivateDevices=yes', 'ProtectProc=invisible', 'RestrictSUIDSGID=yes',
+                      'SystemCallFilter=@system-service\nSystemCallFilter=~@privileged @resources']:
+            self.assertIn(f'\n{lines}\n', unit)
+
+    def test_the_metrics_unit_runs_under_the_account_the_installer_creates(self):
+        # dbus-daemon refuses a dynamic user, so systemctl could list nothing.
+        path = ROOT / 'deploy/mainnet/glass-mainnet-metrics.service'
+        unit = path.read_text()
+        self.assertNotRegex(unit, r'(?m)^\s*DynamicUser')
+        self.assertIn('\nUser=glass-mainnet-host-metrics\n', unit)
+        self.assertIn('\nGroup=glass-mainnet-host-metrics\n', unit)
+        self.assertIn('\nSupplementaryGroups=bitcoin\n', unit)
+        user = re.search(r'^User=(.+)$', unit, re.M)[1]
+        install = (ROOT / 'deploy/install-mainnet-node.sh').read_text()
+        self.assertEqual(re.search(r'^metrics_user=(.+)$', install, re.M)[1], user)
+        # The unit's own name is what systemd lends a running unit with
+        # DynamicUser: the installer would take that user for the account.
+        self.assertNotEqual(user, path.stem)
 
     def test_an_unreadable_chain_answers_503(self):
         self.fake.chain_down = True

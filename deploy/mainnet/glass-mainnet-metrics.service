@@ -5,9 +5,18 @@ After=network.target bitcoind.service
 Wants=bitcoind.service
 
 [Service]
-# No account of its own: a fresh user each start, in the bitcoin group only
-# to read bitcoind's RPC cookie, which bitcoind makes readable by its group.
-DynamicUser=yes
+# An account of its own, which owns no file and holds no secret, in the
+# bitcoin group only to read bitcoind's RPC cookie, which bitcoind makes
+# readable by its group. It is a provisioned account, which the installer
+# creates, and not a dynamic user: dbus-daemon refuses a caller whose uid it
+# cannot look up, and systemd bars it from looking up dynamic users, so
+# systemctl's listing below would fail ("Transport endpoint is not
+# connected"). Its name is not the unit's: while a unit with DynamicUser runs,
+# systemd lends it a user of the unit's own name, which would hide a missing
+# account from the installer's check and block its creation during the upgrade
+# from such a unit.
+User=glass-mainnet-host-metrics
+Group=glass-mainnet-host-metrics
 SupplementaryGroups=bitcoin
 ExecStart=/usr/bin/python3 -I /usr/local/lib/glass-mainnet/bitcoin-metrics.py
 Restart=always
@@ -19,9 +28,10 @@ RestartSec=5
 IPAddressDeny=any
 IPAddressAllow=localhost
 # AF_UNIX for systemctl alone, which lists the network's failed units by
-# asking systemd over the D-Bus system socket (a listing any user may make);
-# the IP rules above still keep it off the network. ProtectSystem=strict
-# leaves the root filesystem's free space as statvfs reports it.
+# asking systemd over the D-Bus system socket (a listing any user with an
+# account may make); the IP rules above still keep it off the network.
+# ProtectSystem=strict leaves the root filesystem's free space as statvfs
+# reports it.
 RestrictAddressFamilies=AF_INET AF_UNIX
 NoNewPrivileges=yes
 CapabilityBoundingSet=

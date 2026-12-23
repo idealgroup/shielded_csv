@@ -29,7 +29,16 @@ MAINTENANCE = 'wallet.example, faucet.example {\n\trespond "Maintenance" 503\n}\
 COMMAND = r'''#!/usr/bin/env bash
 set -eu
 case ${0##*/} in
-  getent|id|sleep) ;;
+  getent|sleep) ;;
+  id)
+    # NO_METRICS_ACCOUNT: a host without the account until useradd makes it.
+    if [[ $1 == glass-mainnet-host-metrics && -n ${NO_METRICS_ACCOUNT:-} && ! -e $HOST/metrics-account ]]; then
+      exit 1
+    fi ;;
+  useradd)
+    echo "useradd $*" >> "$HOST/calls"
+    [[ -z ${FAIL_USERADD:-} ]] || exit 1
+    touch "$HOST/metrics-account" ;;
   sync)
     echo "sync $*" >> "$HOST/calls"
     # Stops the installer abruptly once a replaced site is in place.
@@ -233,7 +242,7 @@ class MainnetInstall(unittest.TestCase):
         checker = (DEPLOY / 'mainnet/check-publisher-key.py').read_text()
         (self.stage / 'check-publisher-key.py').write_text(
             'import os\n' + checker.replace('st_uid != 0', 'st_uid != os.getuid()'))
-        for name in 'getent id sync sleep systemd-run caddy install ss ps runuser systemctl curl node date'.split():
+        for name in 'getent id useradd sync sleep systemd-run caddy install ss ps runuser systemctl curl node date'.split():
             path = commands / name
             path.write_text(COMMAND)
             path.chmod(0o755)
@@ -845,6 +854,39 @@ class MainnetInstall(unittest.TestCase):
                     if c.startswith('stop ') and 'glasscoins-node-mainnet' in c)
         self.assertIn('glass-mainnet-metrics', stop)
 
+    USERADD = ('useradd --system --user-group --no-create-home --home-dir /nonexistent '
+               '--shell /usr/sbin/nologin glass-mainnet-host-metrics')
+
+    def useradds(self):
+        return [call for call in self.calls.read_text().splitlines() if call.startswith('useradd')]
+
+    def test_an_upgrade_creates_a_missing_metrics_account_once_before_stopping_a_service(self):
+        self.launch_deferred()
+        self.assertEqual(self.useradds(), [], 'the host has the account')
+        self.deploy(NO_METRICS_ACCOUNT='1')
+        self.assertEqual(self.result, 'routine')
+        self.assertEqual(self.useradds(), [self.USERADD])
+        calls = self.calls.read_text().splitlines()
+        self.assertLess(calls.index(self.USERADD),
+                        next(i for i, call in enumerate(calls) if call.startswith('stop ')))
+        self.deploy(NO_METRICS_ACCOUNT='1')
+        self.assertEqual(self.useradds(), [])
+
+    def test_a_first_start_creates_a_missing_metrics_account(self):
+        self.deploy(first=True, NO_METRICS_ACCOUNT='1')
+        self.assertEqual(self.useradds(), [self.USERADD])
+
+    def test_a_metrics_account_that_cannot_be_created_refuses_the_install(self):
+        message = 'Could not create the metrics service account.'
+        missing = {'NO_METRICS_ACCOUNT': '1', 'FAIL_USERADD': '1'}
+        self.assertIn(message, self.deploy(first=True, refuse=True, **missing))
+        self.unchanged()
+        self.assertFalse(self.record.exists())
+        self.launch_deferred()
+        self.assertIn(message, self.deploy(refuse=True, **missing))
+        self.assertEqual(self.useradds(), [self.USERADD])
+        self.unchanged()
+
     def test_unexpected_listener_and_mismatched_payout_policy_block_first_start(self):
         self.assertIn('listener', self.deploy(first=True, refuse=True, LISTENER='9550'))
         self.unchanged()
@@ -1094,8 +1136,9 @@ class MainnetInstall(unittest.TestCase):
         self.assertEqual(list(self.app.parent.glob('.release.*')), [])
         self.assertEqual((self.etc / 'sdk-mainnet-builds').read_text(), 'abc\n')
         # An unchanged native build is reported as such.
+        # Nor does a web release make the metrics account.
         shutil.copy(self.binary, self.stage / 'glass')
-        self.deploy(first='web')
+        self.deploy(first='web', NO_METRICS_ACCOUNT='1')
         self.assertIn('matches the installed one', self.stdout)
         self.no_service_calls()
 
