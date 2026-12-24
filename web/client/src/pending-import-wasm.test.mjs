@@ -68,6 +68,8 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     // A restore is checked and staged without storing: the same refusals,
     // the keyfile entry's text handed back, and storage untouched.
     assert.throws(() => GlassWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
+    // The app words both refusals by these messages (client-wallet.js, `refusal`).
+    assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array([56]), false), /keyfile is not a valid wallet/);
     const staged = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false);
     // The same wallet, re-encoded as a new copy of it (a fresh instance).
     const file = Buffer.from(bytes).toString("hex");

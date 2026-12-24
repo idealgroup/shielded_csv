@@ -1916,6 +1916,15 @@ test("a check of the stored wallet reads the shared keyfile and the removals as 
   assert.equal(await stale.adapter.storedOwner(), null);
 });
 
+test("a refused restore says why in plain words and replaces nothing", async () => {
+  const app = harness();
+  const refused = (message) => app.restoreAs(new Error(message));
+  await assert.rejects(refused("keyfile is not a valid wallet"), /^Error: This file can't be opened\. .* before the network was restarted\.$/);
+  await assert.rejects(refused("this wallet was made on network a, but the configured network is b"), /^Error: This wallet is from another network, .* can't be used on this network\.$/);
+  await assert.rejects(refused("localStorage read failed"), /^Error: localStorage read failed$/);
+  assert.equal(app.values.get(KEYFILE), "fixture-keyfile-a");
+});
+
 test("a restore that cannot commit never replaces the stored keyfile", async () => {
   const sharedDb = new Map();
   const app = harness({ sharedDb, stored: false });
@@ -3618,7 +3627,7 @@ test("a refused restore in another tab leaves tab 1's work alone", async () => {
   const registering = queuedBehind(tab1, tab2, [() => tab2.restoreAs(new Error("keyfile is not a valid wallet")).catch(error => { refusedRestore = error; })],
     () => names.register("AbCdEfGh12345", false));
   await registering;
-  assert.match(refusedRestore?.message ?? "", /not a valid wallet/, "tab 2's restore was refused");
+  assert.match(refusedRestore?.message ?? "", /can't be opened/, "tab 2's restore was refused");
   assert.equal(tab1.nameCalls.length, 1);
 });
 
