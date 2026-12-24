@@ -217,7 +217,12 @@ created_before = "2026-02-01"
 enrolment_cap = 1000
 enrolments_first_day = 300
 enrolments_per_day = 100
-welcome_budget = 210000
+# Welcomes are off: they ended with the campaign on Dec 25 at 08:00 UTC, when
+# withdrawals may open, so that no coins are handed out while coins can be
+# withdrawn. The genesis deposit above was sized for a budget of 210000, of
+# which welcomes paid 1582 or a little more. A budget is what welcomes may
+# pay in all, so raising it above what they have paid turns them back on.
+welcome_budget = 0
 # Bound the DA fees welcomes cost alone: a ledger block is some 420 vB
 # whatever it holds ([publisher] fees, above), so 100 a day is at most some
 # 42,000 vB a day, 42,000 sats at the fee floor. Under load one welcome

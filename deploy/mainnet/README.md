@@ -91,9 +91,10 @@ day tokens are refused unspent
 ([pausing daily claims](../../docs/wallet.md#faucet)).
 The inherited enrolment limits allow 300 places on day one and 100 more
 each day, so at most 900 of the 1,000 places open in seven days.
-The 2-unit welcomes have a 210,000-unit budget. Unused welcome budget
-remains available after this one-time campaign. The genesis allocation
-of 2,390,000 is a conservative ceiling of 1,000 full weeks plus welcomes.
+The 2-unit welcomes had a 210,000-unit budget during the campaign and end
+with it: `welcome_budget = 0`, so that no coins are handed out while coins
+can be withdrawn. The genesis allocation of 2,390,000 is a conservative
+ceiling of 1,000 full weeks plus that welcome budget.
 Late enrolment reduces actual issuance. This allocation sets no BTC budget.
 
 Wallets sign courier requests for the exact HTTPS `/courier` origin and path.
@@ -1251,7 +1252,8 @@ Test the release locally with `python3 -m unittest discover -s deploy/tests`,
 `scripts/build-wasm.sh web/client/pkg` and
 `node --test deploy/mainnet/payouts.test.mjs`. After separately authorized
 deployment, verify both public origins, the names login return, a fresh
-wallet, welcome, backup and restore, confirmation and deferred discovery.
+wallet (it gets no welcome now that `welcome_budget = 0`), backup and
+restore, confirmation and deferred discovery.
 Verify provider gates and payout/refund reconciliation when activating
 providers. Live spending needs separate approval.
 
