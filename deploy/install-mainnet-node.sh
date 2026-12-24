@@ -14,6 +14,7 @@ app=glass-mainnet-app
 payouts=glass-mainnet-payouts
 timer=glass-mainnet-ip-intel.timer
 metrics=glass-mainnet-metrics
+metrics_user=glass-mainnet-host-metrics
 node_dir=/var/lib/glasscoins/node-mainnet
 faucet_dir=/var/lib/glass-mainnet-faucet
 root=/opt/glass-mainnet
@@ -163,6 +164,13 @@ systemctl is-active --quiet caddy
 for user in glass-mainnet-node "$faucet" "$app" glass-mainnet-status; do
   id "$user" >/dev/null || fail "Provision the mainnet service accounts first."
 done
+# The one account made here: it owns no file and holds no secret, so a release
+# that needs it stays a routine one. Its name is not the metrics unit's: while
+# an installed unit with DynamicUser runs, systemd lends it a user of the
+# unit's own name, which would pass this check and make useradd refuse.
+id "$metrics_user" >/dev/null 2>&1 ||
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$metrics_user" ||
+  fail "Could not create the metrics service account."
 for provider in GITHUB X; do
   grep -Eq "^GLASS_FAUCET_${provider}_SECRET=.+" "$etc/faucet-mainnet.env" || fail "Missing faucet OAuth credential."
 done

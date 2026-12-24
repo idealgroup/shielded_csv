@@ -488,7 +488,11 @@ global options; apply the firewall limits by hand
 
 Provision system users with matching private groups and no interactive
 login for `glass-mainnet-node`, `glass-mainnet-faucet`, `glass-mainnet-app`
-and `glass-mainnet-status`. Keep `/etc/glasscoins` root-owned and traversable.
+and `glass-mainnet-status`. The installer creates one more itself when it is
+missing: `glass-mainnet-host-metrics`, a system user with a private group, no
+login and no home, which owns no file and holds no secret.
+
+Keep `/etc/glasscoins` root-owned and traversable.
 Install these host-only files there before the first dispatch.
 
 - `faucet-mainnet.env` (root, 0600) contains nonempty
@@ -798,7 +802,17 @@ below `MONITOR_MIN_DISK_FREE_PERCENT` free (`disk`) and on any failed unit
 from the monitor instead of over SSH. An inactive oneshot (ip-intel between
 runs, the ingress rollback after boot) is not failed. To list units the
 metrics unit may open Unix sockets (systemctl asks systemd over D-Bus); its
-IP rules still keep it on the loopback. Changes to the monitor
+IP rules still keep it on the loopback. It runs under the provisioned
+account `glass-mainnet-host-metrics`, because dbus-daemon refuses a caller
+whose uid it cannot look up, which rules out a dynamic user. The account is
+not named after the unit: while a unit with `DynamicUser` runs, systemd lends
+it a user of the unit's own name, which would hide a missing account from the
+installer and block its creation. To confirm the listing after a release, run
+`curl -fsS https://MAINNET_HOST/monitor/bitcoin` on the staging host: it shows
+`"failed_units": []` (a list, not null; it names any failed unit) and no
+`units_error`. When systemctl fails, `units_error` carries its own message.
+
+Changes to the monitor
 on `main` deploy its timer to the staging host after the one-time setup in
 the [monitor deployment guide][monitor-guide]. The node release adds
 `publication` to the explorer's `/status`, which enables the validator and

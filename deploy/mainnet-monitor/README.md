@@ -25,7 +25,7 @@ Each check has a stable key, which its messages name.
 | `bitcoind` | the mainnet host's Bitcoin metrics (`MONITOR_METRICS_URL`) cannot be read (no 2xx answer of its own, redirects not followed, an answer cut off or not complete within `MONITOR_TIMEOUT_SECONDS`, JSON nested too deep to decode, or one in the wrong shape), or they show its bitcoind off mainnet (`chain` other than `main`), still in its initial block download, more than `MONITOR_MAX_SCAN_LAG_BLOCKS` behind the headers it knows, or with a tip older than `MONITOR_MAX_TIP_AGE_SECONDS` (default 7200; a two-hour gap between blocks comes about once in 160,000 blocks): a bitcoind that has lost its peers. bitcoind is the monitor's only view of Bitcoin, so this check stands in for an outside one. Without the metrics, from a bitcoind off mainnet, or while this check finds it not current (syncing, behind its headers or without new blocks), the `balance` and `scan lag` checks are not judged and keep their status: such metrics never report a low balance nor clear one. `unconfirmed` is judged from the explorer alone. A 503 from the metrics service (its bitcoind unreadable) still carries the host's facts, and `disk` and `units` are judged from it, as from a bitcoind off mainnet or not current, since the host's own facts do not depend on it; metrics that cannot be read otherwise (no answer of the service's own, or one cut off or not JSON) or a 2xx in the wrong shape leave them unjudged. |
 | `balance` | the publisher can spend less than `MONITOR_MIN_BALANCE_SATS` at its address: the outputs of the node's DA watch-only wallet there, confirmed and unconfirmed (outputs a pending transaction spends are already left out), as the publisher itself lists them. An earlier DA key's address, whose descriptor the wallet keeps, does not count. Also when the balance is not served (`da_balance` null): the node has not loaded the wallet, or the node has not written its address ([where it is written](../mainnet/README.md#external-monitoring)). |
 | `disk` | the mainnet host's root filesystem, as its metrics report it (`disk`: free and total bytes, free being what an unprivileged writer can still use, `df`'s Avail), has less than `MONITOR_MIN_DISK_FREE_PERCENT` (default 15) percent of its size free. A full root filesystem stops the services that write to it, often before any health URL says why. Also when the host could not measure it (`disk` null, `disk_error` saying why: the alert says the space is unknown) or reports it in the wrong shape. 0 turns the check off. |
-| `units` | systemd on the mainnet host holds a unit of the mainnet network as `failed` (the metrics' `failed_units`): any `glass-mainnet-*` unit or `glasscoins-node-mainnet.service`. That covers the units no health URL answers for: the ip-intel timer and its service, payouts and the ingress rollback unit. A oneshot that is merely inactive (the ip-intel service between its timer's runs, the ingress rollback unit after boot) is not failed and never alerts; a failed one stays failed until it runs again successfully or `systemctl reset-failed` clears it. Also when the host could not list its units (`failed_units` null, `units_error` saying why: the alert says it is unknown) or lists them in the wrong shape. The alert names the units; their journals say why. |
+| `units` | systemd on the mainnet host holds a unit of the mainnet network as `failed` (the metrics' `failed_units`): any `glass-mainnet-*` unit or `glasscoins-node-mainnet.service`. That covers the units no health URL answers for: the ip-intel timer and its service, payouts and the ingress rollback unit. A oneshot that is merely inactive (the ip-intel service between its timer's runs, the ingress rollback unit after boot) is not failed and never alerts; a failed one stays failed until it runs again successfully or `systemctl reset-failed` clears it. Also when the host could not list its units (`failed_units` null, `units_error` saying why, with systemctl's own message when it failed: the alert says it is unknown) or lists them in the wrong shape. The alert names the units; their journals say why. |
 | `explorer` | the explorer service (`MONITOR_EXPLORER_URL`: `/status` and `/pending`) cannot be read, does not answer 2xx itself (redirects are not followed), an answer is cut off (a reply shorter than its `Content-Length` counts), or one is in the wrong shape: JSON nested too deep to decode, a `/pending` without a whole `queued_count` of 0 or more, or, under validator sequencing, a `/status` without a valid `publication` summary. The summary is `{ newest, open, oldest_open }` ([API.md](../../API.md#explorer)), which the node reads at once: it is valid when `newest` and `open` are whole numbers of 0 or more and `oldest_open` is `null` exactly when `open` is 0, else `{ ordinal, state }` with an `ordinal` from 1 to `newest`, a `state` of `sequenced` or `posted`, and `open` no more than the blocks from that ordinal to `newest`, and it agrees with `/status`'s `shielded_blocks`, read with it: 0 exactly when `newest` is 0, and otherwise `newest` or one fewer (the listed blocks start at the first signed ordinal, 1, or 2 with a genesis deposit), with `oldest_open` at or above that first listed ordinal. When `/status` cannot be read, the checks below are not judged; a `publication` in the wrong shape leaves the `validator` and `unconfirmed` checks unjudged, and a `/pending` that cannot be read or is in the wrong shape only the `validator` check: `unconfirmed` is judged from `/status` alone. |
 | `scan lag` | the explorer's `scanned_height` is more than `MONITOR_MAX_SCAN_LAG_BLOCKS` behind bitcoind's tip: the node's scan has stalled. Judged whenever the metrics give the tip. The two are read a moment apart from the same bitcoind, so a tip below `scanned_height` (a block came between them) says nothing of the lag and leaves the check's status as it was. |
 | `sequencing` | `/status` reports a sequencing mode other than `validator`, the mode mainnet runs and the next two checks assume. Under another mode the `validator` and `unconfirmed` checks are not judged. |
@@ -391,18 +391,22 @@ total bytes, and `failed_units`, the names of the mainnet network's units
 systemd holds as failed (`systemctl list-units --state=failed` for
 `glass-mainnet-*` and `glasscoins-node-mainnet.service`), so a nearly
 full disk or a failed unit
-behind no health URL shows here without SSH. Only numbers and unit names
-matching those patterns are passed on: no other path is measured and no
-other text of systemd's is served, and a listing in any other form is
-reported as unreadable. Either fact the host cannot read is null with a
+behind no health URL shows here without SSH. From a listing only unit names
+matching those patterns are passed on, and one in any other form is
+reported as unreadable; no other path is measured. When systemctl fails,
+`units_error` carries its exit status and at most 160 characters of its
+error message, and nothing else of systemd's text is served. Either fact the host cannot read is null with a
 `disk_error` or `units_error`, and the Bitcoin answers are unchanged. A
 bitcoind that cannot be read makes the answer a 503 whose body is `error`
 and the host's facts alone: the `bitcoind` check reports the 503, and the
-host checks are judged from its facts. The service runs under a fresh
-dynamic user with the root filesystem read-only,
-which leaves `statvfs` the real counts; to list units, systemctl asks
-systemd over the D-Bus system socket, a listing any user may make, so the
-unit allows Unix sockets besides its loopback IP.
+host checks are judged from its facts. The service runs under an account of
+its own, `glass-mainnet-host-metrics`, which the mainnet installer creates,
+with the root filesystem read-only, which leaves `statvfs` the real counts.
+To list units, systemctl asks systemd over the D-Bus system socket, a
+listing any user with an account may make, so the unit allows Unix sockets
+besides its loopback IP. The account is not a dynamic user because
+dbus-daemon refuses a caller whose uid it cannot look up, and it cannot look
+up dynamic users.
 
 A staging host that moves to another address needs
 `MAINNET_MONITOR_SOURCE_IPS` changed and the mainnet network redeployed;
@@ -449,7 +453,10 @@ means the node predates the summary, and a null summary can also occur on a
 follower. The second prints the metrics document: a 404 means the mainnet
 release predates them, or this host's address is not in
 `MAINNET_MONITOR_SOURCE_IPS`. Without `disk` and `failed_units` in it, the
-mainnet release predates the host checks.
+mainnet release predates the host checks. `failed_units` is a list, empty
+when nothing failed: null with a `units_error` means the host could not list
+its units, and the error says why (`Transport endpoint is not connected`, for
+one, from a release whose metrics unit runs as a dynamic user).
 
 ## Deploy on merge
 

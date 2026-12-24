@@ -35,8 +35,10 @@ systemd holds as failed, by name: those matching UNIT_PATTERNS, as
 inactive (a oneshot between its timer's runs, the ingress rollback after
 boot) is not failed. When either cannot be read, it is null and
 `disk_error` or `units_error` says why; neither changes the Bitcoin answers.
-No path but / is measured and no text of systemd's but unit names is passed
-on: a listing in any other form is reported as unreadable.
+No path but / is measured. Of systemd's text only unit names are passed on
+from a listing, and one in any other form is reported as unreadable; when
+systemctl fails, `units_error` carries its exit status and the first
+ERROR_CHARACTERS of its own error message, in printable ASCII.
 
 A failure to read the chain itself answers 503 with `error` and the host's
 facts alone, so a full disk or a failed unit is still reported while
@@ -88,6 +90,8 @@ ADDRESS = re.compile(r"(bc|tb|bcrt)1p[02-9ac-hj-np-z]{58}")
 UNIT_PATTERNS = ("glass-mainnet-*", "glasscoins-node-mainnet.service")
 UNIT = re.compile(r"(glass-mainnet-[a-z0-9@_.-]{1,80}|glasscoins-node-mainnet)\.[a-z]{1,16}")
 SYSTEMCTL = "/usr/bin/systemctl"
+# How much of systemctl's error message is passed on.
+ERROR_CHARACTERS = 160
 LISTEN = ("127.0.0.3", 9580)
 CACHE_SECONDS = 10
 TIMEOUT = 10
@@ -173,10 +177,17 @@ def disk(options):
     return {"free": usage.f_bavail * usage.f_frsize, "total": usage.f_blocks * usage.f_frsize}
 
 
+def error_text(data):
+    """A command's error output as one short line of printable ASCII."""
+    text = " ".join(data.decode("utf-8", "replace").split())
+    return re.sub(r"[^ -~]", "?", text)[:ERROR_CHARACTERS]
+
+
 def failed_units(options):
     """The names of the network's failed units, or RpcError. systemctl asks
-    systemd over the D-Bus system socket, which any user may for a
-    listing."""
+    systemd over the D-Bus system socket, which any user may for a listing
+    if dbus-daemon can look up its account. It cannot look up a dynamic
+    user, so the unit runs under a provisioned one."""
     try:
         listing = subprocess.run(
             [options.systemctl, "list-units", "--state=failed", "--plain", "--no-legend",
@@ -186,7 +197,8 @@ def failed_units(options):
     except (OSError, subprocess.SubprocessError) as error:
         raise RpcError(f"systemctl could not be run ({type(error).__name__})") from None
     if listing.returncode != 0:
-        raise RpcError(f"systemctl list-units exited with {listing.returncode}")
+        reason = error_text(listing.stderr)
+        raise RpcError(f"systemctl list-units exited with {listing.returncode}" + (f": {reason}" if reason else ""))
     names = []
     for line in listing.stdout.decode("utf-8", "replace").splitlines():
         words = line.split()
