@@ -61,11 +61,16 @@
 //! read both counts. The query is made only when its answer can matter: not
 //! for an account the cutoff turns away, nor outside a campaign window, nor
 //! for one already enrolled. Too few of either is `inactive` too; a count GitHub will not give fails the sign-in, counted
-//! as failed. Each campaign sign-in the gate answered is logged as a
-//! `sign-in record`, with the creation month and the numbers the gate read
-//! but nothing that names the account, and bucketed by those numbers in
-//! `/status` (`activity`), so a stricter gate can be judged against past
-//! sign-ins. Enrolment can be limited
+//! as failed. Each campaign sign-in the gate answered is logged as one
+//! `sign-in record` line ([`SignInRecord`]): the account's creation day, the
+//! numbers the gate read and the other counts its user info gave, and where
+//! the sign-in came from, by client address, network and a fingerprint of
+//! the browser, so an operator can tell a farm from real users, block its
+//! network and judge a stricter gate against past sign-ins. It names the
+//! account by its numeric id at the provider, so a farm's accounts can be
+//! looked up there, and holds the client's address; both are in the log
+//! only, and it has no handle, display name, token or wallet. `/status`
+//! buckets the gate's numbers alone (`activity`). Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
 //! bounds what the campaign can pay. When the campaign is over the token
 //! secret and the records of who enrolled are deleted. When a repeating
@@ -138,15 +143,15 @@
 pub mod tokens;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -159,6 +164,7 @@ use oauth2::{
     TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant as RecoveryInstant;
@@ -172,6 +178,7 @@ use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
 use glass_morps::network::NetworkProver;
 use glass_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
+use glass_node::rpc::Caller;
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
@@ -277,6 +284,8 @@ struct Defaults {
     /// Where it holds how many posts the account has made, if it says:
     /// what `min_posts` is checked against.
     posts: Option<&'static str>,
+    /// What else its user info says of the account, for the sign-in record.
+    seen: Seen,
     /// Its GraphQL endpoint, if the faucet counts the account's
     /// contributions there: what `min_prior_contributions` and
     /// `min_recent_contributions` are checked against.
@@ -291,6 +300,22 @@ struct Defaults {
     authorize_params: &'static [(&'static str, &'static str)],
 }
 
+/// What a provider's user info says of an account besides what the gate
+/// reads, by JSON pointer: put in the sign-in record ([`SignInRecord`]) and
+/// used for nothing else. No minimum can be set on it, and an answer without
+/// it does not fail the sign-in.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// The day the account last changed (RFC 3339), if the provider says:
+    /// the record's `updated`.
+    updated: Option<&'static str>,
+    /// Counts, each under its key in the record.
+    counts: &'static [(&'static str, &'static str)],
+    /// The public profile fields, each with the letter that stands for it in
+    /// the record's `profile` when it is filled. Empty: no `profile`.
+    profile: &'static [(char, &'static str)],
+}
+
 const PROVIDERS: [Defaults; 2] = [
     Defaults {
         name: "github",
@@ -302,10 +327,28 @@ const PROVIDERS: [Defaults; 2] = [
         created: "/created_at",
         handle: "/login",
         display_name: "/name",
-        // GitHub's user info has no count of posts; its activity is not
-        // measured.
+        // GitHub's user info has no count of posts, and its followers are
+        // only recorded (`seen`): neither can be a minimum.
         followers: None,
         posts: None,
+        seen: Seen {
+            updated: Some("/updated_at"),
+            counts: &[
+                ("followers", "/followers"),
+                ("following", "/following"),
+                ("repos", "/public_repos"),
+                ("gists", "/public_gists"),
+            ],
+            profile: &[
+                ('n', "/name"),
+                ('c', "/company"),
+                ('w', "/blog"),
+                ('l', "/location"),
+                ('e', "/email"),
+                ('b', "/bio"),
+                ('t', "/twitter_username"),
+            ],
+        },
         // Its contributions are counted with the user's own token, under no
         // scope: public activity only.
         graphql_url: Some("https://api.github.com/graphql"),
@@ -328,6 +371,15 @@ const PROVIDERS: [Defaults; 2] = [
         display_name: "/data/name",
         followers: Some("/data/public_metrics/followers_count"),
         posts: Some("/data/public_metrics/tweet_count"),
+        seen: Seen {
+            updated: None,
+            counts: &[
+                ("following", "/data/public_metrics/following_count"),
+                ("listed", "/data/public_metrics/listed_count"),
+                ("likes", "/data/public_metrics/like_count"),
+            ],
+            profile: &[],
+        },
         graphql_url: None,
         gate: &[FOLLOWERS, POSTS],
         auth_type: AuthType::BasicAuth,
@@ -353,6 +405,8 @@ struct Provider {
     /// that the sign-in record has them.
     followers: Option<&'static str>,
     posts: Option<&'static str>,
+    /// What else of its user info the sign-in record has.
+    seen: Seen,
     /// The numbers its campaign gate reads ([`Defaults::gate`]).
     gate: &'static [Scale],
     /// The followers a campaign sign-in's account must have, if a minimum
@@ -412,6 +466,53 @@ impl Provider {
             request = request.add_extra_param(*name, *value);
         }
         request.url()
+    }
+
+    /// The account its user-info answer `info` describes: an error only
+    /// without an id. Anything else missing, or not of its kind, is not
+    /// known.
+    fn read_account(&self, info: &serde_json::Value) -> anyhow::Result<Account> {
+        let id = match info.pointer(self.user_id) {
+            Some(serde_json::Value::String(id)) => id.clone(),
+            Some(serde_json::Value::Number(id)) => id.to_string(),
+            _ => anyhow::bail!("the user info has no id at {}", self.user_id),
+        };
+        let text = |at: &str| info.pointer(at).and_then(serde_json::Value::as_str);
+        let day = |at: &str| text(at).and_then(day_of_date);
+        let count = |at: &str| info.pointer(at).and_then(serde_json::Value::as_u64);
+        // Only a date, numbers and fixed letters: none of the provider's own
+        // text reaches the record.
+        let mut seen = Vec::new();
+        if let Some(at) = self.seen.updated {
+            seen.push(("updated", day(at).map(date_of_day)));
+        }
+        for (key, at) in self.seen.counts {
+            seen.push((*key, count(at).map(|count| count.to_string())));
+        }
+        if !self.seen.profile.is_empty() {
+            let filled: String = self
+                .seen
+                .profile
+                .iter()
+                .filter(|(_, at)| text(at).is_some_and(|text| !text.trim().is_empty()))
+                .map(|(letter, _)| letter)
+                .collect();
+            let filled = if filled.is_empty() {
+                "none".into()
+            } else {
+                filled
+            };
+            seen.push(("profile", Some(filled)));
+        }
+        Ok(Account {
+            id,
+            created: day(self.created),
+            handle: text(self.handle).map(str::to_owned),
+            name: text(self.display_name).map(str::to_owned),
+            followers: self.followers.and_then(count),
+            posts: self.posts.and_then(count),
+            seen,
+        })
     }
 
     /// Whether `account` shows the activity this provider's minimums ask
@@ -482,6 +583,10 @@ struct Account {
     followers: Option<u64>,
     /// How many posts it has made, if the provider said.
     posts: Option<u64>,
+    /// What else its user info says ([`Seen`]), by its key in the sign-in
+    /// record and as written there, in the record's order; `None` where the
+    /// provider did not say.
+    seen: Vec<(&'static str, Option<String>)>,
 }
 
 /// A login under way, by its `state`.
@@ -496,16 +601,105 @@ struct Login {
 enum LoginKind {
     /// A campaign sign-in: the wallet's token requests, of a sign-in on
     /// `first`. `names`: a wallet launched it and offers to link the X
-    /// account for tips ([`LoginQuery::names`]).
+    /// account for tips ([`LoginQuery::names`]). `start`: where it was
+    /// started from, for the sign-in record.
     Faucet {
         requests: Vec<u8>,
         first: u32,
         names: bool,
+        start: SignInStart,
     },
     /// A names sign-in, verifying the account for a one-time code. `cli`:
     /// the CLI started it ([`NamesLoginQuery::cli`]), and it ends at a page
     /// showing the code ([`crate::names::cli_page`]), not at the app.
     Names { cli: bool },
+}
+
+/// What `GET /login/{provider}` learns of the browser starting a campaign
+/// sign-in, held in memory with the login until its callback.
+#[derive(Debug, Clone, Copy)]
+struct SignInStart {
+    addr: Option<IpAddr>,
+    /// Fingerprints ([`fingerprint`]) of its `User-Agent` and
+    /// `Accept-Language`; the headers themselves are not kept.
+    agent: Option<[u8; 4]>,
+    lang: Option<[u8; 4]>,
+    at: Instant,
+}
+
+impl SignInStart {
+    fn new(addr: Option<IpAddr>, headers: &HeaderMap, at: Instant) -> Self {
+        Self {
+            addr,
+            agent: fingerprint("agent:", headers, header::USER_AGENT),
+            lang: fingerprint("lang:", headers, header::ACCEPT_LANGUAGE),
+            at,
+        }
+    }
+
+    /// The origin of the sign-in whose callback came from `addr` at `now`.
+    fn finished(self, addr: Option<IpAddr>, now: Instant) -> SignInOrigin {
+        SignInOrigin {
+            addr,
+            start_addr: self.addr,
+            agent: self.agent,
+            lang: self.lang,
+            secs: now.saturating_duration_since(self.at).as_secs(),
+        }
+    }
+}
+
+/// Where a campaign sign-in came from, as its record has it
+/// ([`SignInRecord`]).
+#[derive(Debug, Clone, Copy)]
+struct SignInOrigin {
+    /// The client's address at the callback, if the request had one.
+    addr: Option<IpAddr>,
+    /// Its address when it started the login.
+    start_addr: Option<IpAddr>,
+    agent: Option<[u8; 4]>,
+    lang: Option<[u8; 4]>,
+    /// Whole seconds from the login's start to its callback.
+    secs: u64,
+}
+
+/// A coarse fingerprint of the request header `name`: the first 4 bytes of
+/// the SHA-256 of `tag` immediately followed by the header's value; `None`
+/// without the header. It has no key, so that it compares across restarts
+/// and an operator can compute it for a header they suspect:
+/// `printf 'agent:%s' "$USER_AGENT" | sha256sum | cut -c1-8`.
+fn fingerprint(tag: &str, headers: &HeaderMap, name: HeaderName) -> Option<[u8; 4]> {
+    let value = headers.get(name)?;
+    let digest = Sha256::new()
+        .chain_update(tag)
+        .chain_update(value.as_bytes())
+        .finalize();
+    digest.first_chunk().copied()
+}
+
+/// The network `addr` is in, as a firewall rule takes it: the `/24` of an
+/// IPv4 address (also one mapped into IPv6), the `/48` of an IPv6 one.
+fn network_of(addr: IpAddr) -> String {
+    match addr.to_canonical() {
+        IpAddr::V4(v4) => {
+            let net = Ipv4Addr::from(u32::from(v4) & (u32::MAX << 8));
+            format!("{net}/24")
+        }
+        IpAddr::V6(v6) => {
+            let net = Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80));
+            format!("{net}/48")
+        }
+    }
+}
+
+/// The peer address [`serve`] gives a request; none on a router served
+/// without one.
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// The client address of a request from `peer` with `headers`
+/// ([`Caller::address`]), if it was served with one.
+fn client_address(peer: Peer, headers: &HeaderMap) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(peer))| Caller::address(peer, headers))
 }
 
 /// The logins under way, at most [`MAX_LOGINS`], each until it expires.
@@ -1611,34 +1805,76 @@ impl Activity {
     }
 }
 
-/// The sign-in record of a campaign sign-in at `provider` the `gate`
-/// answered ([`Faucet::record_sign_in`]): `sign-in record provider=<name>
-/// outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM|->`
-/// and then `<number>=<count|->` for each of `numbers`, `-` where a value
-/// is not known. It names no account.
-fn sign_in_record(
-    provider: &str,
+/// The record of a campaign sign-in the gate answered
+/// ([`Faucet::record_sign_in`]). It names the account by its id alone: its
+/// handle and display name are left out.
+struct SignInRecord {
+    provider: &'static str,
+    /// The account's id at the provider, logged only when it is a number
+    /// ([`numeric_id`]), as GitHub's and X's are.
+    id: String,
     gate: Gate,
+    /// Whether the sign-in enrolled the account.
     new: Option<bool>,
+    /// The day the account was made. Never the time of day, which would all
+    /// but name the account.
     created: Option<u32>,
-    numbers: &[(&'static Scale, Option<u64>)],
-) -> String {
-    let outcome = match gate {
-        Gate::Passed => "verified",
-        Gate::Inactive => "inactive",
-        Gate::Young => "young",
-    };
-    let new = new.map_or("-", |new| if new { "true" } else { "false" });
-    let created = created.map_or("-".into(), |day| date_of_day(day)[..7].to_owned());
-    let mut line =
-        format!("sign-in record provider={provider} outcome={outcome} new={new} created={created}");
-    for (scale, value) in numbers {
-        match value {
-            Some(value) => line.push_str(&format!(" {}={value}", scale.name)),
-            None => line.push_str(&format!(" {}=-", scale.name)),
+    /// The numbers the provider's gate reads.
+    numbers: Vec<(&'static Scale, Option<u64>)>,
+    /// [`Account::seen`].
+    seen: Vec<(&'static str, Option<String>)>,
+    origin: SignInOrigin,
+}
+
+impl SignInRecord {
+    /// The record as one line of `key=value` pairs: `sign-in record
+    /// provider=<name> outcome=<verified|inactive|young>
+    /// new=<true|false|-> created=<YYYY-MM-DD|->`, `<number>=<count|->` for
+    /// each number the gate reads, the provider's [`Seen`], then
+    /// `addr=<address|-> net=<network|-> start_net=<network|->
+    /// agent=<8 hex|-> lang=<8 hex|-> secs=<seconds> id=<account id|->`;
+    /// `-` where a value is not known. Every value is a number, a date, an address, hex or one
+    /// of a few fixed words or letters, so the line is bounded and holds no
+    /// text a client or provider chose.
+    fn line(&self) -> String {
+        let known = |value: Option<String>| value.unwrap_or_else(|| "-".into());
+        let outcome = match self.gate {
+            Gate::Passed => "verified",
+            Gate::Inactive => "inactive",
+            Gate::Young => "young",
+        };
+        let origin = &self.origin;
+        let mut pairs = vec![
+            ("provider", self.provider.to_owned()),
+            ("outcome", outcome.to_owned()),
+            ("new", known(self.new.map(|new| new.to_string()))),
+            ("created", known(self.created.map(date_of_day))),
+        ];
+        for (scale, value) in &self.numbers {
+            pairs.push((scale.name, known(value.map(|value| value.to_string()))));
         }
+        for (key, value) in &self.seen {
+            pairs.push((key, known(value.clone())));
+        }
+        pairs.extend([
+            ("addr", known(origin.addr.map(|addr| addr.to_string()))),
+            ("net", known(origin.addr.map(network_of))),
+            ("start_net", known(origin.start_addr.map(network_of))),
+            ("agent", known(origin.agent.map(hex::encode))),
+            ("lang", known(origin.lang.map(hex::encode))),
+            ("secs", origin.secs.to_string()),
+            ("id", known(numeric_id(&self.id).map(str::to_owned))),
+        ]);
+        let pairs: Vec<_> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        format!("sign-in record {}", pairs.join(" "))
     }
-    line
+}
+
+/// An account's `id` as the sign-in record has it: only if it is at most 20
+/// decimal digits, so that no text a provider chose reaches the log.
+fn numeric_id(id: &str) -> Option<&str> {
+    let digits = !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit());
+    digits.then_some(id)
 }
 
 /// Sign-ins by provider, kept in memory only, so that a monitor reading
@@ -2573,12 +2809,21 @@ impl Faucet {
 
     /// Finish a login: the provider's answer to `state`, checked against the
     /// browser's `cookie`, then the account's token requests put on record.
-    /// The account's id is used for its nullifier and kept nowhere.
+    /// The account's id is used for its nullifier and stored nowhere; a
+    /// campaign sign-in's record logs it.
     ///
     /// A login whose record is gone (expired, used, or another browser's)
     /// goes back to the app the state says started it
-    /// ([`Self::back_unknown`]).
-    async fn finish(&self, provider: &str, cookie: Option<&str>, query: CallbackQuery) -> Back {
+    /// ([`Self::back_unknown`]). `addr` is the client address the callback
+    /// came from, for a campaign sign-in's record.
+    async fn finish(
+        &self,
+        provider: &str,
+        cookie: Option<&str>,
+        query: CallbackQuery,
+        addr: Option<IpAddr>,
+    ) -> Back {
+        let now = Instant::now();
         let started = Started::of(query.state.as_deref());
         let Some(state) = query
             .state
@@ -2587,7 +2832,7 @@ impl Faucet {
         else {
             return self.back_unknown(started, NamesOutcome::Expired, Outcome::Expired);
         };
-        let Some(login) = self.logins.lock().unwrap().take(&state, Instant::now()) else {
+        let Some(login) = self.logins.lock().unwrap().take(&state, now) else {
             return self.back_unknown(started, NamesOutcome::Expired, Outcome::Expired);
         };
         let Some(provider) = self.provider(provider).filter(|p| p.name == login.provider) else {
@@ -2601,9 +2846,19 @@ impl Faucet {
                 requests,
                 first,
                 names,
+                start,
             } => {
+                let origin = start.finished(addr, now);
                 let (outcome, signed_in) = self
-                    .finish_faucet(provider, login.verifier, query, &requests, first, names)
+                    .finish_faucet(
+                        provider,
+                        login.verifier,
+                        query,
+                        &requests,
+                        first,
+                        names,
+                        origin,
+                    )
                     .await;
                 Back::To(self.back_faucet(outcome, signed_in.as_ref()))
             }
@@ -2752,7 +3007,8 @@ impl Faucet {
     /// outcome withdraws it. Nothing else of the campaign changes: the code
     /// is no enrolment, and no enrolment is a code. None for any other
     /// provider, without `[names]`, without `names`, or for a sign-in not
-    /// admitted.
+    /// admitted. `origin` is for the sign-in record.
+    #[allow(clippy::too_many_arguments)]
     async fn finish_faucet(
         &self,
         provider: &Provider,
@@ -2761,6 +3017,7 @@ impl Faucet {
         requests: &[u8],
         first: u32,
         names: bool,
+        origin: SignInOrigin,
     ) -> (Outcome, Option<crate::names::SignedIn>) {
         let Some(code) = self.callback_code(provider, query) else {
             return (Outcome::Denied, None);
@@ -2808,8 +3065,10 @@ impl Faucet {
         let Some(active) = active else {
             return (Outcome::Failed, None);
         };
-        self.finish_faucet_for(provider, account, active, prior, requests, first, names)
-            .await
+        self.finish_faucet_for(
+            provider, account, active, prior, requests, first, names, origin,
+        )
+        .await
     }
 
     /// [`Self::finish_faucet`] once `provider` has verified `account`,
@@ -2826,6 +3085,7 @@ impl Faucet {
         requests: &[u8],
         first: u32,
         names: bool,
+        origin: SignInOrigin,
     ) -> (Outcome, Option<crate::names::SignedIn>) {
         let service = self
             .names
@@ -2848,7 +3108,7 @@ impl Faucet {
             _ => None,
         };
         let outcome = self
-            .admit_account(provider, &account, active, prior, requests, first)
+            .admit_account(provider, &account, active, prior, requests, first, origin)
             .await;
         let signed_in = match (service, signed_in) {
             (Some(service), Some(signed_in)) => {
@@ -2867,7 +3127,9 @@ impl Faucet {
     /// account turned away, and user info without a creation date the
     /// cutoff needs fails the sign-in. Every other answer is put in the
     /// sign-in record ([`Self::record_sign_in`]), with `prior`, the
-    /// account's contributions before the cutoff if they were counted.
+    /// account's contributions before the cutoff if they were counted, and
+    /// `origin`, where the sign-in came from.
+    #[allow(clippy::too_many_arguments)]
     async fn admit_account(
         &self,
         provider: &Provider,
@@ -2876,6 +3138,7 @@ impl Faucet {
         prior: Option<Contributed>,
         requests: &[u8],
         first: u32,
+        origin: SignInOrigin,
     ) -> Outcome {
         if let Some((cutoff, _)) = &self.cutoff {
             let Some(created) = account.created else {
@@ -2887,14 +3150,14 @@ impl Faucet {
             };
             if created >= *cutoff {
                 self.sign_ins.count(provider.name, |count| count.young += 1);
-                self.record_sign_in(provider, account, prior, Gate::Young, None);
+                self.record_sign_in(provider, account, prior, Gate::Young, None, origin);
                 return Outcome::Young;
             }
         }
         if !active {
             self.sign_ins
                 .count(provider.name, |count| count.inactive += 1);
-            self.record_sign_in(provider, account, prior, Gate::Inactive, None);
+            self.record_sign_in(provider, account, prior, Gate::Inactive, None, origin);
             return Outcome::Inactive {
                 provider: provider.name,
             };
@@ -2907,7 +3170,7 @@ impl Faucet {
             Outcome::Claimed => Some(false),
             _ => None,
         };
-        self.record_sign_in(provider, account, prior, Gate::Passed, new);
+        self.record_sign_in(provider, account, prior, Gate::Passed, new, origin);
         outcome
     }
 
@@ -2919,11 +3182,9 @@ impl Faucet {
     /// told. `new` is whether the sign-in enrolled the account (`false`
     /// for one enrolled already, with this wallet or another), `None`
     /// when the campaign enrolled nothing, including when the gate passed
-    /// the account but its enrolment record could not be written. One
-    /// line, `faucet: sign-in record` then `key=value` pairs
-    /// ([`sign_in_record`]), naming no
-    /// account: no id, handle, name, token, wallet or client address, and
-    /// the creation date only to the month.
+    /// the account but its enrolment record could not be written. `origin`
+    /// is where the sign-in came from, logged and not counted. One line,
+    /// `faucet: ` then [`SignInRecord::line`].
     fn record_sign_in(
         &self,
         provider: &Provider,
@@ -2931,14 +3192,21 @@ impl Faucet {
         prior: Option<Contributed>,
         gate: Gate,
         new: Option<bool>,
+        origin: SignInOrigin,
     ) {
-        let numbers = provider.gate_numbers(account, prior);
-        println!(
-            "faucet: {}",
-            sign_in_record(provider.name, gate, new, account.created, &numbers)
-        );
+        let record = SignInRecord {
+            provider: provider.name,
+            id: account.id.clone(),
+            gate,
+            new,
+            created: account.created,
+            numbers: provider.gate_numbers(account, prior),
+            seen: account.seen.clone(),
+            origin,
+        };
+        println!("faucet: {}", record.line());
         self.sign_ins.count(provider.name, |count| {
-            count.activity.add(gate, &numbers);
+            count.activity.add(gate, &record.numbers);
         });
     }
 
@@ -3158,32 +3426,7 @@ impl Faucet {
             );
         }
         let info: serde_json::Value = response.json().await.context("reading the user info")?;
-        let id = match info.pointer(provider.user_id) {
-            Some(serde_json::Value::String(id)) => id.clone(),
-            Some(serde_json::Value::Number(id)) => id.to_string(),
-            _ => anyhow::bail!("the user info has no id at {}", provider.user_id),
-        };
-        let created = info
-            .pointer(provider.created)
-            .and_then(|at| at.as_str())
-            .and_then(day_of_date);
-        let handle = info
-            .pointer(provider.handle)
-            .and_then(|handle| handle.as_str())
-            .map(str::to_owned);
-        let name = info
-            .pointer(provider.display_name)
-            .and_then(|name| name.as_str())
-            .map(str::to_owned);
-        let count = |at: Option<&str>| info.pointer(at?).and_then(serde_json::Value::as_u64);
-        let account = Account {
-            id,
-            created,
-            handle,
-            name,
-            followers: count(provider.followers),
-            posts: count(provider.posts),
-        };
+        let account = provider.read_account(&info)?;
         Ok((account, token.access_token().clone()))
     }
 
@@ -4192,6 +4435,7 @@ fn provider(
         display_name: defaults.display_name,
         followers: defaults.followers,
         posts: defaults.posts,
+        seen: defaults.seen,
         gate: defaults.gate,
         min_followers,
         min_posts,
@@ -4318,6 +4562,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
 async fn login(
     State(faucet): State<Arc<Faucet>>,
     Path(provider): Path<String>,
+    peer: Peer,
     headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> Response {
@@ -4346,15 +4591,17 @@ async fn login(
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let (url, state) = provider.authorize_url(challenge, "");
+    let started = Instant::now();
     let login = Login {
         provider: provider.name,
         kind: LoginKind::Faucet {
             requests,
             first: query.first,
             names: query.names.as_deref() == Some("1"),
+            start: SignInStart::new(client_address(peer, &headers), &headers, started),
         },
         verifier,
-        expires: Instant::now() + LOGIN_TTL,
+        expires: started + LOGIN_TTL,
     };
     let state = state.secret().clone();
     let cookie = faucet.cookie(&state, LOGIN_TTL.as_secs());
@@ -4446,9 +4693,11 @@ async fn welcome_status(
 async fn callback(
     State(faucet): State<Arc<Faucet>>,
     Path(provider): Path<String>,
+    peer: Peer,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
+    let addr = client_address(peer, &headers);
     let cookie = headers
         .get_all(header::COOKIE)
         .iter()
@@ -4460,12 +4709,13 @@ async fn callback(
     let cookie = cookie.map(str::to_owned);
     let started = Started::of(query.state.as_deref());
     let finishing = faucet.clone();
-    let back =
-        tokio::spawn(async move { finishing.finish(&provider, cookie.as_deref(), query).await })
+    let back = tokio::spawn(async move {
+        finishing
+            .finish(&provider, cookie.as_deref(), query, addr)
             .await
-            .unwrap_or_else(|_| {
-                faucet.back_unknown(started, NamesOutcome::Failed, Outcome::Failed)
-            });
+    })
+    .await
+    .unwrap_or_else(|_| faucet.back_unknown(started, NamesOutcome::Failed, Outcome::Failed));
     let clear = faucet.cookie("", 0);
     match back {
         Back::To(back) => ([(header::SET_COOKIE, clear)], Redirect::to(&back)).into_response(),
@@ -4628,7 +4878,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(x.min_followers.is_none() && x.min_posts.is_none());
-        // GitHub's counts are not read: a minimum for it is a configuration
+        // GitHub's counts are only recorded, not gated on: a minimum for it is a configuration
         // error, also without a client id.
         for (followers, posts) in [(Some(1), None), (None, Some(1))] {
             let github = ProviderSection {
@@ -4840,40 +5090,312 @@ mod tests {
         }
     }
 
-    /// The sign-in record names no account: provider, gate outcome,
-    /// whether it enrolled, the creation month and the gate's numbers.
+    /// The provider `name` with its own defaults and no minimums.
+    fn plain_provider(name: &str) -> Provider {
+        let section = ProviderSection {
+            client_id: Some("id".into()),
+            client_secret: Some("shh".into()),
+            ..Default::default()
+        };
+        let defaults = PROVIDERS.iter().find(|d| d.name == name).unwrap();
+        provider(defaults, &section, "https://faucet.test", false)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The record's line of a sign-in at `provider` as the account `info`
+    /// describes.
+    fn record_line(
+        provider: &Provider,
+        info: &serde_json::Value,
+        prior: Option<Contributed>,
+        (gate, new): (Gate, Option<bool>),
+        origin: SignInOrigin,
+    ) -> String {
+        let account = provider.read_account(info).unwrap();
+        SignInRecord {
+            provider: provider.name,
+            id: account.id.clone(),
+            gate,
+            new,
+            created: account.created,
+            numbers: provider.gate_numbers(&account, prior),
+            seen: account.seen,
+            origin,
+        }
+        .line()
+    }
+
+    const NOWHERE: SignInOrigin = SignInOrigin {
+        addr: None,
+        start_addr: None,
+        agent: None,
+        lang: None,
+        secs: 0,
+    };
+
+    /// The sign-in record: provider, gate outcome, whether it enrolled, the
+    /// creation day, the gate's numbers, what else the user info counted,
+    /// where the sign-in came from and the account's numeric id, but not
+    /// its handle or display name.
     #[test]
-    fn the_sign_in_record_is_one_line_naming_no_account() {
-        let created = day_of_date("2021-03-17");
-        let github = [
-            (&PRIOR_CONTRIBUTIONS, Some(14)),
-            (&RECENT_CONTRIBUTIONS, Some(0)),
-        ];
-        assert_eq!(
-            sign_in_record("github", Gate::Passed, Some(true), created, &github),
-            "sign-in record provider=github outcome=verified new=true created=2021-03 \
-             prior_contributions=14 recent_contributions=0"
+    fn the_sign_in_record_is_one_line_naming_the_account_by_id_alone() {
+        let github = serde_json::json!({
+            "id": 987_654_321, "login": "some-handle", "name": "Some Name",
+            "created_at": "2023-10-14T09:08:07Z", "updated_at": "2026-12-20T01:02:03Z",
+            "followers": 0, "following": 1, "public_repos": 4, "public_gists": 2,
+            "company": null, "blog": "", "location": " Somewhere ", "email": null,
+            "bio": "Some bio\nfaucet: forged", "twitter_username": "  ",
+        });
+        let prior = Some(Contributed {
+            prior: 21,
+            recent: 3,
+        });
+        let origin = SignInOrigin {
+            addr: Some("203.0.113.7".parse().unwrap()),
+            start_addr: Some("198.51.100.9".parse().unwrap()),
+            agent: Some([0x5f, 0x1c, 0x2a, 0x9e]),
+            lang: Some([0x0b, 0x7d, 0x11, 0xc3]),
+            secs: 9,
+        };
+        let line = record_line(
+            &plain_provider("github"),
+            &github,
+            prior,
+            (Gate::Passed, Some(true)),
+            origin,
         );
-        let x = [(&FOLLOWERS, Some(3)), (&POSTS, None)];
         assert_eq!(
-            sign_in_record("x", Gate::Inactive, None, created, &x),
-            "sign-in record provider=x outcome=inactive new=- created=2021-03 followers=3 posts=-"
+            line,
+            "sign-in record provider=github outcome=verified new=true created=2023-10-14 \
+             prior_contributions=21 recent_contributions=3 updated=2026-12-20 followers=0 \
+             following=1 repos=4 gists=2 profile=nlb addr=203.0.113.7 net=203.0.113.0/24 \
+             start_net=198.51.100.0/24 agent=5f1c2a9e lang=0b7d11c3 secs=9 id=987654321"
+        );
+        for named in ["some-handle", "Some Name", "Some", "09:08"] {
+            assert!(!line.contains(named), "{named}");
+        }
+
+        let x = serde_json::json!({"data": {
+            "id": "987654321", "username": "some_handle", "name": "Some Name",
+            "created_at": "2021-03-17T09:08:07.000Z",
+            "public_metrics": {
+                "followers_count": 3, "tweet_count": 1, "following_count": 40,
+                "listed_count": 0, "like_count": 12,
+            },
+        }});
+        let addr = Some("2001:db8:1:2::9".parse().unwrap());
+        let origin = SignInOrigin {
+            addr,
+            start_addr: addr,
+            secs: 41,
+            ..NOWHERE
+        };
+        let line = record_line(
+            &plain_provider("x"),
+            &x,
+            None,
+            (Gate::Inactive, None),
+            origin,
         );
         assert_eq!(
-            sign_in_record(
-                "github",
-                Gate::Young,
-                None,
-                None,
-                &[(&PRIOR_CONTRIBUTIONS, None), (&RECENT_CONTRIBUTIONS, None)]
-            ),
-            "sign-in record provider=github outcome=young new=- created=- \
-             prior_contributions=- recent_contributions=-"
+            line,
+            "sign-in record provider=x outcome=inactive new=- created=2021-03-17 followers=3 \
+             posts=1 following=40 listed=0 likes=12 addr=2001:db8:1:2::9 net=2001:db8:1::/48 \
+             start_net=2001:db8:1::/48 agent=- lang=- secs=41 id=987654321"
         );
+        for named in ["some_handle", "Some Name"] {
+            assert!(!line.contains(named), "{named}");
+        }
+    }
+
+    /// Whatever user info lacks, or has as another kind of value, is `-` in
+    /// the record and does not fail the sign-in; only the id is needed.
+    #[test]
+    fn a_sign_in_record_marks_what_the_user_info_lacks() {
+        let bare = "sign-in record provider=github outcome=young new=- created=- \
+                    prior_contributions=- recent_contributions=- updated=- followers=- \
+                    following=- repos=- gists=- profile=none addr=- net=- start_net=- agent=- \
+                    lang=- secs=0 id=1";
+        for info in [
+            serde_json::json!({"id": 1}),
+            serde_json::json!({
+                "id": 1, "created_at": null, "updated_at": 5, "followers": "7",
+                "following": null, "public_repos": -1, "public_gists": 1.5,
+                "name": null, "company": 3, "blog": "", "bio": {}, "email": " ",
+            }),
+        ] {
+            let github = plain_provider("github");
+            let line = record_line(&github, &info, None, (Gate::Young, None), NOWHERE);
+            assert_eq!(line, bare);
+        }
+        let x = plain_provider("x");
+        let info = serde_json::json!({"data": {
+            "id": "1", "created_at": "2021-03-17T00:00:00.000Z",
+            "public_metrics": {"followers_count": 3, "tweet_count": 1},
+        }});
         assert_eq!(
-            sign_in_record("x", Gate::Passed, Some(false), created, &[]),
-            "sign-in record provider=x outcome=verified new=false created=2021-03"
+            record_line(&x, &info, None, (Gate::Passed, Some(false)), NOWHERE),
+            "sign-in record provider=x outcome=verified new=false created=2021-03-17 \
+             followers=3 posts=1 following=- listed=- likes=- addr=- net=- start_net=- \
+             agent=- lang=- secs=0 id=1"
         );
+        assert!(x.read_account(&serde_json::json!({"data": {}})).is_err());
+        // An id that is not a short number is left out of the record.
+        for id in ["", "12a", "1 faucet: forged", "123456789012345678901"] {
+            assert_eq!(numeric_id(id), None, "{id}");
+        }
+        assert_eq!(
+            numeric_id("12345678901234567890"),
+            Some("12345678901234567890")
+        );
+    }
+
+    #[test]
+    fn a_sign_ins_network_is_its_24_or_48() {
+        for (addr, network) in [
+            ("203.0.113.7", "203.0.113.0/24"),
+            ("::ffff:203.0.113.7", "203.0.113.0/24"),
+            ("2001:db8:1:2::9", "2001:db8:1::/48"),
+            ("2001:db8:ffff:ffff::1", "2001:db8:ffff::/48"),
+        ] {
+            assert_eq!(network_of(addr.parse().unwrap()), network);
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_is_the_start_of_a_tagged_sha256() {
+        let mut headers = HeaderMap::new();
+        let start = |headers: &HeaderMap| SignInStart::new(None, headers, Instant::now());
+        let none = start(&headers);
+        assert_eq!((none.agent, none.lang), (None, None));
+        for name in [header::USER_AGENT, header::ACCEPT_LANGUAGE] {
+            headers.insert(name, "Mozilla/5.0 (test)".parse().unwrap());
+        }
+        let start = start(&headers);
+        // printf 'agent:%s' 'Mozilla/5.0 (test)' | sha256sum | cut -c1-8
+        assert_eq!(hex::encode(start.agent.unwrap()), "e3b45e7d");
+        // The same with 'lang:%s'.
+        assert_eq!(hex::encode(start.lang.unwrap()), "fb4c0f44");
+    }
+
+    #[test]
+    fn a_sign_ins_address_is_the_proxys_client_for_a_loopback_peer_only() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        headers.append(
+            "x-forwarded-for",
+            "192.0.2.2, ::ffff:203.0.113.7".parse().unwrap(),
+        );
+        let from = |peer: &str| {
+            let peer = Extension(ConnectInfo(peer.parse().unwrap()));
+            client_address(Some(peer), &headers).unwrap().to_string()
+        };
+        assert_eq!(from("127.0.0.1:5000"), "203.0.113.7");
+        assert_eq!(from("198.51.100.4:5000"), "198.51.100.4");
+        assert_eq!(client_address(None, &headers), None);
+    }
+
+    #[test]
+    fn a_sign_ins_seconds_run_from_its_start_to_its_callback() {
+        let at = Instant::now();
+        let start = SignInStart::new(None, &HeaderMap::new(), at);
+        let secs = |now| start.finished(None, now).secs;
+        assert_eq!(secs(at), 0);
+        assert_eq!(secs(at + Duration::from_millis(9_999)), 9);
+        assert_eq!(secs(at + Duration::from_secs(41)), 41);
+    }
+
+    /// A login started through the faucet's own listener, behind a proxy on
+    /// this host, keeps the proxy's client and the browser's fingerprints
+    /// for its record; one on a router served without peer addresses starts
+    /// all the same, with no address.
+    #[tokio::test]
+    async fn a_login_keeps_where_it_was_started_from() {
+        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        let dir = std::env::temp_dir().join(format!("glass-login-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network = Network {
+            publisher: "http://127.0.0.1:1".into(),
+            courier: Some("http://127.0.0.1:1".into()),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
+            explorer: None,
+            withdraw: None,
+            names: None,
+        };
+        let today = tokens::day_of(now());
+        let section = FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            campaign_start: Some(date(today - 1)),
+            github: ProviderSection {
+                client_id: Some("faucet".into()),
+                client_secret: Some("shh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prover = NetworkProver::new(&network.consensus, None).unwrap();
+        let faucet = Arc::new(Faucet::open(network, prover, &section, None).await.unwrap());
+        let live = faucet.live(today).await.unwrap();
+        let days: Vec<_> = live
+            .keys
+            .iter()
+            .filter(|key| key.day == 0 || key.day > today)
+            .cloned()
+            .collect();
+        let requests =
+            glass_wallet::faucet_tokens::requests(&[7; 32], "faucet", "github", &days).unwrap();
+        let path = format!(
+            "/login/github?first={today}&tokens={}",
+            hex::encode(requests)
+        );
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (proxied, addr) in [(true, Some("203.0.113.7".parse().unwrap())), (false, None)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let serving = match proxied {
+                true => tokio::spawn(serve(listener, faucet.clone())),
+                false => {
+                    let router = router(faucet.clone());
+                    tokio::spawn(async move { axum::serve(listener, router).await })
+                }
+            };
+            let answer = http
+                .get(url)
+                .header("x-forwarded-for", "192.0.2.1, 203.0.113.7")
+                .header(header::USER_AGENT, "Mozilla/5.0 (test)")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+            serving.abort();
+            let logins = std::mem::take(&mut faucet.logins.lock().unwrap().0);
+            let [login] = <[Login; 1]>::try_from(logins.into_values().collect::<Vec<_>>())
+                .unwrap_or_else(|_| panic!("one login under way"));
+            let LoginKind::Faucet { start, .. } = login.kind else {
+                panic!("a campaign sign-in");
+            };
+            assert_eq!(start.addr, addr);
+            assert_eq!(start.agent.map(hex::encode).as_deref(), Some("e3b45e7d"));
+            assert_eq!(start.lang, None);
+        }
+        drop(live);
+        drop(faucet);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `/status` gives each provider's buckets in order, for sign-ins past
@@ -5680,6 +6202,7 @@ mod tests {
             name: Some(format!("account {id}")),
             followers: None,
             posts: None,
+            seen: Vec::new(),
         };
 
         // Account 1's sign-in, verified by X, waits for the campaign's
@@ -5687,7 +6210,16 @@ mod tests {
         let today = tokens::day_of(now());
         let live = faucet.live(today).await.unwrap();
         let recording = live.issuer.hold().await;
-        let older = faucet.finish_faucet_for(x, account("1"), true, None, b"requests", today, true);
+        let older = faucet.finish_faucet_for(
+            x,
+            account("1"),
+            true,
+            None,
+            b"requests",
+            today,
+            true,
+            NOWHERE,
+        );
         let mut older = std::pin::pin!(older);
         let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(older.as_mut().poll(cx)));
         assert!(polled.await.is_pending());
@@ -6784,6 +7316,7 @@ mod tests {
                 requests: Vec::new(),
                 first: 0,
                 names: false,
+                start: SignInStart::new(None, &HeaderMap::new(), Instant::now()),
             },
             verifier: PkceCodeVerifier::new("v".repeat(43)),
             expires,
