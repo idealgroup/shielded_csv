@@ -267,11 +267,14 @@ class PublicWallet(unittest.TestCase):
         self.assertEqual(start + timedelta(days=amount("campaign_days")), date(2026, 12, 25))
         self.assertIs(node_config.boolean(config, "faucet", "campaign_repeat"), False)
         for key in ["amount", "first_amount", "enrolment_cap", "enrolments_first_day",
-                    "enrolments_per_day", "welcome_budget", "welcome_amount"]:
+                    "enrolments_per_day", "welcome_amount"]:
             self.assertEqual(amount(key), node_config.integer(STAGING, "faucet", key))
+        # Welcomes ended with the campaign; the genesis deposit was sized for
+        # the budget they had, which staging still has.
+        self.assertEqual(amount("welcome_budget"), 0)
         allocation = amount("enrolment_cap") * (amount("first_amount") + 6 * amount("amount"))
         self.assertEqual(node_config.integer(config, "genesis_deposit", "amount"),
-                         allocation + amount("welcome_budget"))
+                         allocation + node_config.integer(STAGING, "faucet", "welcome_budget"))
         for name in ["github", "x"]:
             self.assertEqual(node_config.setting(config, "faucet." + name, "client_id"), "public-" + name)
         # Campaign sign-ins need some activity: followers and posts with X,
