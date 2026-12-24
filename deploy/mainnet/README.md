@@ -787,7 +787,9 @@ the loopback too: the external monitor reads Bitcoin through
 which asks bitcoind a fixed set of read-only questions with its cookie on
 `127.0.0.3:9580`. Caddy forwards `/monitor/bitcoin` to it from the
 addresses in `MAINNET_MONITOR_SOURCE_IPS` only, answering 404 to every
-other. The deploy checks that its runner gets that 404. See
+other. Through Cloudflare the monitor is recognised by the address
+Cloudflare names ([Behind Cloudflare](#behind-cloudflare)). The deploy
+checks that its runner gets that 404. See
 [Bitcoin metrics](../mainnet-monitor/README.md#bitcoin-metrics).
 
 The same service reports this host's own health, which no public health
@@ -894,7 +896,10 @@ answer while Caddy restarts. Stock Caddy has no setting for the HTTP/2
 stream limit and no rate limiter, and a limit on requests per address would
 not have stopped this flood: the busiest address sent under 1% of them. A
 proxy in front, such as Cloudflare, would absorb it, at the cost of a third
-party that terminates TLS and sees every user's address.
+party that terminates TLS and sees every user's address
+([Behind Cloudflare](#behind-cloudflare)). The firewall limits above must
+exempt Cloudflare's ranges before the names are proxied
+([Operator checklist](#operator-checklist)).
 
 Check the installed state on the host:
 
@@ -918,9 +923,10 @@ loopback, so the login and the callback both arrive with Caddy's
 `X-Forwarded-For`. [global.caddy](global.caddy) sets no `trusted_proxies`, so
 Caddy discards a value the client sent and writes the address it accepted the
 connection from. Neither file turns on an access log, so these records are
-the only trace of where a sign-in came from. With another proxy in front of
-Caddy, every record would carry that proxy's address until Caddy is told to
-trust it (`trusted_proxies`).
+the only trace of where a sign-in came from. Behind Cloudflare's proxy the
+site hands the faucet the visitor's address instead of the edge's, on
+connections authenticated as this zone's
+([Behind Cloudflare](#behind-cloudflare)).
 
 Sign-ins of the last six hours by network, then by browser fingerprint:
 
@@ -941,6 +947,260 @@ candidate header:
 printf 'agent:%s' "$USER_AGENT" | sha256sum | cut -c1-8
 printf 'lang:%s' "$ACCEPT_LANGUAGE" | sha256sum | cut -c1-8
 ```
+
+## Behind Cloudflare
+
+The wallet and faucet hosts may be put behind Cloudflare's proxy. Every
+upstream (the web app, the node's services, the faucet and the payout
+services) takes a client to be the last `X-Forwarded-For` element a
+loopback peer sends, and hangs its per-address rate limits, request
+budgets and proof-of-work levels on it. Through the proxy the TCP peer is a
+Cloudflare edge and the visitor is in the `CF-Connecting-IP` header, so
+the [site](site.caddy) hands that address on instead, but only on a
+connection that this zone's proxy made.
+
+[cloudflare_site.py](../cloudflare_site.py), which [render.py](render.py)
+applies to this site and the staging workflow to
+[the staging site](../staging/site.caddy), turns each loopback proxy,
+the payout routes' included, into a pair with the same options. The first,
+for the matcher `@glass_cloudflare`, sets `X-Forwarded-For` to
+`CF-Connecting-IP`; Caddy applies `header_up` after writing its own
+`X-Forwarded-For`, so the header holds that one address. The matcher holds
+when the peer is inside Cloudflare's published ranges, the connection
+presented this zone's client certificate, and `CF-Connecting-IP` is made of
+address characters. Every other request takes the second, the proxy as written,
+where Caddy sets `X-Forwarded-For` to the TCP peer and discards any
+forwarding header the client sent. A client connecting to the origin
+directly therefore cannot choose its address with either header. Both site
+blocks carry the matcher. Caddy counts requests in flight by upstream
+address, so the pair shares its service's one cap of 300.
+
+Two simpler designs do not fit. For a trusted peer, Caddy's
+`trusted_proxies`, whether the server option or the proxy's own, keeps the
+incoming `X-Forwarded-For` and appends the peer, so the upstreams would
+read the Cloudflare edge as the last element. The server option also
+belongs in the global options, and the staging site, which shares this
+mechanism, has none of its own. The peer is matched by a regular expression
+on its address, which cloudflare_site.py builds from the ranges and the
+deploy tests check against them, because the site evaluates the matcher on
+every request and Caddy's `remote_ip` matcher answers 425 to an HTTP/3
+early-data request before its handshake completes. That matters where
+HTTP/3 is served, which staging does not rule out; this host serves
+HTTP/1.1 only, and one mechanism serves both sites.
+
+`/monitor/bitcoin` answers the addresses in `MAINNET_MONITOR_SOURCE_IPS`
+when they connect directly, and through Cloudflare when this zone's proxy
+names one of them in `CF-Connecting-IP`. That second rule
+compares exact addresses, so it lists each address, and every address of a
+listed network of at most 256; a wider network is answered on direct
+connections only. The render refuses monitor addresses inside Cloudflare's
+ranges, and a list with nothing for the second rule.
+
+The ranges alone prove nothing about a request. All of Cloudflare's
+customers share them, and
+[its documentation](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
+warns that a connection from them need not have passed through this zone: a
+Worker on another account can connect to an origin directly and write any
+`CF-Connecting-IP` it likes. The site therefore believes the header only on
+a connection that is authenticated as this zone's. With zone-level
+Authenticated Origin Pulls, Cloudflare presents a client certificate that
+the operator uploaded for the zone. Caddy verifies it against one CA, which
+signs that certificate and nothing else
+([The origin-pull certificate](#the-origin-pull-certificate)). Both
+matchers, `@glass_cloudflare` and the monitor's, need the verified
+certificate as well as a peer in the ranges. They read the certificate
+itself, which is empty when the client presented none. The fingerprint
+would not do: Caddy then gives the hash of nothing, which is not empty.
+
+What each client gets:
+
+| Connection | Address the upstreams see |
+| --- | --- |
+| Through this zone's proxy | the visitor's, from `CF-Connecting-IP` |
+| From Cloudflare's ranges with no certificate, such as another customer's Worker | the connecting address, like a direct visitor |
+| Direct, from anywhere else | the connecting address |
+| With a certificate this CA did not sign, or an expired one | none: the TLS handshake fails |
+
+Plain HTTP carries no certificate, and Caddy only redirects it to HTTPS. What
+remains is trust in Cloudflare itself, in whoever can change this zone's
+settings and Workers there, and in anyone holding the client certificate's
+private key or the CA's.
+
+Asking for a client certificate has three effects on other clients. A
+browser holding no certificate from this CA sends none and is served as
+usual. Caddy issues no TLS session tickets for the two names, so each new
+connection makes a full handshake. And Caddy refuses with 421 any
+request, for any site on the same port, whose `Host` differs from the
+name its TLS connection asked for.
+
+### Refreshing Cloudflare's ranges
+
+The ranges live in [cloudflare-ips.txt](cloudflare-ips.txt), one network
+per line, with their sources and the date they were fetched. To refresh,
+fetch <https://www.cloudflare.com/ips-v4> and
+<https://www.cloudflare.com/ips-v6>, replace the networks in the file with
+both lists, update the date, run
+`python3 -m unittest discover -s deploy/tests`, and deploy a new release.
+The staging site is built from the same file, so its next deploy carries
+the refresh too. The build of either site refuses a range that is not public, IPv4 or IPv6 missing, or an IPv6
+range whose leading groups contain a zero (its address could be written
+compressed); the tests check the pattern against every range's first and
+last addresses and their neighbours. A missing range only costs its
+visitors their own address (they share the edge's); an extra one admits
+nobody without this zone's client certificate.
+
+### The origin-pull certificate
+
+The CA's public certificate is [cloudflare-origin-ca.pem](cloudflare-origin-ca.pem),
+the only copy the builds read: cloudflare_site.py writes it into both sites
+and refuses a file that is missing or holds anything but unexpired CA
+certificates. One zone holds the mainnet and staging names, so one CA serves
+both. The operator keeps the CA's key and the client certificate's key
+offline. Neither belongs in the repository or on a host; Cloudflare holds a
+copy of the client key.
+
+| Certificate | Expires |
+| --- | --- |
+| CA, `shieldedcsv.com Cloudflare origin pulls CA` | 2036-12-21 |
+| Client, `shieldedcsv.com` | 2028-12-23 |
+
+To make a CA (ten years) and a client certificate it signs (730 days), in a
+directory outside the repository:
+
+```sh
+openssl genrsa -aes256 -out zone-ca.key 4096
+openssl req -x509 -new -key zone-ca.key -sha256 -days 3650 \
+  -subj "/CN=shieldedcsv.com Cloudflare origin pulls CA" -out zone-ca.crt
+openssl req -new -newkey rsa:4096 -nodes -keyout client.key \
+  -subj "/CN=shieldedcsv.com" -out client.csr
+printf '%s\n' basicConstraints=CA:FALSE keyUsage=digitalSignature \
+  extendedKeyUsage=clientAuth > client.ext
+openssl x509 -req -in client.csr -CA zone-ca.crt -CAkey zone-ca.key \
+  -CAcreateserial -sha256 -days 730 -extfile client.ext -out client.crt
+```
+
+**Renewing the client certificate** needs no deploy. Make a new one from the
+same CA with the last three commands and upload it as in the checklist below.
+Cloudflare uses the most recently deployed certificate; once the new one is
+active, delete the old one. Cloudflare can notify 30 and 14 days before the
+client certificate expires: enable that alert under Notifications. **An
+expired client certificate takes both names down through Cloudflare.** Caddy
+refuses the handshake of a client whose certificate does not verify, rather
+than serving it as if it had presented none. If it happens, upload a new
+certificate, or switch the Zone-level toggle off: the site then answers
+again, with every visitor counted by the edge's address.
+
+**Replacing the CA** needs both trusted for a while. The file may hold
+several certificates. Append the new CA's, deploy mainnet and staging, upload
+a client certificate from the new CA, and once it is active delete the old
+client certificate, remove the old CA from the file and deploy again. The
+deploy tests fail when a CA in use has less than a year left.
+
+### Operator checklist
+
+Before proxying either name, in this order:
+
+- Set SSL/TLS encryption to **Full (strict)**. Authenticated Origin Pulls
+  need Cloudflare to connect over TLS, so they do nothing under Off or
+  Flexible. Caddy keeps serving its publicly trusted certificate for both
+  names. Neither the site nor [global.caddy](global.caddy) configures server
+  certificates, so Caddy obtains and renews them with its defaults; behind the
+  proxy an ACME TLS-ALPN-01 challenge cannot reach it. After proxying, confirm
+  the next renewal in `journalctl -u caddy`, or move the host to a DNS-01
+  challenge.
+- Deploy this release to the host. A host without it sees every
+  visitor as a Cloudflare address once the name is proxied. To check, this
+  prints the CA's name:
+
+  ```sh
+  openssl s_client -connect ORIGIN_ADDRESS:443 -servername WALLET_HOST </dev/null 2>/dev/null |
+    grep -A1 'Acceptable client certificate CA names'
+  ```
+
+- In the Cloudflare dashboard open SSL/TLS, Origin Server, then the
+  Authenticated Origin Pulls tab. Under **Zone-level**, choose Upload
+  certificate and paste the client certificate and its private key (not the
+  CA's). Then switch the Zone-level toggle **On**. The Global toggle is a
+  different setting and not a substitute: it presents a certificate
+  that all of Cloudflare's customers share, which this CA did not sign, so
+  with it alone Caddy refuses every connection from the proxy.
+
+Also before proxying:
+
+- Add the monitor's IPv6 address to `MAINNET_MONITOR_SOURCE_IPS` beside its
+  IPv4 one, and deploy. Cloudflare answers for a proxied name over IPv6 too,
+  so a monitor host with IPv6 reaches it that way and Cloudflare names that
+  address, which `/monitor/bitcoin` must list exactly.
+- Exempt Cloudflare's ranges from the firewall limits of
+  [Flood protection](#flood-protection). Every visitor's connection then
+  arrives from a small number of Cloudflare addresses, so 40 open
+  connections and 20 new ones a second per address would throttle Cloudflare
+  itself. In `/etc/ufw/before.rules`, ahead of the two limit rules, add one
+  rule for each IPv4 range in [cloudflare-ips.txt](cloudflare-ips.txt):
+
+  ```text
+  -A ufw-before-input -s 173.245.48.0/20 -p tcp --syn -m multiport --dports 80,443 -j ACCEPT
+  ```
+
+  and in `/etc/ufw/before6.rules`, at the same place, one for each IPv6 range:
+
+  ```text
+  -A ufw6-before-input -s 2400:cb00::/32 -p tcp --syn -m multiport --dports 80,443 -j ACCEPT
+  ```
+
+  Then run `ufw reload`. The target is `ACCEPT`, not `RETURN`, which would
+  skip the rules that `ufw allow` adds. Caddy's cap of 300 requests in flight
+  per service and HTTP/1.1 at the origin stay in force behind Cloudflare.
+- Turn off Bot Fight Mode, Rocket Loader and Email Address Obfuscation:
+  they rewrite or challenge the wallet's pages and script requests.
+- Leave Pseudo IPv4 off (or Add Header only): in Overwrite mode
+  `CF-Connecting-IP` carries a made-up IPv4 address for IPv6 visitors.
+- Put no Cloudflare challenge, and no "Cache Everything" rule, on the
+  wallet's API paths. The page asks `/create`, `/welcome-retry` and the
+  node's routes with `fetch()` from an already loaded page (the app
+  registers no service worker), so a challenge there cannot be solved.
+  The pages, fonts, images and `sdk/manifest.json` are sent
+  `Cache-Control: no-cache` and hashed files `immutable`, which Cloudflare's
+  default cache honours.
+- Expect a 524 from Cloudflare for a request the origin holds past
+  Cloudflare's proxy read timeout (125 seconds in Cloudflare's current
+  documentation; it cannot be raised below Enterprise). `POST
+  /faucet/redeem` may wait up to 180 seconds for a payout and a names claim
+  up to 120; the faucet goes on paying and a retry finds the claim. The
+  node's other routes answer 503 at 60 seconds, and the web app gives up
+  on each request it makes to another service within 10.
+
+After proxying a name, check both directions:
+
+- Through Cloudflare the services see the visitor. From an address in
+  `MAINNET_MONITOR_SOURCE_IPS`, `https://WALLET_HOST/monitor/bitcoin` answers
+  the metrics. A 404 there means that the certificate, the ranges or the
+  header did not match, and every visitor is being counted by the edge's
+  address.
+- A direct request cannot name an address. From any address that is
+  neither the monitor's nor Cloudflare's, this answers 404:
+
+  ```sh
+  curl --resolve WALLET_HOST:443:ORIGIN_ADDRESS -H 'CF-Connecting-IP: MONITOR_ADDRESS' \
+    https://WALLET_HOST/monitor/bitcoin
+  ```
+
+Once both names are proxied, accept TCP 80 and 443 only from Cloudflare's
+ranges: the origin's address stays public in DNS history. First admit each
+range in [cloudflare-ips.txt](cloudflare-ips.txt) that the host can be
+reached from (the IPv4 ones, on a host with no public IPv6 web listener):
+
+```sh
+ufw allow proto tcp from 173.245.48.0/20 to ORIGIN_ADDRESS port 80,443
+```
+
+Check the site through Cloudflare, and only then delete the `ufw allow`
+rule that opens the two ports to everyone. Deleting it first, or with a
+range missing, closes the site. The exemptions for the firewall limits
+above are no substitute: they exist only where those limits were applied.
+With the general rule gone the two limit rules have nothing left to limit
+and may go too. The origin serves no HTTP/3, so UDP 443 stays closed. Leave
+SSH as it is. Update the firewall whenever the ranges file changes.
 
 ## Recovery and verification
 

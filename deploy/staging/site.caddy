@@ -3,7 +3,7 @@
 # node services, the bridge and the Lightning payout service on the wallet origin, and the faucet UI/OAuth on
 # a host of its own. The workflow puts the wallet's host name in place of
 # DEPLOY_HOST and the faucet's (FAUCET_HOST in its env) in place of
-# FAUCET_HOST.
+# FAUCET_HOST, then fills in Cloudflare's ranges and origin-pull CA (below).
 
 # The answer Caddy gives in place of its own 502, 503 or 504 when a
 # service behind either staging origin is not listening or not answering,
@@ -59,8 +59,50 @@
 	}
 }
 
+# TLS client authentication for Cloudflare's connections to this origin
+# (Authenticated Origin Pulls). The one CA trusted here signs this zone's
+# client certificate and nothing else, so a verified certificate identifies
+# the zone. A client that presents none is served as usual; one that presents
+# a certificate that does not verify fails its handshake. Server
+# certificates stay with Caddy's automatic HTTPS.
+(glass-staging-origin-pull) {
+	tls {
+		client_auth {
+			mode verify_if_given
+			trust_pool inline {
+				trust_der CLOUDFLARE_ORIGIN_CA
+			}
+		}
+	}
+}
+
+# Every upstream takes a client to be the last X-Forwarded-For element. The
+# workflow runs deploy/cloudflare_site.py on this file, which fills in
+# Cloudflare's published ranges as a pattern and turns each loopback proxy
+# line below into a pair: one for @glass_cloudflare, which sets that element
+# to CF-Connecting-IP; then the line as written, which sets it to the TCP peer
+# and ignores any forwarding header the client sent. @glass_cloudflare holds
+# when every one of its lines does: a peer inside the ranges, a client
+# certificate verified above, and a plausible address. The certificate line
+# is a `not vars` line because Caddy would join a second vars_regexp to the
+# first with OR. deploy/mainnet/README.md, "Behind Cloudflare", has the
+# rationale. This host shares ports 80 and 443 with other sites, so its origin
+# is not restricted to Cloudflare's ranges. A client connecting directly, or
+# from another customer's Worker, still cannot name another address: it has no
+# certificate of this zone's.
+#
+# Client authentication on these two names also makes Caddy refuse (421),
+# for every site it serves on port 443, a request whose Host differs from the
+# name its TLS connection asked for. A site this host serves by bare IP
+# address is refused that way too, since a client sends no name for one.
 DEPLOY_HOST {
 	import glass-staging-restarting
+	import glass-staging-origin-pull
+	@glass_cloudflare {
+		vars_regexp {http.request.remote.host} CLOUDFLARE_PEERS
+		not vars {http.request.tls.client.certificate_der_base64} ""
+		header_regexp CF-Connecting-IP ^[0-9A-Fa-f:.]+$
+	}
 	handle_path /publisher/* {
 		reverse_proxy 127.0.0.1:9480
 	}
@@ -114,6 +156,13 @@ DEPLOY_HOST {
 # under the wallet's separate origin.
 FAUCET_HOST {
 	import glass-staging-restarting
+	import glass-staging-origin-pull
+	# As on the wallet origin.
+	@glass_cloudflare {
+		vars_regexp {http.request.remote.host} CLOUDFLARE_PEERS
+		not vars {http.request.tls.client.certificate_der_base64} ""
+		header_regexp CF-Connecting-IP ^[0-9A-Fa-f:.]+$
+	}
 	header X-Robots-Tag noindex
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:9540

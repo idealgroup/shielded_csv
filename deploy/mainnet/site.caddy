@@ -53,13 +53,56 @@
 	}
 }
 
+# TLS client authentication for Cloudflare's connections to this origin
+# (Authenticated Origin Pulls). The one CA trusted here signs this zone's
+# client certificate and nothing else, so a verified certificate identifies
+# the zone. A client that presents none is served as usual; one that presents
+# a certificate that does not verify fails its handshake. Server
+# certificates stay with Caddy's automatic HTTPS.
+(glass-mainnet-origin-pull) {
+	tls {
+		client_auth {
+			mode verify_if_given
+			trust_pool inline {
+				trust_der CLOUDFLARE_ORIGIN_CA
+			}
+		}
+	}
+}
+
 # Every proxy caps its service's requests in flight, counted together over
 # all routes to that service, since each one in flight holds memory in Caddy.
 #
 # Only the wallet origin serves the wallet, SDK and node. Never expose the
 # welcome listener, Core RPC, LND or any payout administration interface.
+#
+# Every upstream takes a client to be the last X-Forwarded-For element.
+# render.py turns each loopback proxy below into a pair under one cap: one
+# for @glass_cloudflare, which sets that element to CF-Connecting-IP, then the
+# proxy as written, which sets it to the TCP peer and ignores any forwarding
+# header the client sent. @glass_cloudflare holds when every one of its lines
+# does: a peer inside Cloudflare's published ranges (cloudflare-ips.txt,
+# rendered as a pattern), a verified client certificate on the connection, and
+# a plausible address. The ranges alone prove nothing, since every Cloudflare
+# customer can connect from them. The certificate line reads the certificate
+# itself, which is empty when none was presented; the fingerprint is then the
+# hash of nothing, not empty. It is a `not vars` line because Caddy would join
+# a second vars_regexp to the first with OR. Until the names are proxied
+# through Cloudflare every request takes the plain proxy. Caddy's
+# trusted_proxies, as a server option or on the proxy, would append the
+# Cloudflare peer after the visitor's address, where the upstreams read it.
+# The peer is matched by a pattern on its address, not remote_ip, which
+# answers 425 to every HTTP/3 early-data request before its handshake ends:
+# this host serves HTTP/1.1 only, but the staging site shares the mechanism
+# and may serve HTTP/3. See README.md, "Behind Cloudflare".
 WALLET_HOST {
 	import glass-mainnet-restarting
+	import glass-mainnet-origin-pull
+	@glass_cloudflare {
+		vars_regexp {http.request.remote.host} CLOUDFLARE_PEERS
+		not vars {http.request.tls.client.certificate_der_base64} ""
+		header_regexp CF-Connecting-IP ^[0-9A-Fa-f:.]+$
+	}
 	handle_path /publisher/* {
 		reverse_proxy 127.0.0.3:9480 {
 			unhealthy_request_count 300
@@ -96,14 +139,28 @@ WALLET_HOST {
 		}
 	}
 	# Read-only Bitcoin metrics (bitcoin-metrics.py) for the external
-	# monitor, served to its addresses only (MAINNET_MONITOR_SOURCE_IPS);
-	# every other request under /monitor/ is not found.
+	# monitor, served to its addresses only (MAINNET_MONITOR_SOURCE_IPS):
+	# connecting directly, or through this zone's Cloudflare proxy, which
+	# names it in CF-Connecting-IP. Every other request under /monitor/ is
+	# not found.
 	handle /monitor/* {
 		@monitor {
 			path /monitor/bitcoin
 			remote_ip MONITOR_SOURCE_IPS
 		}
+		@monitor_cloudflare {
+			path /monitor/bitcoin
+			vars_regexp {http.request.remote.host} CLOUDFLARE_PEERS
+			not vars {http.request.tls.client.certificate_der_base64} ""
+			MONITOR_CLOUDFLARE_HEADERS
+		}
 		handle @monitor {
+			rewrite * /metrics
+			reverse_proxy 127.0.0.3:9580 {
+				unhealthy_request_count 300
+			}
+		}
+		handle @monitor_cloudflare {
 			rewrite * /metrics
 			reverse_proxy 127.0.0.3:9580 {
 				unhealthy_request_count 300
@@ -123,6 +180,13 @@ WALLET_HOST {
 
 FAUCET_HOST {
 	import glass-mainnet-restarting
+	import glass-mainnet-origin-pull
+	# As on the wallet origin.
+	@glass_cloudflare {
+		vars_regexp {http.request.remote.host} CLOUDFLARE_PEERS
+		not vars {http.request.tls.client.certificate_der_base64} ""
+		header_regexp CF-Connecting-IP ^[0-9A-Fa-f:.]+$
+	}
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.3:9540 {
 			unhealthy_request_count 300

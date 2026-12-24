@@ -178,6 +178,7 @@ jobs:
           [[ "$STAGING_VALIDATOR_SERVICE_KEY" =~ ^[0-9a-fA-F]{98}$ ]] || exit 1
           sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" -e "s#STAGING_VALIDATOR_SERVICE_KEY#$STAGING_VALIDATOR_SERVICE_KEY#g" \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy
+          python3 deploy/cloudflare_site.py deploy/staging/site.caddy
           python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json "${GITHUB_SHA::7}"
 
       - name: Verify the candidate staging identity

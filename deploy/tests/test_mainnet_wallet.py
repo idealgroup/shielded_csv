@@ -1,5 +1,6 @@
 """The public build and its wallet-facing policy, without keys or live services."""
 from datetime import date, timedelta
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,125 @@ class PublicWallet(unittest.TestCase):
         self.assertIn('respond "Not found" 404', monitor)
         self.assertNotIn("8332", self.site)
 
+    def site_blocks(self):
+        """The wallet and faucet site blocks, without comments."""
+        site = re.sub(r"(?m)^\s*#.*\n", "", self.site)
+        return {host: site.split(host + " {\n", 1)[1].split("\n}\n", 1)[0]
+                for host in (ENV["MAINNET_WALLET_HOST"], ENV["MAINNET_FAUCET_HOST"])}
+
+    def test_cloudflare_names_the_client_to_every_upstream_and_nothing_else_does(self):
+        # A peer in Cloudflare's ranges with this zone's client certificate
+        # and a plausible CF-Connecting-IP gets that address as the last
+        # X-Forwarded-For element; any other
+        # request takes the plain proxy, which sets it to the TCP peer.
+        # Both have the same options, so the cap on requests in flight.
+        # No global option and no other forwarding header is trusted.
+        matcher = ("\timport glass-mainnet-restarting\n"
+                   "\timport glass-mainnet-origin-pull\n"
+                   "\t@glass_cloudflare {\n"
+                   "\t\tvars_regexp {http.request.remote.host} ^(?:")
+        for mode in ("providers", "deferred"):
+            with self.subTest(mode=mode):
+                self.build(MAINNET_WITHDRAWALS=mode)
+                for host, block in self.site_blocks().items():
+                    self.assertTrue(block.startswith(matcher), host)
+                    self.assertEqual(block.count("@glass_cloudflare {"), 1, host)
+                    self.assertIn('\t\tnot vars {http.request.tls.client.certificate_der_base64} ""\n'
+                                  "\t\theader_regexp CF-Connecting-IP ^[0-9A-Fa-f:.]+$\n\t}\n", block)
+                    lines = block.splitlines()
+                    proxies = [i for i, line in enumerate(lines) if line.strip().startswith("reverse_proxy")]
+                    self.assertTrue(proxies, host)
+                    for first, plain in zip(proxies[::2], proxies[1::2]):
+                        upstream = lines[plain].strip().removeprefix("reverse_proxy ").removesuffix(" {")
+                        self.assertRegex(upstream, r"^127\.0\.0\.3:[0-9]+$")
+                        indent = lines[plain][:len(lines[plain]) - len(lines[plain].lstrip())]
+                        self.assertEqual(lines[first:plain], [
+                            f"{indent}reverse_proxy @glass_cloudflare {upstream} {{",
+                            f"{indent}\tunhealthy_request_count 300",
+                            f"{indent}\theader_up X-Forwarded-For {{http.request.header.CF-Connecting-IP}}",
+                            f"{indent}}}"])
+                        self.assertEqual(lines[plain + 1:plain + 3],
+                                         [f"{indent}\tunhealthy_request_count 300", f"{indent}}}"])
+                    self.assertEqual(len(proxies) % 2, 0)
+                    self.assertEqual(block.count("header_up"), len(proxies) // 2)
+                    for word in ("trusted_proxies", "client_ip", "X-Real-IP", "Forwarded ",
+                                 "{http.request.header.X-Forwarded-For}", "servers"):
+                        self.assertNotIn(word, block, host)
+                wallet = self.site_blocks()[ENV["MAINNET_WALLET_HOST"]]
+                routes = "payout-routes.caddy" if mode == "providers" else "deferred-routes.caddy"
+                ports = re.findall(r"reverse_proxy (127\.0\.0\.3:[0-9]+)", (PUBLIC / routes).read_text())
+                for port in ports:
+                    self.assertIn(f"reverse_proxy @glass_cloudflare {port} {{", wallet)
+
+    def test_cloudflare_pattern_matches_exactly_the_published_ranges(self):
+        self.build()
+        source = (PUBLIC / "cloudflare-ips.txt").read_text()
+        for url in ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"):
+            self.assertIn(url, source)
+        self.assertRegex(source, r"Fetched \d{4}-\d{2}-\d{2}")
+        ranges = [ipaddress.ip_network(line) for line in source.splitlines()
+                  if line and not line.startswith("#")]
+        self.assertEqual({network.version for network in ranges}, {4, 6})
+        patterns = set(re.findall(r"vars_regexp \{http\.request\.remote\.host\} (\S+)\n", self.site))
+        self.assertEqual(len(patterns), 1)
+        (pattern,) = patterns
+        # The Caddyfile reads a backslash, a brace or a '#' in a token.
+        self.assertFalse(set(pattern) & set("\\{}#\"`"), pattern)
+        self.assertEqual(self.site.count(pattern), 3)  # both sites and the monitor's rule
+        peer = re.compile(pattern)
+        for network in ranges:
+            first, last = network.network_address, network.broadcast_address
+            for address in (first, first + 1, last - 1, last, first + network.num_addresses // 2):
+                self.assertTrue(peer.match(str(address)), address)
+            for address in (first - 1, last + 1):
+                if not any(address in other for other in ranges):
+                    self.assertFalse(peer.match(str(address)), address)
+        for address in ("127.0.0.1", "127.0.0.3", "::1", "10.0.0.1", "192.168.1.1", "172.16.0.1",
+                        "fe80::1", "192.0.2.7", "2001:db8::7", "::ffff:104.16.0.1", "", "104.16.0.1, 1.2.3.4",
+                        "x104.16.0.1", "104.16.0.1x", "2606:4700:", "2606:47001::1"):
+            self.assertFalse(peer.match(address), address)
+
+    def test_cloudflare_ranges_are_public_and_well_formed(self):
+        original = (PUBLIC / "cloudflare-ips.txt").read_text()
+        for bad in ["127.0.0.0/8\n2606:4700::/32\n", "10.0.0.0/8\n2606:4700::/32\n",
+                    "104.16.0.0/13\n", "104.16.0.0/13\n::/0\n", "104.16.0.0/13\nnot-a-range\n",
+                    "0.0.0.0/0\n2606:4700::/32\n", "104.16.0.0/13\n2606:0::/32\n"]:
+            with self.subTest(ranges=bad):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                deploy = Path(temp.name) / "deploy"
+                shutil.copytree(DEPLOY, deploy, ignore=shutil.ignore_patterns("tests"))
+                (deploy / "mainnet/cloudflare-ips.txt").write_text(bad)
+                shutil.copyfile(self.local, self.network)
+                result = subprocess.run([sys.executable, deploy / "mainnet/render.py", self.stage,
+                                         self.network, "ae03bf1"], env={**os.environ, **ENV},
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, bad)
+                self.assertIn("cloudflare-ips.txt", result.stderr)
+        self.assertEqual((PUBLIC / "cloudflare-ips.txt").read_text(), original)
+
+    def test_monitor_through_cloudflare_is_matched_by_its_own_address(self):
+        self.build()
+        wallet = self.site_blocks()[ENV["MAINNET_WALLET_HOST"]]
+        monitor = wallet.split("@monitor_cloudflare {\n", 1)[1].split("\n\t\t}", 1)[0]
+        self.assertEqual([line.strip() for line in monitor.splitlines() if "vars_regexp" not in line],
+                         ["path /monitor/bitcoin",
+                          'not vars {http.request.tls.client.certificate_der_base64} ""', "header CF-Connecting-IP 192.0.2.7",
+                          "header CF-Connecting-IP 2001:db8::7"])
+        self.assertIn("vars_regexp {http.request.remote.host} ^(?:", monitor)
+        self.assertIn("\t\thandle @monitor_cloudflare {\n\t\t\trewrite * /metrics\n", wallet)
+        # Small networks are listed address by address; a wider one is
+        # matched on direct connections only.
+        self.build(MAINNET_MONITOR_SOURCE_IPS="192.0.2.0/30 2001:db8::/64")
+        monitor = self.site.split("@monitor_cloudflare {\n", 1)[1].split("\n\t\t}", 1)[0]
+        self.assertEqual(re.findall(r"header CF-Connecting-IP (\S+)", monitor),
+                         ["192.0.2.0", "192.0.2.1", "192.0.2.2", "192.0.2.3"])
+        self.assertIn("remote_ip 192.0.2.0/30 2001:db8::/64\n", self.site)
+        # A monitor inside Cloudflare's ranges would be a Cloudflare peer.
+        for sources in ["104.16.0.1", "192.0.2.7 2606:4700::1", "2001:db8::/64", "104.0.0.0/8"]:
+            with self.subTest(sources=sources):
+                self.build(valid=False, MAINNET_MONITOR_SOURCE_IPS=sources)
+
     def test_metrics_sources_are_required_and_never_everyone(self):
         for sources in ["", "staging.example", "0.0.0.0/0", "192.0.2.7 ::/0", "192.0.2.7/33"]:
             with self.subTest(sources=sources):
@@ -200,11 +320,11 @@ class PublicWallet(unittest.TestCase):
         self.assertIn("path /monitor/bitcoin", self.site)
 
     def test_every_proxy_caps_its_requests_in_flight(self):
-        for mode, proxies in [("deferred", 12), ("providers", 16)]:
+        for mode, proxies in [("deferred", 26), ("providers", 34)]:
             with self.subTest(mode=mode):
                 self.build(MAINNET_WITHDRAWALS=mode)
-                capped = re.findall(r"(?m)^(\t+)reverse_proxy 127\.0\.0\.3:\d+ \{\n"
-                                    r"\1\tunhealthy_request_count 300\n\1\}$", self.site)
+                capped = re.findall(r"(?m)^(\t+)reverse_proxy (?:@glass_cloudflare )?127\.0\.0\.3:\d+ \{\n"
+                                    r"\1\tunhealthy_request_count 300\n(?:\1\theader_up .*\n)?\1\}$", self.site)
                 self.assertEqual(len(capped), proxies)
                 self.assertEqual(self.site.count("reverse_proxy "), proxies)
         # Staging shares the answer, not the cap.
@@ -224,7 +344,8 @@ class PublicWallet(unittest.TestCase):
         self.assertNotIn("9570", self.site)
         self.assertNotIn("8332", self.site)
         for path in ["bridge", "lightning"]:
-            self.assertRegex(self.site, rf"handle /{path}/status \{{\s+reverse_proxy 127\.0\.0\.3:9561")
+            self.assertRegex(self.site, rf"handle /{path}/status \{{\n\t\treverse_proxy @glass_cloudflare "
+                                        rf"127\.0\.0\.3:9561 \{{\n.*\n.*\n\t\t\}}\n\t\treverse_proxy 127\.0\.0\.3:9561 \{{\n")
         for route in ["bridge/gated-claims", "bridge/tokens/check", "lightning/payouts/*", "lightning/fee-quote"]:
             self.assertIn("/" + route, self.site)
         self.assertNotIn("node-mainnet.env", (PUBLIC / "glass-mainnet-faucet.service").read_text())

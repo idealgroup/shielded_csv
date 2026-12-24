@@ -9,6 +9,7 @@ from textwrap import indent
 
 DEPLOY = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(DEPLOY))
+import cloudflare_site  # noqa: E402
 import node_config  # noqa: E402
 
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -36,12 +37,33 @@ def monitor_sources():
     return " ".join(str(network) for network in networks)
 
 
+def monitor_header_addresses(sources, cloudflare):
+    """The monitor's addresses as Cloudflare names a visitor in
+    CF-Connecting-IP: each listed address, and every address of a listed
+    network of at most 256. A wider network is matched on direct
+    connections only."""
+    networks = [ipaddress.ip_network(source) for source in sources.split()]
+    if any(network.overlaps(range_) for network in networks for range_ in cloudflare
+           if network.version == range_.version):
+        raise SystemExit("MAINNET_MONITOR_SOURCE_IPS must not overlap Cloudflare's ranges")
+    addresses = [str(address) for network in networks if network.num_addresses <= 256
+                 for address in (network if network.num_addresses == 1 else
+                                 [network.network_address + i for i in range(network.num_addresses)])]
+    if not addresses:
+        raise SystemExit("MAINNET_MONITOR_SOURCE_IPS needs an address or a network of at most 256")
+    return addresses
+
+
 def render(out, network, build):
     host = required("WALLET_HOST", HOST)
     faucet = required("FAUCET_HOST", HOST)
     withdrawals = required("WITHDRAWALS", r"providers|deferred")
     validator = required("VALIDATOR_SERVICE_KEY", r"[a-fA-F0-9]{98}").lower()
     sources = monitor_sources()
+    cloudflare = cloudflare_site.cloudflare_ranges()
+    origin_ca = cloudflare_site.origin_ca()
+    monitor_headers = "".join(f"\t\t\theader CF-Connecting-IP {address}\n"
+                              for address in monitor_header_addresses(sources, cloudflare))
     height = required("SCAN_START_HEIGHT", r"[1-9][0-9]{0,9}")
     clients = {name: required(name, r"[A-Za-z0-9._~-]{1,256}") for name in
                ("GITHUB_CLIENT_ID", "X_CLIENT_ID")}
@@ -65,12 +87,14 @@ def render(out, network, build):
     text = re.sub(r'"(GITHUB_CLIENT_ID|X_CLIENT_ID)"', lambda m: '"' + clients[m[1]] + '"', text)
     config.write_text(text, encoding="utf-8")
     site = (DEPLOY / "mainnet/site.caddy").read_text(encoding="utf-8")
-    site = site.replace("MONITOR_SOURCE_IPS", sources)
+    site = site.replace("remote_ip MONITOR_SOURCE_IPS", "remote_ip " + sources)
+    site = site.replace("\t\t\tMONITOR_CLOUDFLARE_HEADERS\n", monitor_headers)
     # Bind the choice to the approved archive while keeping the very same
     # wallet, SDK, discovery endpoints and network in either release.
     snippet = "deferred-routes.caddy" if withdrawals == "deferred" else "payout-routes.caddy"
     routes = (DEPLOY / "mainnet" / snippet).read_text(encoding="utf-8")
     site = f"# withdrawals={withdrawals}\n" + site.replace("\tPAYOUT_ROUTES\n", indent(routes, "\t"))
+    site = cloudflare_site.behind_cloudflare(site, cloudflare, origin_ca)
     (out / "site.caddy").write_text(site.replace("WALLET_HOST", host).replace("FAUCET_HOST", faucet),
                                     encoding="utf-8")
     subprocess.run([sys.executable, DEPLOY / "staging/network-json.py", "--mainnet", host, faucet,
