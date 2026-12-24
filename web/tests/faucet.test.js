@@ -335,7 +335,8 @@ test("an account turned away for too little activity is told so, with no thresho
 test("a GitHub account turned away for too little activity is told what counts", () => {
   const readFaucetOutcome = outcomeReader();
   const github = "This GitHub account shows too little public activity: the faucet counts repositories, issues, "
-    + "pull requests and reviews, not commits. Sign in with an account you actively use";
+    + "pull requests and reviews, not commits, overall and in the year before its cutoff date. "
+    + "Sign in with an account you actively use";
   assert.deepEqual({ ...readFaucetOutcome("?faucet=inactive&provider=github") }, {
     state: "failed",
     note: github,

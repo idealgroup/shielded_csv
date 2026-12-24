@@ -235,6 +235,11 @@ client_id = "GITHUB_CLIENT_ID"
 # bulk. Commits never count: their dates can be set at will. Names
 # sign-ins are not held to it.
 min_prior_contributions = 10
+# And at least this many of the same kinds in the 365 days before
+# created_before (counted in the same query): turns away aged accounts with
+# old activity that lay dormant, the kind bought in bulk. That year is over
+# before the campaign, so this refuses an account, never delays it.
+min_recent_contributions = 1
 
 [faucet.x]
 client_id = "X_CLIENT_ID"

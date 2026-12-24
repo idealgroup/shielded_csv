@@ -282,12 +282,13 @@ export function tooNew(before) {
 
 // A GitHub account turned away for too little activity: the faucet counts
 // repositories, issues, pull requests and reviews made before its cutoff,
-// never commits. X's wording (OUTCOMES.inactive) is the default for any
-// other provider, or none given.
+// never commits, and may ask for some in the year before it. X's wording
+// (OUTCOMES.inactive) is the default for any other provider, or none given.
 export function tooQuiet(provider) {
   if (provider !== "github") return OUTCOMES.inactive;
   return "This GitHub account shows too little public activity: the faucet counts repositories, issues, "
-    + "pull requests and reviews, not commits. Sign in with an account you actively use";
+    + "pull requests and reviews, not commits, overall and in the year before its cutoff date. "
+    + "Sign in with an account you actively use";
 }
 
 export function readFaucetOutcome(search) {
