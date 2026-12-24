@@ -282,7 +282,8 @@ struct Enrolled {
 }
 
 /// The accounts enrolled in the campaign, each by its nullifier. This is
-/// all the faucet keeps about who signed in.
+/// all the faucet stores about who signed in; its log has a sign-in record,
+/// which names the account by its id at the provider.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issued {
     accounts: HashMap<String, Enrolled>,

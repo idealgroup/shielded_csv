@@ -400,8 +400,9 @@ impl Caller {
         peer.map_or(Self::UNKNOWN, |peer| Self::at(Self::address(peer, headers)))
     }
 
-    /// The address a request from `peer` with `headers` came from, whole.
-    pub(crate) fn address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    /// The address a request from `peer` with `headers` came from, whole,
+    /// for a service that records it rather than budgets by it.
+    pub fn address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         let peer = peer.ip().to_canonical();
         let forwarded = || {
             let last = headers.get_all("x-forwarded-for").iter().next_back()?;

@@ -4877,7 +4877,8 @@ for the wallet's side):
 - **Joining** turns evidence of an account into a *nullifier*:
   `HMAC-SHA256(token secret, provider, account id)`. The OAuth logins
   below end here, and any other proof of an account would. The account id is
-  used for this and kept nowhere.
+  used for this and stored nowhere; a campaign sign-in's record logs it
+  (below).
 - The **issuer** knows nullifiers and token requests, not how a nullifier was
   earned. It records, against the nullifier, the day of the sign-in and the
   SHA-256 of the wallet's token requests
@@ -5014,8 +5015,9 @@ their files are deleted, so a sign-in or claim that began before midnight
 writes nothing afterwards. The deletion counts as done only once it has
 run to its end, so one cut short (the request that began it went away
 while it waited) is finished by the next tick or request. Without the secret the nullifiers
-cannot be tested against an account id, so nothing is left that says who
-enrolled, and no token verifies. The faucet keeps running: welcomes are
+cannot be tested against an account id, so nothing the faucet stores says who
+enrolled (its log's sign-in records still do, for as long as the host keeps
+the log), and no token verifies. The faucet keeps running: welcomes are
 still paid from what is left of their budget, and proofs of payouts already
 made are still delivered and recovered.
 
@@ -5048,7 +5050,9 @@ naming yesterday would be signed today's token along with the first, a day's
 amount more than a sign-in today is owed, so it starts no login
 (`?faucet=request`). The faucet keeps
 each login under way in memory
-(its `state`, the token requests and the PKCE verifier; ten minutes, at most
+(its `state`, the token requests, the PKCE verifier and, for the sign-in
+record below, when and from which address it was started and two
+fingerprints of the browser; ten minutes, at most
 10 000, a new one beyond that dropping the oldest, so a flood of logins cuts
 others short rather than locking everyone out) and sets the `state` as an
 HTTP-only `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https.
@@ -5106,7 +5110,7 @@ age, cannot be met by waiting: an account made once the campaign is known
 is never paid. It does not stop someone who already holds many older
 accounts, or buys them. The faucet offers only providers whose user info
 carries the date. The date is used for this check and kept nowhere but in
-the sign-in record (below), to the month.
+the sign-in record (below), as a day.
 
 **Account activity.** With `min_followers` or `min_posts` in `[faucet.x]`,
 an X account that has passed the age check must also show at least that
@@ -5163,11 +5167,12 @@ or without `created_before`, are configuration errors. Like the cutoff, the
 minimums apply to campaign sign-ins only, not to names sign-ins, and the
 counts are kept nowhere but in the sign-in record.
 
-**Sign-in record.** So that an operator can tell how many past sign-ins a
-stricter gate would have refused, every campaign sign-in the provider
+**Sign-in record.** So that an operator can tell a farm from real users,
+block the network it comes from and see how many past sign-ins a stricter
+gate would have refused, every campaign sign-in the provider
 verified and the gate answered (past it, or turned away as `inactive` or
 `young`) is logged as one line, `faucet: sign-in record provider=<github|x>
-outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM|->`
+outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM-DD|->`
 followed by the numbers the provider's gate reads, `prior_contributions=`
 and `recent_contributions=` (those of the year before the cutoff) for GitHub
 and `followers=` and `posts=` for X, each `-` where it was not read. `new`
@@ -5179,10 +5184,41 @@ its enrolment record could not be written, which is still logged
 minimums set or not, but asks GitHub for contributions, always both counts,
 only when `min_prior_contributions` or `min_recent_contributions` is set and
 the answer can matter (above), so a GitHub sign-in of an account already
-enrolled logs `prior_contributions=- recent_contributions=-`. The line names
-no account: no id, handle, display name, token, wallet or client address,
-and the creation date only to the month, so a log reader learns the shape of
-the sign-ins, not who made them. The same counts are bucketed in memory
+enrolled logs `prior_contributions=- recent_contributions=-`.
+
+Next come other facts the same user-info answer gives, which no minimum
+reads and whose absence (`-`) fails nothing. For GitHub: `updated=` (the day
+the account last changed), `followers=`, `following=`, `repos=` and `gists=`
+(public ones), and `profile=`, the public profile fields that are not blank,
+as letters in this order: `n` name, `c` company, `w` blog, `l` location, `e`
+email, `b` bio, `t` X username, or `none`. For X: `following=`, `listed=` and
+`likes=`. A provider's line has only its own keys.
+
+Last comes where the sign-in came from. `addr=` is the client's address at
+the callback, `net=` its network (an IPv4 `/24`, an IPv6 `/48`) and
+`start_net=` the network the login was started from, so a login that changes
+networks midway shows. The address is the last one in `X-Forwarded-For` when
+the peer is on loopback, as behind the deployment's Caddy, and otherwise the
+peer's own. `agent=` and `lang=` fingerprint the browser that started the
+login: the first 8 hex digits of the SHA-256 of `agent:` followed at once by
+its `User-Agent`, and of `lang:` followed by its `Accept-Language`, `-`
+without the header. They have no key, so they compare across restarts and an
+operator can compute one for a header they suspect; the headers are neither
+kept nor logged, though anyone can test a guess at one. `secs=` is the whole
+seconds from the login's start to its callback, and `id=` the account's
+numeric id at the provider (`-` for an id that is not a number of at most 20
+digits), so an operator can look up a farm's accounts there and report or
+exclude them.
+
+The line names the account by that id alone: no handle or display name, and
+no token or wallet. With `new=true` it says which account enrolled and from
+which address, which the stored enrolment records do not (they hold only
+nullifiers); it says nothing of claims, whose tokens are blind. The id and
+the client's address are kept on the faucet's host for as long as its log
+is; a names sign-in logs no such line. How an operator reads
+the records is in the [mainnet guide](../deploy/mainnet/README.md#sign-in-records).
+
+The gate's numbers, and nothing else of the record, are bucketed in memory
 under `/status`'s `sign_ins.providers.<provider>.activity`, separately for
 sign-ins past the gate and those turned away as `inactive`, so the monitor
 and the public see the distribution without the logs ([HTTP

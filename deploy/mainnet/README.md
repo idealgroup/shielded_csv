@@ -903,6 +903,45 @@ systemctl show caddy -p Restart -p MemoryMax -p NRestarts
 systemctl cat caddy
 ```
 
+## Sign-in records
+
+The faucet logs one `faucet: sign-in record` line for each campaign sign-in
+its gate answered: the outcome, the day the account was made, the counts its
+provider gives, and where the sign-in came from
+([every key](../../docs/wallet.md#faucet)). **It holds client addresses
+and each account's numeric id at its provider** (no handle or display name):
+they stay on this host, in journald, for as long as the
+journal keeps them. Treat an export of the journal accordingly.
+
+[The site](site.caddy) proxies `/faucet/*` on both hosts to the faucet on
+loopback, so the login and the callback both arrive with Caddy's
+`X-Forwarded-For`. [global.caddy](global.caddy) sets no `trusted_proxies`, so
+Caddy discards a value the client sent and writes the address it accepted the
+connection from. Neither file turns on an access log, so these records are
+the only trace of where a sign-in came from. With another proxy in front of
+Caddy, every record would carry that proxy's address until Caddy is told to
+trust it (`trusted_proxies`).
+
+Sign-ins of the last six hours by network, then by browser fingerprint:
+
+```sh
+journalctl -u glass-mainnet-faucet --since "-6h" -o cat | grep -F 'sign-in record' | grep -o ' net=[^ ]*' | sort | uniq -c | sort -rn | head
+journalctl -u glass-mainnet-faucet --since "-6h" -o cat | grep -F 'sign-in record' | grep -o ' agent=[^ ]* lang=[^ ]*' | sort | uniq -c | sort -rn | head
+```
+
+Add `grep -F 'new=true'` to count only the sign-ins that enrolled an account.
+`net` is a range a firewall rule takes as it is; many real users can share
+one (a mobile carrier, a VPN), so look at its records before blocking it.
+
+`agent` is the first 8 hex digits of the SHA-256 of `agent:` and the
+`User-Agent`, and `lang` that of `lang:` and the `Accept-Language`. For a
+candidate header:
+
+```sh
+printf 'agent:%s' "$USER_AGENT" | sha256sum | cut -c1-8
+printf 'lang:%s' "$ACCEPT_LANGUAGE" | sha256sum | cut -c1-8
+```
+
 ## Recovery and verification
 
 The node lives under `/var/lib/glasscoins/node-mainnet`, including its
