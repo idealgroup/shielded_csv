@@ -122,13 +122,69 @@ class SelfUnavailable(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Holding(SelfUnavailable):
+    """A service that answers /hold only once released."""
+    def do_GET(self):
+        if self.path == '/hold':
+            self.server.held.release()
+            self.server.released.wait(20)
+        super().do_GET()
+
+
+class FloodProtection(unittest.TestCase):
+    def test_the_drop_in_restarts_and_bounds_caddy(self):
+        lines = [line for line in (MAINNET / 'caddy-guard.conf').read_text().splitlines()
+                 if line and not line.startswith('#')]
+        self.assertEqual(lines, ['[Unit]', 'StartLimitIntervalSec=0', '[Service]', 'Restart=on-failure',
+                                 'RestartSec=2s', 'MemoryMax=8G', 'MemorySwapMax=0', 'OOMScoreAdjust=500',
+                                 'Environment=GOMEMLIMIT=6GiB'])
+
+    def test_the_global_options_are_one_block(self):
+        lines = [line.strip() for line in (MAINNET / 'global.caddy').read_text().splitlines()
+                 if not line.startswith('#')]
+        self.assertEqual(lines, ['{', 'servers {', 'protocols h1', 'max_header_size 16kb', 'timeouts {',
+                                 'read_header 10s', 'read_body 2m', 'write_idle 15s', 'idle 60s', '}', '}', '}'])
+
+    @unittest.skipUnless(CADDY, 'needs a Caddy binary (CADDY_BIN)')
+    def test_caddy_loads_the_host_layout_and_the_staged_pair(self):
+        maintenance = 'wallet.test, faucet.test {\n\trespond "Maintenance" 503\n}\n'
+        for name, site in (('deferred', render('deferred')), ('providers', render('providers')),
+                           ('maintenance', maintenance)):
+            with self.subTest(site=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                conf = root / 'conf.d'
+                conf.mkdir()
+                shutil.copy(MAINNET / 'global.caddy', conf / '00-glass-mainnet-global.caddy')
+                (conf / 'glass-mainnet.caddy').write_text(site)
+                (root / 'Caddyfile').write_text(f'import {conf}/*.caddy\n')
+                # As the installer checks the staged pair.
+                (root / 'pair').write_text(f'import {conf}/00-glass-mainnet-global.caddy\n'
+                                           f'import {conf}/glass-mainnet.caddy\n')
+                env = dict(os.environ, HOME=temporary, XDG_DATA_HOME=temporary, XDG_CONFIG_HOME=temporary)
+                for file in ('Caddyfile', 'pair'):
+                    def caddy(command):
+                        result = subprocess.run([CADDY, command, '--adapter', 'caddyfile', '--config', root / file],
+                                                env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        return result.stdout
+                    caddy('validate')
+                    servers = json.loads(caddy('adapt'))['apps']['http']['servers']
+                    self.assertTrue(servers)
+                    for server in servers.values():
+                        self.assertEqual(server['protocols'], ['h1'])
+                        self.assertEqual(server['max_header_bytes'], 16000)
+                        self.assertEqual({key: server[key] // 10**9 for key in server if 'timeout' in key},
+                                         {'read_header_timeout': 10, 'read_timeout': 120, 'write_idle_timeout': 15,
+                                          'idle_timeout': 60})
+
+
 @unittest.skipUnless(CADDY, 'needs a Caddy binary (CADDY_BIN)')
 class RestartingWithCaddy(unittest.TestCase):
-    def serve(self, site):
+    def serve(self, site, handler=SelfUnavailable):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        app = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SelfUnavailable)
+        app = self.app = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         threading.Thread(target=app.serve_forever, daemon=True).start()
         self.addCleanup(app.server_close)
         self.addCleanup(app.shutdown)
@@ -218,6 +274,22 @@ class RestartingWithCaddy(unittest.TestCase):
         self.assert_own_answer('faucet.test', '/assets/app.js', 503, '{"error":"unavailable"}')
         self.assert_own_answer('wallet.test', '/monitor/other', 404, 'Not found')
         self.assert_own_answer('faucet.test', '/publisher/status', 404, 'Not found')
+
+    def test_a_service_at_its_cap_gets_the_answer(self):
+        # Two requests in place of 300, counted over both origins.
+        self.serve(render('deferred').replace('unhealthy_request_count 300', 'unhealthy_request_count 2'), Holding)
+        self.app.held, self.app.released = threading.Semaphore(0), threading.Event()
+        self.addCleanup(self.app.released.set)
+        held = [threading.Thread(target=self.ask, args=('wallet.test', '/hold')) for _ in range(2)]
+        for thread in held:
+            thread.start()
+            self.assertTrue(self.app.held.acquire(timeout=20))
+        self.assert_restarting('wallet.test', '/')
+        self.assert_restarting('faucet.test', '/assets/app.js')
+        self.app.released.set()
+        for thread in held:
+            thread.join(20)
+        self.assert_own_answer('wallet.test', '/', 503, '{"error":"unavailable"}')
 
     def test_the_provider_site(self):
         self.serve(render('providers'))

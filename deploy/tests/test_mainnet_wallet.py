@@ -127,7 +127,7 @@ class PublicWallet(unittest.TestCase):
         monitor = wallet_site.split("handle /monitor/* {", 1)[1].split("\n\t}", 1)[0]
         self.assertIn("path /monitor/bitcoin\n", monitor)
         self.assertIn("remote_ip 192.0.2.7/32 2001:db8::7/128\n", monitor)
-        self.assertIn("reverse_proxy 127.0.0.3:9580\n", monitor)
+        self.assertIn("reverse_proxy 127.0.0.3:9580 {\n", monitor)
         self.assertIn('respond "Not found" 404', monitor)
         self.assertNotIn("8332", self.site)
 
@@ -198,6 +198,17 @@ class PublicWallet(unittest.TestCase):
         self.assertIn('respond `{"withdrawals":"deferred"}` 200', self.site)
         self.assertTrue(self.site.startswith("# withdrawals=deferred\n"))
         self.assertIn("path /monitor/bitcoin", self.site)
+
+    def test_every_proxy_caps_its_requests_in_flight(self):
+        for mode, proxies in [("deferred", 12), ("providers", 16)]:
+            with self.subTest(mode=mode):
+                self.build(MAINNET_WITHDRAWALS=mode)
+                capped = re.findall(r"(?m)^(\t+)reverse_proxy 127\.0\.0\.3:\d+ \{\n"
+                                    r"\1\tunhealthy_request_count 300\n\1\}$", self.site)
+                self.assertEqual(len(capped), proxies)
+                self.assertEqual(self.site.count("reverse_proxy "), proxies)
+        # Staging shares the answer, not the cap.
+        self.assertNotIn("unhealthy_request_count", (DEPLOY / "staging/site.caddy").read_text())
 
     def test_requires_explicit_withdrawal_mode(self):
         for mode in [None, "", "unknown"]:

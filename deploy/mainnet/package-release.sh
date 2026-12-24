@@ -4,7 +4,7 @@ mkdir "$INPUTS/release"
 cp web/client/network.json web/dist/morps-keys.bin "$INPUTS/"
 cp "$INPUTS"/{glass,app.tar.gz,glass_coins_mainnet.toml,site.caddy,network-id} \
   deploy/{install-mainnet-node.sh,glasscoins-node-mainnet.service,keep-sdk-builds.sh,morps-release.py,node_config.py,check-validator-key.py} \
-  deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py,bitcoin-metrics.py,ingress.sh,ingress-state.py} "$INPUTS/release/"
+  deploy/mainnet/{*.service,*.timer,payouts.mjs,identity.py,check-publisher-key.py,check-faucet-records.py,check-discovery.py,bitcoin-metrics.py,ingress.sh,ingress-state.py,global.caddy,caddy-guard.conf} "$INPUTS/release/"
 if [[ "$ACCELERATED_X86" == true ]]; then
   cat deploy/mainnet/require-pclmulqdq.sh deploy/install-mainnet-node.sh > "$INPUTS/release/install-mainnet-node.sh"
 fi

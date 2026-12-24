@@ -328,7 +328,9 @@ before installation. Approvals name the mode `true`, `false` or `web`.
 For first start and cutover it waits for external
 acceptance within the same session. Keep the reviewed receiver in sync
 with the build
-(including `ingress.sh` and the Bitcoin metrics service).
+(including `ingress.sh`, the Bitcoin metrics service and the two
+[flood protection](#flood-protection) files): a receiver refuses a release
+that holds a file it does not list, so install the new one first.
 
 If a release expires, changes, is cancelled, fails, or is retried, cancel
 any pending deploy and inspect the host privately. As host admin remove
@@ -355,7 +357,8 @@ site), the staged network ID equal to the installed record's and to the
 installed binary's, and the app's MORPS key file equal to the installed
 one, checked by the installed binary. It then refuses, with "This release
 changes more than web files. Install it as a routine release.", any
-difference outside `dist`: the Caddy site, the config (with the installed
+difference outside `dist`: the Caddy site, its global options and unit
+drop-in ([Flood protection](#flood-protection)), the config (with the installed
 faucet recipient filled in), each service and timer unit, the scripts in
 `/usr/local/lib/glass-mainnet`, `payouts.mjs`, the app's `withdrawals` mode, and
 everything else the app archive holds (server, handlers, `node_modules`,
@@ -411,6 +414,16 @@ wallet.shieldedcsv.com, faucet.shieldedcsv.com {
 	respond "Maintenance" 503
 }
 ```
+
+The installer adds one more file there,
+`00-glass-mainnet-global.caddy`, with Caddy's global options
+([Flood protection](#flood-protection)). Caddy accepts global options only
+as the first block it reads, so its name sorts before every site, and
+neither the Caddyfile nor another file in the directory may hold a global
+block of its own. It is independent of maintenance: a first start installs
+it before its last maintenance check, the cutover and its rollback leave it
+alone, and a routine release replaces it together with the site. If Caddy
+refuses either, both previous files are restored.
 
 Reconcile any other or differently named maintenance vhost **with its
 owner** before release. Confirm both public HTTPS roots still return 503.
@@ -469,6 +482,9 @@ import `/etc/caddy/conf.d/*.caddy`. Provide the directory and confirm the public
 maintenance sites. Keep Core RPC and service listeners private. Check that
 `systemctl show caddy -p LimitNOFILE` is at least 65536, as the node, app,
 faucet and payout status units set: at 1024, bursts of new wallets ran out.
+The installer adds a drop-in to the packaged `caddy.service` and Caddy's
+global options; apply the firewall limits by hand
+([Flood protection](#flood-protection)).
 
 Provision system users with matching private groups and no interactive
 login for `glass-mainnet-node`, `glass-mainnet-faucet`, `glass-mainnet-app`
@@ -804,6 +820,75 @@ check its example settings against the rendered wallet and Caddy routes.
 
 [monitor-guide]: ../mainnet-monitor/README.md#deploy-on-merge
 
+## Flood protection
+
+On 2026-12-24, from about 8:45 to 8:50 AM US Central, an HTTP/2 flood took
+Caddy to 56.8 GB. The kernel killed it at 8:50:15, and it stayed down until
+it was started by hand at about 9:00. 986 connections from 783 addresses each
+held up to 250 requests for `/` in flight. Each request in flight to a
+service costs Caddy about 150–180 KB, so a connection cost it up to about
+46 MB. Three layers now bound that.
+
+**The unit drop-in.** The installer installs
+[caddy-guard.conf](caddy-guard.conf) as
+`/etc/systemd/system/caddy.service.d/10-flood-guard.conf`, replacing any
+earlier hand-made override of that name. Caddy is killed at 8 GB, so a
+flood takes down neither the node nor bitcoind, and starts again two
+seconds later, however often that happens. This bounds the damage and does
+not stop a flood. The installer never restarts Caddy for it: its
+`daemon-reload` applies `Restart`, `MemoryMax` and `MemorySwapMax`, while
+`GOMEMLIMIT` and `OOMScoreAdjust` apply when Caddy next starts.
+
+**Caddy's own limits.** [global.caddy](global.caddy) serves HTTP/1.1 only,
+one request at a time per connection, which removes the factor of 250. It
+also caps request headers at 16 KB and drops connections that are idle or
+stalled, including one that takes over two minutes to send its request
+(a 1 MiB courier backup, the largest upload, still fits at 9 KB/s).
+Every proxy in [the site](site.caddy) allows its service 300 requests in
+flight, counted over all routes to it. Past that Caddy answers with the
+["Back in a minute" `503`](#restarts). The cost is no multiplexing and no
+HTTP/3; the wallet holds no long-lived streams. Neither limit tells a
+flood from real users: while a service is at its cap, both get that answer.
+
+**Firewall limits.** The host administrator applies these by hand; the
+installer does not touch the firewall. They limit new connections to ports
+80 and 443, per IPv4 address and per IPv6 /64, to 40 open at once and 20 new
+ones a second after a burst of 60. In `/etc/ufw/before.rules`, inside
+`*filter` and before `COMMIT`:
+
+```text
+-A ufw-before-input -p tcp --syn -m multiport --dports 80,443 -m connlimit --connlimit-above 40 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+-A ufw-before-input -p tcp --syn -m multiport --dports 80,443 -m hashlimit --hashlimit-name web4 --hashlimit-mode srcip --hashlimit-above 20/second --hashlimit-burst 60 -j DROP
+```
+
+In `/etc/ufw/before6.rules`, at the same place:
+
+```text
+-A ufw6-before-input -p tcp --syn -m multiport --dports 80,443 -m connlimit --connlimit-above 40 --connlimit-mask 64 -j REJECT --reject-with tcp-reset
+-A ufw6-before-input -p tcp --syn -m multiport --dports 80,443 -m hashlimit --hashlimit-name web6 --hashlimit-mode srcip --hashlimit-srcmask 64 --hashlimit-above 20/second --hashlimit-burst 60 -j DROP
+```
+
+Then run `ufw reload`. Alone these would have done nothing against that
+flood, which opened about 1.3 connections per address. With HTTP/1.1 only
+they bound it: 783 addresses × 40 connections × about 150 KB is about
+4.7 GB, under the 8 GB limit.
+
+**What remains.** A botnet of several thousand addresses can still exceed
+8 GB. The site then restarts repeatedly rather than staying down. During a
+flood real users see the self-reloading "Back in a minute" page, or no
+answer while Caddy restarts. Stock Caddy has no setting for the HTTP/2
+stream limit and no rate limiter, and a limit on requests per address would
+not have stopped this flood: the busiest address sent under 1% of them. A
+proxy in front, such as Cloudflare, would absorb it, at the cost of a third
+party that terminates TLS and sees every user's address.
+
+Check the installed state on the host:
+
+```sh
+systemctl show caddy -p Restart -p MemoryMax -p NRestarts
+systemctl cat caddy
+```
+
 ## Recovery and verification
 
 The node lives under `/var/lib/glasscoins/node-mainnet`, including its
@@ -847,7 +932,7 @@ A partial install or exit 65, 66, 77 or 78 needs operator inspection.
 Preserve pending signed state. Never reissue a permit, start with an empty
 directory, or roll back a signed log. If an upgrade fails after activation,
 inspect the installed release and journal before retrying. The job restores
-a rejected Caddy file but does not automatically roll back service state.
+rejected Caddy files but does not automatically roll back service state.
 
 Test the release locally with `python3 -m unittest discover -s deploy/tests`,
 `scripts/build-wasm.sh web/client/pkg` and
@@ -863,7 +948,8 @@ An upgrade stops the node, faucet, app and payout status services while
 Caddy keeps serving both origins. Each site block of the public site (and
 of staging's, so the rehearsal shows the same) imports one `handle_errors`
 snippet that answers Caddy's own 502, 503 or 504, a service not listening
-or not answering, with `503`, `Retry-After: 60`, `Cache-Control: no-store`
+or not answering, or on mainnet at its cap of 300 requests in flight
+([Flood protection](#flood-protection)), with `503`, `Retry-After: 60`, `Cache-Control: no-store`
 and the marker `X-Maintenance: restart`, readable from any origin: a short
 self-reloading "Back in a minute" page for a navigation, JSON for anything
 else ([HTTP API: Restarts](../../API.md#restarts)). The wallet and faucet

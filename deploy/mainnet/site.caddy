@@ -1,11 +1,13 @@
 # The answer Caddy gives in place of its own 502, 503 or 504 when a
 # service behind either origin is not listening or not answering, as while
-# an upgrade has stopped it: 503 with `Retry-After: 60` and the fixed marker
-# `x-maintenance: restart`, readable from any origin, and a short page for a
-# navigation or JSON for anything else (API.md, Restarts). An answer a
-# service or a `respond` directive gives itself is no error here and passes
-# unchanged, without the marker. A preflight is allowed as the services' own
-# CORS allows it, so a page on another origin reads the answer itself.
+# an upgrade has stopped it, or already has 300 requests in flight, the cap
+# each proxy below sets (README.md, Flood protection): 503 with
+# `Retry-After: 60` and the fixed marker `x-maintenance: restart`, readable
+# from any origin, and a short page for a navigation or JSON for anything
+# else (API.md, Restarts). An answer a service or a `respond` directive gives
+# itself is no error here and passes unchanged, without the marker. A
+# preflight is allowed as the services' own CORS allows it, so a page on
+# another origin reads the answer itself.
 (glass-mainnet-restarting) {
 	handle_errors {
 		@restarting expression `{err.status_code} in [502, 503, 504]`
@@ -51,30 +53,47 @@
 	}
 }
 
+# Every proxy caps its service's requests in flight, counted together over
+# all routes to that service, since each one in flight holds memory in Caddy.
+#
 # Only the wallet origin serves the wallet, SDK and node. Never expose the
 # welcome listener, Core RPC, LND or any payout administration interface.
 WALLET_HOST {
 	import glass-mainnet-restarting
 	handle_path /publisher/* {
-		reverse_proxy 127.0.0.3:9480
+		reverse_proxy 127.0.0.3:9480 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /vrpc/* {
-		reverse_proxy 127.0.0.3:9490
+		reverse_proxy 127.0.0.3:9490 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /archive/* {
-		reverse_proxy 127.0.0.3:9500
+		reverse_proxy 127.0.0.3:9500 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /validator/* {
-		reverse_proxy 127.0.0.3:9520
+		reverse_proxy 127.0.0.3:9520 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /courier/* {
-		reverse_proxy 127.0.0.3:9510
+		reverse_proxy 127.0.0.3:9510 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /explorer-api/* {
-		reverse_proxy 127.0.0.3:9530
+		reverse_proxy 127.0.0.3:9530 {
+			unhealthy_request_count 300
+		}
 	}
 	handle_path /faucet/* {
-		reverse_proxy 127.0.0.3:9540
+		reverse_proxy 127.0.0.3:9540 {
+			unhealthy_request_count 300
+		}
 	}
 	# Read-only Bitcoin metrics (bitcoin-metrics.py) for the external
 	# monitor, served to its addresses only (MAINNET_MONITOR_SOURCE_IPS);
@@ -86,7 +105,9 @@ WALLET_HOST {
 		}
 		handle @monitor {
 			rewrite * /metrics
-			reverse_proxy 127.0.0.3:9580
+			reverse_proxy 127.0.0.3:9580 {
+				unhealthy_request_count 300
+			}
 		}
 		handle {
 			respond "Not found" 404
@@ -94,23 +115,31 @@ WALLET_HOST {
 	}
 	PAYOUT_ROUTES
 	handle {
-		reverse_proxy 127.0.0.3:9550
+		reverse_proxy 127.0.0.3:9550 {
+			unhealthy_request_count 300
+		}
 	}
 }
 
 FAUCET_HOST {
 	import glass-mainnet-restarting
 	handle_path /faucet/* {
-		reverse_proxy 127.0.0.3:9540
+		reverse_proxy 127.0.0.3:9540 {
+			unhealthy_request_count 300
+		}
 	}
 	@page path / /faucet-page
 	handle @page {
 		rewrite * /faucet-page
-		reverse_proxy 127.0.0.3:9550
+		reverse_proxy 127.0.0.3:9550 {
+			unhealthy_request_count 300
+		}
 	}
 	@assets path /assets/* /fonts/* /images/*
 	handle @assets {
-		reverse_proxy 127.0.0.3:9550
+		reverse_proxy 127.0.0.3:9550 {
+			unhealthy_request_count 300
+		}
 	}
 	handle {
 		respond "Not found" 404

@@ -36,9 +36,14 @@ case ${0##*/} in
     if [[ -n ${INTERRUPT_SITE:-} && $* == */conf.d ]]; then kill -KILL "$PPID"; exit 1; fi ;;
   systemd-run) echo "$*" >> "$HOST/timers" ;;
   caddy)
-    # The installer parses only its own staged site.
-    [[ $1 == validate && $* == *'--adapter caddyfile'* && ${!#} == */site.caddy ]] || exit 2
-    echo "$*" >> "$HOST/caddy-runs" ;;
+    # The installer parses only its own staged files: the site, then a
+    # Caddyfile that imports the global options before it.
+    [[ $1 == validate && $* == *'--adapter caddyfile'* ]] || exit 2
+    echo "$*" >> "$HOST/caddy-runs"
+    if [[ ${!#} == */Caddyfile ]]; then
+      cat "${!#}" >> "$HOST/caddy-imports"
+      [[ -z ${REFUSE_GLOBAL:-} ]] || exit 1
+    else [[ ${!#} == */site.caddy ]] || exit 2; fi ;;
   date)
     [[ $* == "-u +%FT%T+00:00" ]] || exit 2
     echo "${TODAY:-2026-12-17}T${HOUR:-00}:00:00+00:00" ;;
@@ -88,6 +93,9 @@ case ${0##*/} in
     echo "$*" >> "$HOST/calls"
     site=$HOST/etc/caddy/conf.d/glass-mainnet.caddy
     if [[ "$*" == "reload caddy" ]]; then
+      # FAIL_GLOBAL_MATCH refuses the global options that match it.
+      if [[ -n ${FAIL_GLOBAL_MATCH:-} ]] &&
+         grep -qsF -- "$FAIL_GLOBAL_MATCH" "${site%/*}/00-glass-mainnet-global.caddy"; then exit 1; fi
       # Caddy refuses a site that matches FAIL_RELOAD_MATCH; a stale reload
       # leaves the running configuration as it was.
       if [[ -n ${FAIL_RELOAD_MATCH:-} ]] && grep -qF -- "$FAIL_RELOAD_MATCH" "$site"; then exit 1; fi
@@ -208,6 +216,8 @@ class MainnetInstall(unittest.TestCase):
         self.calls = self.host / 'calls'
         self.mode = self.etc / 'payouts-mainnet-mode'
         self.site = self.host / 'etc/caddy/conf.d/glass-mainnet.caddy'
+        self.globals = self.site.with_name('00-glass-mainnet-global.caddy')
+        self.dropin = self.host / 'etc/systemd/system/caddy.service.d/10-flood-guard.conf'
         self.checks = self.host / 'payout-checks'
         self.config = self.stage / CONFIG
         commands = self.host / 'commands'
@@ -251,6 +261,7 @@ class MainnetInstall(unittest.TestCase):
                      DEPLOY / 'mainnet/check-faucet-records.py', DEPLOY / 'mainnet/check-discovery.py',
                      DEPLOY / 'mainnet/payouts.mjs', DEPLOY / 'mainnet/bitcoin-metrics.py',
                      DEPLOY / 'mainnet/ingress.sh', DEPLOY / 'mainnet/ingress-state.py',
+                     DEPLOY / 'mainnet/global.caddy', DEPLOY / 'mainnet/caddy-guard.conf',
                      *(DEPLOY / 'mainnet').glob('*.service'),
                      *(DEPLOY / 'mainnet').glob('*.timer')):
             shutil.copy(path, self.stage)
@@ -619,11 +630,80 @@ class MainnetInstall(unittest.TestCase):
         self.assertIn('Caddy refused the mainnet site', self.deploy(refuse=True, FAIL_RELOAD_MATCH=':9560'))
         self.assertEqual(self.site.read_bytes(), site)
         self.assertEqual(self.mode.read_bytes(), mode)
-        # The installer parses only the staged site itself.
-        self.assertEqual({line.split()[-1] for line in (self.host / 'caddy-runs').read_text().splitlines()},
-                         {f'{self.stage}/site.caddy'})
+        # The installer parses only the staged site, alone and as the host
+        # loads it, after the staged global options.
+        self.assertEqual({re.sub(r'.*/\.release\.\w+/', '', line.split()[-1])
+                          for line in (self.host / 'caddy-runs').read_text().splitlines()},
+                         {f'{self.stage}/site.caddy', 'Caddyfile'})
+        self.assertEqual((self.host / 'caddy-imports').read_text().splitlines()[-2:],
+                         [f'import {self.stage}/global.caddy', f'import {self.stage}/site.caddy'])
         self.deploy()
         self.assertEqual(self.result, 'activation')
+
+    def test_a_first_start_installs_the_flood_protection_and_the_cutover_opens_behind_it(self):
+        # A hand-made override of the drop-in's name is replaced, not added to.
+        self.dropin.parent.mkdir()
+        self.dropin.write_text('[Service]\nMemoryMax=8G\n')
+        self.deploy(first=True)
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        for path, name in ((self.globals, 'global.caddy'), (self.dropin, 'caddy-guard.conf')):
+            self.assertEqual(path.read_bytes(), (self.stage / name).read_bytes())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(list(self.dropin.parent.iterdir()), [self.dropin])
+        calls = self.calls.read_text().splitlines()
+        # In place before the reload that confirms maintenance.
+        self.assertLess(calls.index(f'sync {self.globals}.new'), len(calls) - 1 - calls[::-1].index('reload caddy'))
+        self.assertFalse(Path(f'{self.globals}.new').exists())
+        self.assertIn('daemon-reload', calls)
+        before = self.globals.stat().st_ino, self.dropin.stat().st_ino
+        self.deploy()
+        self.assertEqual(self.result, 'cutover')
+        self.assertEqual((self.globals.stat().st_ino, self.dropin.stat().st_ino), before)
+        # Caddy is reloaded, never restarted.
+        self.assertNotRegex(self.calls.read_text() + '\n'.join(calls), r'(?m)^(stop|start|restart) .*caddy')
+
+    def test_a_first_start_removes_global_options_caddy_refuses(self):
+        self.assertIn('did not confirm maintenance', self.deploy(first=True, refuse=True, FAIL_GLOBAL_MATCH='protocols'))
+        self.assertFalse(self.globals.exists())
+        self.assertEqual(self.site.read_text(), MAINTENANCE)
+        self.assertEqual(self.calls.read_text().splitlines()[-1], 'reload caddy')
+        self.assertTrue((self.etc / 'ingress-mainnet').read_text().startswith('starting '))
+
+    def test_bad_global_options_are_refused_before_anything_changes(self):
+        self.launch_deferred()
+        installed = self.globals.read_bytes()
+        (self.stage / 'global.caddy').write_text('{\n\tnot_an_option\n}\n')
+        self.deploy(refuse=True, REFUSE_GLOBAL='1')
+        self.unchanged()
+        self.assertEqual(self.globals.read_bytes(), installed)
+
+    def test_upgrades_replace_the_flood_protection_or_restore_it_with_the_site(self):
+        self.launch_deferred()
+        # An installation from before it has neither file.
+        self.globals.unlink()
+        shutil.rmtree(self.dropin.parent)
+        site = self.site.read_bytes()
+        with (self.stage / 'site.caddy').open('ab') as file:
+            file.write(b'# next site\n')
+        self.assertIn('Caddy refused', self.deploy(refuse=True, FAIL_GLOBAL_MATCH='protocols'))
+        self.assertFalse(self.globals.exists())
+        self.assertEqual(self.site.read_bytes(), site)
+        self.assertEqual((self.host / 'live-site').read_bytes(), site)
+        self.deploy()
+        self.assertEqual(self.result, 'routine')
+        installed = self.globals.read_bytes()
+        self.assertEqual(installed, (self.stage / 'global.caddy').read_bytes())
+        self.assertEqual(self.dropin.read_bytes(), (self.stage / 'caddy-guard.conf').read_bytes())
+        # A refused site takes the new global options back out with it.
+        site = self.site.read_bytes()
+        with (self.stage / 'global.caddy').open('ab') as file:
+            file.write(b'# next options\n')
+        with (self.stage / 'site.caddy').open('ab') as file:
+            file.write(b'# refused site\n')
+        self.assertIn('Caddy refused', self.deploy(refuse=True, FAIL_RELOAD_MATCH='# refused site'))
+        self.assertEqual(self.globals.read_bytes(), installed)
+        self.assertEqual(self.site.read_bytes(), site)
+        self.assertEqual((self.host / 'live-site').read_bytes(), site)
 
     def test_deferred_launch_then_strict_activation_on_the_original_ledger(self):
         deferred = json.dumps({'withdrawals': 'deferred'})
@@ -1052,9 +1132,9 @@ class MainnetInstall(unittest.TestCase):
 
     def snapshot(self):
         """Everything a web release may not change, and the installed app."""
-        paths = [self.binary, self.etc / CONFIG, self.site, self.mode, self.record,
+        paths = [self.binary, self.etc / CONFIG, self.site, self.globals, self.dropin, self.mode, self.record,
                  self.etc / 'ingress-mainnet', self.etc / 'sdk-mainnet-builds',
-                 *(self.host / 'etc/systemd/system').iterdir(),
+                 *(path for path in (self.host / 'etc/systemd/system').iterdir() if path.is_file()),
                  # Beside the scripts Python may leave its bytecode cache.
                  *(path for path in (self.host / 'usr/local/lib/glass-mainnet').iterdir() if path.is_file()),
                  *(path for path in self.app.rglob('*') if path.is_file())]
@@ -1107,6 +1187,7 @@ class MainnetInstall(unittest.TestCase):
         for path in (self.config, staged('site.caddy'), staged('glass-mainnet-app.service'),
                      staged('glasscoins-node-mainnet.service'), staged('glass-mainnet-ip-intel.timer'),
                      staged('payouts.mjs'), staged('ingress-state.py'), staged('check-faucet-records.py'),
+                     staged('global.caddy'), staged('caddy-guard.conf'), self.globals, self.dropin,
                      self.app / 'withdrawals', lib / 'bitcoin-metrics.py'):
             with self.subTest(path=path):
                 original = path.read_bytes()

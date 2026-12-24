@@ -1,0 +1,21 @@
+# Caddy's global options on the mainnet host (README.md, Flood protection),
+# installed as /etc/caddy/conf.d/00-glass-mainnet-global.caddy. Global options
+# must be the first block Caddy reads: the name sorts it before every site in
+# the directory the Caddyfile imports. It holds under the maintenance include
+# and the public site alike.
+#
+# HTTP/1.1 only: an HTTP/2 connection may hold 250 requests in flight, a limit
+# stock Caddy cannot lower, and each costs it memory. The timeouts drop a
+# client that sends its request, or reads its answer, too slowly or not at all.
+{
+	servers {
+		protocols h1
+		max_header_size 16kb
+		timeouts {
+			read_header 10s
+			read_body 2m
+			write_idle 15s
+			idle 60s
+		}
+	}
+}

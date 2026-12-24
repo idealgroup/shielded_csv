@@ -941,7 +941,8 @@ wallet and look for its issue, labels and contacts line.
 
 An upgrade stops the node, faucet, app and payout services for a short
 while, and Caddy keeps serving the public origins meanwhile. Where it cannot
-reach a service it answers in the service's place `503` with
+reach a service, or on mainnet when the service already has 300 requests
+in flight, it answers in the service's place `503` with
 `X-Maintenance: restart`, `Retry-After: 60` and `Cache-Control: no-store`:
 a page load gets a small "Back in a minute" page that reloads itself, any
 other request `{"maintenance":"restart","retry_after":60}`
