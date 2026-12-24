@@ -294,5 +294,10 @@ as once its minimum has risen, is signed again the same way at the current rate
 the ledger can still accept something from (`Publisher::fee_scope`, `FeeScope::live`);
 a dead one's retry in that flush (`Publisher::is_dead_payload`) only sends what was
 signed before; a commit refused so, on an anchor still confirmed
-and unspent, gets a new attempt on that anchor at the current rate (`AnnexDa::advance`). The batch bytes do not change; [Consensus](consensus.md) describes how the replacement interacts with the
+and unspent, gets a new attempt on that anchor at the current rate (`AnnexDa::advance`). Every signed
+attempt keeps the outputs it spends from other publications while it can still confirm. Once
+the chain confirms one transaction of a record, what only its conflicting transactions spent
+(another attempt's inputs beside the anchor, or the output a replacement reveal added) funds
+other publications again (`AnnexDa::released`), and a fee raise may spend what any other
+attempt of its own record spent. The batch bytes do not change; [Consensus](consensus.md) describes how the replacement interacts with the
 publication records, retries and pruning.

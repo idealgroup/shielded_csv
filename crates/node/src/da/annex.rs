@@ -510,6 +510,11 @@ impl AnnexDa {
     /// ([`BitcoinNetwork::unspent_output`]), confirmed or, a commit's
     /// change, pending with its commit: a watch-only wallet keeps an
     /// output spent by an attempt the mempool evicted.
+    ///
+    /// An attempt keeps what it spends only while it can confirm: an output
+    /// the backend lists that another record's attempt spends is offered
+    /// once that record has confirmed a transaction the attempt conflicts
+    /// with (see [`released`](Self::released)).
     async fn fetch_utxo_outpoints(
         &self,
         except: Option<OutPoint>,
@@ -545,12 +550,115 @@ impl AnnexDa {
                 utxos.push((outpoint, out.value.to_sat(), confirmed));
             }
         }
-        let reserved: HashSet<OutPoint> = (self.records.lock().unwrap().iter())
+        let others: Vec<Record> = (self.records.lock().unwrap().iter())
             .filter(|record| Some(record.anchor.0) != except)
-            .flat_map(Record::inputs)
+            .cloned()
             .collect();
+        let listed: HashSet<OutPoint> = utxos.iter().map(|(outpoint, _, _)| *outpoint).collect();
+        let mut reserved = HashSet::new();
+        for record in &others {
+            let mut held: HashSet<OutPoint> = (record.inputs().into_iter())
+                .filter(|outpoint| listed.contains(outpoint))
+                .collect();
+            // Listed and reserved: unless the listing is behind, the
+            // backend has no transaction spending it, so an attempt that
+            // does is in no mempool, or can no longer confirm. A record the
+            // backend cannot be asked about keeps what it holds.
+            if !held.is_empty() {
+                match self.released(record, &held).await {
+                    Ok(released) => held.retain(|outpoint| !released.contains(outpoint)),
+                    Err(error) => eprintln!(
+                        "the publication record anchored on {} keeps outputs the backend lists \
+                         unspent, as it could not be checked: {error}",
+                        record.anchor.0
+                    ),
+                }
+            }
+            reserved.extend(held);
+        }
         utxos.retain(|(outpoint, _, _)| !reserved.contains(outpoint));
         Ok(utxos)
+    }
+
+    /// Whether `tx` is in a block of the best chain.
+    async fn is_confirmed(&self, tx: &Transaction) -> Result<bool, DaError> {
+        let depth = (self.backend)
+            .confirmations(tx, &self.address(), &self.descriptor)
+            .await?;
+        Ok(depth > 0)
+    }
+
+    /// Those of `held`, outputs `record`'s attempts spend, that none of
+    /// them can spend any more: the backend has them unspent, and only
+    /// transactions of the record that conflict with one of its own the
+    /// best chain has confirmed spend them. Every attempt spends the anchor
+    /// first, so once one attempt's first transaction is confirmed, no
+    /// other first transaction can confirm, nor a reveal of such a commit;
+    /// and every reveal of a commit spends its envelope output, so once one
+    /// is confirmed the others cannot. What only those spent is no longer
+    /// held for the record (see
+    /// [`fetch_utxo_outpoints`](Self::fetch_utxo_outpoints)): the backend
+    /// lists it unspent, and held it would fund nothing until the record is
+    /// pruned. Nothing while no attempt has confirmed: an attempt the
+    /// mempool does not have may be in another, and can still be the one
+    /// that lands.
+    ///
+    /// A reorganisation that takes the confirmed transaction out again can
+    /// leave such an attempt in conflict with a publication that has spent
+    /// the output since. Only one of the two confirms, and the one that
+    /// does not is signed again on its own anchor (see
+    /// [`advance`](Self::advance), which sends no older attempt whose
+    /// inputs are spent): each record still lands at most once.
+    async fn released(
+        &self,
+        record: &Record,
+        held: &HashSet<OutPoint>,
+    ) -> Result<HashSet<OutPoint>, DaError> {
+        // A listing can be behind the mempool, and offer what a pending
+        // attempt spends (see `BitcoinNetwork::spent_among`): that is the
+        // usual reason for a reserved output to be listed, and settles it.
+        let outpoints: Vec<OutPoint> = held.iter().copied().collect();
+        let spent = self.backend.spent_among(&outpoints).await?;
+        let unspent: HashSet<OutPoint> = (outpoints.into_iter())
+            .filter(|outpoint| !spent.contains(outpoint))
+            .collect();
+        if unspent.is_empty() {
+            return Ok(unspent);
+        }
+        let mut asked = HashSet::new();
+        let mut won = None;
+        for attempt in &record.attempts {
+            let first = &attempt[0];
+            if asked.insert(first.compute_txid()) && self.is_confirmed(first).await? {
+                won = Some(first);
+                break;
+            }
+        }
+        let Some(won) = won else {
+            return Ok(HashSet::new());
+        };
+        let first = won.compute_txid();
+        let reveals: Vec<&Transaction> = (record.attempts.iter())
+            .filter(|attempt| attempt[0].compute_txid() == first)
+            .filter_map(|attempt| attempt.get(1))
+            .collect();
+        let mut landed = None;
+        for reveal in &reveals {
+            if self.is_confirmed(reveal).await? {
+                landed = Some(*reveal);
+                break;
+            }
+        }
+        let live = match landed {
+            Some(reveal) => vec![won, reveal],
+            None => (std::iter::once(won).chain(reveals)).collect(),
+        };
+        let kept: HashSet<OutPoint> = (live.iter())
+            .flat_map(|tx| tx.input.iter().map(|input| input.previous_output))
+            .collect();
+        Ok((unspent.into_iter())
+            .filter(|outpoint| !kept.contains(outpoint))
+            .collect())
     }
 
     /// Where `record`'s anchor stands (see [`BitcoinNetwork::spender`]).
@@ -1389,13 +1497,13 @@ impl AnnexDa {
     /// pays more than the pending reveal, and its input is reserved for it.
     /// The input a new one adds is, in order, the one an earlier bump of
     /// the reveal added, the commit's own change, or the smallest confirmed
-    /// output that pays for it, one that another reveal of the same commit
-    /// spends included: none of them adds an unconfirmed transaction the
-    /// reveal did not already depend on. A reveal that has descendants is
-    /// not replaced, which would evict them: a later commit that spends its
-    /// output lifts it when that one's reveal is raised. Nor is a reveal of
-    /// a record saved under another funding key, whose envelope this key
-    /// cannot open.
+    /// output that pays for it, one that another transaction of the record
+    /// spends included, unless this commit does: none of them adds an
+    /// unconfirmed transaction the reveal did not already depend on. A
+    /// reveal that has descendants is not replaced, which would evict them:
+    /// a later commit that spends its output lifts it when that one's
+    /// reveal is raised. Nor is a reveal of a record saved under another
+    /// funding key, whose envelope this key cannot open.
     ///
     /// `Some` when a reveal that waited long enough is not raised, saying
     /// why.
@@ -1667,21 +1775,20 @@ impl AnnexDa {
         let needed = (raised.fee + dust).saturating_sub(envelope_sats);
         let mut funding: Vec<(OutPoint, u64)> = added.into_iter().collect();
         let change = OutPoint::new(first, 1);
-        // What another reveal of this commit spends is free for this one:
-        // they conflict on the envelope output, so only one can confirm.
-        let shared: HashSet<OutPoint> = (record.attempts.iter())
-            .filter(|attempt| attempt[0].compute_txid() == first)
-            .flat_map(|attempt| attempt[1..].iter())
-            .flat_map(|reveal| reveal.input.iter().skip(1))
+        // What the record's other transactions spend is free for this
+        // reveal, since none of them can confirm beside it: another reveal
+        // of this commit conflicts with it on the envelope output, and an
+        // attempt on another commit conflicts with this commit, which the
+        // reveal needs, on the anchor. Only what this commit spends itself
+        // is not.
+        let spent: HashSet<OutPoint> = (commit.input.iter())
             .map(|input| input.previous_output)
             .collect();
-        let reserved: HashSet<OutPoint> = record.inputs().into_iter().collect();
         let mut listed: Vec<(OutPoint, u64)> = (self.fetch_utxo_outpoints(Some(record.anchor.0)))
             .await?
             .into_iter()
             .filter(|(outpoint, _, confirmed)| {
-                *outpoint == change
-                    || (*confirmed && (!reserved.contains(outpoint) || shared.contains(outpoint)))
+                *outpoint == change || (*confirmed && !spent.contains(outpoint))
             })
             .map(|(outpoint, sats, _)| (outpoint, sats))
             .collect();
@@ -5378,6 +5485,170 @@ mod tests {
         server.abort();
     }
 
+    /// An attempt the mempool does not have keeps what it spends beside the
+    /// anchor reserved while it may still confirm. Once another attempt of
+    /// its record has confirmed on the anchor they share, it never can, and
+    /// what only it spent funds other publications again: otherwise the
+    /// backend lists a confirmed output that nothing here would spend until
+    /// the record is pruned, [`PRUNE_DEPTH`] blocks on.
+    #[tokio::test]
+    async fn an_attempt_that_lost_its_anchor_releases_what_it_spent_beside_it() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let other = OutPoint::new(Txid::from_byte_array([6; 32]), 0);
+        chain.lock().unwrap().utxos = vec![listed(funds, 400), listed(extra, 350)];
+        let first = da.publish(b"payload", 0).await.unwrap();
+        // The first attempt never shows; sent again it is refused, and a
+        // second is signed on the anchor, beside another output.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos = vec![listed(funds, 400), listed(extra, 350), listed(more, 300)];
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        assert_ne!(first, second);
+        // The second is pending. The first could still be what confirms, so
+        // what it spends is not another publication's.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.spent.clear();
+            chain.visible.insert(second.0);
+            chain.utxos = vec![listed(extra, 350), listed(other, 400)];
+        }
+        assert!(matches!(
+            da.publish(b"other", 0).await,
+            Err(DaError::InsufficientFunds { .. })
+        ));
+        // The second confirms: the first cannot any more.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.confirmed.insert(second.0);
+            chain.tip = 1;
+            chain.prune_on(second.0);
+        }
+        let third = da.publish(b"other", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        let (spending, _) = posted.last().unwrap();
+        assert_eq!(spending.compute_txid(), third.0);
+        let inputs: Vec<OutPoint> = (spending.input.iter())
+            .map(|input| input.previous_output)
+            .collect();
+        assert_eq!(inputs, [other, extra]);
+        server.abort();
+    }
+
+    /// A reveal signed to raise a fee adds an output of the funding address.
+    /// When the reveal it was to replace confirms instead, the replacement
+    /// never can, and the output it added, often the commit's own change,
+    /// the largest there is, funds other publications again.
+    #[tokio::test]
+    async fn a_replacement_that_lost_to_its_reveal_releases_what_it_added() {
+        let (da, chain, server) = mock_da(Carrier::Witness).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+        }
+        let first = da.publish(b"payload", 0).await.unwrap();
+        let record = da.records.lock().unwrap()[0].clone();
+        let commit = record.attempts[0][0].clone();
+        chain.lock().unwrap().utxos = vec![listed(extra, 50_000)];
+        let fee = commit.output[0].value.to_sat() + 100;
+        let plan = |_| {
+            let rate = FeeRate::from_sat_per_kvb(3_000);
+            Some(fees::Bump { fee, rate })
+        };
+        let raised = da
+            .resign_reveal(&record, &commit, b"payload", None, plan)
+            .await
+            .unwrap();
+        let Resigned::Sent(replacement, _) = raised else {
+            panic!("{raised:?}");
+        };
+        assert_ne!(replacement, first);
+        // Both reveals are pending: either may confirm.
+        assert!(matches!(
+            da.publish(b"other", 0).await,
+            Err(DaError::NoAnchor)
+        ));
+        // The commit and the first reveal confirm.
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.visible.remove(&replacement.0);
+            chain.confirmed.extend([commit.compute_txid(), first.0]);
+            chain.tip = 2;
+            chain.prune_on_chain(&[commit.compute_txid(), first.0]);
+        }
+        da.publish(b"other", 0).await.unwrap();
+        let posted = chain.lock().unwrap().posted.clone();
+        let spending = &posted[posted.len() - 2].0;
+        assert_eq!(spending.input[0].previous_output, extra);
+        server.abort();
+    }
+
+    /// A record whose first commit the mempool lost signed a second on the
+    /// anchor, beside another output, and that one is pending. Raising its
+    /// reveal's fee may spend what the first commit spent beside the anchor:
+    /// the two commits conflict on the anchor, so the first and a reveal of
+    /// the second cannot both confirm. Without it a record could not raise
+    /// its fee from funds only it may touch.
+    #[tokio::test]
+    async fn a_fee_raise_spends_what_a_lost_commit_of_its_record_spent() {
+        let (da, chain, server) = mock_da(Carrier::Witness).await;
+        // The anchor alone does not pay for it.
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        let extra = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+        let more = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 600), listed(extra, 500)];
+            chain.post_statuses = VecDeque::from([200, 502]);
+        }
+        assert!(da.publish(b"payload", 0).await.is_err());
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.post_statuses = VecDeque::from([400]);
+            chain.spent.insert(extra);
+            chain.utxos.push(listed(more, 500));
+        }
+        let second = da.publish(b"payload", 0).await.unwrap();
+        let record = da.records.lock().unwrap()[0].clone();
+        let commit = record.attempts[1][0].clone();
+        assert_eq!(commit.input[1].previous_output, more);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.spent.clear();
+            chain.visible.extend([commit.compute_txid(), second.0]);
+            chain.utxos = vec![listed(extra, 500)];
+        }
+        let fee = commit.output[0].value.to_sat() + 100;
+        let plan = |_| {
+            let rate = FeeRate::from_sat_per_kvb(3_000);
+            Some(fees::Bump { fee, rate })
+        };
+        let raised = da
+            .resign_reveal(&record, &commit, b"payload", None, plan)
+            .await
+            .unwrap();
+        let Resigned::Sent(replacement, _) = raised else {
+            panic!("{raised:?}");
+        };
+        let (reveal, _) = chain.lock().unwrap().posted.last().unwrap().clone();
+        assert_eq!(reveal.compute_txid(), replacement.0);
+        assert_eq!(
+            reveal.input[0].previous_output,
+            OutPoint::new(commit.compute_txid(), 0)
+        );
+        assert_eq!(reveal.input[1].previous_output, extra);
+        server.abort();
+    }
+
     /// The same reorganisation can take out the anchor too. No attempt is
     /// signed on an anchor that is gone: it could not relay, and would
     /// reserve the inputs beside it.
@@ -7000,6 +7271,90 @@ mod tests {
         empty_blocks(2);
         da.bump_fees(&live).await;
         assert!(da.known(&third, &data).await.unwrap());
+    }
+
+    /// On a local `bitcoind -regtest`, as the mainnet publisher runs: a
+    /// record's first attempt spends its anchor and a second output, at a
+    /// rate the mempool then outgrows, and a second attempt on the anchor
+    /// alone, paying more, replaces it there. Bitcoin Core lists the second
+    /// output as unspent again, and it stays the record's while either
+    /// attempt may confirm; once the second attempt is in a block it funds
+    /// other publications again.
+    ///
+    /// `#[ignore]`: needs the node [`regtest_rpc_round_trip`] describes.
+    #[tokio::test]
+    #[ignore]
+    async fn regtest_a_replaced_attempt_releases_its_input_once_its_record_confirms() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use bitcoincore_rpc::RpcApi;
+
+        const RPC_URL: &str = "http://127.0.0.1:18443";
+        let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
+        let config = RpcConfig::new(RPC_URL)
+            .with_auth(auth())
+            .with_wallet("glass-coins-release-test")
+            .with_rescan(ImportRescan::Full);
+        let key = SecretKey::from_str(&"6d".repeat(32)).unwrap();
+        let da = AnnexDa::new(key, BitcoinNetwork::regtest(config), "", Carrier::Witness)
+            .expect("config validates");
+        let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
+        let address = da.address();
+        miner
+            .generate_to_address(102, &address)
+            .expect("mine funding blocks (is bitcoind -regtest running?)");
+
+        let mut funds = da.fetch_utxo_outpoints(None).await.unwrap();
+        funds.sort();
+        let (anchor, beside) = ((funds[0].0, funds[0].1), (funds[1].0, funds[1].1));
+        let data = vec![0x6d; 3_000];
+        let build = |lock_time, sat_per_kvb, inputs| {
+            let builder = TxBuilder {
+                lock_time,
+                fee_rate: FeeRate::from_sat_per_kvb(sat_per_kvb),
+                ..da.builder()
+            };
+            Arc::new(builder.build(&data, inputs).unwrap())
+        };
+        let first = build(0, 1_000, vec![anchor, beside]);
+        da.add_record(Record {
+            payload: sha256::Hash::hash(&data),
+            anchor,
+            generation: 0,
+            lock_base: 0,
+            attempts: vec![first.clone()],
+            recorded: None,
+            scanned: None,
+        })
+        .unwrap();
+        da.send_attempt(&first, false).await.unwrap();
+        let second = build(1, 20_000, vec![anchor]);
+        da.add_attempt(anchor.0, second.clone()).unwrap();
+        da.send_attempt(&second, false).await.unwrap();
+        assert!(
+            miner.get_mempool_entry(&first[0].compute_txid()).is_err(),
+            "the second attempt replaced the first"
+        );
+
+        let listed = (da.backend())
+            .spendable_utxos(&address, &da.descriptor)
+            .await
+            .unwrap();
+        assert!(
+            listed.iter().any(|(outpoint, _, _)| *outpoint == beside.0),
+            "Bitcoin Core lists what the replaced attempt spent"
+        );
+        let offered = |utxos: Vec<(OutPoint, u64, bool)>| {
+            utxos.iter().any(|(outpoint, _, _)| *outpoint == beside.0)
+        };
+        assert!(
+            !offered(da.fetch_utxo_outpoints(None).await.unwrap()),
+            "either attempt may still confirm"
+        );
+        miner.generate_to_address(1, &address).expect("confirm");
+        assert!(
+            offered(da.fetch_utxo_outpoints(None).await.unwrap()),
+            "the first attempt cannot confirm any more"
+        );
     }
 
     /// A dusted publisher address on a local `bitcoind -regtest`: the
