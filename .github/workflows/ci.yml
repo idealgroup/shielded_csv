@@ -59,6 +59,22 @@ jobs:
         with:
           node-version: 22
 
+      # The deploy tests run the Caddy sites under a real Caddy when CADDY_BIN
+      # names one, and skip those tests without it. Among them are the ones
+      # that show a visitor's address is believed only from this zone's
+      # Cloudflare proxy (deploy/tests/test_cloudflare_site.py). The checksum
+      # is the release's published SHA-512.
+      - name: Install Caddy
+        env:
+          CADDY_VERSION: 2.11.9
+          CADDY_SHA512: 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/caddy.tar.gz" \
+            "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          echo "$CADDY_SHA512  $RUNNER_TEMP/caddy.tar.gz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP" caddy
+          echo "CADDY_BIN=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
+
       - name: Deployment staging regressions
         run: python3 -m unittest discover -s deploy/tests
 

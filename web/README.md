@@ -1275,6 +1275,15 @@ signer from another network. The host keeps the node and OAuth secrets in
 The workflow expects the `glass-faucet-test` user and a Caddyfile that
 imports `/etc/caddy/conf.d/*.caddy`.
 
+The build runs [`deploy/cloudflare_site.py`](../deploy/cloudflare_site.py) on
+the staging site file, which fills in Cloudflare's published ranges as a
+pattern and the CA of this zone's origin-pull certificate. On a connection
+from those ranges that presents the certificate, the site hands every
+upstream the visitor's address, [as the mainnet site does](../deploy/mainnet/README.md#behind-cloudflare).
+Any other client is served as usual and counted by its connecting address.
+The staging host shares ports 80 and 443 with other sites, so its origin is
+not restricted to Cloudflare's ranges as that section asks of mainnet.
+
 Staging and the mainnet template use MORPS. The release helper checks the
 public proof family and tests the native network ID with the same file
 that the site serves at `/morps-keys.bin` (the app reads the same bytes

@@ -288,7 +288,7 @@ class StagingSite(unittest.TestCase):
         # to the faucet, whose routes allow any origin (glass_node::rpc::cors).
         site = (STAGING / 'site.caddy').read_text()
         addr = re.search(r'\n\[faucet\]\naddr = "127\.0\.0\.1:(\d+)"', config).group(1)
-        self.assertRegex(site, r'FAUCET_HOST \{[^}]*handle_path /faucet/\* \{\s*reverse_proxy 127\.0\.0\.1:' + addr)
+        self.assertRegex(site, r'(?s)\nFAUCET_HOST \{\n.*handle_path /faucet/\* \{\s*reverse_proxy 127\.0\.0\.1:' + addr)
 
     def test_network_json_refuses_a_host_that_is_not_a_bare_name(self):
         for host in ['staging.example.org/x', 'https://staging.example.org', 'a b', '']:

@@ -133,6 +133,8 @@ class DeployAutomation(unittest.TestCase):
         step = workflow_step('Build the web app', 'deploy-staging.yml')
         build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
         sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
+        cloudflare = re.search(r'(?m)^python3 deploy/cloudflare_site\.py .*$', step).group()
+        self.assertLess(step.index(sed), step.index(cloudflare))
         env = {'PATH': '/usr/bin:/bin', 'STAGING_VALIDATOR_SERVICE_KEY': SERVICE_KEY,
                'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
                'FAUCET_HOST': faucet_host(self.dev), 'GITHUB_SHA': '65d314904aa1b2c3d4e5f60718293a4b5c6d7e8f'}
@@ -143,10 +145,14 @@ class DeployAutomation(unittest.TestCase):
             (root / 'web/client').mkdir(parents=True)
             for name in ['glass_coins.toml', 'site.caddy', 'network-json.py']:
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
-            (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
-            (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
+            (root / 'deploy/mainnet').mkdir()
+            for name in ['deploy/node_config.py', 'deploy/cloudflare_site.py', 'deploy/mainnet/cloudflare-ips.txt',
+                         'deploy/mainnet/cloudflare-origin-ca.pem',
+                         'web/client/network.json']:
+                (root / name).write_text((ROOT / name).read_text())
             config = root / 'deploy/staging/glass_coins.toml'
-            script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
+            script = '\n'.join([bsd(sed)] + [line.replace('python3 ', f'{sys.executable} ', 1)
+                                            for line in (cloudflare, build)])
             result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             network = json.loads((root / 'web/client/network.json').read_text())
@@ -170,6 +176,10 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(network['names'], 'https://dev-faucet.shieldedcsv.com/faucet/names')
         names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
         self.assertIn('app = "https://dev-wallet.shieldedcsv.com/"', names)
+        # Cloudflare's ranges and CA are filled in and the proxies paired.
+        self.assertNotRegex(caddy, 'CLOUDFLARE_(PEERS|ORIGIN_CA)')
+        self.assertEqual(caddy.count('vars_regexp {http.request.remote.host} ^(?:173[.]245[.]'), 2)
+        self.assertIn('\t\treverse_proxy @glass_cloudflare 127.0.0.1:9550 {\n', caddy)
         for text in [caddy, config]:
             self.assertNotIn('FAUCET_HOST', text)
             self.assertNotIn('DEPLOY_HOST', text)

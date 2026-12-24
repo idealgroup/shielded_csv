@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -47,8 +48,13 @@ def render(withdrawals):
 
 
 def staging():
-    return (STAGING / 'site.caddy').read_text().replace('DEPLOY_HOST {', 'wallet.test {') \
-        .replace('FAUCET_HOST {', 'faucet.test {')
+    """The staging site as its workflow builds it."""
+    with tempfile.TemporaryDirectory() as temporary:
+        site = Path(temporary) / 'site.caddy'
+        site.write_text((STAGING / 'site.caddy').read_text().replace('DEPLOY_HOST {', 'wallet.test {')
+                        .replace('FAUCET_HOST {', 'faucet.test {'))
+        subprocess.run([sys.executable, ROOT / 'deploy/cloudflare_site.py', site], check=True, capture_output=True)
+        return site.read_text()
 
 
 def blocks(site):
@@ -178,9 +184,15 @@ class FloodProtection(unittest.TestCase):
                                           'idle_timeout': 60})
 
 
-@unittest.skipUnless(CADDY, 'needs a Caddy binary (CADDY_BIN)')
-class RestartingWithCaddy(unittest.TestCase):
-    def serve(self, site, handler=SelfUnavailable):
+class CaddySite(unittest.TestCase):
+    """Serves a rendered site from a real Caddy on localhost, with `handler`
+    behind the upstream ports `ports` matches (the app's by default). Over
+    plain HTTP, or with `tls` as on a host: the site unchanged, its
+    certificates from Caddy's automatic HTTPS (a local CA in place of the
+    public one) and `http_port` answering plain HTTP."""
+    tls = False
+
+    def serve(self, site, handler=SelfUnavailable, ports='9550', tls=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -188,13 +200,21 @@ class RestartingWithCaddy(unittest.TestCase):
         threading.Thread(target=app.serve_forever, daemon=True).start()
         self.addCleanup(app.server_close)
         self.addCleanup(app.shutdown)
-        self.port = free_port()
-        # Plain HTTP on a local port; the app's address alone is the stand-in.
-        site = re.sub(r'(?m)^(wallet|faucet)\.test \{$', rf'http://\1.test:{self.port} {{', site)
-        site = re.sub(r'127\.0\.0\.[13]:9550\b', f'127.0.0.1:{app.server_address[1]}', site)
+        self.port, self.tls = free_port(), tls
+        if tls:
+            self.http_port = free_port()
+            https = (f'\thttp_port {self.http_port}\n\thttps_port {self.port}\n'
+                     '\tlocal_certs\n\tskip_install_trust\n')
+        else:
+            https = '\tauto_https off\n'
+            site = re.sub(r'(?m)^(wallet|faucet)\.test \{$', rf'http://\1.test:{self.port} {{', site)
+            # Caddy refuses TLS settings on a plain HTTP listener.
+            site = re.sub(r'(?m)^\timport glass-\w+-origin-pull\n', '', site)
+        # The stand-in takes the given ports only.
+        site = re.sub(rf'127\.0\.0\.[13]:(?:{ports})\b', f'127.0.0.1:{app.server_address[1]}', site)
         (root / 'site.caddy').write_text(site)
         (root / 'Caddyfile').write_text(
-            '{\n\tadmin off\n\tauto_https off\n\tpersist_config off\n'
+            f'{{\n\tadmin off\n{https}\tpersist_config off\n'
             f'\tstorage file_system {root}/storage\n}}\nimport {root}/site.caddy\n')
         with open(root / 'log', 'ab') as log:
             caddy = subprocess.Popen([CADDY, 'run', '--config', str(root / 'Caddyfile')], stdout=subprocess.DEVNULL,
@@ -211,15 +231,28 @@ class RestartingWithCaddy(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, 'Caddy did not start')
                 time.sleep(0.2)
 
-    def ask(self, host, path, method='GET', **headers):
-        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=20)
+    def ask(self, host, path, method='GET', certificate=None, server_name=None, plain=False, **headers):
+        """One request: over TLS when served so, presenting `certificate`
+        (certificate and key files) if given, unless `plain`."""
+        port = self.http_port if plain else self.port
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
         try:
+            if self.tls and not plain:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+                if certificate:
+                    context.load_cert_chain(*certificate)
+                connection.connect()
+                connection.sock = context.wrap_socket(connection.sock, server_hostname=server_name or host)
             connection.request(method, path, headers={'Host': host, **headers})
             response = connection.getresponse()
             return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read().decode()
         finally:
             connection.close()
 
+
+@unittest.skipUnless(CADDY, 'needs a Caddy binary (CADDY_BIN)')
+class RestartingWithCaddy(CaddySite):
     def assert_restarting(self, host, path):
         status, headers, body = self.ask(host, path, Accept='application/json', Origin='https://elsewhere.test')
         self.assertEqual(status, 503, body)
