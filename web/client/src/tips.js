@@ -770,7 +770,10 @@ export function overCapMessage(handles) {
 //   handles as it can (`LINK_CAP_MESSAGE`), and nothing was registered;
 // - `{ step: "bound", handle, id, code }`: the X account is bound to another
 //   wallet, and the user is asked before `replace` is set;
-// - `{ step: "claiming", handle, id }` while tips are listed and claimed;
+// - `{ step: "claiming", handle, id }` while tips are listed, then
+//   `{ step: "claiming", handle, id, rows }` while those listed are
+//   claimed (`claimRows`, the waiting ones `claiming`): the service sweeps
+//   one tip at a time, so many take a while;
 // - `{ step: "claimed", handle, id, rows }`, the outcome (`claimRows`);
 // - `{ step: "failed", outcome, message }` for a sign-in to make again;
 // - `{ step: "error", handle, id, message, retry }`, `retry` what to run
@@ -838,6 +841,7 @@ export async function claim(names, handle, onState = () => {}, { linked = false,
   let claims = { attempts: [], payouts: [] };
   // A claim also collects the payouts of earlier claims (`claim_tips`).
   if (waiting.some((t) => t.state === "waiting" || t.payout)) {
+    enter({ step: "claiming", handle, id, linked, rows: claimRows(waiting, {}, { inFlight: true }) });
     try {
       claims = await names.claimTips(handle, id);
     } catch (error) {
@@ -916,7 +920,9 @@ export function claimRowAfter(row, event) {
   }
 }
 
-export function claimRows(waiting, { attempts = [], payouts = [] } = {}) {
+// `inFlight`: the claim is not answered yet, and a waiting tip's row is
+// `claiming`.
+export function claimRows(waiting, { attempts = [], payouts = [] } = {}, { inFlight = false } = {}) {
   const listed = new Map(waiting.map((tip) => [tip.escrow, tip]));
   const escrows = [...new Set([...listed.keys(), ...attempts.map((a) => a.escrow), ...payouts.map((p) => p.escrow)])];
   return escrows.map((escrow) => {
@@ -931,7 +937,7 @@ export function claimRows(waiting, { attempts = [], payouts = [] } = {}) {
     // The claim's own collection, then its claims.
     if (payout) row = claimRowAfter(row, { type: "payout", payout });
     if (attempt) row = claimRowAfter(claimRowAfter(row, { type: "claiming" }), { type: "claimed", attempt });
-    return claimRowAfter(row, { type: "unclaimed" });
+    return claimRowAfter(row, { type: inFlight ? "claiming" : "unclaimed" });
   });
 }
 
@@ -1233,6 +1239,7 @@ export function coinsToCheck(rows) {
 
 // The words for a claim row's state, beside its amount.
 export const CLAIM_ROW_STATES = {
+  claiming: "Claiming",
   arriving: "Arriving",
   confirmed: "Confirmed",
   failed: "Not claimed",
@@ -1261,6 +1268,13 @@ export function claimSummary(handle, rows, format = String) {
   const total = coming.reduce((sum, r) => sum + r.amount, 0);
   const arrived = coming.every((r) => r.state === "confirmed");
   return `${coming.length} tip${coming.length === 1 ? "" : "s"}, ${format(total)}, ${arrived ? "arrived" : "arriving"}`;
+}
+
+// The claim dialog's line while a claim is in flight: how many tips it is
+// claiming, once they are listed (`rows`).
+export function claimingLine(handle, rows) {
+  const claiming = (rows ?? []).filter((r) => r.state === "claiming").length;
+  return claiming ? `Claiming ${claiming} tip${claiming === 1 ? "" : "s"} to @${handle}…` : `Looking for tips to @${handle}…`;
 }
 
 // The claim dialog's pointer to Activity, once nothing more is on its way
