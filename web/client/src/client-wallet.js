@@ -1435,8 +1435,12 @@ async function initialize(mnemonic) {
 
 // A wallet stored here that is not the unused one made here may hold coins
 // and pending payments: a restore refuses to replace it (as the wasm does).
+// What else it refuses is said in the app's words too.
 function refusal(e) {
-  return /holds a wallet already/.test(e.message) ? new Error("This browser holds a wallet already: reload to open it") : e;
+  if (/holds a wallet already/.test(e.message)) return new Error("This browser holds a wallet already: reload to open it");
+  if (/was made on network/.test(e.message)) return new Error("This wallet is from another network, or from before the network was restarted. Its coins can't be used on this network.");
+  if (/keyfile is not a valid wallet/.test(e.message)) return new Error("This file can't be opened. It may be damaged, not a wallet file, or from another version of the app, such as one used before the network was restarted.");
+  return e;
 }
 
 // A wallet restored here, where the network has a names service, is asked
