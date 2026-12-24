@@ -1,6 +1,8 @@
 // Shared /create and /welcome-retry admission handler. Each instance owns its
 // client counters and cached initial results. Crypto verification, challenge
 // generation and listener submission are injected asynchronous boundaries.
+// Also the per-client token buckets (`bucketLimiter`) behind its challenge
+// limits and the whole server's request budgets (`requestBudget`).
 import crypto from "node:crypto";
 import net from "node:net";
 
@@ -132,6 +134,71 @@ export function json(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// Token buckets per client, counted in tiers like the admission counts: each
+// tier (`{ v4, v6, burst, perMinute }`) keys a client by its prefix of `v4`
+// or `v6` bits, holds up to `burst` tokens and refills `perMinute` a minute,
+// and a request must find a token in every tier. Buckets are kept in memory
+// by an HMAC of the prefix under a key made here and never stored, never the
+// address itself, at most `maxClients` a tier. When a tier is full, buckets
+// refilled to their burst (the same as none) are dropped, at most once a
+// minute; if it is still full, `overflow` decides for a client it does not
+// hold: "share" counts every such client in one bucket of the tier, so a
+// full table limits more rather than less; "open" leaves the client
+// unlimited at that tier.
+//
+// `check(address, time)` → `{ wait, take }`: `wait` 0 when a request fits
+// every tier, else the whole seconds (at least 1) until it would; `take()`
+// takes its token from each tier. `take` must run in the same synchronous
+// turn as its `check`, so that several limiters can be checked first and all
+// taken from only when every one fits (`takeAll`).
+export function bucketLimiter({ tiers, maxClients = MAX_CLIENTS, overflow = "share" }) {
+  const key = crypto.randomBytes(32);
+  const buckets = tiers.map(() => new Map());
+  const pruned = tiers.map(() => 0);
+  function check(address, time) {
+    const states = tiers.map((limit, i) => {
+      let name = crypto.createHmac("sha256", key).update(clientPrefix(address, limit)).digest("base64");
+      const map = buckets[i];
+      if (!map.has(name) && map.size >= maxClients) {
+        if (time - pruned[i] > 60_000) {
+          pruned[i] = time;
+          // A bucket refilled to its burst is the same as none.
+          for (const [k, { tokens, at }] of map) {
+            if (tokens + ((time - at) * limit.perMinute) / 60_000 >= limit.burst) map.delete(k);
+          }
+        }
+        if (map.size >= maxClients) {
+          if (overflow === "open") return null;
+          name = "overflow";
+        }
+      }
+      const entry = map.get(name) ?? { tokens: limit.burst, at: time };
+      const tokens = Math.min(limit.burst, entry.tokens + ((time - entry.at) * limit.perMinute) / 60_000);
+      return { map, name, tokens, limit };
+    }).filter(Boolean);
+    const wait = Math.max(0, ...states.map(({ tokens, limit }) => (tokens >= 1 ? 0 : ((1 - tokens) * 60_000) / limit.perMinute)));
+    return {
+      wait: wait ? Math.ceil(wait / 1000) : 0,
+      take: () => {
+        for (const { map, name, tokens } of states) map.set(name, { tokens: tokens - 1, at: time });
+      },
+    };
+  }
+  return { check };
+}
+
+// `(limiters, address, time)` → 0 and a token taken from every one of
+// `limiters` (from `bucketLimiter`), or, when any is spent, the most seconds
+// any asks to wait, with nothing taken from any: a refused request costs its
+// client nothing, so one held back recovers at the refill rate.
+export function takeAll(limiters, address, time) {
+  const checks = limiters.map((limiter) => limiter.check(address, time));
+  const wait = Math.max(0, ...checks.map(({ wait }) => wait));
+  if (wait) return wait;
+  for (const { take } of checks) take();
+  return 0;
+}
+
 // Making a challenge costs the server an Argon2id derivation, so each
 // address (an IPv4 address or IPv6 /64) may be made CHALLENGES[0].burst at
 // once and then one every few seconds, and each network (/24 or /48) more:
@@ -147,38 +214,53 @@ const CHALLENGES = [
 // `(address, time)` → 0 and a challenge taken from the client's buckets, or
 // the seconds until it may have one.
 export function challengeLimiter() {
-  const key = crypto.randomBytes(32);
-  const buckets = CHALLENGES.map(() => new Map());
-  const pruned = CHALLENGES.map(() => 0);
-  return (address, time) => {
-    const states = CHALLENGES.map((limit, i) => {
-      let name = crypto.createHmac("sha256", key).update(clientPrefix(address, limit)).digest("base64");
-      const map = buckets[i];
-      if (!map.has(name) && map.size >= MAX_CLIENTS) {
-        if (time - pruned[i] > 60_000) {
-          pruned[i] = time;
-          // A bucket refilled to its burst is the same as none.
-          for (const [k, { tokens, at }] of map) {
-            if (tokens + ((time - at) * limit.perMinute) / 60_000 >= limit.burst) map.delete(k);
-          }
-        }
-        if (map.size >= MAX_CLIENTS) name = "overflow";
-      }
-      const entry = map.get(name) ?? { tokens: limit.burst, at: time };
-      const tokens = Math.min(limit.burst, entry.tokens + ((time - entry.at) * limit.perMinute) / 60_000);
-      return { map, name, tokens, limit };
-    });
-    const wait = Math.max(0, ...states.map(({ tokens, limit }) => (tokens >= 1 ? 0 : ((1 - tokens) * 60_000) / limit.perMinute)));
-    if (wait) return Math.ceil(wait / 1000);
-    for (const { map, name, tokens } of states) map.set(name, { tokens: tokens - 1, at: time });
-    return 0;
-  };
+  const limiter = bucketLimiter({ tiers: CHALLENGES });
+  return (address, time) => takeAll([limiter], address, time);
 }
 
 // The answer to a client told to wait `seconds` for its next challenge.
 export function busy(res, seconds) {
   res.writeHead(429, { "Content-Type": "application/json", "Retry-After": String(seconds) });
   res.end(JSON.stringify({ error: "busy", retry_after: seconds }));
+}
+
+// The same answer for a browser loading a page, which would otherwise show
+// the JSON as the page: a short page saying the wallet is busy, which the
+// browser loads again by itself after `seconds` (the Refresh header, and the
+// same in the page for a browser that ignores it), at the address it asked
+// for. It runs no script and loads nothing. A page load is a GET the browser
+// marks as a document, or, from one that sends no such mark, a GET that
+// accepts HTML.
+const loadsPage = (req) =>
+  req.method === "GET" &&
+  (req.headers["sec-fetch-dest"] === undefined
+    ? (req.headers.accept ?? "").includes("text/html")
+    : req.headers["sec-fetch-dest"] === "document");
+
+export function busyAnswer(req, res, seconds) {
+  if (!loadsPage(req)) return busy(res, seconds);
+  res.writeHead(429, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Retry-After": String(seconds),
+    Refresh: String(seconds),
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(`<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="refresh" content="${seconds}">
+<title>Shielded CSV wallet</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:20vh auto 0;max-width:22em;padding:0 1.5em;text-align:center}</style>
+<h1>The wallet is busy</h1>
+<p>Too many requests are coming from your network right now. This page will try again by itself in ${seconds} ${seconds === 1 ? "second" : "seconds"}.</p>
+</html>
+`);
 }
 
 // `overloaded` says the server has more challenges waiting to be made than it
@@ -484,4 +566,90 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
   }
   create.stats = stats;
   return create;
+}
+
+// Request budgets for the whole server (server.js): every request a client
+// sends takes a token from token buckets kept per client (`bucketLimiter`),
+// checked before anything else is done for it, so an address sending far
+// more than a wallet does is answered `busy` (429 with `Retry-After`) at
+// once. The budgets sit in front of the server's other limits (the proof of
+// work and challenge limits above, the welcome-status and report caps), which
+// still apply to whatever gets through.
+//
+// Each budget counts in two tiers, as the admission counts and challenge
+// limits do: a client's address (an IPv4 address or IPv6 /64) and its
+// network (an IPv4 /24 or IPv6 /48, so a block of addresses is not many
+// clients). A request must fit both tiers of every budget that covers it.
+// `budgetTiers` takes `[burst, refilled per minute]` for the address, then
+// the network.
+const budgetTiers = ([burst, perMinute], [networkBurst, networkPerMinute]) => [
+  { v4: 32, v6: 64, burst, perMinute },
+  { v4: 24, v6: 48, burst: networkBurst, perMinute: networkPerMinute },
+];
+export const BUDGETS = {
+  // Every request: 600 then 2 a second per address, 2400 then 8 a second
+  // per network. A page load fetches a few dozen files, and a wallet open in
+  // a tab asks for little else.
+  general: budgetTiers([600, 120], [2400, 480]),
+  // The routes that admit a wallet, look up a welcome or file a report, each
+  // of which may make a challenge or reach the faucet or GitHub: 60 then 60 a
+  // minute per address, 240 then 240 a minute per network. A creation asked
+  // for a challenge takes at least two posts (one answered the challenge, one
+  // with its solution) and welcome lookups besides, so this is set well above CHALLENGES: people
+  // creating wallets behind one shared address meet the challenge limits
+  // first, not this.
+  admission: budgetTiers([60, 60], [240, 240]),
+  // Milestone posts, which a browser sends at most four of, once each unless
+  // refused: 20 then 20 an hour per address, 100 then 100 an hour per network.
+  milestones: budgetTiers([20, 20 / 60], [100, 100 / 60]),
+};
+
+const ADMISSION = new Set(["/create", "/welcome-retry", "/welcome-status", "/report", "/report/challenge"]);
+
+// Clients held at most, per tier of each budget.
+const BUDGET_CLIENTS = 50_000;
+
+const LOOPBACK = ["127.0.0.1", "::1", "::ffff:127.0.0.1"];
+
+// The address a request is counted under, or null for one not limited. It is
+// the client's address as `clientAddress` reads it: behind Caddy on this
+// host (`trustProxy`, from `TRUST_PROXY=loopback`) the last address of
+// X-Forwarded-For, else the connection's. Behind Caddy, a loopback peer with
+// no usable forwarded address is a process on this host reaching the server
+// directly, and is not limited. Without `trustProxy` every peer is limited by
+// its own address, loopback included.
+function budgetAddress(req, trustProxy) {
+  const peer = req.socket?.remoteAddress;
+  if (trustProxy && LOOPBACK.includes(peer)) {
+    const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim();
+    return net.isIP(forwarded ?? "") ? forwarded : null;
+  }
+  // A connection already gone has no address left to count.
+  return typeof peer === "string" && peer ? peer : null;
+}
+
+// `(req, pathname)` → 0 with a token taken from every budget covering the
+// request, or the whole seconds (at least 1) until it would fit, with no
+// token taken from any. `enabled: false` (`REQUEST_LIMITS=off`) limits
+// nothing. The buckets live in memory only, by keyed hash of the prefix
+// (`bucketLimiter`); nothing about a client is logged or written anywhere.
+//
+// A full table (`maxClients` in one tier) leaves a client it cannot hold
+// unlimited at that tier, rather than sharing one bucket among all of them as
+// the challenge limits do: a shared bucket here would refuse page loads to
+// every new visitor once the table filled.
+export function requestBudget({ enabled = true, trustProxy = false, maxClients = BUDGET_CLIENTS, now = Date.now } = {}) {
+  if (!enabled) return () => 0;
+  const limiter = (budget) => bucketLimiter({ tiers: budget, maxClients, overflow: "open" });
+  const general = limiter(BUDGETS.general);
+  const admission = limiter(BUDGETS.admission);
+  const milestones = limiter(BUDGETS.milestones);
+  return (req, pathname) => {
+    const address = budgetAddress(req, trustProxy);
+    if (address === null) return 0;
+    const covering = [general];
+    if (req.method === "POST" && ADMISSION.has(pathname)) covering.push(admission);
+    if (req.method === "POST" && pathname.startsWith("/metrics/")) covering.push(milestones);
+    return takeAll(covering, address, now());
+  };
 }

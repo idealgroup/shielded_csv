@@ -3,7 +3,10 @@
 // (`wallet_created`, `first_coin_received`, `first_payment_sent`,
 // `backup_restored`), to the wallet server that `metrics` in network.json
 // names; without it nothing is sent. A flag in localStorage keeps each to
-// once. Failures are ignored: the wallet never waits on this.
+// once. A post the server refuses for now (429, its request budget) was not
+// counted, so its flag is removed and the milestone is sent the next time the
+// wallet reaches it. Any other failure is ignored and not retried: the wallet
+// never waits on this.
 
 const network = JSON.parse(document.getElementById("network").textContent);
 
@@ -16,5 +19,8 @@ export function milestone(name) {
   } catch {
     return;
   }
-  fetch(`${network.metrics}/${name}`, { method: "POST" }).catch(() => {});
+  // The flag is set before the post, so calls made meanwhile send no second.
+  fetch(`${network.metrics}/${name}`, { method: "POST" }).then((response) => {
+    if (response.status === 429) localStorage.removeItem(key);
+  }).catch(() => {});
 }

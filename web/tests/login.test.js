@@ -114,6 +114,70 @@ test("the initial page says storage is blocked only for a failure the app marks 
   assert.equal(await startupFailure(() => new TypeError("Failed to fetch dynamically imported module")), "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.");
 });
 
+// The initial page whose app fails to load, with `probe` answering its
+// question to the server: what it shows, the files it asked for, and the
+// reloads it scheduled, as { ms, run }, `reloads()` counting those done.
+async function startupProbe(probe, error = new TypeError("Failed to fetch dynamically imported module")) {
+  const html = readFileSync(new URL("../client/index.html", import.meta.url), "utf8")
+    .replace("{{network}}", "{}")
+    .replace("{{prerendered}}", "<button>Create new wallet</button>")
+    .replace('import("{{js}}")', "window.__loadApp()")
+    .replace("setTimeout(function () { location.reload(); }", "setTimeout(function () { window.__reload(); }")
+    .replace(/{{\w+}}/g, "");
+  assert.match(html, /window\.__loadApp\(\)/);
+  assert.match(html, /window\.__reload\(\)/);
+  const asked = [], timers = [];
+  let reloads = 0;
+  const page = new JSDOM(html, {
+    url: "https://wallet.test",
+    runScripts: "dangerously",
+    beforeParse(window) {
+      window.WebAssembly = {};
+      window.__loadApp = () => Promise.reject(error);
+      window.__reload = () => { reloads++; };
+      window.setTimeout = (run, ms) => { timers.push({ run, ms }); };
+      window.fetch = async (url, options) => { asked.push([url, options?.cache]); return probe(); };
+    },
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const root = page.window.document.getElementById("root");
+    assert.equal(root.querySelectorAll('[role="alert"]').length, 1);
+    return { text: root.querySelector('[role="alert"]').textContent, asked, timers, reloads: () => reloads };
+  } finally { page.window.close(); }
+}
+
+test("the initial page waits and reloads when the server is refusing this client for now", async () => {
+  const busy = after => () => new Response("{}", { status: 429, headers: after === undefined ? {} : { "Retry-After": after } });
+  for (const [after, seconds, words] of [
+    ["7", 7, "7 seconds"], ["1", 1, "1 second"], ["0", 1, "1 second"], ["3600", 60, "60 seconds"],
+    [undefined, 5, "5 seconds"], ["Wed, 21 Oct 2026 07:28:00 GMT", 5, "5 seconds"],
+  ]) {
+    const { text, asked, timers, reloads } = await startupProbe(busy(after));
+    assert.equal(text, `The wallet is busy. Trying again in ${words}.`);
+    assert.deepEqual(asked, [["/network.json", "no-store"]]);
+    assert.deepEqual(timers.map(({ ms }) => ms), [seconds * 1000]);
+    assert.equal(reloads(), 0, "not before the wait is over");
+    timers[0].run();
+    assert.equal(reloads(), 1);
+  }
+});
+
+test("the initial page keeps the plain failure when the server is not refusing this client", async () => {
+  for (const probe of [
+    () => new Response("{}"),
+    () => new Response("{}", { status: 503, headers: { "Retry-After": "7" } }),
+    () => { throw new TypeError("Failed to fetch"); },
+  ]) {
+    const { text, timers } = await startupProbe(probe);
+    assert.equal(text, "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.");
+    assert.equal(timers.length, 0);
+  }
+  const blocked = await startupProbe(() => new Response("{}", { status: 429 }), Object.assign(new Error(), { name: "WalletStorageBlocked" }));
+  assert.match(blocked.text, /Browser storage is blocked/);
+  assert.equal(blocked.asked.length, 0, "blocked storage is not a server's refusal");
+});
+
 test("Login: I already have a wallet puts the focused word grid in place of the two buttons, and Cancel brings them back", async () => {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);

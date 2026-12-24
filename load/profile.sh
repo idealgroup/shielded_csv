@@ -40,10 +40,12 @@
 # has credited block 1, would wait for it.
 #
 # WEB=1 also runs the web app's server (web/server.js, `npm ci` in web/
-# first) on :18300 with TRUST_PROXY=loopback, a fixed CAPTCHA_HMAC_KEY and,
-# with FAUCET=1, FAUCET_WELCOME_URL at the faucet's welcome listener. It
-# serves a copy of WEB_DIST (default web/dist, a built app) from the run
-# directory, and profile.sh then sets WEB to its URL for k6. The spike script
+# first) on :18300 with TRUST_PROXY=loopback, REQUEST_LIMITS=off (through
+# Caddy all of k6 is one address, whose request budget would refuse most of
+# the load), a fixed CAPTCHA_HMAC_KEY and, with FAUCET=1,
+# FAUCET_WELCOME_URL at the faucet's welcome listener. It serves a copy of
+# WEB_DIST (default web/dist, a built app) from the run directory, and
+# profile.sh then sets WEB to its URL for k6. The spike script
 # (load/spike.js) wants FAUCET=1 WEB=1, and its own dataset (DATA default
 # load/runs/data-spike, with LOAD_FILL_KEYS fill keys, default 64,000, and
 # LOAD_SIGILS sigils, default 100,000).
@@ -59,8 +61,8 @@
 # With CADDY=1 and a k6 script, k6 goes through Caddy: the node's services,
 # the faucet (/faucet) and the web app (/, deploy/Caddyfile's :3000) at
 # :18400. Seeding and POST /create go direct (CREATE_URL): on one host,
-# through Caddy, every request is one address to the node's and the web
-# server's per-address limits.
+# through Caddy, every request is one address to the node's per-address
+# limits and the web server's challenge limits (its request budgets are off).
 #
 # Environment: GLASS (node binary, default release/glass under CARGO_TARGET_DIR or target), FLOOD
 # (the flood example, default release/examples/flood there), RUN_DIR
@@ -247,7 +249,7 @@ if [ -n "${WEB:-}" ]; then
   mkdir -p web && cp -R "$dist" web/dist
   export WEB=http://127.0.0.1:$(port 18300) SOLVER=http://127.0.0.1:$(port 18310)
   echo "web: CAPTCHA_COUNTER=${CAPTCHA_COUNTER:=0.03125}, solver threads ${SOLVER_THREADS:=4}"
-  (cd web && ulimit -n "${WEB_NOFILE:-1024}" && PORT=$(port 18300) HOST=127.0.0.1 TRUST_PROXY=loopback CAPTCHA_HMAC_KEY=load-test-captcha-key \
+  (cd web && ulimit -n "${WEB_NOFILE:-1024}" && PORT=$(port 18300) HOST=127.0.0.1 TRUST_PROXY=loopback REQUEST_LIMITS=off CAPTCHA_HMAC_KEY=load-test-captcha-key \
     CAPTCHA_COUNTER=$CAPTCHA_COUNTER FAUCET_WELCOME_URL=${WELCOME_URL:+$WELCOME_URL/welcome} exec node "$root/web/server.js") >web.log 2>&1 &
   web=$!
   node "$here/solver.mjs" "$(port 18310)" "$SOLVER_THREADS" >solver.log 2>&1 &

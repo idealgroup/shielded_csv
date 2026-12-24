@@ -66,6 +66,20 @@
             screen.querySelector("button").addEventListener("click", function () { location.reload(); });
             root.replaceChildren(screen);
         }
+        // A failed import does not say why. If the server is refusing this
+        // client for now (its request budgets, create-handler.js), any file
+        // is answered 429 with the seconds to wait: say so in place of the
+        // failure shown, and load the whole page again after them.
+        function reloadOnceNotBusy() {
+            if (!window.fetch) return;
+            fetch("/network.json", { cache: "no-store" }).then(function (answer) {
+                if (answer.status !== 429) return;
+                var after = answer.headers.get("Retry-After");
+                var seconds = /^\d+$/.test(after) ? Math.min(Math.max(Number(after), 1), 60) : 5;
+                showWalletStartupError("The wallet is busy. Trying again in " + seconds + (seconds === 1 ? " second." : " seconds."));
+                setTimeout(function () { location.reload(); }, seconds * 1000);
+            }).catch(function () {});
+        }
 
         // Taps on the prerendered screens before the app takes over: Create
         // shows the new wallet's prerendered Home at once, unless Create
@@ -96,11 +110,9 @@
             // (`WalletStorageBlocked`, client-wallet.js) says so: a browser
             // throws a SecurityError for other reasons too.
             import("{{js}}").catch(function (error) {
-                showWalletStartupError(
-                    error && error.name === "WalletStorageBlocked"
-                        ? STORAGE_BLOCKED_MESSAGE
-                        : "Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing."
-                );
+                if (error && error.name === "WalletStorageBlocked") return showWalletStartupError(STORAGE_BLOCKED_MESSAGE);
+                showWalletStartupError("Could not load the wallet. Reload to try again, or open the wallet in another browser if it keeps failing.");
+                reloadOnceNotBusy();
             });
         }
     </script>
