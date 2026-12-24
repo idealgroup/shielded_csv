@@ -5127,32 +5127,41 @@ GitHub's user info has no such counts. With `min_prior_contributions` in
 `[faucet.github]`, which needs `[faucet] created_before`, a GitHub account
 that has passed the age check must show at least that many contributions
 dated before the cutoff, or it is turned away the same way
-(`?faucet=inactive&provider=github`, for the page's wording, which names
-no date or numbers). The faucet counts them with one GraphQL query to GitHub, made
-with the user's own token right after the user info (the OAuth scopes stay
-empty, so only public activity is seen): `contributionsCollection`s of the
-signed-in `viewer` from the day the account was made to the end of the day
-before the cutoff, each spanning at most 365 days since GitHub refuses a
-span of more than a year, summing the repositories created, issues opened,
-pull requests opened and pull request reviews given. Commits never count:
-GitHub dates a commit by its author date, which whoever makes it can set to
-any day, so a farmer could push backdated commits to an empty account
-today; the four counted kinds are dated by GitHub when they happen. The
-query is made only when its answer can matter, so not for an account too
-young or without a creation date (the cutoff answers those), not when no
-campaign window is open for the sign-in, and not for an account already
-enrolled, which is not checked again. A refusal, an answer with `errors` or
-one missing a count fails the sign-in, counted as `failed`, not `verified`,
-and logged with a bounded excerpt. The token is dropped once the query is
-answered and never kept or logged. This turns away aged but empty accounts,
-the kind bought to pass the cutoff, at the cost of refusing real accounts
-whose only public activity is commits or private work; an account that
-did open an issue or a repository before the cutoff passes, so it is a
-cost on farming, not a proof of a person. `min_followers` or `min_posts`
-under `[faucet.github]`, and `min_prior_contributions` under `[faucet.x]`
-or without `created_before`, are configuration errors. Like the cutoff,
-the minimums apply to campaign sign-ins only, not to names sign-ins, and
-the counts are kept nowhere but in the sign-in record.
+(`?faucet=inactive&provider=github`, for the page's wording, which names no
+date or numbers). With `min_recent_contributions`, which needs
+`created_before` too, it must also show at least that many in the 365 days
+that end the day before the cutoff (from the day it was made, if later), so
+an aged account with old activity that then lay dormant, as accounts bought
+in bulk do, is turned away the same way. That year is fixed and over before
+the campaign, so nothing done since can meet it: it refuses an account
+rather than delaying it. Each minimum that is set must be met. The faucet
+counts them with one GraphQL query to GitHub, made with the user's own token
+right after the user info (the OAuth scopes stay empty, so only public
+activity is seen): `contributionsCollection`s of the signed-in `viewer` from
+the day the account was made to the end of the day before the cutoff, each
+spanning at most 365 days since GitHub refuses a span of more than a year,
+and one more, in the same query, of the 365 days before the cutoff; both
+counts are read whichever minimum is set. Each sums the repositories
+created, issues opened, pull requests opened and pull request reviews given.
+Commits never count: GitHub dates a commit by its author date, which whoever
+makes it can set to any day, so a farmer could push backdated commits to an
+empty account today; the four counted kinds are dated by GitHub when they
+happen. The query is made only when its answer can matter, so not for an
+account too young or without a creation date (the cutoff answers those), not
+when no campaign window is open for the sign-in, and not for an account
+already enrolled, which is not checked again. A refusal, an answer with
+`errors` or one missing a count fails the sign-in, counted as `failed`, not
+`verified`, and logged with a bounded excerpt. The token is dropped once the
+query is answered and never kept or logged. This turns away aged but empty
+accounts, the kind bought to pass the cutoff, at the cost of refusing real
+accounts whose only public activity is commits or private work, or that were
+quiet in the year before the cutoff; an account that did open enough issues
+or repositories by then passes, so it is a cost on farming, not a proof of a
+person. `min_followers` or `min_posts` under `[faucet.github]`, and
+`min_prior_contributions` or `min_recent_contributions` under `[faucet.x]`
+or without `created_before`, are configuration errors. Like the cutoff, the
+minimums apply to campaign sign-ins only, not to names sign-ins, and the
+counts are kept nowhere but in the sign-in record.
 
 **Sign-in record.** So that an operator can tell how many past sign-ins a
 stricter gate would have refused, every campaign sign-in the provider
@@ -5160,25 +5169,27 @@ verified and the gate answered (past it, or turned away as `inactive` or
 `young`) is logged as one line, `faucet: sign-in record provider=<github|x>
 outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM|->`
 followed by the numbers the provider's gate reads, `prior_contributions=`
-for GitHub and `followers=` and `posts=` for X, each `-` where it was not
-read. `new` is `true` when the sign-in enrolled the account, `false` when it
-was enrolled already (with this wallet or another), and `-` when the
-campaign enrolled nothing (turned away, full, later or closed, or past the
-gate but its enrolment record could not be written, which is still logged
-`outcome=verified`). The faucet
-reads X's counts on every campaign sign-in, minimums set or not, but asks
-GitHub for contributions only when `min_prior_contributions` is set and the
-answer can matter (above), so a GitHub sign-in of an account already
-enrolled logs `prior_contributions=-`. The line names no account: no id,
-handle, display name, token, wallet or client address, and the creation
-date only to the month, so a log reader learns the shape of the sign-ins,
-not who made them. The same counts are bucketed in memory under
-`/status`'s `sign_ins.providers.<provider>.activity`, separately for
+and `recent_contributions=` (those of the year before the cutoff) for GitHub
+and `followers=` and `posts=` for X, each `-` where it was not read. `new`
+is `true` when the sign-in enrolled the account, `false` when it was
+enrolled already (with this wallet or another), and `-` when the campaign
+enrolled nothing (turned away, full, later or closed, or past the gate but
+its enrolment record could not be written, which is still logged
+`outcome=verified`). The faucet reads X's counts on every campaign sign-in,
+minimums set or not, but asks GitHub for contributions, always both counts,
+only when `min_prior_contributions` or `min_recent_contributions` is set and
+the answer can matter (above), so a GitHub sign-in of an account already
+enrolled logs `prior_contributions=- recent_contributions=-`. The line names
+no account: no id, handle, display name, token, wallet or client address,
+and the creation date only to the month, so a log reader learns the shape of
+the sign-ins, not who made them. The same counts are bucketed in memory
+under `/status`'s `sign_ins.providers.<provider>.activity`, separately for
 sign-ins past the gate and those turned away as `inactive`, so the monitor
-and the public see the distribution without the logs ([HTTP API](../API.md)).
-Together the two show where each minimum lies to within a bucket; that gives
-nothing away, since the minimums are configuration an operator may publish,
-and the callback's `inactive` answer still names no threshold.
+and the public see the distribution without the logs ([HTTP
+API](../API.md)). Together the two show where each minimum lies to within a
+bucket; that gives nothing away, since the minimums are configuration an
+operator may publish, and the callback's `inactive` answer still names no
+threshold.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

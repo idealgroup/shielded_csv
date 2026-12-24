@@ -634,6 +634,11 @@ pub struct ProviderSection {
     /// a campaign sign-in. Unset: no minimum. GitHub only, and needs
     /// `created_before`.
     pub min_prior_contributions: Option<u64>,
+    /// The fewest of those contributions an account must show dated in the
+    /// 365 days before `[faucet] created_before`, on top of
+    /// `min_prior_contributions` where both are set. Unset: no minimum.
+    /// GitHub only, and needs `created_before`.
+    pub min_recent_contributions: Option<u64>,
     /// GraphQL endpoint override: where those contributions are counted.
     pub graphql_url: Option<String>,
 }

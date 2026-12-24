@@ -155,15 +155,18 @@ class PublicWallet(unittest.TestCase):
         for name in ["github", "x"]:
             self.assertEqual(node_config.setting(config, "faucet." + name, "client_id"), "public-" + name)
         # Campaign sign-ins need some activity: followers and posts with X,
-        # and with GitHub contributions before created_before.
+        # and with GitHub contributions before created_before, some of them
+        # in the year before it.
         self.assertEqual(node_config.integer(config, "faucet.x", "min_followers"), 10)
         self.assertEqual(node_config.integer(config, "faucet.x", "min_posts"), 5)
         for key in ["min_followers", "min_posts"]:
             self.assertIsNone(node_config.setting(config, "faucet.github", key))
         self.assertEqual(node_config.integer(config, "faucet.github", "min_prior_contributions"), 10)
-        self.assertIsNone(node_config.setting(config, "faucet.x", "min_prior_contributions"))
+        self.assertEqual(node_config.integer(config, "faucet.github", "min_recent_contributions"), 1)
+        for key in ["min_prior_contributions", "min_recent_contributions"]:
+            self.assertIsNone(node_config.setting(config, "faucet.x", key))
         self.assertIsNotNone(node_config.setting(config, "faucet", "created_before"))
-        # Staging holds GitHub sign-ins to the same rule before mainnet does.
+        # Staging counts GitHub contributions the same way before mainnet does.
         self.assertEqual(node_config.integer(STAGING, "faucet.github", "min_prior_contributions"), 1)
         self.assertIsNotNone(node_config.setting(STAGING, "faucet", "created_before"))
         self.assertEqual(node_config.setting(config, "names", "profiles"), "https://x.com")

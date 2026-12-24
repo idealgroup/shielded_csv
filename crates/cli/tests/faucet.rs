@@ -269,7 +269,8 @@ struct Provider {
 /// How the mock's `/graphql` answers for one user.
 #[derive(Clone, Copy, Debug)]
 enum Contributions {
-    /// These counts, all in the last span asked for; zeros in the others.
+    /// These counts, all in the last span asked for, and so also in the
+    /// year before the cutoff; zeros in the others.
     Counts {
         repositories: u64,
         issues: u64,
@@ -277,6 +278,9 @@ enum Contributions {
         reviews: u64,
         commits: u64,
     },
+    /// This many issues, all in the first span asked for: none in the year
+    /// before the cutoff.
+    Dormant(u64),
     /// A body with GraphQL `errors`.
     Errors,
     /// A refusal: 502 with an error body.
@@ -293,7 +297,8 @@ impl Contributions {
     };
 }
 
-/// The `(from, to)` of each `contributionsCollection` in `query`, in order.
+/// The `(from, to)` of each `contributionsCollection` in `query`, in order:
+/// the spans since the account was made, then the year before the cutoff.
 fn spans_asked(query: &str) -> Vec<(String, String)> {
     query
         .split("contributionsCollection(from: \"")
@@ -377,12 +382,17 @@ fn provider_router(provider: Provider) -> Router {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap().parse::<u64>().unwrap();
                 let query = body["query"].as_str().unwrap().to_owned();
-                let spans = spans_asked(&query).len();
+                let spans = spans_asked(&query).len() - 1;
                 p.queries.lock().unwrap().push((user, query));
                 let answer = p.contributions.lock().unwrap().get(&user).copied();
+                let mut dormant = 0;
                 let (repositories, issues, pull_requests, reviews, commits) = match answer.unwrap_or(Contributions::NONE) {
                     Contributions::Counts { repositories, issues, pull_requests, reviews, commits } => {
                         (repositories, issues, pull_requests, reviews, commits)
+                    }
+                    Contributions::Dormant(issues) => {
+                        dormant = issues;
+                        (0, 0, 0, 0, 0)
                     }
                     Contributions::Errors => {
                         let errors = serde_json::json!({"errors": [{"message": "Something went wrong\nwhile executing your query."}]});
@@ -392,17 +402,19 @@ fn provider_router(provider: Provider) -> Router {
                         return (StatusCode::BAD_GATEWAY, "upstream\nunavailable").into_response();
                     }
                 };
+                let counts = |made: u64, dormant: u64| serde_json::json!({
+                    "totalRepositoryContributions": repositories * made,
+                    "totalIssueContributions": issues * made + dormant,
+                    "totalPullRequestContributions": pull_requests * made,
+                    "totalPullRequestReviewContributions": reviews * made,
+                    "totalCommitContributions": commits * made,
+                });
                 let mut viewer = serde_json::Map::new();
                 for i in 0..spans {
-                    let last = u64::from(i + 1 == spans);
-                    viewer.insert(format!("c{i}"), serde_json::json!({
-                        "totalRepositoryContributions": repositories * last,
-                        "totalIssueContributions": issues * last,
-                        "totalPullRequestContributions": pull_requests * last,
-                        "totalPullRequestReviewContributions": reviews * last,
-                        "totalCommitContributions": commits * last,
-                    }));
+                    let first = if i == 0 { dormant } else { 0 };
+                    viewer.insert(format!("c{i}"), counts(u64::from(i + 1 == spans), first));
                 }
+                viewer.insert("recent".into(), counts(1, 0));
                 Json(serde_json::json!({"data": {"viewer": viewer}})).into_response()
             }),
         )
@@ -718,7 +730,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
         (days[0].day, days[1].day, days[12].day),
         (FIRST, today + 1, today + 12)
     );
-    let unread = serde_json::json!({"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}});
+    let unread = serde_json::json!({"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}, "recent_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-49": 0, "50+": 0}});
     assert_eq!(
         status,
         serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "daily_claims": true, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "welcomed": 0, "enrolled": 0, "request": status["request"], "sign_ins": {"since": status["sign_ins"]["since"], "providers": {"github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null, "activity": {"passed": unread, "inactive": unread}}}}})
@@ -1378,7 +1390,7 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     assert_eq!(
         status["providers"],
         serde_json::json!({
-            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null, "activity": {"passed": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}}, "inactive": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}}}}
+            "github": {"verified": 0, "failed": 0, "denied": 0, "inactive": 0, "young": 0, "last_verified": null, "activity": {"passed": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}, "recent_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-49": 0, "50+": 0}}, "inactive": {"prior_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-29": 0, "30-49": 0, "50-99": 0, "100+": 0}, "recent_contributions": {"0": 0, "1": 0, "2-4": 0, "5-9": 0, "10-19": 0, "20-49": 0, "50+": 0}}}}
         })
     );
 
@@ -1432,33 +1444,24 @@ async fn status_counts_verified_failed_and_denied_sign_ins_by_provider() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
-/// With `min_prior_contributions` under `[faucet.github]`, a campaign
-/// sign-in's GitHub account must show that many contributions dated before
-/// `[faucet] created_before`, counted in one GraphQL query with the user's
-/// own token: repositories created, issues and pull requests opened and
-/// reviews given, never commits. One with fewer is turned away (`inactive`,
-/// with the provider) with nothing put on record, and enrols
-/// once it has enough; a count GitHub will not give fails the sign-in. No
-/// query is made for a young account or one already enrolled. `/status`
-/// counts each turned away as `inactive` and `verified`, a young one as
-/// `young` and `verified`, and each whose count failed as `failed`, not
-/// `verified`.
-#[tokio::test]
-async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
-    let dir = std::env::temp_dir().join(format!("glass-faucet-prior-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let nodes = Nodes::spawn(&dir, None).await;
-    let mock = Provider::default();
-    let provider = spawn_router(provider_router(mock.clone())).await;
+/// A faucet whose campaign and cutoff date are today, for sign-ins at the
+/// mock `provider` with these `min_prior_contributions` and
+/// `min_recent_contributions`.
+async fn contributions_faucet(
+    nodes: &Nodes,
+    data_dir: std::path::PathBuf,
+    provider: &str,
+    min_prior_contributions: Option<u64>,
+    min_recent_contributions: Option<u64>,
+) -> Browser {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let cutoff = date(today());
     let section = FaucetSection {
         url: Some(url.clone()),
         app: Some("https://app.test/".into()),
-        data_dir: Some(dir.join("faucet")),
+        data_dir: Some(data_dir),
         campaign_start: Some(date(today())),
-        created_before: Some(cutoff.clone()),
+        created_before: Some(date(today())),
         github: ProviderSection {
             client_id: Some("faucet".into()),
             client_secret: Some("shh".into()),
@@ -1466,7 +1469,8 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
             token_url: Some(format!("{provider}/token")),
             userinfo_url: Some(format!("{provider}/user")),
             graphql_url: Some(format!("{provider}/graphql")),
-            min_prior_contributions: Some(1),
+            min_prior_contributions,
+            min_recent_contributions,
             ..Default::default()
         },
         ..Default::default()
@@ -1478,13 +1482,61 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
     );
     let router = glass_cli::faucet::router(faucet);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let browser = Browser {
+    Browser {
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
         faucet: url,
+    }
+}
+
+/// `/status`'s `activity` tallies of one gate outcome: how many sign-ins in
+/// each bucket of the two GitHub numbers.
+fn contribution_buckets(prior: [u64; 9], recent: [u64; 7]) -> serde_json::Value {
+    let tally = |labels: &[&str], counts: &[u64]| -> serde_json::Value {
+        labels
+            .iter()
+            .zip(counts)
+            .map(|(label, count)| (label.to_string(), (*count).into()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     };
+    serde_json::json!({
+        "prior_contributions": tally(
+            &["0", "1", "2-4", "5-9", "10-19", "20-29", "30-49", "50-99", "100+"],
+            &prior,
+        ),
+        "recent_contributions": tally(
+            &["0", "1", "2-4", "5-9", "10-19", "20-49", "50+"],
+            &recent,
+        ),
+    })
+}
+
+/// With `min_prior_contributions` under `[faucet.github]`, a campaign
+/// sign-in's GitHub account must show that many contributions dated before
+/// `[faucet] created_before`, counted in one GraphQL query with the user's
+/// own token: repositories created, issues and pull requests opened and
+/// reviews given, never commits. One with fewer is turned away (`inactive`,
+/// with the provider) with nothing put on record, and enrols
+/// once it has enough; a count GitHub will not give fails the sign-in. No
+/// query is made for a young account or one already enrolled. `/status`
+/// counts each turned away as `inactive` and `verified`, a young one as
+/// `young` and `verified`, and each whose count failed as `failed`, not
+/// `verified`. The contributions of the year before the cutoff are read in
+/// the same query and bucketed, but with `min_recent_contributions` unset
+/// turn no one away.
+#[tokio::test]
+async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-prior-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let cutoff = date(today());
+    let data_dir = dir.join("faucet");
+    let browser = contributions_faucet(&nodes, data_dir, &provider, Some(1), None).await;
     let contributed = |user: u64, contributions: Contributions| {
         mock.contributions
             .lock()
@@ -1543,7 +1595,20 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         assert_eq!(*user, 1);
         assert!(!query.contains("Commit"), "{query}");
         assert!(query.starts_with("query { viewer { c0: "), "{query}");
-        let spans = spans_asked(query);
+        let mut spans = spans_asked(query);
+        // Last, the year before the cutoff.
+        let recent = spans.pop().unwrap();
+        assert_eq!(
+            recent,
+            (
+                format!("{}T00:00:00Z", date(today() - 365)),
+                format!("{}T23:59:59Z", date(today() - 1))
+            )
+        );
+        assert!(query.contains(&format!(
+            " recent: contributionsCollection(from: \"{}\"",
+            recent.0
+        )));
         let day = |at: &str| glass_core::date::day_of_date(at).unwrap();
         assert_eq!(spans[0].0, "2020-01-01T00:00:00Z");
         assert_eq!(
@@ -1589,7 +1654,12 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         let wallet = wallet(&nodes.network).await;
         assert_eq!(browser.join(&wallet, user).await, issued, "{counts:?}");
     }
-    counted(6, 0, 2, 0).await;
+    // And one whose contributions are all years old: with no minimum for
+    // the year before the cutoff, that count is only recorded.
+    contributed(7, Contributions::Dormant(12));
+    let dormant = wallet(&nodes.network).await;
+    assert_eq!(browser.join(&dormant, 7).await, issued);
+    counted(7, 0, 2, 0).await;
 
     // Enrolled already: not counted again, with the same wallet or another.
     let before = asked(1);
@@ -1607,7 +1677,7 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         format!("https://app.test/?faucet=young&before={cutoff}")
     );
     assert_eq!(asked(YOUNG), 0);
-    counted(9, 0, 2, 1).await;
+    counted(10, 0, 2, 1).await;
 
     // GitHub answers errors, or refuses: failed, counted as failed and not
     // verified, with nothing on record.
@@ -1622,29 +1692,81 @@ async fn campaign_sign_ins_need_github_contributions_before_the_cutoff() {
         assert!(browser.tokens(&wallet).await.is_none());
         assert_eq!(asked(user), 1);
     }
-    counted(9, 2, 2, 1).await;
+    counted(10, 2, 2, 1).await;
 
     // `/status` buckets the counts read: the two turned away had none, and
-    // the four enrolled one each. No count was read for the sign-ins of an
+    // of the five enrolled four had one, a recent one, and the dormant one
+    // twelve, none recent. No count was read for the sign-ins of an
     // account enrolled already, the young one, or those that failed.
-    let buckets = |counts: [u64; 9]| {
-        let labels = [
-            "0", "1", "2-4", "5-9", "10-19", "20-29", "30-49", "50-99", "100+",
-        ];
-        let counts: serde_json::Map<_, _> = labels
-            .iter()
-            .zip(counts)
-            .map(|(label, count)| (label.to_string(), count.into()))
-            .collect();
-        serde_json::json!({ "prior_contributions": counts })
-    };
     assert_eq!(
         browser.status().await["sign_ins"]["providers"]["github"]["activity"],
         serde_json::json!({
-            "passed": buckets([0, 4, 0, 0, 0, 0, 0, 0, 0]),
-            "inactive": buckets([2, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "passed": contribution_buckets([0, 4, 0, 0, 1, 0, 0, 0, 0], [1, 4, 0, 0, 0, 0, 0]),
+            "inactive": contribution_buckets([2, 0, 0, 0, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0]),
         })
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// With `min_recent_contributions` under `[faucet.github]`, a campaign
+/// sign-in's GitHub account must also show that many contributions in the
+/// year before the cutoff: one with enough before it but none in that year
+/// is turned away as `inactive`, as is one with a recent one but too few in
+/// all, and one that meets both enrols. Set alone, it has the counts read
+/// and gates by itself.
+#[tokio::test]
+async fn campaign_sign_ins_need_github_contributions_in_the_year_before_the_cutoff() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-recent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let issues = |issues: u64| Contributions::Counts {
+        repositories: 0,
+        issues,
+        pull_requests: 0,
+        reviews: 0,
+        commits: 0,
+    };
+    mock.contributions.lock().unwrap().extend([
+        (1, Contributions::Dormant(12)),
+        (2, issues(1)),
+        (3, issues(2)),
+    ]);
+    let inactive = "https://app.test/?faucet=inactive&provider=github";
+    let issued = "https://app.test/?faucet=issued&provider=github";
+
+    // Both minimums: twelve but none recent, one recent but too few in all,
+    // and two recent.
+    let both = contributions_faucet(&nodes, dir.join("both"), &provider, Some(2), Some(1)).await;
+    for (user, outcome) in [(1, inactive), (2, inactive), (3, issued)] {
+        let wallet = wallet(&nodes.network).await;
+        assert_eq!(both.join(&wallet, user).await, outcome, "{user}");
+        assert_eq!(both.tokens(&wallet).await.is_some(), outcome == issued);
+    }
+    // One query a sign-in reads both counts.
+    assert_eq!(mock.queries.lock().unwrap().len(), 3);
+    let github = both.status().await["sign_ins"]["providers"]["github"].clone();
+    assert_eq!(
+        (&github["verified"], &github["failed"], &github["inactive"]),
+        (&3.into(), &0.into(), &2.into())
+    );
+    assert_eq!(
+        github["activity"],
+        serde_json::json!({
+            "passed": contribution_buckets([0, 0, 1, 0, 0, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0, 0]),
+            "inactive": contribution_buckets([0, 1, 0, 0, 1, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0, 0]),
+        })
+    );
+
+    // The recent minimum alone.
+    let recent = contributions_faucet(&nodes, dir.join("recent"), &provider, None, Some(1)).await;
+    for (user, outcome) in [(1, inactive), (2, issued)] {
+        let wallet = wallet(&nodes.network).await;
+        assert_eq!(recent.join(&wallet, user).await, outcome, "{user}");
+    }
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
