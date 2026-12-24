@@ -19,6 +19,10 @@ faucet_dir=/var/lib/glass-mainnet-faucet
 root=/opt/glass-mainnet
 site=/etc/caddy/conf.d/glass-mainnet.caddy
 units=/etc/systemd/system
+# Caddy's flood protection: its global options, named to sort before every
+# site in the imported directory, and a drop-in for its packaged unit.
+global=/etc/caddy/conf.d/00-glass-mainnet-global.caddy
+caddy_dropin=$units/caddy.service.d/10-flood-guard.conf
 records=$faucet_dir/faucet/wallet
 campaign_marker=$etc/faucet-mainnet-campaign
 lib=/usr/local/lib/glass-mainnet
@@ -75,6 +79,8 @@ if [[ $first == web ]]; then
   unchanged_outside_dist() {
     local file entry
     cmp -s "$stage/site.caddy" "$site" &&
+      cmp -s "$stage/global.caddy" "$global" &&
+      cmp -s "$stage/caddy-guard.conf" "$caddy_dropin" &&
       fill_recipient "$recipient" "$stage/$config" | cmp -s - "$etc/$config" &&
       cmp -s "$stage/payouts.mjs" "$root/app/payouts.mjs" &&
       [[ $(sed -n '1s/^# withdrawals=//p' "$stage/site.caddy") == "$(cat "$root/app/withdrawals")" ]] &&
@@ -315,6 +321,9 @@ install -m 755 "$stage/glass" "$release/glass"
 install -m 644 "$stage/$config" "$release/$config"
 chmod 755 "$release"
 caddy validate --adapter caddyfile --config "$stage/site.caddy"
+# And as the host will load it, after the global options.
+printf 'import %s\n' "$stage/global.caddy" "$stage/site.caddy" > "$release/Caddyfile"
+caddy validate --adapter caddyfile --config "$release/Caddyfile"
 # The first provider activation is as strict as a provider-backed launch.
 # Only the ledger's first start may issue a permit.
 # A routine upgrade proceeds while a provider is down or paused: discovery
@@ -377,6 +386,10 @@ install -m 644 "${lib_files[@]/#/$stage/}" "$lib/"
 install -m 644 "$release/filled.toml" "$etc/$config.new"
 mv -f "$etc/$config.new" "$etc/$config"
 install -m 644 "$stage/"*.service "$stage/$timer" "$units/"
+# Caddy is not restarted for its drop-in. The reload below applies the restart
+# policy and memory limit; its environment and OOM score wait for its next start.
+install -d -m 755 "${caddy_dropin%/*}"
+install -m 644 "$stage/caddy-guard.conf" "$caddy_dropin"
 if [[ -d $root/app ]]; then mv "$root/app" "$release/old-app"; fi
 mv "$release/app" "$root/app"
 systemctl daemon-reload
@@ -393,8 +406,41 @@ ready "$payouts" payouts_ready
 # Records the window's opening in the root marker once all three exist.
 check_records "$lib"
 
+# Replace a file Caddy imports whole: a partial site would hide its mode
+# line. The import matches *.caddy only, so Caddy never reads the .new file.
+replace_include() {
+  cp -p "$1" "$2.new"
+  sync "$2.new"
+  mv -f "$2.new" "$2"
+  sync "${2%/*}"
+}
+# Put back the copy of a replaced include, or none if there was none.
+restore_include() {
+  if [[ -f $1 ]]; then
+    replace_include "$1" "$2"
+  else
+    rm -f "$2"
+    sync "${2%/*}"
+  fi
+}
+# The global options go in just before a reload this script makes anyway, once
+# every service is ready, so a refusal is known and undone at once. They hold
+# with the maintenance include and the public site alike, so a first start
+# installs them in maintenance and the cutover, which changes the site alone,
+# opens behind them.
+install_global() {
+  if [[ -e $global ]]; then cp -p "$global" "$release/previous-global.caddy"; fi
+  install -m 644 "$stage/global.caddy" "$release/global.caddy"
+  replace_include "$release/global.caddy" "$global"
+}
+
 if [[ $first == true ]]; then
-  require_maintenance
+  install_global
+  if ! (require_maintenance); then
+    restore_include "$release/previous-global.caddy" "$global"
+    systemctl reload caddy || true
+    fail "Caddy did not confirm maintenance with the global options. The previous ones are restored."
+  fi
   outside_acceptance first
   sh "$stage/keep-sdk-builds.sh" record "$sdk_list" "$sdk_build"
   write_ingress private
@@ -407,27 +453,16 @@ fi
 if [[ -e $site ]]; then cp -p "$site" "$release/previous.caddy"; fi
 # The legacy site is the only evidence of its mode: record it first.
 if [[ $legacy == true ]]; then write_record providers; fi
-# Replace the site whole: a partial file would hide its mode line. The
-# import matches *.caddy only, so Caddy never reads the .new file.
-replace_site() {
-  cp -p "$1" "$site.new"
-  sync "$site.new"
-  mv -f "$site.new" "$site"
-  sync "${site%/*}"
-}
 install -m 644 "$stage/site.caddy" "$release/site.caddy"
 # Caddy may load the site before the record is written. A durable provider
 # site keeps a retry strict and refuses a deferred release after power loss.
-replace_site "$release/site.caddy"
+replace_include "$release/site.caddy" "$site"
+install_global
 if ! systemctl reload caddy; then
-  if [[ -f $release/previous.caddy ]]; then
-    replace_site "$release/previous.caddy"
-  else
-    rm -f "$site"
-    sync "${site%/*}"
-  fi
+  restore_include "$release/previous.caddy" "$site"
+  restore_include "$release/previous-global.caddy" "$global"
   systemctl reload caddy || true
-  fail "Caddy refused the mainnet site."
+  fail "Caddy refused the mainnet site or its global options."
 fi
 record_mode
 if [[ $first == false && $strict == true ]]; then echo "Payout providers activated."; fi

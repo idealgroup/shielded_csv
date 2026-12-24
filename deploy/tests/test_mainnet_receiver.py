@@ -50,6 +50,13 @@ class Receiver(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.receive(data, digest='0' * 64)
 
+    def test_the_flood_protection_files_are_required(self):
+        for name in ('global.caddy', 'caddy-guard.conf'):
+            with self.subTest(name=name):
+                self.assertIn(name, receiver.FILES)
+                with self.assertRaises(ValueError):
+                    self.receive(package(skip=name))
+
     def test_each_release_mode_binds_its_identity(self):
         # A web release ships the same file set as any other.
         for mode in ('true', 'false', 'web'):

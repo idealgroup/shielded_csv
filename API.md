@@ -113,7 +113,9 @@ See [Consensus version](docs/consensus.md#consensus-version).
 The mainnet and staging sites put every service behind Caddy
 (`deploy/mainnet/site.caddy`, `deploy/staging/site.caddy`). While a
 service is down, as during an upgrade, Caddy answers a request for it in
-its place, instead of with its own bare `502`, `503` or `504`:
+its place, instead of with its own bare `502`, `503` or `504`. On mainnet a
+service that already has 300 requests in flight gets the same answer
+([Flood protection](deploy/mainnet/README.md#flood-protection)):
 
 | | |
 |---|---|
@@ -129,7 +131,7 @@ Only that marker tells the answer apart: a `503` a service gives itself (a
 timeout, `503 no-receipt`, a faucet or names refusal with its word) or that
 a route answers deliberately (deferred withdrawals) carries none and keeps
 its meaning. A request answered so did not reach the service when it was
-down before the request came; one in flight when the service stopped may
+down, or at its cap, before the request came; one in flight when the service stopped may
 have been handled, as with any lost answer, so a client keeps its own
 rules for what it resends (a wallet resends a signed transaction only as
 [pending state](docs/wallet.md) allows). The browser wallet shows "back in

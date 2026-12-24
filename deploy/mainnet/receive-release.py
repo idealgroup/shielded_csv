@@ -26,6 +26,7 @@ FILES = {
     "glass-mainnet-ip-intel.timer", "glass-mainnet-payouts.service",
     "bitcoin-metrics.py", "glass-mainnet-metrics.service",
     "ingress-state.py", "glass-mainnet-ingress-rollback.service",
+    "global.caddy", "caddy-guard.conf",
 }
 
 

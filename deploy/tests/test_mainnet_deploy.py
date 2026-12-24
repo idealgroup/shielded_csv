@@ -3,6 +3,7 @@ rendered config with the validator's service key and the required scan start
 height."""
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -148,6 +149,11 @@ class MainnetDeploy(unittest.TestCase):
             with tarfile.open(inputs / 'release.tar') as release:
                 self.assertEqual(release.extractfile('glass').read(), selected)
                 self.assertEqual(release.extractfile('release.id').read(), b'a' * 40 + b' true\n')
+                # Exactly the files the receiver on the host accepts (macOS tar
+                # adds its own ._ entries).
+                receiver = runpy.run_path(str(ROOT / 'deploy/mainnet/receive-release.py'))
+                self.assertEqual({name for name in release.getnames() if not name.startswith('._')},
+                                 receiver['FILES'])
             # The mode the host approval names; a web-only first start is refused.
             for first, web, mode in [('false', 'true', 'web'), ('false', 'false', 'false'), ('true', 'true', None)]:
                 with self.subTest(first=first, web=web):
