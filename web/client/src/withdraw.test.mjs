@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { makeView, requireView, sameView, walletChanged } from "./wallet-view.js";
 import test from "node:test";
 
-import {
+import { LIGHTNING_ONLY,
   MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, WITHDRAWAL_DRAFT_MS, claimWithdrawals, createWithdrawRails, createWithdrawalDrafts, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
   retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice,
 } from "./withdraw.js";
@@ -143,6 +143,80 @@ test("one tab giving its token back leaves another tab's reservation alone", asy
   assert.equal(two.take("me", gate), "t0");
   assert.equal(two.take("me", gate), "t2");
   assert.equal(two.take("me", gate), null);
+});
+
+// The token of a Lightning payment that failed: used while its coin is out,
+// then good for Lightning alone, until a payment with it is paid.
+test("the token of a Lightning payment that came back is usable again, for Lightning only", async () => {
+  const storage = memory();
+  const store = createWithdrawalTokens({ storage });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  let state = false;
+  const used = async (token) => (token === "t1" ? state : false);
+  const settle = (options = {}) => settleTokens({ tokens: store, owner: "me", gate, used, ...options });
+  const pay = (withdraw) => withdrawWithTokens({ withdraw, used, tokens: store, owner: "me", gate, verify: true, lightning: true });
+  const bitcoin = (withdraw) => withdrawWithTokens({ withdraw, used, tokens: store, owner: "me", gate });
+  assert.equal(store.take("me", gate), "t0");
+  assert.equal(await pay(async (token) => ((state = true), token)), "t1");
+  await settle();
+  assert.equal(store.left("me", gate, { lightning: true }), 0, "its payment is under way");
+  state = LIGHTNING_ONLY;
+  await settle();
+  assert.equal(store.left("me", gate, { lightning: true }), 1);
+  assert.equal(store.left("me", gate), 0);
+  await assert.rejects(bitcoin(async () => assert.fail("no Bitcoin withdrawal takes it")), (e) => e.noTokens);
+  assert.equal(await claimWithdrawals({
+    list: async (token) => (assert.equal(token, undefined), [{ id: 7, needs_token: true }]),
+    gate: async () => ({ gate, owner: "me" }), tokens: store,
+  }).then((list) => list.length), 1, "nor a waiting one");
+  // The same after a reload, and after the post is claimed again.
+  const again = createWithdrawalTokens({ storage });
+  again.save("me", gate, POST, ["t0", "t1"]);
+  assert.deepEqual([again.left("me", gate), again.left("me", gate, { lightning: true })], [0, 1]);
+
+  // A retry that makes nothing gives it back, for Lightning still.
+  await assert.rejects(pay(async () => { throw Object.assign(new Error("no"), { paymentOutcome: "not-made" }); }));
+  assert.deepEqual([store.left("me", gate), store.left("me", gate, { lightning: true })], [0, 1]);
+  // While one is being made, nothing settles its token from the last one.
+  await pay(async (token) => {
+    await settle({ held: async () => true });
+    assert.equal(store.left("me", gate, { lightning: true }), 0);
+    state = true;
+    return token;
+  });
+  await settle();
+  assert.equal(store.left("me", gate, { lightning: true }), 0, "paid: used for good");
+});
+
+test("a payment another tab makes with a returned token is not undone by an earlier answer", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0"]);
+  await settleTokens({ tokens: store, owner: "me", gate, used: async () => LIGHTNING_ONLY });
+  const used = async () => {
+    // The wallet's answer is on its way when the other tab pays with it.
+    assert.equal(store.take("me", gate, { reserve: true, lightning: true }), "t0");
+    store.spend("me", gate, "t0");
+    return LIGHTNING_ONLY;
+  };
+  await settleTokens({ tokens: store, owner: "me", gate, used });
+  assert.equal(store.left("me", gate, { lightning: true }), 0);
+});
+
+test("a restored browser finds a returned Lightning token by the wallet, and Lightning takes it first", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  const used = async (token) => (token === "t1" ? LIGHTNING_ONLY : false);
+  await settleTokens({ tokens: store, owner: "me", gate, used });
+  assert.deepEqual([store.left("me", gate), store.left("me", gate, { lightning: true })], [1, 2]);
+  assert.equal(store.take("me", gate, { lightning: true }), "t1", "leaving the other for either");
+  assert.equal(store.take("me", gate), "t0");
+  // Not settled yet, and offered on-chain: the wallet refuses it, and it is
+  // kept for Lightning.
+  const late = createWithdrawalTokens({ storage: memory() });
+  late.save("me", gate, POST, ["t1"]);
+  const withdraw = async () => { throw Object.assign(new Error("in use"), { tokenRefused: true, paymentOutcome: "not-made" }); };
+  await assert.rejects(withdrawWithTokens({ withdraw, used, tokens: late, owner: "me", gate }), (e) => e.noTokens);
+  assert.deepEqual([late.left("me", gate), late.left("me", gate, { lightning: true })], [0, 1]);
 });
 
 // A wallet and a bridge for `withdrawWithTokens`: the bridge has taken
@@ -965,9 +1039,21 @@ function sdkWallet(identity, instance = "copy-1") {
     withdrawals: async (...args) => { calls.push(["withdrawals", ...args]); return []; },
     withdrawal_states: () => { calls.push(["states"]); return []; },
     withdrawal_tokens: async (...args) => { calls.push(["tokens", ...args]); return ["t0"]; },
-    withdrawal_token_used: (token) => { calls.push(["used", token]); return false; },
+    withdrawal_token_used: async (token) => { calls.push(["used", token]); return false; },
+    withdrawal_token_for_lightning: async () => false,
   };
 }
+
+test("a token is unused, used, or good for Lightning only, as the wallet says", async () => {
+  const wallet = sdkWallet("wallet-a");
+  const withdrawals = createWithdrawals({ ...turns({ wallet }), rails: { available: true } });
+  const used = () => withdrawals.used(viewAt("wallet-a"), "t0");
+  assert.equal(await used(), false);
+  wallet.withdrawal_token_used = async () => true;
+  assert.equal(await used(), true);
+  wallet.withdrawal_token_for_lightning = async (token) => token === "t0";
+  assert.equal(await used(), LIGHTNING_ONLY);
+});
 
 test("a withdrawal passes its amount as a bigint, asking the ledger for no wait", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };

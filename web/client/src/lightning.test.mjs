@@ -6,6 +6,7 @@ import {
   LIGHTNING_LOOKUP_MS, createLightning, isLightningInvoice, lightningAddress, lightningAddressLimits, lightningAddressRange, lightningAddressRefusal, lightningDescription,
   lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning,
 } from "./lightning.js";
+import { createWithdrawalTokens, settleTokens, withdrawWithTokens } from "./withdraw.js";
 
 function queued() {
   let queue = Promise.resolve();
@@ -476,4 +477,73 @@ test("a Lightning total under the minimum is refused before a quote", () => {
   assert.equal(lightningTotalRefusal(terms, payee, 150), "");
   const none = { address: "bob@example.com", min_msat: 5000, max_msat: 4000 };
   assert.equal(lightningTotalRefusal({ min_sats: 1 }, none, 2), "bob@example.com takes no whole-sat amount");
+});
+
+// Lightning at a service that takes a withdrawal token: the wallet records
+// the token with the payment, as the wasm does (`withdrawal_token_used`).
+test("a Lightning payment spends a token of the same store as a Bitcoin withdrawal, once", async () => {
+  const gate = { issuer: "b", epoch: "one", key: "k", tokens: 1 };
+  const recorded = new Set();
+  const installed = { wallet: sdkWallet("wallet-a") };
+  let fail = null;
+  const paid = installed.wallet.pay_lightning;
+  installed.wallet.pay_lightning = async (...args) => {
+    if (fail) throw fail;
+    if (args[6]) recorded.add(args[6]);
+    return paid(...args);
+  };
+  const lightning = createLightning({ ...turns(installed), rails: { available: true } });
+  const tokens = createWithdrawalTokens({ storage: memoryStorage() });
+  tokens.save("wallet-a", gate, null, ["t0"]);
+  const pay = (sats = 5) => withdrawWithTokens({
+    withdraw: (token) => lightning.pay(viewAt("wallet-a"), "bob@pay.test", sats, METADATA, 0, sats, token),
+    used: async (token) => recorded.has(token), tokens, owner: "wallet-a", gate, verify: true,
+  });
+  // Refused before anything is made: the token is given back.
+  fail = new Error("the service is paused");
+  await assert.rejects(pay(), /paused/);
+  assert.equal(tokens.left("wallet-a", gate), 1);
+  fail = null;
+  await pay();
+  assert.equal(installed.wallet.calls.at(-1).at(-1), "t0");
+  assert.equal(tokens.left("wallet-a", gate), 0);
+  // No other withdrawal, on either rail, is handed it.
+  assert.equal(tokens.take("wallet-a", gate), null);
+  await assert.rejects(pay(6), (e) => e.noTokens === true);
+});
+
+test("a token a found Lightning payment did not use is given back", async () => {
+  const gate = { issuer: "b", epoch: "one", key: "k", tokens: 2 };
+  const tokens = createWithdrawalTokens({ storage: memoryStorage() });
+  tokens.save("me", gate, null, ["t0", "t1"]);
+  const run = (used) => withdrawWithTokens({ withdraw: async () => ({ recovered: true }), used, tokens, owner: "me", gate, verify: true });
+  await run(async () => false);
+  assert.equal(tokens.left("me", gate), 2);
+  // A wallet that cannot say leaves it used.
+  await run(async () => { throw new Error("closed"); });
+  assert.equal(tokens.left("me", gate), 1);
+});
+
+test("a payment recorded and never made gives its token back", async () => {
+  const gate = { issuer: "b", epoch: "one", key: "k", tokens: 1 };
+  const wallet = sdkWallet("wallet-a");
+  const cancelled = [];
+  let records = [
+    { intent: "lightning-a", state: "recorded" }, { intent: "lightning-b", state: "sending", payment: 1 },
+    { intent: "lightning-c", state: "recorded" }, { state: "recorded" },
+  ];
+  wallet.lightning_payments = async () => records;
+  wallet.cancel_unpaid_lightning = async (intent) => {
+    cancelled.push(intent);
+    if (intent === "lightning-a") throw new Error("the earlier payment was made; check Activity");
+    records = records.filter((r) => r.intent !== intent);
+  };
+  const lightning = createLightning({ ...turns({ wallet }), rails: { available: true } });
+  const tokens = createWithdrawalTokens({ storage: memoryStorage() });
+  tokens.save("wallet-a", gate, null, ["t0"]);
+  tokens.take("wallet-a", gate, { reserve: true, now: 0 });
+  await lightning.releaseUnpaid(viewAt("wallet-a"));
+  assert.deepEqual(cancelled, ["lightning-a", "lightning-c"]);
+  await settleTokens({ tokens, owner: "wallet-a", gate, used: async () => records.some((r) => r.intent === "lightning-c") });
+  assert.equal(tokens.left("wallet-a", gate), 1);
 });

@@ -61,7 +61,7 @@ mod proofs;
 #[cfg(test)]
 mod watch_tests;
 pub use crate::contacts::{ReceivedRequest, SentRequest};
-use crate::withdrawal_tokens::{self, Gate};
+use crate::withdrawal_tokens::{self, Gate, SignInProvider, TokenClaim};
 use crate::{
     CoinCode, Contest, ContestStep, Direction, LightningDestination, LightningPayment,
     LightningState, SentCoin, Status, Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
@@ -4818,14 +4818,27 @@ impl<P: AccountProver> WalletService<P> {
         withdrawal_tokens::post_code(&withdrawal_tokens::post_secret(&key, gate))
     }
 
-    /// Claim the post at `post` for `gate`'s tokens, each good for one
-    /// [`Self::withdraw_with`]. The bridge is shown the post's secret, which
+    /// Where this wallet's owner signs in with `provider` for the pass
+    /// `gate`'s tokens need ([`Gate::sign_in_url`]); `None` where it needs
+    /// none.
+    pub fn withdrawal_sign_in_url(&self, gate: &Gate, provider: SignInProvider) -> Option<String> {
+        gate.sign_in_url(provider, &self.withdrawal_post_code(gate))
+    }
+
+    /// Claim `gate`'s tokens with a post's address, a sign-in pass or both
+    /// ([`TokenClaim`]), each token good for one [`Self::withdraw_with`]. The bridge is shown the post's secret, which
     /// only this wallet's seed gives, and blinded token requests; every
     /// response is checked against the gate's published key. Asking again
-    /// with the same post returns the same tokens, spent ones included: the
-    /// caller keeps count of those it has used.
-    pub async fn withdrawal_tokens(&self, gate: &Gate, post: &str) -> Result<Vec<Vec<u8>>, Error> {
-        self.tokens_at(&self.withdraw_client()?, gate, post).await
+    /// with the same post, or a new pass of the same account, returns the
+    /// same tokens, spent ones included: the caller keeps count of those it
+    /// has used.
+    pub async fn withdrawal_tokens<'a>(
+        &self,
+        gate: &Gate,
+        claim: impl Into<TokenClaim<'a>>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        self.tokens_at(&self.withdraw_client()?, gate, claim.into())
+            .await
     }
 
     /// The post gate of the bridge withdrawal `payment` was made for
@@ -4853,17 +4866,17 @@ impl<P: AccountProver> WalletService<P> {
     /// was made for, under that bridge's `gate`
     /// ([`Self::withdrawal_bridge_gate`]): the tokens a claim it refused
     /// for its token can be retried with there.
-    pub async fn withdrawal_tokens_for(
+    pub async fn withdrawal_tokens_for<'a>(
         &self,
         payment: u64,
         gate: &Gate,
-        post: &str,
+        claim: impl Into<TokenClaim<'a>>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let withdrawal = self
             .wallet
             .withdrawal(payment)
             .ok_or(WalletError::NotAWithdrawal)?;
-        self.tokens_at(&self.bridge_of(withdrawal), gate, post)
+        self.tokens_at(&self.bridge_of(withdrawal), gate, claim.into())
             .await
     }
 
@@ -4871,12 +4884,16 @@ impl<P: AccountProver> WalletService<P> {
         &self,
         bridge: &BridgeClient,
         gate: &Gate,
-        post: &str,
+        claim: TokenClaim<'_>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let key = self.wallet.faucet_token_key();
         let requests = withdrawal_tokens::requests(&key, gate).map_err(Error::Tokens)?;
         let responses = bridge
-            .tokens(post, &withdrawal_tokens::post_secret(&key, gate), &requests)
+            .tokens(
+                claim,
+                &withdrawal_tokens::post_secret(&key, gate),
+                &requests,
+            )
             .await?;
         withdrawal_tokens::tokens(&key, gate, &responses).map_err(Error::Tokens)
     }

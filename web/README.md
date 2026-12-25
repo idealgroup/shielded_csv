@@ -140,7 +140,61 @@ A payout is public on Bitcoin, and two to one address are linked there, so the w
 
 A withdrawal can also be refused because an earlier payment or withdrawal was cut short after it was signed, by a closed tab for instance (`paymentInterrupted` on the error, [wallet lifecycle](../docs/wallet.md)). The wallet refuses once and makes nothing, and the earlier one is in Activity and carries on from there. The app does not offer the refused attempt again: Send closes as after a handoff and the notice reads "Check Activity before withdrawing again", with no Retry. The wallet would not refuse a second time, and a repeat to a Lightning address would fetch a new invoice, so both withdrawals could be paid.
 
-Following withdrawals already made needs only `withdraw`: Activity checks and claims them whatever the bridge's status said, a status without the Lightning payout service included, since a spent coin's claim goes to the claim endpoints of the bridge it was made for, at the address and under the key kept with it. While one is unsettled, each refresh asks the bridge where the claims stand at most every 20 s (`GlassWallet.withdrawals`) and makes any claim the bridge does not hold, one it acknowledged and has since lost included: that one still reads Withdrawing, and is claimed again on each check until its bridge holds it. An expired or rejected withdrawal is claimed again too, every 5 minutes and at once after a reload (`withdrawalCheckDue`): its replacement may have failed only because the bridge or the publisher was out of reach, which leaves the recorded outcome as it was. Which are unsettled comes from the wallet's own record (`GlassWallet.withdrawal_states`), not from Activity's page of recent transfers, so a withdrawal is followed however many payments came after it. When the bridge refuses a claim for its token and no kept token is left to try, the withdrawal's row says "A post on X is needed to finish this" and offers Unlock, which opens Send on the post step alone, for that withdrawal: its gate is asked of the bridge it was made for (read without the Lightning payout service or the policy, which a spent coin does not need, but refused if that bridge's status no longer names the key kept with the withdrawal), and the post is claimed there, which need not be the bridge `withdraw` names now (the tokens kept for the current bridge's gate are kept alongside). While its bridge status is loading it shows Checking the bridge and Back; a failed status read shows its reason and Retry, without exposing the payee picker. Once the post is claimed, Activity makes the waiting claim with the new token at once. Unlock's post step is kept for a reload as a new withdrawal's is (above). A claim the bridge refused for its token is made again with the next kept token (`claimWithdrawals`), and only with a token kept for the gate of that withdrawal's own bridge (`GlassWallet.bridge_status` with the withdrawal's id; each withdrawal `GlassWallet.withdrawals` lists names its `bridge`), offered to that one withdrawal by its id: tokens kept for the current bridge are never taken for a withdrawal at an earlier one, which waits, costing nothing, until a token of its own bridge is kept. The token is taken before it is offered, because the wallet keeps it with that withdrawal from then on, and is given back only when the answer says no withdrawal was given it. That is also how a restored wallet recovers: claiming its post again starts the count from the first token, and each one the bridge refuses as already spent is passed over for the next until one is taken or none is left.
+Following withdrawals already made needs only `withdraw`: Activity checks and claims them whatever the bridge's status said, a status without the Lightning payout service included, since a spent coin's claim goes to the claim endpoints of the bridge it was made for, at the address and under the key kept with it. While one is unsettled, each refresh asks the bridge where the claims stand at most every 20 s (`GlassWallet.withdrawals`) and makes any claim the bridge does not hold, one it acknowledged and has since lost included: that one still reads Withdrawing, and is claimed again on each check until its bridge holds it. An expired or rejected withdrawal is claimed again too, every 5 minutes and at once after a reload (`withdrawalCheckDue`): its replacement may have failed only because the bridge or the publisher was out of reach, which leaves the recorded outcome as it was. Which are unsettled comes from the wallet's own record (`GlassWallet.withdrawal_states`), not from Activity's page of recent transfers, so a withdrawal is followed however many payments came after it. When the bridge refuses a claim for its token and no kept token is left to try, the withdrawal's row says "A post on X is needed to finish this" (at a gate with sign-in, "A sign-in is needed to finish this") and offers Unlock, which opens Send on the post step alone, for that withdrawal: its gate is asked of the bridge it was made for (read without the Lightning payout service or the policy, which a spent coin does not need, but refused if that bridge's status no longer names the key kept with the withdrawal), and the post is claimed there, which need not be the bridge `withdraw` names now (the tokens kept for the current bridge's gate are kept alongside). While its bridge status is loading it shows Checking the bridge and Back; a failed status read shows its reason and Retry, without exposing the payee picker. Once the post is claimed, Activity makes the waiting claim with the new token at once. Unlock's post step is kept for a reload as a new withdrawal's is (above). A claim the bridge refused for its token is made again with the next kept token (`claimWithdrawals`), and only with a token kept for the gate of that withdrawal's own bridge (`GlassWallet.bridge_status` with the withdrawal's id; each withdrawal `GlassWallet.withdrawals` lists names its `bridge`), offered to that one withdrawal by its id: tokens kept for the current bridge are never taken for a withdrawal at an earlier one, which waits, costing nothing, until a token of its own bridge is kept. The token is taken before it is offered, because the wallet keeps it with that withdrawal from then on, and is given back only when the answer says no withdrawal was given it. That is also how a restored wallet recovers: claiming its post again starts the count from the first token, and each one the bridge refuses as already spent is passed over for the next until one is taken or none is left.
+
+<a id="sign-in-to-withdraw"></a>
+
+**Sign-in to withdraw.** At a bridge whose gate names a sign-in service
+(`gate.signin`, [API](../API.md#sign-in)), tokens are earned with an X or
+GitHub account, and the unlock step (`client/src/withdraw-unlock.jsx`, its
+rules in `withdraw-sign-in.js`) offers the accounts the service's `/status`
+lists in `withdrawals.providers`, or X alone where that cannot be read. At
+any other gate the unlock step is the one above, unchanged.
+
+- **X**, where `signin.post` is true: the user posts the same text as above
+  and gives the post's link first; Sign in with X stays disabled until then.
+- **GitHub**, and X where `signin.post` is false: no post is made.
+
+Signing in leaves the page, and the service returns to it with a fragment.
+`#withdraw=pass&provider=…&pass=…` carries a pass good for ten minutes, so
+the tokens are asked for at once, with the post where one is needed. The
+fragment is taken out of the address bar as it is read, and the pass is held
+in memory only: never stored, shown or logged. Before leaving, the wallet's
+view token, the provider, the post's link and the waiting withdrawal's id, if
+any, are kept for 30 minutes under `glass_withdrawal_sign_in`, in
+`sessionStorage` and `localStorage`. A pass is used without asking only in the
+tab, and for the wallet, that began the sign-in; one that comes back in
+another tab waits for Unlock withdrawals, and one begun for another wallet, or
+not in this browser, is not used. The post's link is also kept in the gate's
+`glass_withdrawal_tokens:` record, with no tokens yet, for a sign-in after a
+wait.
+
+A new withdrawal is not sent on return: Send opens filled in with the address
+and amount kept (`glass_withdrawal_draft:`, above), and the user slides again.
+A waiting withdrawal is claimed at once.
+
+Any other return says why no pass came: `wait` gives the local date and time
+from which the account can withdraw; `young`, `inactive`, `unknown` (a GitHub
+account that did not take part in the earlier faucet campaign), `denied`,
+`failed` and `expired` each have their own line. The bridge's refusals are
+told by their word (`accountRefusal` on the wallet's error): an account held
+for review can sign in again later, a rejected one is offered nothing more,
+and a post by another account can be corrected and tried with the same pass.
+
+Once every token of the wallet's batch is used the step says "This account
+has made its withdrawal" (or, where the gate gives more than one token, that
+its withdrawals are used up) and offers no post or sign-in, since the same
+wallet's requests always give the same tokens. A token whose Lightning payment
+came back is not used up: it can pay another Lightning payment, but no
+Bitcoin withdrawal ([Lightning](#lightning-withdrawals)), for which the step
+says "This withdrawal can now be made only over Lightning". A restored wallet signs in
+again with the same account and is given the same tokens, and its own record
+says which are used. With X, where the gate wants a post, it needs the link of
+the post it already made: the code in it is the same.
+
+The operator sees which account signed in, and can often match it to a
+withdrawal by its time ([withdrawals](../docs/wallet.md#withdrawals)); the step
+says so.
 
 <a id="lightning-withdrawals"></a>
 
@@ -155,8 +209,18 @@ The bridge only names the service: a Lightning payment is an ordinary Glass paym
 service's standing request, with the payout's instructions sealed with the
 coin, which the service pays out over Lightning within seconds of holding
 the coin, or returns to the wallet once Lightning has kept failing for its
-retry window. No post on X, withdrawal token or bridge claim is
-involved, whatever the bridge's post gate. Without `withdraw`, invoices and
+retry window. No claim at the bridge is involved. Where the service's terms
+say `token_required`, the payment takes one withdrawal token of the bridge's
+gate from the same kept tokens as a Bitcoin withdrawal, after the same unlock
+step ([Sign-in to withdraw](#sign-in-to-withdraw)); elsewhere it takes none,
+whatever the bridge's post gate. If Lightning fails and the coins come back,
+the wallet says so of the token (`withdrawal_token_for_lightning`), and the
+token store marks it unused again for Lightning only (`settleTokens` in
+`withdraw.js`): the next Lightning payment takes it first, to any destination
+and amount, under the withdrawal id the bridge has it spent for
+([wallet](../docs/wallet.md#lightning-payments)), and a Bitcoin withdrawal
+passes over it. The review says so beside "If Lightning fails, your coins come
+back automatically". Without `withdraw`, invoices and
 `name@domain` text are not read as destinations at all (a `bitcoin:` URI's
 `lightning=` invoice is passed over for its address). The browser side is
 `client/src/lightning.js`, with the wallet's side in `client-wallet.js` as

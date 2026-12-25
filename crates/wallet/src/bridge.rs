@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::lightning::PayoutClient;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
-use crate::withdrawal_tokens::Gate;
+use crate::withdrawal_tokens::{Gate, TokenClaim};
 use glass_core::claim::sigil::Signature;
 use glass_core::claim::withdrawal::{
     ScriptType, WithdrawalClaim, WithdrawalPolicy, WithdrawalWindow,
@@ -138,6 +138,12 @@ pub enum ClientError {
     /// reason: no such post, or one without the wallet's code or the text
     /// the bridge requires, or an account that has had its tokens.
     Post(String),
+    /// The bridge's gate would not issue tokens to the account, or for the
+    /// sign-in pass, with its reason.
+    Account {
+        refusal: AccountRefusal,
+        reason: String,
+    },
     /// The bridge's post gate would not admit a coin with the token it was
     /// given, or with none, with its reason: none sent, spent on another
     /// coin, or not a token of its epoch. The word in the bridge's `403`
@@ -166,7 +172,7 @@ impl std::fmt::Display for ClientError {
                 f,
                 "the bridge's status names no usable {missing}; withdrawing needs both a bridge key and a Lightning payout service"
             ),
-            Self::Post(reason) => f.write_str(reason),
+            Self::Post(reason) | Self::Account { reason, .. } => f.write_str(reason),
             Self::Token(reason) => f.write_str(reason),
             Self::KeyChanged => f.write_str(
                 "the bridge this withdrawal was made for no longer reports the key its claim is checked under",
@@ -189,6 +195,62 @@ fn body(response: Response) -> Result<Vec<u8>, ClientError> {
             status: response.status,
             message: crate::rpc::service_body(&response.body),
         })
+    }
+}
+
+/// Why a gate with sign-in refuses an account or its pass: the fixed word
+/// `POST /tokens` opens its answer with (`word: reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRefusal {
+    /// No pass came: sign in.
+    PassRequired,
+    PassMalformed,
+    /// Sign in again.
+    PassExpired,
+    /// Not signed by the bridge's sign-in service, or for another bridge,
+    /// epoch or wallet.
+    PassInvalid,
+    /// The post is by another account than the one that signed in.
+    AuthorMismatch,
+    /// Held for the operator's review: a later sign-in may pass.
+    Held,
+    /// The operator refused the account.
+    Rejected,
+}
+
+impl AccountRefusal {
+    const ALL: [Self; 7] = [
+        Self::PassRequired,
+        Self::PassMalformed,
+        Self::PassExpired,
+        Self::PassInvalid,
+        Self::AuthorMismatch,
+        Self::Held,
+        Self::Rejected,
+    ];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::PassRequired => "pass_required",
+            Self::PassMalformed => "pass_malformed",
+            Self::PassExpired => "pass_expired",
+            Self::PassInvalid => "pass_invalid",
+            Self::AuthorMismatch => "author_mismatch",
+            Self::Held => "account_held",
+            Self::Rejected => "account_rejected",
+        }
+    }
+}
+
+/// A `400` or `422` of `POST /tokens`, told apart by its word if it has one.
+fn tokens_refused(message: String) -> ClientError {
+    let refusal = message.split_once(": ").and_then(|(word, reason)| {
+        let refusal = AccountRefusal::ALL.into_iter().find(|r| r.word() == word)?;
+        Some((refusal, reason.to_owned()))
+    });
+    match refusal {
+        Some((refusal, reason)) => ClientError::Account { refusal, reason },
+        None => ClientError::Post(message),
     }
 }
 
@@ -424,20 +486,25 @@ impl BridgeClient {
         ))
     }
 
-    /// Claim the post at `post` with its `secret`: the bridge's responses to
-    /// `requests` ([`crate::withdrawal_tokens::requests`]), to be finished
-    /// with [`crate::withdrawal_tokens::tokens`].
+    /// Claim tokens with a post, a sign-in pass or both, and the `secret` of
+    /// the code they carry: the bridge's responses to `requests`
+    /// ([`crate::withdrawal_tokens::requests`]), to be finished with
+    /// [`crate::withdrawal_tokens::tokens`].
     pub async fn tokens(
         &self,
-        post: &str,
+        claim: TokenClaim<'_>,
         secret: &Digest,
         requests: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
-        let request = serde_json::json!({
-            "post": post,
+        let mut request = serde_json::json!({
             "secret": hex::encode(secret),
             "requests": hex::encode(requests),
         });
+        for (name, value) in [("post", claim.post), ("pass", claim.pass)] {
+            if let Some(value) = value {
+                request[name] = value.into();
+            }
+        }
         let response = self
             .http
             .transport()
@@ -452,7 +519,7 @@ impl BridgeClient {
             ClientError::Rejected {
                 status: 400 | 422,
                 message,
-            } => ClientError::Post(message),
+            } => tokens_refused(message),
             other => other,
         })?;
         let tokens: WireTokens =
@@ -622,6 +689,105 @@ mod tests {
             Err(ClientError::Rejected { status: 422, .. })
         ));
         assert_eq!(answer(200, b"{}").unwrap(), b"{}");
+    }
+
+    /// A refusal of the account or its pass is told by its word; any other
+    /// text, one with a colon included, is the post's, whole.
+    #[test]
+    fn a_refused_account_is_told_by_the_word() {
+        for refusal in AccountRefusal::ALL {
+            assert!(matches!(
+                tokens_refused(format!("{}: say: why", refusal.word())),
+                ClientError::Account { refusal: r, reason } if r == refusal && reason == "say: why"
+            ));
+        }
+        for text in [
+            "no public post at that address",
+            "account: held",
+            "account_held",
+        ] {
+            assert!(matches!(tokens_refused(text.into()), ClientError::Post(t) if t == text));
+        }
+    }
+
+    /// What is sent names only what the wallet has: a gate without sign-in
+    /// gets the body it always did.
+    #[tokio::test]
+    async fn a_token_request_sends_the_post_and_the_pass_it_has() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Sent(Mutex<Vec<serde_json::Value>>);
+        impl crate::transport::Transport for Sent {
+            fn request<'a>(
+                &'a self,
+                _: &'static str,
+                _: &'a str,
+                _: Option<String>,
+                _: Vec<u8>,
+                _: usize,
+            ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+                unreachable!("tokens are posted")
+            }
+            fn get<'a>(
+                &'a self,
+                _: &'a str,
+                _: usize,
+            ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+                unreachable!("tokens are posted")
+            }
+            fn put<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'static str,
+                _: Vec<u8>,
+                _: usize,
+            ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+                unreachable!("tokens are posted")
+            }
+            fn post<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'static str,
+                body: Vec<u8>,
+                _: usize,
+            ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+                let body = serde_json::from_slice(&body).unwrap();
+                self.0.lock().unwrap().push(body);
+                Box::pin(async {
+                    Ok(Response {
+                        status: 422,
+                        body: b"account_held: this account is held for review; try again later"
+                            .to_vec(),
+                        date: None,
+                    })
+                })
+            }
+        }
+        let sent = Arc::new(Sent::default());
+        let bridge = BridgeClient::with_transport("https://bridge.example", sent.clone());
+        for claim in [
+            TokenClaim::from("https://x.com/a/status/1"),
+            TokenClaim {
+                post: None,
+                pass: Some("ab"),
+            },
+        ] {
+            assert!(matches!(
+                bridge.tokens(claim, &[1; 32], &[2]).await,
+                Err(ClientError::Account {
+                    refusal: AccountRefusal::Held,
+                    ..
+                })
+            ));
+        }
+        let secret = hex::encode([1; 32]);
+        assert_eq!(
+            *sent.0.lock().unwrap(),
+            [
+                serde_json::json!({ "post": "https://x.com/a/status/1", "secret": secret, "requests": "02" }),
+                serde_json::json!({ "pass": "ab", "secret": secret, "requests": "02" }),
+            ]
+        );
     }
 
     /// The per-type fees are optional; a type name the wallet does not know

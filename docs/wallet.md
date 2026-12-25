@@ -4346,6 +4346,21 @@ tokens (`glass_wallet::withdrawal_tokens`). The post secret and every token's
 nonce and blind derive from the seed, the issuer, the epoch and the gate's
 key, so a restored wallet writes the same code and gets the same tokens from
 the post it already made; the caller keeps count of the tokens it has used.
+Where the gate names a sign-in service (`gate.signin`,
+[API](../API.md#sign-in)), the tokens are claimed with a sign-in pass: alone,
+or for an X account with the post too unless `signin.post` is false
+(`TokenClaim`). `WalletService::withdrawal_sign_in_url` gives the address to
+sign in at, which carries the post code, so the pass is good for this wallet
+only. The bridge's refusals of an account or a pass are
+`bridge::ClientError::Account`, told by their word (`AccountRefusal`), and
+every other refusal of a claim stays `ClientError::Post`. A restored wallet
+signs in again with the same account and gets the same tokens; for X it gives
+the post it already made again. The wallet neither keeps nor logs a pass.
+Signing in tells the operator which account withdrew: the pass carries the
+account's handle. The tokens are blinded, so the bridge cannot link one to
+the account by its value, but it sees when each account asked and when each
+withdrawal came, and with one token an account and few users that is often
+enough to match them.
 Each response's proof is checked against the gate's published key, which
 like the policy is unsigned and rests on the endpoint's transport. The token
 is kept with the withdrawal in the keyfile until the bridge acknowledges the
@@ -4371,7 +4386,10 @@ on a claim the wallet would not accept from that bridge is spent for nothing.
 wallet's `withdrawals` offers a replacement token to one named withdrawal
 only, and reports each withdrawal's `bridge` so the token offered is one
 kept for that bridge's gate ([web app](../web/README.md#withdraw)).
-The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` and
+The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` (at a
+gate with sign-in `withdrawal-tokens [<post>] --pass <hex>`: `withdrawal-code`
+prints the address to open in a browser for each provider, and the pass is
+the `pass` value in the address the browser comes back to) and
 `wallet withdraw --token <hex>`; `wallet withdrawals --token <hex> [--payment
 <id>]` gives a replacement token to a withdrawal the bridge has not
 acknowledged, since repeating `withdraw` would make another coin. Without
@@ -4531,10 +4549,8 @@ sends the same token with the same withdrawal id, whatever token it is given;
 the one given replaces it only if the bridge no longer takes it and no coin is
 made. `Wallet::used_withdrawal_token` counts it from the record on, and the
 wallet gives it to no other withdrawal, on-chain or Lightning; dropping a
-payment never made frees it. It stays counted as used when the service
-returns the coin, though the service spends no token for a coin it refuses on
-other grounds: the wallet is not told which it was. The keyfile holds it
-among the notes, under a hash of the withdrawal id no coin has, so its format
+payment never made frees it. The keyfile holds it
+among the notes, under a hash of the payment's id no coin has, so its format
 is unchanged and a keyfile saved before there were such tokens opens as it
 is. A service that requires none is sent none.
 

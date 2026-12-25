@@ -23695,6 +23695,146 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
     }
 }
 
+/// At a gate with sign-in a pass earns the wallet's tokens, with no post for a
+/// GitHub account; the refusals are told apart; and the wallet restored from
+/// its seed gets the same tokens with a new pass of the account.
+#[tokio::test]
+async fn a_sign_in_pass_earns_a_wallets_tokens_and_a_restore_gets_them_again() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use glass_node::gate::{Gate, GateConfig, Signin};
+    use glass_node::pass::{Pass, Provider};
+    use glass_wallet::bridge::{AccountRefusal, ClientError};
+    use glass_wallet::withdrawal_tokens::{SignInProvider, TokenClaim};
+
+    let mut nodes = Nodes::start().await;
+    let dir = std::env::temp_dir().join(format!("glass-signin-bridge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let service = PublisherKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let signer = glass_core::resource::id::PrivateKey(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let gate = Gate::open(
+        GateConfig {
+            issuer: "https://bridge.example".into(),
+            epoch: "test-epoch".into(),
+            tokens: 1,
+            require: Vec::new(),
+            oembed: "http://127.0.0.1:1/oembed".into(),
+        },
+        &dir,
+    )
+    .unwrap()
+    .with_signin(Signin {
+        issuer: "https://faucet.example".into(),
+        key: service.public(),
+        post: true,
+    })
+    .unwrap();
+    let bridge = Bridge::open(
+        BridgeConfig {
+            lightning: LIGHTNING_URL.into(),
+            key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
+            receipt_key: glass_core::claim::sigil::ReceiptKey::L1(service.public()),
+            depth: 1,
+            policy: WithdrawalPolicy::default(),
+        },
+        nodes.vrpc.clone(),
+        nodes.index.clone(),
+        Some(&dir),
+    )
+    .await
+    .unwrap()
+    .with_gate(gate)
+    .unwrap();
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(Arc::new(bridge))).await);
+
+    let (courier, _, courier_dir) = nodes.courier_url().await;
+    nodes.network.backup = Some(courier);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.back_up().await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().expect("gated");
+    let code = alice.withdrawal_post_code(&gate);
+    assert_eq!(
+        alice
+            .withdrawal_sign_in_url(&gate, SignInProvider::GitHub)
+            .unwrap(),
+        format!("https://faucet.example/withdraw/login/github?code={code}")
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pass = |provider, account: &str, expires, hold: &[&str]| {
+        Pass {
+            issuer: "https://faucet.example".into(),
+            audience: gate.issuer.clone(),
+            epoch: gate.epoch.clone(),
+            provider,
+            account: account.repeat(32),
+            handle: "alice".into(),
+            code: code.clone(),
+            expires,
+            hold: hold.iter().map(|rule| rule.to_string()).collect(),
+        }
+        .sign(&signer)
+        .unwrap()
+    };
+    let claim = async |wallet: &WalletService, pass: Option<&str>| {
+        wallet
+            .withdrawal_tokens(&gate, TokenClaim { post: None, pass })
+            .await
+    };
+    for (pass, refused) in [
+        (None, AccountRefusal::PassRequired),
+        (Some("zz".into()), AccountRefusal::PassMalformed),
+        (
+            Some(pass(Provider::Github, "aa", now - 1, &[])),
+            AccountRefusal::PassExpired,
+        ),
+        (
+            Some(pass(Provider::Github, "bb", now + 600, &["same-network"])),
+            AccountRefusal::Held,
+        ),
+    ] {
+        match claim(&alice, pass.as_deref()).await {
+            Err(Error::Bridge(ClientError::Account { refusal, .. })) => {
+                assert_eq!(refusal, refused)
+            }
+            other => panic!("expected {refused:?}, got {other:?}"),
+        }
+    }
+    // An X account still makes the post: its refusal is the post's.
+    let x = pass(Provider::X, "cc", now + 600, &[]);
+    assert!(matches!(
+        claim(&alice, Some(&x)).await,
+        Err(Error::Bridge(ClientError::Post(_)))
+    ));
+
+    let first = pass(Provider::Github, "aa", now + 600, &[]);
+    let tokens = claim(&alice, Some(&first)).await.unwrap();
+    assert_eq!(tokens.len(), 1);
+    // Another wallet cannot use the pass: it is for Alice's code.
+    let (bob, _) = nodes.wallet().await;
+    assert!(matches!(
+        claim(&bob, Some(&first)).await,
+        Err(Error::Bridge(ClientError::Account {
+            refusal: AccountRefusal::PassInvalid,
+            ..
+        }))
+    ));
+    let restored = WalletService::restore(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let again = pass(Provider::Github, "aa", now + 601, &[]);
+    assert_eq!(claim(&restored, Some(&again)).await.unwrap(), tokens);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&courier_dir);
+}
+
 /// The post gate end to end: a gated bridge refuses a withdrawal with no
 /// token before any coin is made; a public post carrying the wallet's code
 /// and the required text earns tokens, once per account; each token admits

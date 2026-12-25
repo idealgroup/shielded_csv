@@ -32,6 +32,7 @@ const { createRoot } = await import("react-dom/client");
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/main.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
 const tipBatchCode = transformSync(readFileSync(new URL("../client/src/tip-batch.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
+const withdrawUnlockCode = transformSync(readFileSync(new URL("../client/src/withdraw-unlock.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h", jsxFragment: "React.Fragment" }).code;
 const faucetHookCode = transformSync(readFileSync(new URL("../client/src/use-faucet-asks.js", import.meta.url), "utf8"), { format: "cjs" }).code;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
@@ -588,11 +589,17 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       };
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./withdraw-sign-in.js") return require("../client/src/withdraw-sign-in.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./tip-batch.jsx") {
         const batchContext = { ...context, module: { exports: {} } };
         vm.runInNewContext(tipBatchCode, batchContext);
         return batchContext.module.exports;
+      }
+      if (name === "./withdraw-unlock.jsx") {
+        const unlockContext = { ...context, module: { exports: {} } };
+        vm.runInNewContext(withdrawUnlockCode, unlockContext);
+        return unlockContext.module.exports;
       }
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
@@ -1682,6 +1689,102 @@ test("real App: the post step says to come back, and Copy text copies the post's
       assert.equal(opened[0][1], "_blank", "a new tab: the wallet stays open behind it");
       assert.equal(new URL(opened[0][0]).searchParams.get("text"), app.copied.at(-1), "the same text Post on X writes");
     });
+  } finally { await app.close(); }
+});
+
+// A gate that asks for a sign-in (`gate.signin`): the page leaves for the
+// provider and comes back with a pass in the fragment, which goes to the
+// bridge at once, in the tab and for the wallet that began it.
+const SIGN_IN_GATE = { ...POST_GATE, tokens: 1, signin: { issuer: "https://faucet.test", post: true } };
+const SIGN_IN_PASS = "ab".repeat(200);
+const signInMark = (over = {}) => JSON.stringify({ view: A_VIEW, provider: "x", post: POST_LINK, payment: null, at: Date.now(), ...over });
+const serviceStatus = async (url) => {
+  assert.equal(url, "https://faucet.test/status");
+  return { ok: true, json: async () => ({ withdrawals: { providers: ["x", "github"], wait_days: 7 } }) };
+};
+async function signedInForWithdrawal({ mark = signInMark(), hash = `withdraw=pass&provider=x&pass=${SIGN_IN_PASS}`, tokens = async () => ["token-1"], seed = () => {} } = {}) {
+  window.history.replaceState(null, "", `/#${hash}`);
+  const { fetch } = globalThis;
+  globalThis.fetch = serviceStatus;
+  const app = await gatedHarness({ controlSendTransition: true, seed(context) {
+    if (mark) context.session.setItem("glass_withdrawal_sign_in", mark);
+    context.stored.set(...draftEntry({ to: "bitcoin-destination", amount: 5 }));
+    seed(context);
+  } });
+  const made = gatedRail(app), asked = [];
+  Object.assign(app.wallet.withdrawals, {
+    configured: true,
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20, gate: SIGN_IN_GATE, post_code: "shielded-0123" }),
+    tokens: async (...args) => { asked.push(args); return tokens(); },
+  });
+  const { close } = app;
+  app.close = async () => { await close(); globalThis.fetch = fetch; window.history.replaceState(null, "", "/"); };
+  return { app, made, asked };
+}
+
+test("real App: a withdrawal sign-in that comes back unlocks at once and fills Send in again, unsent", async () => {
+  const { app, made, asked } = await signedInForWithdrawal();
+  try {
+    assert.equal(window.location.hash, "", "the pass is out of the address bar once read");
+    await app.activate("wallet-a"); await app.emit(); await app.emit();
+    assert.deepEqual(asked.map((args) => args.slice(-3)), [[POST_LINK, undefined, SIGN_IN_PASS]], "asked once, with the post kept and the pass");
+    assert.equal(made.length, 0, "nothing goes out without a slide");
+    for (const store of [app.stored, app.session]) assert.ok(!JSON.stringify([...(store.entries?.() ?? [])]).includes(SIGN_IN_PASS), "the pass is stored nowhere");
+    assert.equal(app.session.getItem("glass_withdrawal_sign_in"), null);
+    if (app.button("Continue")) await app.click("Continue");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(made.map((args) => args.slice(0, 3)), [["bitcoin-destination", 5, "token-1"]]);
+  } finally { await app.close(); }
+});
+
+test("real App: a Bitcoin withdrawal whose token is good for Lightning only says so, and offers no sign-in", async () => {
+  const { app, made } = await signedInForWithdrawal();
+  app.wallet.withdrawals.used = async () => "lightning";
+  try {
+    await app.activate("wallet-a"); await app.emit(); await app.emit();
+    if (app.button("Continue")) await app.click("Continue");
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /This withdrawal can now be made only over Lightning/);
+    assert.doesNotMatch(app.host.textContent, /This account has made its withdrawal/);
+    assert.equal(app.button("Sign in with X"), undefined);
+    assert.equal(made.length, 0);
+  } finally { await app.close(); }
+});
+
+test("real App: the token of a Lightning payment that came back pays another Lightning payment, with no sign-in", async () => {
+  const { app } = await signedInForWithdrawal({ seed: ({ stored }) => { stored.set(...draftEntry({ to: "lntbs1amountless", amount: 5 })); } });
+  const paid = [];
+  let state = "lightning";
+  app.wallet.withdrawals.used = async () => state;
+  Object.assign(app.wallet.lightning, {
+    ...payoutRails, terms: async () => ({ ...(await payoutRails.terms()), view: A_VIEW, token_required: true }), quote: async () => 1,
+    pay: async (...args) => { paid.push(args); state = true; return {}; },
+  });
+  try {
+    await app.activate("wallet-a"); await app.emit(); await app.emit();
+    if (app.button("Continue")) await app.click("Continue");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(paid.map((args) => [args[1], args.at(-1)]), [["lntbs1amountless", "token-1"]]);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal sign-in begun for another wallet asks the bridge nothing", async () => {
+  const { app, asked } = await signedInForWithdrawal({ mark: signInMark({ view: makeView("wallet-b", "copy-1", null) }) });
+  try {
+    await app.activate("wallet-a"); await app.emit(); await app.emit();
+    assert.deepEqual(asked, []);
+    assert.match(app.host.textContent, /started from another wallet, so it was not used here/);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal sign-in that must wait says from when", async () => {
+  const { app, asked } = await signedInForWithdrawal({ hash: "withdraw=wait&provider=x&at=1766600000" });
+  try {
+    await app.activate("wallet-a"); await app.emit(); await app.emit();
+    assert.deepEqual(asked, []);
+    assert.match(app.host.textContent, /You can withdraw from .*202[45]/);
   } finally { await app.close(); }
 });
 

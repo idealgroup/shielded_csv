@@ -3,9 +3,11 @@
 // standing request with the payout's instructions sealed with the coin
 // (docs/wallet.md, Lightning payments). The service pays the Lightning
 // address or invoice within seconds of holding the coin, or returns the coin
-// once Lightning has kept failing. No bridge, claim or withdrawal token
-// is involved. The wallet (client-wallet.js) makes the payment; main.jsx
-// draws it.
+// once Lightning has kept failing. No claim at the bridge is made. Where the
+// service's terms say `token_required` the payment takes a withdrawal token
+// of the bridge's gate, from the same kept tokens as a Bitcoin withdrawal's
+// (withdraw.js, `withdrawWithTokens`); elsewhere it takes none. The wallet
+// (client-wallet.js) makes the payment; main.jsx draws it.
 
 import { isRestarting, restartingError } from "./maintenance.js";
 import { ownerOf, requireView } from "./wallet-view.js";
@@ -62,8 +64,9 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
       return cap;
     },
     // What the Lightning payout service pays (`{ network, min_sats, max_sats,
-    // fee_limit_sats, retry_secs, courier, opens, closes }`, the last two its
-    // withdrawal window's first and last days, or null), with `view`, the view a
+    // fee_limit_sats, retry_secs, courier, opens, closes, token_required? }`,
+    // `opens` and `closes` its withdrawal window's first and last days, or
+    // null), with `view`, the view a
     // payment is to be asked under. The terms are the network's, the same
     // for every wallet, and are asked outside the wallet's turn (as `list`
     // asks for statuses), within `timeout`, so a slow service holds up no
@@ -107,7 +110,8 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
     // It is asked under the intent of an earlier attempt of the same terms
     // whose outcome was never heard, a reload or a closed tab ago even, so
     // that one is answered rather than paid again; else under a new one.
-    pay: async (view, to, sats, metadata, feeCap = 0, budget = sats) => {
+    // `token` is the withdrawal token where the service requires one.
+    pay: async (view, to, sats, metadata, feeCap = 0, budget = sats, token = null) => {
       const key = await fingerprint([ownerOf(view), String(to).trim().replace(/^lightning:/i, "").toLowerCase(), String(budget)]);
       const details = await fingerprint(feeCap ? [metadata ?? null, feeCap] : metadata ?? null);
       // The intent this attempt is asked under, once it is taken; null
@@ -141,7 +145,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
           }
           taken = intent.intent;
           try {
-            return await wallet.pay_lightning(String(to), BigInt(sats), metadata ?? undefined, intent.intent, 0, BigInt(feeCap));
+            return await wallet.pay_lightning(String(to), BigInt(sats), metadata ?? undefined, intent.intent, 0, BigInt(feeCap), ...(token ? [token] : []));
           } catch (error) {
             const outcome = paymentOutcome(error, before, sentIds(wallet));
             // An attempt whose outcome is unknown keeps its intent, for a
@@ -164,6 +168,16 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
     forgetAttempt: (view, intent) => bound(view, async (wallet) => {
       await wallet.cancel_unpaid_lightning(intent);
       pending.settle(intent);
+    }),
+    // Drop the payments recorded and never made, as a page closed in between
+    // leaves one, so that their withdrawal tokens are usable again: the
+    // wallet counts a token as used from the record on. The wallet refuses
+    // to drop one it did make, and the turn is no other tab's payment's.
+    // A retry of its terms makes it afresh, under the same intent.
+    releaseUnpaid: (view) => bound(view, async (wallet) => {
+      for (const p of await wallet.lightning_payments(false)) {
+        if (p.state === "recorded" && p.payment == null && p.intent) await wallet.cancel_unpaid_lightning(p.intent).catch(() => {});
+      }
     }),
     // The Lightning payments of the wallet `view` names, oldest first; with
     // `refresh` the service is asked about the open ones first. The asking

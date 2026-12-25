@@ -688,6 +688,16 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
+    // The gate refused the account or its sign-in pass: the bridge's fixed
+    // word (`accountRefusal`), so the browser reads no prose to tell a
+    // review from a pass that ran out.
+    if let glass_wallet::service::Error::Bridge(glass_wallet::bridge::ClientError::Account {
+        refusal,
+        ..
+    }) = &e
+    {
+        let _ = js_sys::Reflect::set(&value, &"accountRefusal".into(), &refusal.word().into());
+    }
     // A script already withdrawn to, refused before any coin was made: the
     // browser warns the user, who may ask for it all the same.
     if matches!(
@@ -3919,8 +3929,9 @@ impl GlassWallet {
     /// covers it and it has no change (a payout needing more inputs pays
     /// more): an empty object when the bridge does not say.
     /// [`Self::l1_address_type`] names an address's type. `gate` is its post
-    /// gate, `{ issuer, epoch, key, tokens, require }`, when a new
-    /// withdrawal needs a token; `post_code` is then the word this wallet's
+    /// gate, `{ issuer, epoch, key, tokens, require, signin? }`, when a new
+    /// withdrawal needs a token, `signin` (`{ issuer, post }`) when the
+    /// tokens need a sign-in (`withdrawal_sign_in_url`); `post_code` is then the word this wallet's
     /// post on X must carry.
     ///
     /// With `payment`, a withdrawal's history id, it is `{ gate?, post_code?
@@ -4017,26 +4028,53 @@ impl GlassWallet {
         })
     }
 
+    /// Where the wallet's owner signs in with `provider` (`x` or `github`)
+    /// for the pass the tokens of `gate` (as `bridge_status` gave it) need.
+    /// The service returns to the wallet app with
+    /// `#withdraw=<outcome>&provider=…`, `pass` with the pass as `pass=`,
+    /// good for ten minutes, for `withdrawal_tokens`. Undefined at a gate
+    /// without sign-in.
+    pub fn withdrawal_sign_in_url(
+        &self,
+        gate: JsValue,
+        provider: String,
+    ) -> Result<Option<String>, JsValue> {
+        let gate: withdrawal_tokens::Gate = serde_wasm_bindgen::from_value(gate).map_err(error)?;
+        let provider = provider.parse().map_err(error)?;
+        Ok(self.service()?.withdrawal_sign_in_url(&gate, provider))
+    }
+
     /// Claim the post on X at `post` for the withdrawal tokens of `gate`
     /// (as `bridge_status` gave it): an array of tokens in hex, each good
     /// for one `withdraw`. The same post always gives the same tokens, spent
     /// ones included. With `payment`, the post is claimed at the bridge that
     /// withdrawal was made for, under that bridge's gate (`bridge_status`
     /// with the same `payment`), for a claim of it refused for its token.
+    /// `pass` is the sign-in pass where the gate has a `signin`; `post` may
+    /// then be undefined for a GitHub account, or where `signin.post` is
+    /// false. A refusal of the account or the pass carries the bridge's word
+    /// as `accountRefusal`: `pass_required`, `pass_malformed`,
+    /// `pass_expired`, `pass_invalid`, `author_mismatch`, `account_held` or
+    /// `account_rejected`.
     pub async fn withdrawal_tokens(
         &self,
         gate: JsValue,
-        post: String,
+        post: Option<String>,
         payment: Option<u64>,
+        pass: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let gate: withdrawal_tokens::Gate = serde_wasm_bindgen::from_value(gate).map_err(error)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let service = service.borrow();
+        let claim = withdrawal_tokens::TokenClaim {
+            post: post.as_deref(),
+            pass: pass.as_deref(),
+        };
         let tokens = match payment {
-            Some(payment) => service.withdrawal_tokens_for(payment, &gate, &post).await,
-            None => service.withdrawal_tokens(&gate, &post).await,
+            Some(payment) => service.withdrawal_tokens_for(payment, &gate, claim).await,
+            None => service.withdrawal_tokens(&gate, claim).await,
         }
         .map_err(service_error)?;
         to_js(&tokens.iter().map(hex::encode).collect::<Vec<_>>())
@@ -4189,8 +4227,10 @@ impl GlassWallet {
 
     /// What the network's Lightning payout service pays: `{ network,
     /// min_sats, max_sats, fee_limit_sats, retry_secs, courier, opens,
-    /// closes }`, `opens` and `closes` the first and last days (`YYYY-MM-DD`,
-    /// UTC) it pays coins out on, or null. The
+    /// closes, token_required? }`, `opens` and `closes` the first and last
+    /// days (`YYYY-MM-DD`, UTC) it pays coins out on, or null, and
+    /// `token_required` true when a payment needs a withdrawal token
+    /// (`withdrawal_tokens`), else absent. The
     /// wallet is held only to read the service's URL: the request is made
     /// with nothing of the wallet held, so a slow service keeps no other
     /// wallet call waiting, and the promise owns what it needs, so the
@@ -4224,8 +4264,13 @@ impl GlassWallet {
     /// the user approved them (`lightning_address`): the service pays only
     /// invoices made under them. `intent` is the caller's name for the
     /// payment, which a retry gives again: one already made under it is
-    /// returned, not made again. Returns the payment as
-    /// `lightning_payments` lists it.
+    /// returned, not made again. `token` (hex) is the withdrawal token a
+    /// service that says `token_required` spends; without one it is refused
+    /// before anything is made, and one the bridge will not take is refused
+    /// with `tokenRefused`; that of a payment that came back is taken again
+    /// (`withdrawal_token_for_lightning`). A retry under the intent sends the token first
+    /// recorded with it, so `withdrawal_token_used` says whether this one
+    /// went. Returns the payment as `lightning_payments` lists it.
     pub async fn pay_lightning(
         &self,
         to: String,
@@ -4234,16 +4279,19 @@ impl GlassWallet {
         intent: Option<String>,
         timeout_ms: u32,
         fee_cap_sats: Option<u64>,
+        token: Option<String>,
     ) -> Result<JsValue, JsValue> {
+        let token = token.map(hex::decode).transpose().map_err(refused)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let payment = service
             .borrow_mut()
-            .pay_lightning_with_cap(
+            .pay_lightning_with_token(
                 &to,
                 Value(amount),
                 fee_cap_sats.unwrap_or(0),
+                token,
                 metadata.as_deref(),
                 intent.as_deref(),
                 std::time::Duration::from_millis(timeout_ms.into()),
@@ -4316,6 +4364,14 @@ impl GlassWallet {
     pub fn withdrawal_token_used(&self, token: String) -> Result<bool, JsValue> {
         let token = hex::decode(token).map_err(error)?;
         Ok(self.service()?.wallet().used_withdrawal_token(&token))
+    }
+
+    /// Whether `token` (hex), which `withdrawal_token_used` counts as used,
+    /// can still pay a Lightning payment: every one it went with came back
+    /// unpaid. It is of no use for an on-chain withdrawal.
+    pub fn withdrawal_token_for_lightning(&self, token: String) -> Result<bool, JsValue> {
+        let token = hex::decode(token).map_err(error)?;
+        Ok(self.service()?.wallet().returned_lightning_token(&token))
     }
 
     /// Where each withdrawal stands as the wallet last recorded it, oldest
