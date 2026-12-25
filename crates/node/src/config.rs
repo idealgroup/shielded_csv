@@ -327,7 +327,8 @@ pub struct BridgeSection {
     pub payout_secret: Option<String>,
     /// The post gate ([`crate::gate`]): with its `issuer` set, a coin the
     /// bridge holds no claim for is admitted only with a withdrawal token,
-    /// and tokens are issued for a public post on X. Needs `data_dir`.
+    /// and tokens are issued for a public post on X, a sign-in, or both.
+    /// Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
 }
@@ -378,6 +379,71 @@ pub struct GateSection {
     pub require: Vec<String>,
     /// The oEmbed endpoint posts are looked up at; default X's.
     pub oembed: Option<String>,
+    /// With a sign-in service, whether an X account must also make the post;
+    /// default true. A GitHub account never makes one. Without a sign-in
+    /// service the post is all there is, and false is refused.
+    pub post: Option<bool>,
+    /// The most new batches of tokens issued in any ten minutes, over all
+    /// accounts, before the brake trips and new accounts are held for review
+    /// until `glass node gate resume`; no limit when unset.
+    pub max_per_10_minutes: Option<usize>,
+    /// The same, in any hour.
+    pub max_per_hour: Option<usize>,
+    /// File holding the key the Lightning payout service spends tokens with
+    /// (`POST /tokens/spend`, [`crate::spend`]); or set
+    /// `GLASS_BRIDGE_SPEND_KEY`. With neither there is no such route.
+    pub spend_key_file: Option<PathBuf>,
+    /// The sign-in service whose passes tokens are issued for.
+    #[serde(default)]
+    pub signin: SigninSection,
+}
+
+impl GateSection {
+    /// The sign-in service set, if one is: `issuer` and `key` go together.
+    pub fn signin(&self) -> anyhow::Result<Option<crate::gate::Signin>> {
+        let post = self.post.unwrap_or(true);
+        let (issuer, key) = match (&self.signin.issuer, &self.signin.key) {
+            (Some(issuer), Some(key)) => (issuer, key),
+            (None, None) if post => return Ok(None),
+            (None, None) => anyhow::bail!(
+                "[bridge.gate] post = false needs [bridge.gate.signin]: nothing else would earn \
+                 tokens"
+            ),
+            _ => anyhow::bail!("[bridge.gate.signin] needs both issuer and key"),
+        };
+        let key = hex::decode(key)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .and_then(|bytes| glass_core::resource::id::PublicKey::from_bytes(bytes).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[bridge.gate.signin] key must be an x-only public key: 32 bytes of hex"
+                )
+            })?;
+        Ok(Some(crate::gate::Signin {
+            issuer: issuer.clone(),
+            key,
+            post,
+        }))
+    }
+
+    pub fn limits(&self) -> crate::gate::Limits {
+        crate::gate::Limits {
+            per_10_minutes: self.max_per_10_minutes,
+            per_hour: self.max_per_hour,
+        }
+    }
+}
+
+/// `[bridge.gate.signin]`: the sign-in service whose passes
+/// ([`crate::pass`]) the gate issues tokens for.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigninSection {
+    /// The service's public URL, as its passes name it.
+    pub issuer: Option<String>,
+    /// The public key it signs passes with: x-only, 32 bytes of hex.
+    pub key: Option<String>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -482,7 +548,8 @@ pub struct FaucetSection {
     pub local_delivery: Option<bool>,
     /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
     /// are taken on the `campaign_days` from it. Required with a login
-    /// provider, unless `[names]` is enabled, whose sign-ins need none.
+    /// provider, unless `[names]` or `[faucet.withdrawals]` is on, whose
+    /// sign-ins need none.
     pub campaign_start: Option<String>,
     /// UTC hour when each campaign day begins (0..=23, default midnight).
     pub campaign_start_hour_utc: Option<u8>,
@@ -494,6 +561,14 @@ pub struct FaucetSection {
     /// `welcome_budget` is released anew in each. Default false: one
     /// campaign.
     pub campaign_repeat: Option<bool>,
+    /// The logins the campaign takes sign-ins from; each must be
+    /// configured. One left out still serves names and withdrawal sign-ins.
+    /// Defaults to every one that is configured.
+    pub campaign_providers: Option<Vec<crate::pass::Provider>>,
+    /// Refuse a campaign sign-in by an account enrolled in the earlier
+    /// campaign at `[faucet.withdrawals] prior_records`, which this needs
+    /// (default false).
+    pub new_accounts_only: Option<bool>,
     /// What an enrolment's first token pays, on any day of the campaign
     /// (default: `amount`).
     pub first_amount: Option<u64>,
@@ -527,6 +602,128 @@ pub struct FaucetSection {
     pub github: ProviderSection,
     #[serde(default)]
     pub x: ProviderSection,
+    /// The sign-in service whose passes a bridge's gate takes.
+    #[serde(default)]
+    pub withdrawals: WithdrawalsSection,
+}
+
+/// `[faucet.withdrawals]`: the withdrawal sign-in service, which signs the
+/// passes ([`crate::pass`]) a bridge's gate issues withdrawal tokens for. It
+/// runs inside `glass faucet`, signs accounts in with the faucet's X and
+/// GitHub logins (the same callback URLs), and needs no campaign. On once
+/// `audience` and `epoch` are set.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalsSection {
+    /// The gate the passes are for: its `[bridge.gate] issuer`, exactly.
+    pub audience: Option<String>,
+    /// The gate's epoch: its `[bridge.gate] epoch`, exactly.
+    pub epoch: Option<String>,
+    /// The secp256k1 private key passes are signed with, 32 bytes of hex;
+    /// unset reads `GLASS_FAUCET_WITHDRAWALS_KEY` from the environment.
+    pub key: Option<String>,
+    /// The logins offered; each must be configured. Defaults to every one
+    /// that is, GitHub only with `prior_records`.
+    pub providers: Option<Vec<crate::pass::Provider>>,
+    /// A directory holding an ended campaign's `issued.json` and
+    /// `tokens.key`, copied by the operator before the faucet deleted them:
+    /// who enrolled in it. Only read. GitHub needs it.
+    pub prior_records: Option<PathBuf>,
+    /// Days from when an account was first seen, at a withdrawal sign-in or
+    /// on enrolling in a campaign, to its first pass, unless it is in
+    /// `prior_records` (default 7).
+    pub wait_days: Option<u32>,
+    /// An account must have been made before this date (`YYYY-MM-DD`);
+    /// defaults to `[faucet] created_before`.
+    pub created_before: Option<String>,
+    /// The address lists the web app reads (`IP_INTEL_FILE`, written by
+    /// `web/ip-intel-update.mjs`), for the `hosting-network` rule. Unset:
+    /// that rule never hits.
+    pub ip_intel: Option<PathBuf>,
+    /// What a GitHub account must show; X's are `[faucet.x]`'s minimums.
+    #[serde(default)]
+    pub github: WithdrawalsGithubSection,
+    /// The thresholds of the rules that hold a sign-in for review.
+    #[serde(default)]
+    pub rules: WithdrawalRules,
+}
+
+/// `[faucet.withdrawals.github]`: what a GitHub account must show at a
+/// withdrawal sign-in, apart from the campaign's minimums. Each is required
+/// only when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalsGithubSection {
+    /// As `[faucet.github] min_prior_contributions`, before
+    /// `[faucet.withdrawals] created_before`.
+    pub min_prior_contributions: Option<u64>,
+    /// As `[faucet.github] min_recent_contributions`, likewise.
+    pub min_recent_contributions: Option<u64>,
+    pub min_followers: Option<u64>,
+    /// The fewest merged pull requests in public repositories the account
+    /// does not own.
+    pub min_merged_elsewhere: Option<u64>,
+}
+
+/// `[faucet.withdrawals.rules]`: when each rule hits, and how many points
+/// hold a sign-in for review.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WithdrawalRules {
+    /// The points from which a sign-in flags its account for review.
+    pub hold_at: u32,
+    /// `same-network`: this many other accounts from the same `/24` or
+    /// `/48` in the last this many minutes.
+    pub network_accounts: usize,
+    pub network_minutes: u64,
+    /// `same-browser`: this many other accounts with the same browser
+    /// fingerprints in the last this many minutes.
+    pub browser_accounts: usize,
+    pub browser_minutes: u64,
+    /// `sorted-stock`: the last other account came within this many minutes
+    /// and was made within this many days of this one.
+    pub stock_minutes: u64,
+    pub stock_days: u32,
+    /// `too-fast`: signed in in fewer seconds than this.
+    pub fast_seconds: u64,
+    /// `few-followers`: fewer than this, on X and on GitHub.
+    pub few_followers_x: u64,
+    pub few_followers_github: u64,
+    /// `lopsided`: follows at least this many, and more than this many
+    /// times its followers.
+    pub lopsided_following: u64,
+    pub lopsided_ratio: u64,
+    /// `no-engagement`: fewer likes given than this, and on no list.
+    pub engagement_likes: u64,
+    /// `dormant`: fewer posts than this on an account older than this many
+    /// days.
+    pub dormant_posts: u64,
+    pub dormant_days: u32,
+    /// `generated-handle`: letters followed by at least this many digits.
+    pub handle_digits: usize,
+}
+
+impl Default for WithdrawalRules {
+    fn default() -> Self {
+        Self {
+            hold_at: 2,
+            network_accounts: 2,
+            network_minutes: 10,
+            browser_accounts: 2,
+            browser_minutes: 60,
+            stock_minutes: 10,
+            stock_days: 61,
+            fast_seconds: 3,
+            few_followers_x: 25,
+            few_followers_github: 1,
+            lopsided_following: 100,
+            lopsided_ratio: 10,
+            engagement_likes: 10,
+            dormant_posts: 20,
+            dormant_days: 730,
+            handle_digits: 5,
+        }
+    }
 }
 
 /// `[lightning]`: `glass lightning`, which pays Lightning for Glass coins paid to a
@@ -560,6 +757,14 @@ pub struct LightningSection {
     /// failed before it pays the coins back (default 600). A pasted invoice
     /// that expires first is paid back at its expiry.
     pub retry_secs: Option<u64>,
+    /// The gated bridge's internal URL: `https`, or `http` on a loopback
+    /// address. With it a coin pays only with a withdrawal token, which the
+    /// service spends there; needs the bridge's spend key. Unset, no token
+    /// is asked for.
+    pub bridge: Option<String>,
+    /// File holding the bridge's spend key (`[bridge.gate] spend_key_file`);
+    /// or set `GLASS_BRIDGE_SPEND_KEY`.
+    pub spend_key_file: Option<PathBuf>,
     /// The LND node that pays. Required.
     #[serde(default)]
     pub lnd: LndSection,
@@ -927,6 +1132,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_gates_sign_in_service_is_named_whole_or_not_at_all() {
+        let gate = |toml: &str| toml::from_str::<GateSection>(toml).unwrap().signin();
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        assert!(gate("").unwrap().is_none());
+        let service = format!("[signin]\nissuer = \"https://s.example\"\nkey = \"{key}\"");
+        assert!(gate(&service).unwrap().unwrap().post);
+        let alone = gate(&format!("post = false\n{service}")).unwrap().unwrap();
+        assert!(!alone.post);
+        for bad in [
+            "post = false".to_owned(),
+            format!("[signin]\nkey = \"{key}\""),
+            "[signin]\nissuer = \"https://s.example\"".to_owned(),
+            service.replace(key, "ab"),
+        ] {
+            assert!(gate(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// The staging site's config (`deploy/staging/glass_coins.toml`), which
     /// every push to main is deployed with: it parses, so an option main
     /// renames or removes fails here and not at the deploy, and it carries
@@ -1076,6 +1300,9 @@ mod tests {
         assert!(shipped.bridge.gate.issuer.is_none());
         // No login, so no secret, is configured.
         assert!(shipped.faucet.github.client_id.is_none());
+        // Nor the withdrawal sign-in; its rules are the defaults.
+        assert!(shipped.faucet.withdrawals.audience.is_none());
+        assert_eq!(shipped.faucet.withdrawals.rules, WithdrawalRules::default());
         // L1 sequencing unless a deployment chooses otherwise.
         assert!(shipped.sequencing.is_none());
         // No names service unless enabled.
@@ -1106,6 +1333,10 @@ mod tests {
         assert!(full.bridge.gate.tokens.is_some());
         assert!(!full.bridge.gate.require.is_empty());
         assert!(full.bridge.gate.oembed.is_some());
+        assert!(full.bridge.gate.post.is_some());
+        assert!(full.bridge.gate.signin().unwrap().is_some());
+        assert!(full.bridge.gate.max_per_10_minutes.is_some());
+        assert!(full.bridge.gate.max_per_hour.is_some());
         assert!(full.lightning.addr.is_some());
         assert!(full.lightning.lnd.endpoint.is_some());
         assert!(full.lightning.lnd.fee_limit_sats.is_some());
@@ -1168,6 +1399,8 @@ mod tests {
         assert!(full.faucet.campaign_start.is_some());
         assert!(full.faucet.campaign_days.is_some());
         assert!(full.faucet.campaign_repeat.is_some());
+        assert!(full.faucet.campaign_providers.is_some());
+        assert!(full.faucet.new_accounts_only.is_some());
         assert!(full.faucet.first_amount.is_some());
         assert!(full.faucet.daily_claims.is_some());
         assert!(full.faucet.created_before.is_some());
@@ -1176,6 +1409,29 @@ mod tests {
         assert!(full.faucet.enrolments_per_day.is_some());
         assert!(full.faucet.welcome_budget.is_some());
         assert!(full.faucet.welcome_sigils_per_day.is_some());
+        let withdrawals = &full.faucet.withdrawals;
+        assert!(withdrawals.audience.is_some());
+        assert!(withdrawals.epoch.is_some());
+        assert!(withdrawals.key.is_some());
+        assert!(withdrawals.providers.is_some());
+        assert!(withdrawals.prior_records.is_some());
+        assert!(withdrawals.wait_days.is_some());
+        assert!(withdrawals.created_before.is_some());
+        assert!(withdrawals.ip_intel.is_some());
+        assert!(withdrawals.github.min_prior_contributions.is_some());
+        assert!(withdrawals.github.min_recent_contributions.is_some());
+        assert!(withdrawals.github.min_followers.is_some());
+        assert!(withdrawals.github.min_merged_elsewhere.is_some());
+        // The example gives each rule's default; every key is named.
+        assert_eq!(withdrawals.rules, WithdrawalRules::default());
+        let table: toml::Table = toml::from_str(&uncommented).unwrap();
+        assert_eq!(
+            table["faucet"]["withdrawals"]["rules"]
+                .as_table()
+                .unwrap()
+                .len(),
+            16
+        );
         assert_eq!(full.names.enable, Some(true));
         assert!(full.names.data_dir.is_some());
         assert!(full.names.app.is_some());

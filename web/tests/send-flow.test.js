@@ -2393,6 +2393,33 @@ test("Send: Lightning asks for no post, even where Bitcoin withdrawals do", asyn
   } finally { await app.close(); }
 });
 
+test("Send: Lightning whose service takes a withdrawal token goes through the unlock step", async () => {
+  const app = await gatedWithdrawal({
+    start: { address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
+    lightning: { available: true, quote: async () => 3, terms: async () => ({ ...payoutTerms, token_required: true }) },
+  });
+  try {
+    assert.match(app.host.textContent, /your coins come back automatically, and you can try again, over Lightning only\./);
+    await app.click("Slide to withdraw");
+    assert.match(app.host.textContent, /Unlock form/);
+    assert.equal(app.sent.length, 0);
+    await app.click("Post checked");
+    assert.equal(app.sent.length, 0, "its fee is quoted again, for a slide that shows it");
+    assert.ok(app.button("Slide to withdraw"));
+  } finally { await app.close(); }
+});
+
+test("Send: a Lightning service that takes tokens the bridge does not give is refused", async () => {
+  const app = await harness({
+    start: { address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
+    lightning: { available: true, quote: async () => 3, terms: async () => ({ ...payoutTerms, token_required: true }) },
+  });
+  try {
+    assert.match(app.host.textContent, /need a token this network's bridge does not give/);
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
 test("Send: a Bitcoin withdrawal's review shows the bridge's network fee and what the address receives", async () => {
   const types = [];
   const app = await harness({

@@ -63,12 +63,7 @@ impl Secret {
     /// The secret `file` holds, or a new one written to it.
     pub async fn open(file: &FileStorage) -> anyhow::Result<Self> {
         match file.load().await.map_err(|e| anyhow::anyhow!(e))? {
-            Some(bytes) => Ok(Secret(
-                bytes
-                    .try_into()
-                    .ok()
-                    .context("the faucet's token secret is not 32 bytes")?,
-            )),
+            Some(bytes) => Self::from_bytes(bytes),
             None => {
                 let secret: [u8; 32] = rand::rng().random();
                 file.save(&secret).await.map_err(|e| anyhow::anyhow!(e))?;
@@ -77,14 +72,24 @@ impl Secret {
         }
     }
 
+    /// The secret a copy of a token secret's file holds.
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
+        Ok(Secret(
+            bytes
+                .try_into()
+                .ok()
+                .context("the faucet's token secret is not 32 bytes")?,
+        ))
+    }
+
     #[cfg(test)]
-    fn test(byte: u8) -> Self {
+    pub(super) fn test(byte: u8) -> Self {
         Secret([byte; 32])
     }
 
     /// `HMAC-SHA256(secret, label ‖ 0x00 ‖ parts…)`, each part behind its
     /// length.
-    fn mac(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
+    pub(super) fn mac(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
         let mut mac =
             Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a key of any length");
         mac.update(label.as_bytes());
@@ -420,12 +425,30 @@ impl Issuer {
         allowed: u32,
         cap: u32,
     ) -> anyhow::Result<Result<bool, Refused>> {
+        let nothing = async { Ok(()) };
+        self.admit_after(nothing, nullifier, requests, start, allowed, cap)
+            .await
+    }
+
+    /// [`Self::admit`], doing `first` before a new enrolment is written
+    /// out: if it fails, nothing is enrolled. It is not done for an account
+    /// enrolled already or refused.
+    pub async fn admit_after(
+        &self,
+        first: impl Future<Output = anyhow::Result<()>>,
+        nullifier: &str,
+        requests: &[u8],
+        start: u32,
+        allowed: u32,
+        cap: u32,
+    ) -> anyhow::Result<Result<bool, Refused>> {
         let mut issued = self.issued.lock().await;
         match issued.admit(nullifier, requests, start, allowed, cap) {
             Ok(false) => Ok(Ok(false)),
             Err(refused) => Ok(Err(refused)),
             Ok(true) => {
                 let saved = async {
+                    first.await?;
                     let file = self.file.lock().await;
                     file.as_ref()
                         .context("the record of issuance is closed")?
@@ -1463,6 +1486,37 @@ mod tests {
         for (nonce, _) in &held {
             assert!(written.first.contains(&hex::encode(nonce)));
         }
+    }
+
+    /// What comes before an enrolment is done only for a new one, and
+    /// nothing is enrolled, in memory or on disk, when it fails.
+    #[tokio::test]
+    async fn a_new_enrolment_waits_on_what_must_come_first() {
+        let path = file("first").path().to_owned();
+        let issuer = Issuer::open(FileStorage::open(&path).unwrap())
+            .await
+            .unwrap();
+        let done = std::cell::Cell::new(0);
+        let admit = async |requests: &[u8], works: bool| {
+            let first = async {
+                done.set(done.get() + 1);
+                anyhow::ensure!(works, "not done");
+                Ok(())
+            };
+            issuer
+                .admit_after(first, "account", requests, TODAY, ANYONE, ANYONE)
+                .await
+        };
+        let before = std::fs::read(&path).ok();
+        assert!(admit(b"requests", false).await.is_err());
+        assert_eq!(issuer.enrolled().await, 0);
+        assert_eq!(std::fs::read(&path).ok(), before);
+        assert_eq!(admit(b"requests", true).await.unwrap(), Ok(true));
+        assert_eq!(done.get(), 2);
+        assert_eq!(admit(b"requests", true).await.unwrap(), Ok(false));
+        let other = admit(b"others", true).await.unwrap();
+        assert_eq!(other, Err(Refused::Issued));
+        assert_eq!(done.get(), 2);
     }
 
     #[tokio::test]

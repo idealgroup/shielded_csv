@@ -262,6 +262,7 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
 // the browser back with `?faucet=<outcome>`.
 const OUTCOMES = {
   claimed: "This account is already claiming in another wallet. Claim from that wallet, or sign in with a different account",
+  enrolled_before: "This account already joined an earlier campaign, and this one is for new accounts only",
   full: "Every place in the faucet's campaign is taken",
   later: "Today's places are taken. Try again tomorrow",
   closed: "The faucet is not taking sign-ins now",

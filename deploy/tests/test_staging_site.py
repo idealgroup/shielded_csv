@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,9 @@ import unittest
 
 from deploy_test_support import ROOT, workflow_step
 from l2_deploy_test_support import Host
+
+sys.path.insert(0, str(ROOT / 'deploy'))
+import node_config  # noqa: E402
 
 STAGING = ROOT / 'deploy/staging'
 WORKFLOW = 'deploy-staging.yml'
@@ -308,6 +312,72 @@ class StagingSite(unittest.TestCase):
         welcome = re.search(r'welcome_addr = "127\.0\.0\.1:(\d+)"', config).group(1)
         self.assertNotIn(welcome, proxied)
         self.assertIn(f'FAUCET_WELCOME_URL=http://127.0.0.1:{welcome}/welcome', units)
+
+    def test_withdrawals_take_a_sign_in_and_one_token_on_either_rail(self):
+        def get(section, key):
+            return node_config.setting(CONFIG, section, key)
+
+        def number(section, key):
+            return node_config.integer(CONFIG, section, key)
+
+        self.assertEqual(get('bridge.gate', 'epoch'), 'staging-5')
+        self.assertEqual(number('bridge.gate', 'tokens'), 1)
+        self.assertIs(node_config.boolean(CONFIG, 'bridge.gate', 'post'), True)
+        self.assertEqual((number('bridge.gate', 'max_per_10_minutes'), number('bridge.gate', 'max_per_hour')), (20, 100))
+        # What the pass names is what the gate asks for, exactly.
+        self.assertEqual(get('bridge.gate.signin', 'issuer'), get('faucet', 'url'))
+        self.assertEqual(get('bridge.gate.signin', 'key'), 'STAGING_WITHDRAWAL_PASS_KEY')
+        self.assertEqual(get('faucet.withdrawals', 'audience'), get('bridge.gate', 'issuer'))
+        self.assertEqual(get('faucet.withdrawals', 'epoch'), get('bridge.gate', 'epoch'))
+        self.assertEqual(number('faucet.withdrawals', 'wait_days'), 1)
+        self.assertIsNone(get('faucet.withdrawals', 'prior_records'))
+        # The pass key stays in faucet.env.
+        self.assertIsNone(get('faucet.withdrawals', 'key'))
+        app = (STAGING / 'glass-faucet-test-app.service').read_text()
+        self.assertIn(f"IP_INTEL_FILE={get('faucet.withdrawals', 'ip_intel')}\n", app)
+        # Lightning spends the same tokens, at the bridge's own listener.
+        self.assertEqual(get('lightning', 'bridge'), 'http://' + get('bridge', 'addr'))
+        self.assertEqual(get('lightning', 'spend_key_file'), get('bridge.gate', 'spend_key_file'))
+        self.assertEqual((number('bridge', 'min_value'), number('bridge', 'max_value')), (600, 1050))
+        self.assertEqual(number('lightning', 'max_sats'), number('bridge', 'max_value'))
+
+    def test_the_bridges_internal_spend_route_is_not_proxied(self):
+        site = (STAGING / 'site.caddy').read_text()
+        self.assertEqual(site.count('\thandle /bridge/tokens/spend* {\n\t\trespond "Not found" 404\n\t}\n'
+                                    '\thandle_path /bridge/* {\n'), 1)
+        self.assertEqual(site.count('127.0.0.1:9560'), 1)
+
+    def test_a_reset_refuses_missing_withdrawal_secrets_before_it_installs(self):
+        step = workflow_step('Install and restart the node', WORKFLOW)
+        script = step.split("<<'REMOTE'\n", 1)[1].split('\nREMOTE', 1)[0]
+        checks = script[:script.index('# The marker goes on the record')]
+        self.assertNotIn('install ', checks)
+        spend, passes = 'ab' * 32, 'cd' * 32
+        good = {'spend.key': f'{spend}\n', 'faucet.env': f'A=b\nGLASS_FAUCET_WITHDRAWALS_KEY={passes}\n'}
+        for changed, says in [({}, None), ({'spend.key': None}, 'spend.key'), ({'spend.key': 'short\n'}, 'spend.key'),
+                              ({'faucet.env': None}, 'faucet.env'), ({'faucet.env': 'A=b\n'}, 'faucet.env'),
+                              ({'faucet.env': f'#GLASS_FAUCET_WITHDRAWALS_KEY={passes}\n'}, 'faucet.env'),
+                              ({'faucet.env': 'GLASS_FAUCET_WITHDRAWALS_KEY=\n'}, 'faucet.env')]:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                (base / 'etc/lightning').mkdir(parents=True)
+                (base / 'bin').mkdir()
+                (base / 'Caddyfile').write_text('import /etc/caddy/conf.d/*.caddy\n')
+                for name, text in {'node.env': 'x', 'bridge.macaroon': 'x', 'ca.cert': 'x', **good, **changed}.items():
+                    if text is not None:
+                        (base / 'etc' / ('' if name.endswith('.env') else 'lightning') / name).write_text(text)
+                for name, body in {'id': 'exit 0', 'runuser': 'shift 3; exec "$@"'}.items():
+                    (base / 'bin' / name).write_text(f'#!/bin/sh\n{body}\n')
+                    (base / 'bin' / name).chmod(stat.S_IRWXU)
+                hosted = (checks.replace('/etc/glass-faucet-test/', f'{base}/etc/')
+                          .replace('/etc/caddy/Caddyfile', f'{base}/Caddyfile'))
+                result = subprocess.run(['bash', '-s', '--', 'stage'], input=hosted, text=True, capture_output=True,
+                                        env={**os.environ, 'PATH': f'{base}/bin{os.pathsep}{os.environ["PATH"]}'})
+                self.assertEqual(result.returncode, 1 if says else 0, result.stdout + result.stderr)
+                if says:
+                    self.assertIn(says, result.stdout)
+                for secret in [spend, passes]:
+                    self.assertNotIn(secret, result.stdout + result.stderr)
 
     def test_the_workflow_copies_only_files_that_exist_and_no_environment_file(self):
         copy = workflow_step('Copy the binary, config, units, app and Caddy site', WORKFLOW)

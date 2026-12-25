@@ -194,8 +194,19 @@ async fn address(
 const NO_STORE: [(axum::http::HeaderName, &str); 1] =
     [(axum::http::header::CACHE_CONTROL, "no-store")];
 
-async fn payout(State(payouts): State<Arc<Payouts>>, RoutePath(id): RoutePath<String>) -> Response {
-    match payouts.payout(&id) {
+#[derive(Deserialize)]
+struct PayoutQuery {
+    /// The refund address (hex) of the coin asked about
+    /// ([`Payouts::payout_to`]).
+    refund: Option<String>,
+}
+
+async fn payout(
+    State(payouts): State<Arc<Payouts>>,
+    RoutePath(id): RoutePath<String>,
+    axum::extract::Query(query): axum::extract::Query<PayoutQuery>,
+) -> Response {
+    match payouts.payout_to(&id, query.refund.as_deref()) {
         Some(status) => (NO_STORE, Json(status)).into_response(),
         None => (StatusCode::NOT_FOUND, NO_STORE, "no such payout").into_response(),
     }

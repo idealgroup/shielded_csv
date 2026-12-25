@@ -400,7 +400,9 @@ fails it too, and a failed upgrade restores the previous release. So:
   (`bundles.jsonl`, `queue.bin`); the faucet's token secret and its
   enrolment, spent-token and welcome records (`tokens.key`, `issued.json`,
   `spent.json`, `welcomed.json`, and the window they are for, `window.json`,
-  beside its wallet in `[faucet] data_dir`, JSON with no format number); the names registry (`BOOK_FORMAT` in
+  beside its wallet in `[faucet] data_dir`, JSON with no format number); the
+  withdrawal sign-in's account key and its first-seen and flagged records
+  (`account.key`, `first-seen.json`, `flagged.json` in `withdrawals/` there, likewise); the names registry (`BOOK_FORMAT` in
   `crates/cli/src/names.rs`) with its `used.bin` and escrow accounts; and
   the Lightning payout log (`LOG_FORMAT` in
   `crates/cli/src/lightning/mod.rs`).

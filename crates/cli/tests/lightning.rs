@@ -20,7 +20,7 @@ use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 
 use glass_cli::lightning::{
-    AddressTerms, Addresses, Destination, LOG_FILE, Payments, Payouts, Policy,
+    AddressTerms, Addresses, Destination, LOG_FILE, Payments, Payouts, Policy, Tokens,
 };
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::withdrawal::L1Network;
@@ -38,6 +38,7 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::lightning::{Listed, Listing, Payment, base64_std};
 use glass_node::lnurl::AddressInvoice;
 use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use glass_node::spend::{Spend, SpendClient, SpendKey};
 use glass_node::testing::spawn_router;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::lightning::Instructions;
@@ -536,6 +537,7 @@ fn instructions(to: &str, amount: u64, refund: &str) -> Instructions {
             .contains('@')
             .then(|| Instructions::metadata_hash(METADATA)),
         salt: Instructions::new_salt(),
+        token: None,
     }
 }
 
@@ -1075,6 +1077,26 @@ async fn instructions_without_a_salt_are_not_read_and_the_longest_fit() {
         longest.encode().len() <= glass_wallet::message::MAX_NOTE_BYTES,
         "{} bytes",
         longest.encode().len()
+    );
+    // With a withdrawal token, a fee cap and the refund request a wallet
+    // makes, it fits too, with room for a courier's URL some 90 characters
+    // longer than this one's (a request holds it in base64).
+    let memoed = alice
+        .new_request(None, Some("Lightning refund".into()))
+        .await
+        .unwrap()
+        .encode()
+        .unwrap();
+    let with_token = Instructions {
+        token: Some("f".repeat(2 * glass_wallet::withdrawal_tokens::TOKEN_LEN)),
+        fee_cap_sats: 100,
+        refund: memoed,
+        ..longest
+    };
+    let bytes = with_token.encode().len();
+    assert!(
+        bytes + 120 <= glass_wallet::message::MAX_NOTE_BYTES,
+        "{bytes} bytes"
     );
     let salted = instructions("bob@pay.test", 1_000, &refund);
     assert_eq!(Instructions::decode(&salted.encode()), Some(salted.clone()));
@@ -3916,6 +3938,7 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
                 preimage: None,
                 fee_msat: None,
                 reason: reason.map(str::to_owned),
+                refund: None,
             })),
         }]
     };
@@ -5937,4 +5960,642 @@ async fn the_cli_pays_nothing_without_a_fee_quote() {
     assert!(alice.lightning_payments().is_empty());
     assert_eq!(alice.wallet().addresses_issued(), issued);
     assert!(s.lnd.fee_limits.lock().unwrap().is_empty());
+}
+
+/// The bridge's token spends, standing in: each token is spent for the first
+/// withdrawal it is asked for; or no answer comes; or a real bridge is asked.
+#[derive(Default)]
+struct Spends {
+    spent: StdMutex<HashMap<Vec<u8>, String>>,
+    asked: AtomicU64,
+    down: std::sync::atomic::AtomicBool,
+    bridge: std::sync::OnceLock<SpendClient>,
+}
+
+#[async_trait]
+impl Tokens for Spends {
+    async fn spend(&self, token: &[u8], withdrawal: &str) -> anyhow::Result<Spend> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(!self.down.load(Ordering::SeqCst), "no answer");
+        if let Some(bridge) = self.bridge.get() {
+            return bridge.spend(token, withdrawal).await;
+        }
+        if token[0] == 0 {
+            return Ok(Spend::Invalid);
+        }
+        let mut spent = self.spent.lock().unwrap();
+        let held = spent
+            .entry(token.to_vec())
+            .or_insert_with(|| withdrawal.to_owned());
+        Ok(match held == withdrawal {
+            true => Spend::Spent,
+            false => Spend::AlreadySpent,
+        })
+    }
+}
+
+/// `payouts`, asking for tokens spent through `spends`.
+fn gated(payouts: Arc<Payouts>, spends: &Arc<Spends>) -> Arc<Payouts> {
+    let payouts = Arc::into_inner(payouts).expect("not served yet");
+    Arc::new(payouts.with_tokens(spends.clone()))
+}
+
+/// Where tokens are required, a coin pays only once the bridge spent its
+/// token for its withdrawal; one with no token, or one the bridge refuses,
+/// goes back, and one that goes back anyway spends none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coin_pays_only_with_a_withdrawal_token() {
+    let mut s = setup("token", Policy::default()).await;
+    let spends = Arc::new(Spends::default());
+    assert!(!s.payouts.status().token_required);
+    s.payouts = gated(s.payouts, &spends);
+    assert!(s.payouts.status().token_required);
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(100_000)).await.unwrap();
+    let refund = refund_request(&mut alice).await;
+    let good = hex::encode([1; 146]);
+    // The token, what the coin funds, the reason it goes back, if it does,
+    // and how often the bridge is asked.
+    for (token, coin, reason, asked) in [
+        (None, 1_000, Some("no withdrawal token"), 0),
+        (
+            Some("zz".into()),
+            1_000,
+            Some("not one the bridge takes"),
+            0,
+        ),
+        (
+            Some(hex::encode([1; 145])),
+            1_000,
+            Some("not one the bridge takes"),
+            0,
+        ),
+        (
+            Some(hex::encode([0; 146])),
+            1_000,
+            Some("not one the bridge takes"),
+            1,
+        ),
+        // Of another amount than its instructions name: not spent.
+        (Some(good.clone()), 1_001, Some("not of the amount"), 0),
+        (Some(good.clone()), 1_000, None, 1),
+        (Some(good.clone()), 1_000, Some("already spent"), 1),
+    ] {
+        let instructions = Instructions {
+            token: token.clone(),
+            ..instructions("bob@pay.test", 1_000, &refund)
+        };
+        spends.asked.store(0, Ordering::SeqCst);
+        pay_with(&s.payouts, &mut alice, coin, Some(instructions.encode())).await;
+        land(&mut s.nodes, &mut alice).await;
+        s.payouts.receive().await;
+        // Decided once: a later pull asks nothing.
+        s.payouts.receive().await;
+        assert_eq!(spends.asked.load(Ordering::SeqCst), asked, "{token:?}");
+        let status = s.payouts.payout(&instructions.withdrawal).unwrap();
+        match reason {
+            Some(reason) => {
+                assert_eq!(status.state, "refunding", "{status:?}");
+                assert!(
+                    status.reason.as_deref().unwrap().contains(reason),
+                    "{status:?}"
+                );
+            }
+            None => assert_eq!(status.state, "sending", "{status:?}"),
+        }
+    }
+    pay_out(&s.payouts).await;
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
+}
+
+/// While the bridge does not answer, a coin with a token waits undecided,
+/// one without goes back, and the first pays once the bridge answers: after
+/// a restart too, and with its token already spent for it, as after a stop
+/// between the spend and the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coin_waits_for_the_bridge_that_spends_its_token() {
+    let mut s = setup("token-wait", Policy::default()).await;
+    let spends = Arc::new(Spends::default());
+    s.payouts = gated(s.payouts, &spends);
+    spends.down.store(true, Ordering::SeqCst);
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let refund = refund_request(&mut alice).await;
+    let waits = Instructions {
+        token: Some(hex::encode([1; 146])),
+        ..instructions("bob@pay.test", 1_000, &refund)
+    };
+    pay_with(&s.payouts, &mut alice, 1_000, Some(waits.encode())).await;
+    land(&mut s.nodes, &mut alice).await;
+    let bare = instructions("bob@pay.test", 1_000, &refund);
+    pay_with(&s.payouts, &mut alice, 1_000, Some(bare.encode())).await;
+    land(&mut s.nodes, &mut alice).await;
+    for asked in 1..=2 {
+        s.payouts.receive().await;
+        assert_eq!(spends.asked.load(Ordering::SeqCst), asked, "once a pull");
+        assert!(s.payouts.payout(&waits.withdrawal).is_none());
+        assert_eq!(
+            s.payouts.payout(&bare.withdrawal).unwrap().state,
+            "refunding"
+        );
+    }
+    drop(s.payouts);
+    let storage = s.storage.clone();
+    s.payouts = Arc::new(
+        Payouts::new(
+            own_wallet(&storage, s.nodes.network.clone()).await,
+            Some(&s.dir.join(LOG_FILE)),
+            s.lnd.clone(),
+            s.pay.clone(),
+            Policy::default(),
+        )
+        .await
+        .unwrap()
+        .with_clock(|| START),
+    );
+    s.payouts = gated(s.payouts, &spends);
+    spends
+        .spent
+        .lock()
+        .unwrap()
+        .insert(vec![1; 146], waits.withdrawal.clone());
+    spends.down.store(false, Ordering::SeqCst);
+    s.payouts.receive().await;
+    assert_eq!(
+        s.payouts.payout(&waits.withdrawal).unwrap().state,
+        "sending"
+    );
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&waits.withdrawal).unwrap().state, "paid");
+}
+
+/// A real bridge over HTTP whose gate gives each account `tokens` tokens and
+/// which `s`'s service, gated from here on, spends them at: `s` with it, the
+/// network naming it, and the text of every post on X, all Alice's.
+async fn gated_bridge(
+    mut s: Setup,
+    tokens: usize,
+) -> (
+    Setup,
+    Arc<glass_node::bridge::Bridge<glass_core::ledger::Archival>>,
+    Network,
+    Arc<StdMutex<String>>,
+) {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use glass_node::gate::{Gate, GateConfig};
+
+    let spends = Arc::new(Spends::default());
+    s.payouts = gated(s.payouts, &spends);
+    let lightning = served(&s.payouts).await;
+    // X, standing in: every post is Alice's, with the text last set.
+    let text = Arc::new(StdMutex::new(String::new()));
+    let posted = text.clone();
+    let x = spawn_router(axum::Router::new().route(
+        "/oembed",
+        axum::routing::get(move || {
+            let text = posted.lock().unwrap().clone();
+            async move {
+                axum::Json(serde_json::json!({
+                    "author_url": "https://x.com/alice",
+                    "html": format!("<p>{text}</p>"),
+                }))
+            }
+        }),
+    ))
+    .await;
+    let dir = s.dir.join("bridge");
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                lightning,
+                key: BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap()),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                ),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            s.nodes.vrpc.clone(),
+            Default::default(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(
+            Gate::open(
+                GateConfig {
+                    issuer: "https://bridge.example".into(),
+                    epoch: "test".into(),
+                    tokens,
+                    require: Vec::new(),
+                    oembed: format!("{x}/oembed"),
+                },
+                &dir,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_spend_key(SpendKey::new(&"k".repeat(32)).unwrap())
+        .unwrap(),
+    );
+    let url = spawn_router(glass_node::bridge::router(bridge.clone())).await;
+    let client = SpendClient::new(&url, SpendKey::new(&"k".repeat(32)).unwrap()).unwrap();
+    assert!(spends.bridge.set(client).is_ok());
+    let network = Network {
+        withdraw: Some(url),
+        ..s.nodes.network.clone()
+    };
+    (s, bridge, network, text)
+}
+
+/// A wallet withdraws over Lightning with a gated bridge's token: refused
+/// before anything is made without one or with one the bridge will not take,
+/// kept with the payment through a restart, sent once, spent at the bridge
+/// for on-chain claims too, and never given to another withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pays_lightning_with_a_token_of_the_bridge() {
+    use glass_node::bridge::SubmitError;
+    use glass_wallet::service::Error;
+
+    let s = setup("token-wallet", Policy::default()).await;
+    let (mut s, bridge, network, text) = gated_bridge(s, 4).await;
+    let storage = Shared::default();
+    let mut alice = WalletService::create_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    assert!(alice.lightning_terms().await.unwrap().token_required);
+    let gate = alice.withdrawal_gate().await.unwrap().unwrap();
+    *text.lock().unwrap() = alice.withdrawal_post_code(&gate);
+    let tokens = alice
+        .withdrawal_tokens(&gate, "https://x.com/alice/status/1")
+        .await
+        .unwrap();
+
+    let pay = async |alice: &mut WalletService<NetworkProver>, token: Option<&Vec<u8>>, intent| {
+        alice
+            .pay_lightning_with_token(
+                "bob@pay.test",
+                Value(1_000),
+                0,
+                token.cloned(),
+                Some(METADATA),
+                Some(intent),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+    };
+    assert!(matches!(
+        pay(&mut alice, None, "first").await,
+        Err(Error::TokenRequired)
+    ));
+    assert!(matches!(
+        pay(&mut alice, Some(&vec![0; 146]), "first").await,
+        Err(Error::TokenRefused(_))
+    ));
+    assert!(alice.lightning_payments().is_empty() && alice.history().is_empty());
+
+    let paid = pay(&mut alice, Some(&tokens[0]), "first").await.unwrap();
+    let coin = alice.history().last().unwrap().coin;
+    let sent = Instructions::decode(alice.wallet().note(&coin).unwrap()).unwrap();
+    assert_eq!(sent.withdrawal, paid.payout);
+    assert_eq!(sent.token, Some(hex::encode(&tokens[0])));
+    // Used here from now on, before the service has taken the coin even.
+    assert_eq!(bridge.check_token(&tokens[0]).await, Ok(()));
+    drop(alice);
+    let mut alice = own_wallet(&storage, network.clone()).await;
+    assert!(alice.wallet().used_withdrawal_token(&tokens[0]));
+    assert!(!alice.wallet().used_withdrawal_token(&tokens[1]));
+    s.nodes.flush_and_scan().await;
+    assert!(matches!(
+        pay(&mut alice, Some(&tokens[0]), "second").await,
+        Err(Error::TokenRefused(_))
+    ));
+    let onchain = [&[0u8, 20][..], &[1; 20]].concat();
+    assert!(matches!(
+        alice
+            .withdraw_with(
+                onchain.clone(),
+                Value(5_000),
+                Some(tokens[0].clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+        Err(Error::TokenRefused(_))
+    ));
+
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&paid.payout).unwrap().state, "paid");
+    assert_eq!(
+        bridge.check_token(&tokens[0]).await,
+        Err(SubmitError::TokenSpent)
+    );
+
+    // Recorded and cut short: the retry sends the same withdrawal and the
+    // token it was recorded with, whatever token it is given.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unpublished = Network {
+        publisher: format!("http://{}", silent.local_addr().unwrap()),
+        ..network.clone()
+    };
+    let mut cut = own_wallet(&storage, unpublished).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pay(&mut cut, Some(&tokens[1]), "second")
+        )
+        .await
+        .is_err()
+    );
+    drop(cut);
+    let mut alice = own_wallet(&storage, network).await;
+    let recorded = alice.lightning_payments()[1].clone();
+    assert_eq!(recorded.state, LightningState::Recorded);
+    assert!(alice.wallet().used_withdrawal_token(&tokens[1]));
+    let paid = pay(&mut alice, Some(&tokens[2]), "second").await.unwrap();
+    assert_eq!(paid.payout, recorded.payout);
+    let coin = alice.history().last().unwrap().coin;
+    let sent = Instructions::decode(alice.wallet().note(&coin).unwrap()).unwrap();
+    assert_eq!(sent.withdrawal, recorded.payout);
+    assert_eq!(sent.token, Some(hex::encode(&tokens[1])));
+    assert!(!alice.wallet().used_withdrawal_token(&tokens[2]));
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&paid.payout).unwrap().state, "paid");
+}
+
+/// A Lightning payout that fails and comes back is tried again with the same
+/// token, the bridge's only one for the account: with a new invoice of
+/// another amount, under the same withdrawal id, which is paid once. No other
+/// use of the token gets through: not while the first is under way, not
+/// on-chain, and not a third time, from this wallet or past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_returned_lightning_payment_is_made_again_with_its_token_and_paid_once() {
+    use glass_node::bridge::SubmitError;
+    use glass_wallet::service::Error;
+
+    let s = setup("token-again", Policy::default()).await;
+    let (mut s, bridge, network, text) = gated_bridge(s, 1).await;
+    let storage = Shared::default();
+    let mut alice = WalletService::create_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+        PROVER,
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().unwrap();
+    *text.lock().unwrap() = alice.withdrawal_post_code(&gate);
+    let token = alice
+        .withdrawal_tokens(&gate, "https://x.com/alice/status/1")
+        .await
+        .unwrap()
+        .remove(0);
+    let pay = async |alice: &mut WalletService<NetworkProver>, to: &str, amount, intent| {
+        alice
+            .pay_lightning_with_token(
+                to,
+                Value(amount),
+                0,
+                Some(token.clone()),
+                None,
+                Some(intent),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+    };
+    let refused = |paid: Result<glass_wallet::LightningPayment, Error>| {
+        matches!(paid, Err(Error::TokenRefused(_)))
+    };
+    let (first_invoice, second_invoice) = (
+        invoice([1; 32], Some(1_000_000), 86_400),
+        invoice([2; 32], Some(2_000_000), 86_400),
+    );
+    s.lnd.knows([2; 32]);
+
+    let first = pay(&mut alice, &first_invoice, 1_000, "first")
+        .await
+        .unwrap();
+    s.nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    assert!(refused(
+        pay(&mut alice, &second_invoice, 2_000, "second").await
+    ));
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        alice.refresh_lightning().await.unwrap()[0].state,
+        LightningState::Sending
+    );
+    assert!(refused(
+        pay(&mut alice, &second_invoice, 2_000, "second").await
+    ));
+    // Its retry window over, the coin goes back.
+    s.clock
+        .fetch_add(Policy::default().retry_secs, Ordering::SeqCst);
+    assert_eq!(
+        alice.refresh_lightning().await.unwrap()[0].state,
+        LightningState::Refunding
+    );
+    assert!(refused(
+        pay(&mut alice, &second_invoice, 2_000, "second").await
+    ));
+    s.payouts.reconcile().await;
+    s.payouts.refund().await;
+    s.nodes.flush_and_scan().await;
+    s.payouts.refund().await;
+    assert_eq!(
+        alice.refresh_lightning().await.unwrap()[0].state,
+        LightningState::Refunded
+    );
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.balance(), Value(50_000));
+
+    // Spent at the bridge, so of no use on-chain; and good here, after a
+    // restart too, for Lightning alone.
+    assert_eq!(
+        bridge.check_token(&token).await,
+        Err(SubmitError::TokenSpent)
+    );
+    drop(alice);
+    let mut alice = own_wallet(&storage, network).await;
+    assert!(alice.wallet().used_withdrawal_token(&token));
+    assert!(alice.wallet().returned_lightning_token(&token));
+    let onchain = [&[0u8, 20][..], &[1; 20]].concat();
+    assert!(matches!(
+        alice
+            .withdraw_with(
+                onchain,
+                Value(5_000),
+                Some(token.clone()),
+                Duration::ZERO,
+                |_| async {}
+            )
+            .await,
+        Err(Error::TokenRefused(_))
+    ));
+
+    let second = pay(&mut alice, &second_invoice, 2_000, "second")
+        .await
+        .unwrap();
+    assert_ne!(second.payout, first.payout);
+    let coin = alice.history().last().unwrap().coin;
+    let sent = Instructions::decode(alice.wallet().note(&coin).unwrap()).unwrap();
+    assert_eq!(sent.withdrawal, first.payout);
+    assert_eq!(
+        (sent.to.as_str(), sent.amount),
+        (second_invoice.as_str(), 2_000)
+    );
+    assert!(!alice.wallet().returned_lightning_token(&token));
+    // The service knows only the first coin yet: that one's refund is not
+    // taken for this one's.
+    assert_eq!(s.payouts.payout(&first.payout).unwrap().state, "refunded");
+    let states = |payments: Vec<glass_wallet::LightningPayment>| {
+        payments.iter().map(|p| p.state.name()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        states(alice.refresh_lightning().await.unwrap()),
+        ["refunded", "sending"]
+    );
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        states(alice.refresh_lightning().await.unwrap()),
+        ["refunded", "paid"]
+    );
+
+    // A third time: refused here, and by the service of a coin sent anyway.
+    s.nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let third_invoice = invoice([3; 32], Some(1_000_000), 86_400);
+    s.lnd.knows([3; 32]);
+    assert!(refused(
+        pay(&mut alice, &third_invoice, 1_000, "third").await
+    ));
+    let refund = refund_request(&mut alice).await;
+    let address = alice.parse_request(&refund).unwrap().opening.address().0;
+    let third = Instructions {
+        withdrawal: first.payout.clone(),
+        token: Some(hex::encode(&token)),
+        ..instructions(&third_invoice, 1_000, &refund)
+    };
+    pay_with(&s.payouts, &mut alice, 1_000, Some(third.encode())).await;
+    land(&mut s.nodes, &mut alice).await;
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s
+        .payouts
+        .payout_to(&first.payout, Some(&hex::encode(address)))
+        .unwrap();
+    assert_eq!(status.state, "refunding");
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("another coin was paid for this withdrawal")
+    );
+    assert_eq!(s.payouts.payout(&first.payout).unwrap().state, "paid");
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 2);
+}
+
+/// A later coin pays a withdrawal only once every earlier one was returned
+/// unpaid: not while an earlier payment's outcome is not known, whatever the
+/// clock says, not while that coin is due back but not yet being returned,
+/// and not once one is paid. After a restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_takes_another_coin_only_once_the_last_was_returned() {
+    // Shorter than the stand-in's invoices last.
+    let policy = Policy {
+        retry_secs: 60,
+        ..Policy::default()
+    };
+    let mut s = setup("token-one-paid", policy.clone()).await;
+    let spends = Arc::new(Spends::default());
+    s.payouts = gated(s.payouts, &spends);
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let id = hex::encode([9; 16]);
+    // A coin under the id, landed and taken in: the refund address it is
+    // asked about by.
+    async fn coin(s: &mut Setup, alice: &mut WalletService<NetworkProver>, id: &str) -> String {
+        let refund = refund_request(alice).await;
+        let address = alice.parse_request(&refund).unwrap().opening.address().0;
+        let note = Instructions {
+            withdrawal: id.to_owned(),
+            token: Some(hex::encode([1; 146])),
+            ..instructions("bob@pay.test", 1_000, &refund)
+        };
+        pay_with(&s.payouts, alice, 1_000, Some(note.encode())).await;
+        land(&mut s.nodes, alice).await;
+        s.payouts.receive().await;
+        hex::encode(address)
+    }
+    let state = |s: &Setup, refund: &str| s.payouts.payout_to(&id, Some(refund)).unwrap().state;
+    let returned = |s: &Setup, refund: &str| {
+        let status = s.payouts.payout_to(&id, Some(refund)).unwrap();
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("another coin was paid for this withdrawal")
+        );
+    };
+
+    *s.lnd.script.lock().unwrap() = vec![Payment::InFlight];
+    let first = coin(&mut s, &mut alice, &id).await;
+    pay_out(&s.payouts).await;
+    s.clock.fetch_add(policy.retry_secs, Ordering::SeqCst);
+    let second = coin(&mut s, &mut alice, &id).await;
+    returned(&s, &second);
+    assert_eq!(state(&s, &first), "sending");
+
+    // It failed after all, and is due back, but not returned yet.
+    for outcome in s.lnd.outcomes.lock().unwrap().values_mut() {
+        *outcome = Payment::Failed("FAILURE_REASON_NO_ROUTE".into());
+    }
+    pay_out(&s.payouts).await;
+    assert_eq!(state(&s, &first), "refunding");
+    let third = coin(&mut s, &mut alice, &id).await;
+    returned(&s, &third);
+
+    s.payouts.refund().await;
+    s.nodes.flush_and_scan().await;
+    s.payouts.refund().await;
+    for refund in [&first, &second, &third] {
+        assert_eq!(state(&s, refund), "refunded");
+    }
+    // The log says so after a restart.
+    let clock = s.clock.clone();
+    drop(s.payouts);
+    let own = own_wallet(&s.storage, s.nodes.network.clone()).await;
+    s.payouts = gated(
+        open(&s.dir, &s.lnd, &s.pay, &clock, policy.clone(), own).await,
+        &spends,
+    );
+    let fourth = coin(&mut s, &mut alice, &id).await;
+    assert_eq!(state(&s, &fourth), "sending");
+    pay_out(&s.payouts).await;
+    assert_eq!(state(&s, &fourth), "paid");
+    let fifth = coin(&mut s, &mut alice, &id).await;
+    returned(&s, &fifth);
+    s.clock.fetch_add(policy.retry_secs, Ordering::SeqCst);
+    pay_out(&s.payouts).await;
+    assert_eq!(
+        s.lnd.sends.load(Ordering::SeqCst),
+        2,
+        "one failed, one paid"
+    );
+    assert_eq!(s.payouts.payout(&id).unwrap().state, "paid");
 }

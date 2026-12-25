@@ -323,8 +323,12 @@ from its own unsigned status.
 token, and to give a batch of tokens (`gate.tokensPerPost`) for one public
 post on X that contains the wallet's `gate.postCode` and its
 `gate.requiredWords`. The bridge enforces it, so no wallet can skip it. It
-covers withdrawals to Bitcoin only: the payout service takes no token, so a
-Lightning payment needs no post. Its
+covers withdrawals to Bitcoin, and Lightning payments only where the payout
+service asks for a token (`token_required` in its status). The SDK pays
+Lightning with no token, so there its payment is refused before anything is
+sent. A bridge can also ask for a sign-in with X or GitHub before it gives
+tokens ([API](../API.md#sign-in)); the SDK has no call for that, and such a
+bridge refuses `unlock`, which sends a post alone. Its
 operator runs it for publicity: it protects nothing, and a token has no
 value, it only lets a coin the wallet already holds be claimed. One account
 on X earns one batch per campaign, for one wallet.

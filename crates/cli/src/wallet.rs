@@ -81,6 +81,7 @@ use glass_wallet::service::{
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
+use glass_wallet::withdrawal_tokens::{SignInProvider, TokenClaim};
 use glass_wallet::{CoinCode, Direction, Network, Status, Transfer, WalletService};
 
 #[derive(Args, Debug)]
@@ -383,7 +384,10 @@ enum Commands {
         intent: Option<String>,
     },
     /// Show what a post on X must say to unlock withdrawals at a bridge with
-    /// a post gate: this wallet's code and the text the bridge requires.
+    /// a post gate: this wallet's code and the text the bridge requires. At
+    /// a bridge that wants a sign-in, also where to sign in: open the
+    /// address in a browser, then copy the pass out of the address it
+    /// returns to (`#withdraw=pass&…&pass=<hex>`).
     WithdrawalCode {
         /// The withdrawal, by its payment's history id, whose bridge's gate
         /// to show: the one a replacement token for its claim comes from.
@@ -394,10 +398,17 @@ enum Commands {
     /// Claim a post on X for the bridge's withdrawal tokens and print them,
     /// one a line, each good for one `withdraw --token`. The post must carry
     /// what `withdrawal-code` shows. Asking again prints the same tokens,
-    /// spent ones included.
+    /// spent ones included. A bridge that wants a sign-in takes `--pass`,
+    /// with the post for an X account where it also wants one, and alone
+    /// for a GitHub account.
     WithdrawalTokens {
         /// The post's address: `https://x.com/<handle>/status/<number>`.
-        post: String,
+        #[arg(required_unless_present = "pass")]
+        post: Option<String>,
+        /// The sign-in pass (hex), good for ten minutes after signing in at
+        /// the address `withdrawal-code` shows.
+        #[arg(long)]
+        pass: Option<String>,
         /// The withdrawal, by its payment's history id, a replacement token
         /// is for (`withdrawals --token <hex> --payment <id>`): the post is
         /// claimed at the bridge that withdrawal was made at, whose tokens
@@ -792,25 +803,24 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         Commands::WithdrawalCode { payment } => {
             match withdrawal_gate(&wallet, payment).await? {
                 Some(gate) => {
-                    println!(
-                        "post on X with this code: {}",
-                        wallet.withdrawal_post_code(&gate)
-                    );
-                    for text in &gate.require {
-                        println!("the post must also contain: {text}");
+                    for line in withdrawal_steps(&wallet, &gate, payment) {
+                        println!("{line}");
                     }
-                    println!(
-                        "then `wallet withdrawal-tokens <post address>{}` for {} tokens",
-                        payment.map_or(String::new(), |id| format!(" --payment {id}")),
-                        gate.tokens
-                    );
                 }
                 None => println!("{}", no_gate(payment)),
             }
             Ok(())
         }
-        Commands::WithdrawalTokens { post, payment } => {
-            for token in withdrawal_tokens(&wallet, &post, payment).await? {
+        Commands::WithdrawalTokens {
+            post,
+            pass,
+            payment,
+        } => {
+            let claim = TokenClaim {
+                post: post.as_deref(),
+                pass: pass.as_deref(),
+            };
+            for token in withdrawal_tokens(&wallet, claim, payment).await? {
                 println!("{}", hex::encode(token));
             }
             Ok(())
@@ -2183,6 +2193,18 @@ pub async fn pay_lightning(
     timeout: u64,
     intent: Option<&str>,
 ) -> anyhow::Result<glass_wallet::LightningPayment> {
+    pay_lightning_with_token(wallet, to, amount, timeout, None, intent).await
+}
+
+/// [`pay_lightning`], with the withdrawal token a gated service needs.
+async fn pay_lightning_with_token(
+    wallet: &mut WalletService<NetworkProver>,
+    to: &str,
+    amount: u64,
+    timeout: u64,
+    token: Option<Vec<u8>>,
+    intent: Option<&str>,
+) -> anyhow::Result<glass_wallet::LightningPayment> {
     let cost = lightning_cost(wallet, to, amount, intent).await?;
     // A retry answered with a payment already made shows that payment's
     // terms below, not what it is about to pay.
@@ -2205,10 +2227,11 @@ pub async fn pay_lightning(
         );
     }
     let payment = wallet
-        .pay_lightning_with_cap(
+        .pay_lightning_with_token(
             to,
             Value(cost.recipient),
             cost.fee_cap_sats,
+            token,
             None,
             intent,
             Duration::from_secs(timeout),
@@ -2223,7 +2246,10 @@ pub async fn pay_lightning(
         payment.to.text(),
         payment.payment.map_or("?".into(), |id| id.to_string())
     );
-    println!("  withdrawal:  {}", payment.payout);
+    println!(
+        "  withdrawal:  {}",
+        wallet.wallet().lightning_withdrawal(&payment.payout)
+    );
     println!("  fee cap:     {} sats", payment.fee_cap_sats);
     let handed_over = payment.payment.is_some_and(|id| {
         wallet
@@ -2271,7 +2297,7 @@ async fn withdraw(
     let lightning = invoice.to_ascii_lowercase().starts_with("ln")
         || (invoice.contains('@') && !invoice.contains(char::is_whitespace));
     if lightning {
-        return pay_lightning(wallet, invoice, amount, timeout, intent)
+        return pay_lightning_with_token(wallet, invoice, amount, timeout, token, intent)
             .await
             .map(|_| ());
     }
@@ -2374,22 +2400,69 @@ fn no_gate(payment: Option<u64>) -> String {
     }
 }
 
-/// Claim `post` for withdrawal tokens. With `payment` named, at the bridge
+/// What `withdrawal-code` says of `gate`: what to post, where to sign in,
+/// and the command that then gets the tokens.
+fn withdrawal_steps<P: AccountProver>(
+    wallet: &WalletService<P>,
+    gate: &glass_wallet::withdrawal_tokens::Gate,
+    payment: Option<u64>,
+) -> Vec<String> {
+    let payment = payment.map_or(String::new(), |id| format!(" --payment {id}"));
+    let post = |lines: &mut Vec<String>| {
+        lines.push(format!(
+            "post on X with this code: {}",
+            wallet.withdrawal_post_code(gate)
+        ));
+        for text in &gate.require {
+            lines.push(format!("the post must also contain: {text}"));
+        }
+    };
+    let mut lines = Vec::new();
+    if gate.signin.is_none() {
+        post(&mut lines);
+        lines.push(format!(
+            "then `wallet withdrawal-tokens <post address>{payment}` for {} tokens",
+            gate.tokens
+        ));
+        return lines;
+    }
+    for (provider, name) in [(SignInProvider::X, "X"), (SignInProvider::GitHub, "GitHub")] {
+        let Some(url) = wallet.withdrawal_sign_in_url(gate, provider) else {
+            return vec!["the bridge names no usable sign-in address".into()];
+        };
+        lines.push(format!("with an account of {name}:"));
+        let address = if gate.needs_post(provider) {
+            post(&mut lines);
+            " <post address>"
+        } else {
+            ""
+        };
+        lines.push(format!("sign in at {url}"));
+        lines.push(format!(
+            "then `wallet withdrawal-tokens{address} --pass <pass>{payment}` within ten minutes for {} token{}, the pass being what follows `pass=` in the address the sign-in returns to",
+            gate.tokens,
+            if gate.tokens == 1 { "" } else { "s" }
+        ));
+    }
+    lines
+}
+
+/// Claim a post, a sign-in pass or both for withdrawal tokens. With `payment` named, at the bridge
 /// that withdrawal was made at, under its gate: a replacement token for its
 /// claim (`withdrawals --token <hex> --payment <id>`) is taken only there,
 /// whatever bridge `withdraw` names now. Without, at the bridge `withdraw`
 /// names, for new withdrawals.
-pub async fn withdrawal_tokens<P: AccountProver>(
+pub async fn withdrawal_tokens<'a, P: AccountProver>(
     wallet: &WalletService<P>,
-    post: &str,
+    claim: impl Into<TokenClaim<'a>>,
     payment: Option<u64>,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     let gate = withdrawal_gate(wallet, payment)
         .await?
         .with_context(|| no_gate(payment))?;
     Ok(match payment {
-        Some(payment) => wallet.withdrawal_tokens_for(payment, &gate, post).await?,
-        None => wallet.withdrawal_tokens(&gate, post).await?,
+        Some(payment) => wallet.withdrawal_tokens_for(payment, &gate, claim).await?,
+        None => wallet.withdrawal_tokens(&gate, claim).await?,
     })
 }
 

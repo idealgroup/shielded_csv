@@ -176,7 +176,11 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   The bridge pays no Lightning: that is the Lightning payout service's.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
-  ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
+  ([API](../API.md#post-gate)): a publicity gate, not a limit on value. With
+  `[bridge.gate.signin]` it is issued for a sign-in with X or GitHub instead, which a separate
+  service vouches for with a signed pass (`crates/node/src/pass.rs`), and the operator reviews
+  flagged accounts with `glass node gate` (`crates/node/src/gate_review.rs`). The gate is then
+  as good as that service's checks, and still no limit on value.
 
 - **Lightning payout** (`crates/cli/src/lightning/`, `glass lightning`) — a separate process with a Glass
   wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`, `[lightning.lnd]`).
@@ -184,7 +188,9 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   sealed with the coin as its note; once the service
   holds the coin preconfirmed it pays the BOLT11 invoice, or a fresh invoice from a Lightning
   address (`crates/node/src/lnurl.rs`, under SSRF limits), and returns the coin to the wallet's
-  refund request if Lightning keeps failing. Each step is logged before it takes effect, and a
+  refund request if Lightning keeps failing. With `[lightning] bridge` a coin pays only with a
+  withdrawal token, spent at the bridge's internal `POST /tokens/spend` (`crates/node/src/spend.rs`),
+  so one token is one withdrawal whichever way it is paid. Each step is logged before it takes effect, and a
   payment is looked up by its hash after a lost answer or a restart, never sent twice
   ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
   both sides is `glass_core::lightning`, which commits to nothing on the ledger.
@@ -199,7 +205,10 @@ custody, one escrow account per tip, credited from the tip's coin proof,
 whose keyfiles it keeps under `[names] data_dir` until the handle's wallet
 has claimed and credited them or their senders take them back ([names and
 tips](wallet.md#names-and-tips)). The wallet side is
-`glass_wallet::names` and `crates/wallet/src/tips.rs`.
+`glass_wallet::names` and `crates/wallet/src/tips.rs`. With
+`[faucet.withdrawals]` the faucet is also the **withdrawal sign-in**
+(`crates/cli/src/faucet/withdraw.rs`), the service that signs the passes a
+bridge's gate takes ([withdrawal sign-in](wallet.md#faucet)).
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

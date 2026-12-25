@@ -1,12 +1,16 @@
 //! The bridge's post gate: a withdrawal the bridge holds no claim for needs
-//! a **withdrawal token**, and tokens are issued for a public post on X.
+//! a **withdrawal token**, and tokens are issued for a public post on X, for
+//! a sign-in with X or GitHub, or for both.
 //!
-//! The gate exists for publicity, not as a defence against farming: a token
-//! carries no value, it only lets a coin the wallet already holds be claimed.
-//! What bounds payouts is the balance of the bridge's payout key and the
-//! policy's limits.
+//! A post alone is for publicity, not a defence against farming. A sign-in
+//! service ([below](#sign-in)) adds checks of the account, and the gate is
+//! then as good as those checks and no better. Either way a token carries no
+//! value, it only lets a coin the wallet already holds be claimed; what
+//! bounds payouts is the balance of the bridge's payout key and the policy's
+//! limits. This is unaudited software for test funds only.
 //!
-//! Three steps, with the bridge unable to connect the first to the last:
+//! Without a sign-in service there are three steps, with the bridge unable to
+//! connect the first to the last:
 //!
 //! - The wallet derives a post secret and puts its **post code**
 //!   ([`post_code`]) in a public post. Only the holder of the secret can
@@ -25,6 +29,41 @@
 //!   the `privacypass` crate), so the token does not say which post earned
 //!   it: the bridge learns that some poster withdrew to a script, not which.
 //!
+//! # Sign-in
+//!
+//! With a sign-in service configured ([`Signin`]) `POST /tokens` needs a
+//! **sign-in pass** ([`crate::pass`]): the service's signed word that the
+//! wallet's owner signed in with an account. The pass must be for this gate
+//! and epoch, unexpired, and made for the post code of the secret revealed.
+//! The batch is then filed under the pass's `account`, a keyed hash the
+//! service makes, so the gate never sees the account's ID; and:
+//!
+//! - An X account must still make the post, whose author must be the pass's
+//!   `handle`, unless the operator turned posts off ([`Signin::post`]).
+//! - A GitHub account makes no post: its pass alone earns the tokens.
+//!
+//! An account the service flagged ([`crate::pass::Pass::hold`]) is issued
+//! nothing until the bridge's operator releases it (`glass node gate held`,
+//! `release`, `reject`). Issuance is blind here too: a redeemed token does
+//! not say which account it was issued to.
+//!
+//! The record of an epoch run without sign-in is by handle and one with it by
+//! account, so turning sign-in on or off within an epoch lets an account that
+//! has its batch earn another. Start a new epoch with it.
+//!
+//! # Brake
+//!
+//! [`Limits`] caps how many new batches are issued in any ten minutes and any
+//! hour, over all accounts. The batch that would be one too many trips the
+//! brake, which stays tripped, over restarts too, until the operator resumes
+//! (`glass node gate resume`): until then each account that would be issued a
+//! new batch is held for review instead, under the rule `rate`, and stays
+//! held after resuming until it is released. Batches on record are signed
+//! again throughout. Those of accounts the operator released are not counted:
+//! releasing many at once must not trip the brake on everyone else.
+//!
+//! # Lookups and files
+//!
 //! X is asked about a post at most once: what it said is remembered, in
 //! memory, claims that arrive together for one post share one lookup, and
 //! new lookups are capped per minute whoever asks, so claims cannot get
@@ -36,9 +75,12 @@
 //!
 //! The gate keeps two things under the bridge's data directory: `gate.key`,
 //! the secret its handle hashes are keyed with and its token key derives
-//! from, and `gate.json`, the handle hashes with the requests on record.
-//! Deleting both when an epoch is over leaves nothing that can be tested
-//! against a handle. The posts themselves are public; what the gate keeps
+//! from, and `gate.json`, the handle hashes (or the passes' `account`s) with
+//! the requests on record. With sign-in or a limit there are also
+//! `gate-held.json`, which has the handles of held accounts in clear for the
+//! operator to look at, `gate-brake.json` and `gate-decisions.json`.
+//! Deleting them all when an epoch is over leaves nothing here that can be
+//! tested against a handle; the sign-in service may keep records of its own. The posts themselves are public; what the gate keeps
 //! private is which payout belongs to which post. Timing can still connect
 //! them when a token is redeemed moments after it is issued and few others
 //! are withdrawing.
@@ -64,8 +106,11 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::gate_review::{Decision, HeldAccount, Review, Verdict};
+use crate::pass::{Expected, Pass, PassError, Provider};
 use crate::rpc::Caller;
 use glass_core::hash::{Untagged, hash};
+use glass_core::resource::id::PublicKey;
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 type Suite = NistP384;
@@ -150,6 +195,42 @@ pub struct GateConfig {
     pub oembed: String,
 }
 
+/// The sign-in service whose passes the gate asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signin {
+    /// The service's public URL, which its passes name.
+    pub issuer: String,
+    /// The key its passes are signed with.
+    pub key: PublicKey,
+    /// Whether an X account must also make the post. A GitHub account never
+    /// does: a post on X could not be tied to it.
+    pub post: bool,
+}
+
+/// How many new batches the gate issues before its brake trips; no limit
+/// where unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// In any ten minutes.
+    pub per_10_minutes: Option<usize>,
+    /// In any hour.
+    pub per_hour: Option<usize>,
+}
+
+/// What a wallet sends for its tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenClaim<'a> {
+    /// The post's address, where the gate wants a post; ignored where not.
+    pub post: Option<&'a str>,
+    /// The sign-in pass, where the gate has a sign-in service; ignored where
+    /// not.
+    pub pass: Option<&'a str>,
+    /// The post secret, whose code the post and the pass must carry.
+    pub secret: &'a [u8; 32],
+    /// The token requests, one after another.
+    pub requests: &'a [u8],
+}
+
 /// A post as the gate reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Post {
@@ -159,7 +240,7 @@ pub struct Post {
     pub text: String,
 }
 
-/// Why a post earns no tokens.
+/// Why a wallet is issued no tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueError {
     /// Not the address of a post on X.
@@ -184,6 +265,35 @@ pub enum IssueError {
     /// No new batch is issued now (outside the bridge's withdrawal window),
     /// and these requests are not one on record.
     Shut,
+    /// The gate has a sign-in service, and no pass came.
+    PassRequired,
+    /// The sign-in pass is not one this gate takes.
+    Pass(PassError),
+    /// The post is not by the account that signed in.
+    Author,
+    /// The account is held for the operator to review.
+    Held,
+    /// The operator rejected the account.
+    Rejected,
+}
+
+impl IssueError {
+    /// The word `POST /tokens` opens a refusal of the account or its pass
+    /// with, so a wallet can tell without reading the prose what to do next:
+    /// sign in, sign in again, wait for the review, or give up. `None` for
+    /// the other refusals, which are text alone.
+    pub fn word(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::PassRequired => "pass_required",
+            Self::Pass(PassError::Malformed) => "pass_malformed",
+            Self::Pass(PassError::Expired) => "pass_expired",
+            Self::Pass(_) => "pass_invalid",
+            Self::Author => "author_mismatch",
+            Self::Held => "account_held",
+            Self::Rejected => "account_rejected",
+            _ => return None,
+        })
+    }
 }
 
 impl std::fmt::Display for IssueError {
@@ -203,6 +313,13 @@ impl std::fmt::Display for IssueError {
             }
             Self::Storage => f.write_str("cannot record the issuance"),
             Self::Shut => f.write_str("no new withdrawal tokens are issued now"),
+            Self::PassRequired => f.write_str("sign in to unlock withdrawals"),
+            Self::Pass(e) => e.fmt(f),
+            Self::Author => f.write_str("the post is not by the account that signed in"),
+            Self::Held => f.write_str("this account is held for review; try again later"),
+            Self::Rejected => {
+                f.write_str("this account was reviewed and cannot unlock withdrawals")
+            }
         }
     }
 }
@@ -256,7 +373,8 @@ impl NonceStore for Unchecked {
 }
 
 /// The accounts that have this epoch's tokens: a keyed hash of each handle,
-/// with the SHA-256 of the token requests it was issued for.
+/// or with sign-in the account each pass named, with the SHA-256 of the token
+/// requests it was issued for.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Issued {
     epoch: String,
@@ -385,10 +503,16 @@ impl Lookups {
 /// The post gate of one bridge.
 pub struct Gate {
     config: GateConfig,
+    signin: Option<Signin>,
+    limits: Limits,
     secret: [u8; 32],
     key: OneKey,
     challenge: [u8; 32],
     issued: tokio::sync::Mutex<Issued>,
+    /// Present with sign-in or a limit. Locked after `issued`, whose guard
+    /// is held over every decision on a new batch.
+    review: Option<std::sync::Mutex<Review>>,
+    dir: PathBuf,
     record: PathBuf,
     client: reqwest::Client,
     lookups: std::sync::Mutex<Lookups>,
@@ -399,6 +523,8 @@ impl std::fmt::Debug for Gate {
         // Never the secret or the key.
         f.debug_struct("Gate")
             .field("config", &self.config)
+            .field("signin", &self.signin)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
@@ -416,7 +542,7 @@ fn mac(secret: &[u8; 32], label: &str, part: &[u8]) -> [u8; 32] {
 }
 
 /// Write `bytes` to `path` whole: a sibling file, synced, renamed over it.
-fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(bytes)?;
@@ -497,18 +623,55 @@ impl Gate {
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Gate {
             config,
+            signin: None,
+            limits: Limits::default(),
             secret,
             key,
             challenge,
             issued: tokio::sync::Mutex::new(issued),
+            review: None,
+            dir: dir.to_owned(),
             record,
             client,
             lookups: Default::default(),
         })
     }
 
+    /// This gate, asking for a pass of `signin`'s ([module docs](self#sign-in)).
+    pub fn with_signin(mut self, signin: Signin) -> io::Result<Self> {
+        if signin.issuer.is_empty() {
+            return Err(invalid("the gate's sign-in service needs an issuer"));
+        }
+        self.signin = Some(signin);
+        self.with_review()
+    }
+
+    /// This gate, braking at `limits` ([module docs](self#brake)).
+    pub fn with_limits(mut self, limits: Limits) -> io::Result<Self> {
+        if limits.per_10_minutes == Some(0) || limits.per_hour == Some(0) {
+            return Err(invalid("a limit on new batches must be at least 1"));
+        }
+        self.limits = limits;
+        if self.limits == Limits::default() {
+            return Ok(self);
+        }
+        self.with_review()
+    }
+
+    fn with_review(mut self) -> io::Result<Self> {
+        if self.review.is_none() {
+            let review = Review::open(&self.dir, &self.config.epoch)?;
+            self.review = Some(std::sync::Mutex::new(review));
+        }
+        Ok(self)
+    }
+
     pub fn config(&self) -> &GateConfig {
         &self.config
+    }
+
+    pub fn signin(&self) -> Option<&Signin> {
+        self.signin.as_ref()
     }
 
     /// The token key's public half: a compressed P-384 point.
@@ -624,27 +787,46 @@ impl Gate {
             && p384::PublicKey::from_sec1_bytes(blinded).is_ok()
     }
 
-    /// Issue the tokens the post at `address` earns: the responses to
-    /// `requests`, one `TokenResponse` after another. `secret` is the post
-    /// secret whose code the post must carry, and `caller` is who a lookup
-    /// of the post is counted against.
+    /// The pass `claim` carries, if the gate has a sign-in service.
+    fn pass(&self, claim: &TokenClaim<'_>, now: u64) -> Result<Option<Pass>, IssueError> {
+        let Some(signin) = &self.signin else {
+            return Ok(None);
+        };
+        let pass = claim.pass.ok_or(IssueError::PassRequired)?;
+        let expected = Expected {
+            key: &signin.key,
+            issuer: &signin.issuer,
+            audience: &self.config.issuer,
+            epoch: &self.config.epoch,
+            code: &post_code(claim.secret),
+            now,
+        };
+        Pass::verify(pass, &expected)
+            .map(Some)
+            .map_err(IssueError::Pass)
+    }
+
+    /// Issue the tokens `claim` earns: the responses to its requests, one
+    /// `TokenResponse` after another. `caller` is who a lookup of the post is
+    /// counted against, and `now` the time in Unix seconds, which passes
+    /// expire and the brake counts by.
     ///
     /// With `fresh` false (the bridge's withdrawal window is shut) only a
     /// batch on record is signed again: the account's own requests, as a
     /// restored wallet presents them to get back tokens it was issued, for
     /// coins it made in time. Any other is refused ([`IssueError::Shut`]),
     /// and requests no account has on record before the post is looked up.
-    pub async fn issue(
+    pub async fn issue_tokens(
         &self,
         caller: Caller,
-        address: &str,
-        secret: &[u8; 32],
-        requests: &[u8],
+        claim: TokenClaim<'_>,
         fresh: bool,
+        now: u64,
     ) -> Result<Vec<u8>, IssueError> {
-        // Everything that can be said of the requests without the post is
+        // Everything that can be said of the claim without the post is
         // checked before the post is looked up: a claim that could never
         // be signed takes nothing from the budget for lookups.
+        let requests = claim.requests;
         if requests.len() != self.config.tokens * REQUEST_LEN
             || !requests
                 .as_chunks::<REQUEST_LEN>()
@@ -654,7 +836,14 @@ impl Gate {
         {
             return Err(IssueError::Requests);
         }
-        let (handle, id) = parse_post(address).ok_or(IssueError::NotAPost)?;
+        let pass = self.pass(&claim, now)?;
+        let wants_post = match (&self.signin, &pass) {
+            (Some(signin), Some(pass)) => signin.post && pass.provider == Provider::X,
+            _ => true,
+        };
+        let address = wants_post
+            .then(|| parse_post(claim.post.unwrap_or_default()).ok_or(IssueError::NotAPost))
+            .transpose()?;
         let hash = hex::encode(Sha256::digest(requests));
         if !fresh
             && !self
@@ -667,21 +856,102 @@ impl Gate {
         {
             return Err(IssueError::Shut);
         }
-        let post = self.post(caller, handle, id).await?;
+        let author = match address {
+            Some((handle, id)) => {
+                let post = self.post(caller, handle, id).await?;
+                self.check_post(&post, claim.secret)?;
+                Some(post.author)
+            }
+            None => None,
+        };
+        // The key the batch is filed under, and what the operator is shown
+        // if the account is held.
+        let (account, provider, handle, rules) = match (pass, author) {
+            (Some(pass), author) => {
+                if author.is_some_and(|author| author != pass.handle) {
+                    return Err(IssueError::Author);
+                }
+                (pass.account, pass.provider, pass.handle, pass.hold)
+            }
+            (None, author) => {
+                // Without a pass a post was wanted, and so was read.
+                let author = author.ok_or(IssueError::NotAPost)?;
+                let account = hex::encode(mac(
+                    &self.secret,
+                    "glass withdrawal gate account",
+                    author.as_bytes(),
+                ));
+                (account, Provider::X, author, Vec::new())
+            }
+        };
+        let asked = HeldAccount {
+            provider,
+            handle,
+            rules,
+            since: now,
+            requests: hash.clone(),
+        };
+        // Sign before recording, so a request this key cannot sign leaves
+        // the account free to try again.
+        let responses = self.sign(requests).await?;
+        let mut issued = self.issued.lock().await;
+        let mut review = self
+            .review
+            .as_ref()
+            .map(|review| review.lock().unwrap_or_else(|e| e.into_inner()));
+        let unrecorded = |e: io::Error| {
+            eprintln!("bridge: cannot judge or record a token issuance: {e}");
+            IssueError::Storage
+        };
+        if let Some(review) = &review
+            && review.decision(&account).map_err(unrecorded)? == Some(Decision::Rejected)
+        {
+            return Err(IssueError::Rejected);
+        }
+        match issued.accounts.get(&account) {
+            Some(held) if *held == hash => {}
+            Some(_) => return Err(IssueError::Issued),
+            None if !fresh => return Err(IssueError::Shut),
+            None => {
+                if let Some(review) = &mut review {
+                    match review
+                        .judge(&account, asked, &self.limits)
+                        .map_err(unrecorded)?
+                    {
+                        Verdict::Held => return Err(IssueError::Held),
+                        Verdict::Issue => review.count(now, &self.limits).map_err(unrecorded)?,
+                        Verdict::Released => {}
+                    }
+                }
+                issued.accounts.insert(account.clone(), hash);
+                let saved = serde_json::to_vec(&*issued)
+                    .map_err(io::Error::other)
+                    .and_then(|bytes| save(&self.record, &bytes));
+                if let Err(e) = saved {
+                    issued.accounts.remove(&account);
+                    return Err(unrecorded(e));
+                }
+            }
+        }
+        Ok(responses)
+    }
+
+    /// Whether `post` carries `secret`'s code and every text the operator
+    /// requires.
+    fn check_post(&self, post: &Post, secret: &[u8; 32]) -> Result<(), IssueError> {
         let text = post.text.to_lowercase();
         if !text.contains(&post_code(secret)) {
             return Err(IssueError::MissingCode);
         }
-        if let Some(missing) = self
-            .config
-            .require
-            .iter()
-            .find(|required| !text.contains(&required.to_lowercase()))
+        match (self.config.require.iter()).find(|required| !text.contains(&required.to_lowercase()))
         {
-            return Err(IssueError::MissingText(missing.clone()));
+            Some(missing) => Err(IssueError::MissingText(missing.clone())),
+            None => Ok(()),
         }
-        // Sign before recording, so a request this key cannot sign leaves
-        // the account free to try again.
+    }
+
+    /// The responses to `requests`, one after another.
+    async fn sign(&self, requests: &[u8]) -> Result<Vec<u8>, IssueError> {
         let server = Server::<Suite>::new();
         let mut responses = Vec::with_capacity(self.config.tokens * RESPONSE_LEN);
         for request in requests.as_chunks::<REQUEST_LEN>().0 {
@@ -695,33 +965,11 @@ impl Gate {
                 .tls_serialize(&mut responses)
                 .map_err(|_| IssueError::Requests)?;
         }
-        let nullifier = hex::encode(mac(
-            &self.secret,
-            "glass withdrawal gate account",
-            post.author.as_bytes(),
-        ));
-        let mut issued = self.issued.lock().await;
-        match issued.accounts.get(&nullifier) {
-            Some(held) if *held == hash => {}
-            Some(_) => return Err(IssueError::Issued),
-            None if !fresh => return Err(IssueError::Shut),
-            None => {
-                issued.accounts.insert(nullifier.clone(), hash);
-                let saved = serde_json::to_vec(&*issued)
-                    .map_err(io::Error::other)
-                    .and_then(|bytes| save(&self.record, &bytes));
-                if let Err(e) = saved {
-                    eprintln!("bridge: cannot record a token issuance: {e}");
-                    issued.accounts.remove(&nullifier);
-                    return Err(IssueError::Storage);
-                }
-            }
-        }
         Ok(responses)
     }
 
     /// The nonce of `token`, if it is a token of this gate's epoch. Whether
-    /// the nonce is spent is the bridge's claim log's to say.
+    /// the nonce is spent is the bridge's to say.
     pub async fn verify(&self, token: &[u8]) -> Option<[u8; 32]> {
         if token.len() != TOKEN_LEN {
             return None;
@@ -808,8 +1056,47 @@ pub fn post_text(html: &str) -> String {
 }
 
 #[cfg(test)]
+impl Gate {
+    /// A fresh token of this gate, issued to no account: for tests of what
+    /// becomes of tokens once issued.
+    pub(crate) async fn mint(&self) -> Vec<u8> {
+        let challenge = challenge(&self.config.issuer, &self.config.epoch);
+        let (request, state) =
+            TokenRequest::<Suite>::new(self.key.0.get_public_key(), &challenge).unwrap();
+        let response = Server::<Suite>::new()
+            .issue_token_response(&self.key, request)
+            .await
+            .unwrap();
+        let token: PrivateToken<Suite> = response.issue_token(&state).unwrap();
+        token.tls_serialize_detached().unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Gate {
+        /// A claim with a post alone, as a gate without sign-in takes it.
+        async fn issue(
+            &self,
+            caller: Caller,
+            post: &str,
+            secret: &[u8; 32],
+            requests: &[u8],
+            fresh: bool,
+        ) -> Result<Vec<u8>, IssueError> {
+            let claim = TokenClaim {
+                post: Some(post),
+                pass: None,
+                secret,
+                requests,
+            };
+            self.issue_tokens(caller, claim, fresh, NOW).await
+        }
+    }
+
+    const NOW: u64 = 1_800_000_000;
 
     #[test]
     fn a_post_address_gives_its_handle_and_number() {
@@ -1312,5 +1599,501 @@ mod tests {
         assert_eq!(code.len(), "shielded-".len() + 12);
         assert_eq!(code, post_code(&[7; 32]));
         assert_ne!(code, post_code(&[8; 32]));
+    }
+
+    /// X, standing in: post 1 is by alice and post 2 by bob, both carrying
+    /// the code of `[7; 32]`.
+    async fn two_posts() -> String {
+        let oembed = axum::Router::new().route(
+            "/oembed",
+            axum::routing::get(
+                |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                    let author = if query["url"].ends_with("/1") { "Alice" } else { "bob" };
+                    axum::Json(serde_json::json!({
+                        "author_url": format!("https://x.com/{author}"),
+                        "html": format!("<p>{}</p>", post_code(&SECRET)),
+                    }))
+                },
+            ),
+        );
+        format!("{}/oembed", crate::testing::spawn_router(oembed).await)
+    }
+
+    const SECRET: [u8; 32] = [7; 32];
+
+    fn service_key() -> glass_core::resource::id::PrivateKey {
+        glass_core::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[5; 32]).unwrap())
+    }
+
+    fn signin(post: bool) -> Signin {
+        Signin {
+            issuer: "https://signin.example".into(),
+            key: PublicKey(service_key().0.x_only_public_key(secp256k1::SECP256K1).0),
+            post,
+        }
+    }
+
+    /// A pass for account `n` that `test_gate`'s gates take at [`NOW`].
+    fn pass(provider: Provider, n: u8, handle: &str) -> Pass {
+        Pass {
+            issuer: "https://signin.example".into(),
+            audience: "https://bridge.example".into(),
+            epoch: "test".into(),
+            provider,
+            account: hex::encode([n; 32]),
+            handle: handle.into(),
+            code: post_code(&SECRET),
+            expires: NOW + 600,
+            hold: Vec::new(),
+        }
+    }
+
+    fn github(n: u8) -> Pass {
+        pass(Provider::Github, n, &format!("dev-{n}"))
+    }
+
+    fn flagged(n: u8) -> Pass {
+        Pass {
+            hold: vec!["new-account".into()],
+            ..github(n)
+        }
+    }
+
+    /// Claim with `pass` and no post, at `now`.
+    async fn claim_at(
+        gate: &Gate,
+        pass: &Pass,
+        requests: &[u8],
+        now: u64,
+    ) -> Result<Vec<u8>, IssueError> {
+        let pass = pass.sign(&service_key()).unwrap();
+        let claim = TokenClaim {
+            post: None,
+            pass: Some(&pass),
+            secret: &SECRET,
+            requests,
+        };
+        gate.issue_tokens(caller(1), claim, true, now).await
+    }
+
+    async fn claim(gate: &Gate, pass: &Pass, requests: &[u8]) -> Result<Vec<u8>, IssueError> {
+        claim_at(gate, pass, requests, NOW).await
+    }
+
+    /// The gate of `dir` opened again, as after a restart.
+    fn reopen(gate: Gate, dir: &Path) -> Gate {
+        let again = Gate::open(gate.config.clone(), dir)
+            .unwrap()
+            .with_limits(gate.limits.clone())
+            .unwrap();
+        match gate.signin {
+            Some(signin) => again.with_signin(signin).unwrap(),
+            None => again,
+        }
+    }
+
+    /// A GitHub pass earns a batch with no post while X accounts need one,
+    /// one batch per account: the same requests are signed again, after a
+    /// restart and by a flagged sign-in too, others are refused. One token a
+    /// batch is enough of a batch.
+    #[tokio::test]
+    async fn a_github_pass_earns_one_batch_without_a_post() {
+        let (gate, dir) = test_gate("github", 1, closed_oembed().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        let (first, second) = (requests(&gate), requests(&gate));
+        let issued = claim(&gate, &github(1), &first).await.unwrap();
+        assert_eq!(issued.len(), RESPONSE_LEN);
+        let gate = reopen(gate, &dir);
+        assert!(claim(&gate, &github(1), &first).await.is_ok());
+        assert!(claim(&gate, &flagged(1), &first).await.is_ok());
+        assert_eq!(
+            claim(&gate, &github(1), &second).await,
+            Err(IssueError::Issued)
+        );
+        assert!(claim(&gate, &github(2), &second).await.is_ok());
+        // Nothing was looked up at X.
+        assert!(gate.lookups.lock().unwrap().recent.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Each statement of a pass that does not fit this gate, wallet or time
+    /// is refused, as is a claim with no pass, and none leaves a record.
+    #[tokio::test]
+    async fn a_pass_that_does_not_fit_is_refused() {
+        let (gate, dir) = test_gate("bad-pass", 1, closed_oembed().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        let requests = requests(&gate);
+        for (change, error) in [
+            (
+                (|p| p.issuer = "https://other.example".into()) as fn(&mut Pass),
+                PassError::Issuer,
+            ),
+            (
+                |p| p.audience = "https://other.example".into(),
+                PassError::Audience,
+            ),
+            (|p| p.epoch = "last".into(), PassError::Epoch),
+            (|p| p.code = post_code(&[8; 32]), PassError::Code),
+            (|p| p.expires = NOW, PassError::Expired),
+        ] {
+            let mut pass = github(1);
+            change(&mut pass);
+            assert_eq!(
+                claim(&gate, &pass, &requests).await,
+                Err(IssueError::Pass(error))
+            );
+        }
+        let other = glass_core::resource::id::PrivateKey(
+            secp256k1::SecretKey::from_slice(&[6; 32]).unwrap(),
+        );
+        let forged = github(1).sign(&other).unwrap();
+        for (pass, error) in [
+            (Some(&*forged), IssueError::Pass(PassError::Signature)),
+            (Some("nonsense"), IssueError::Pass(PassError::Malformed)),
+            (None, IssueError::PassRequired),
+        ] {
+            let claim = TokenClaim {
+                post: Some("https://x.com/alice/status/1"),
+                pass,
+                secret: &SECRET,
+                requests: &requests,
+            };
+            assert_eq!(
+                gate.issue_tokens(caller(1), claim, true, NOW).await,
+                Err(error)
+            );
+        }
+        assert!(gate.issued.lock().await.accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An X account makes its post, by the handle that signed in; with posts
+    /// turned off its pass is enough, and a post sent all the same is not
+    /// looked at.
+    #[tokio::test]
+    async fn an_x_pass_needs_its_own_post_unless_posts_are_off() {
+        let (gate, dir) = test_gate("x-pass", 1, two_posts().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        let requests = requests(&gate);
+        let alice = pass(Provider::X, 1, "alice");
+        let signed = alice.sign(&service_key()).unwrap();
+        let with_post = |post: &'static str| {
+            let claim = TokenClaim {
+                post: Some(post),
+                pass: Some(&signed),
+                secret: &SECRET,
+                requests: &requests,
+            };
+            gate.issue_tokens(caller(1), claim, true, NOW)
+        };
+        assert_eq!(
+            claim(&gate, &alice, &requests).await,
+            Err(IssueError::NotAPost)
+        );
+        assert_eq!(
+            with_post("https://x.com/alice/status/2").await,
+            Err(IssueError::Author)
+        );
+        assert!(with_post("https://x.com/alice/status/1").await.is_ok());
+        // The batch is filed under the pass's account, not the handle.
+        assert!((gate.issued.lock().await.accounts).contains_key(&hex::encode([1; 32])));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (gate, dir) = test_gate("x-pass-alone", 1, closed_oembed().await);
+        let gate = gate.with_signin(signin(false)).unwrap();
+        let requests = self::requests(&gate);
+        assert!(claim(&gate, &alice, &requests).await.is_ok());
+        let claim = TokenClaim {
+            post: Some("not a post"),
+            pass: Some(&signed),
+            secret: &SECRET,
+            requests: &requests,
+        };
+        assert!(gate.issue_tokens(caller(1), claim, true, NOW).await.is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A flagged account is held, over a restart and an unflagged sign-in,
+    /// until the operator decides, and the running gate reads the decision.
+    #[tokio::test]
+    async fn a_held_account_waits_for_the_operator() {
+        use crate::gate_review::{decide, overview};
+        let (gate, dir) = test_gate("held", 1, closed_oembed().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        let (one, two) = (requests(&gate), requests(&gate));
+        let (first, second) = (github(1).account, github(2).account);
+        let held = Err(IssueError::Held);
+        assert_eq!(claim(&gate, &flagged(1), &one).await, held);
+        assert_eq!(claim_at(&gate, &flagged(2), &two, NOW + 1).await, held);
+        let mut more = flagged(1);
+        more.hold = vec!["few-followers".into()];
+        assert_eq!(claim_at(&gate, &more, &two, NOW + 5).await, held);
+        let gate = reopen(gate, &dir);
+        assert_eq!(claim(&gate, &github(1), &one).await, held);
+        assert!(gate.issued.lock().await.accounts.is_empty());
+
+        let listed = overview(&dir, "test").unwrap();
+        assert!(!listed.tripped);
+        assert_eq!(listed.accounts.len(), 2);
+        assert_eq!(
+            listed.accounts[0],
+            (
+                first.clone(),
+                HeldAccount {
+                    provider: Provider::Github,
+                    handle: "dev-1".into(),
+                    rules: vec!["new-account".into(), "few-followers".into()],
+                    since: NOW,
+                    requests: hex::encode(Sha256::digest(&one)),
+                },
+                None
+            )
+        );
+        // Only an account that is held can be decided, and all or none.
+        let nobody = hex::encode([9; 32]);
+        assert!(decide(&dir, "test", &[first.clone(), nobody], Decision::Released).is_err());
+        assert_eq!(claim(&gate, &flagged(1), &one).await, held);
+
+        decide(
+            &dir,
+            "test",
+            std::slice::from_ref(&first),
+            Decision::Released,
+        )
+        .unwrap();
+        decide(&dir, "test", &[second], Decision::Rejected).unwrap();
+        assert!(claim(&gate, &flagged(1), &one).await.is_ok());
+        let rejected = Err(IssueError::Rejected);
+        assert_eq!(claim(&gate, &flagged(2), &two).await, rejected);
+        assert_eq!(claim(&gate, &github(2), &two).await, rejected);
+        // Released does not mean twice, and a later rejection stands even
+        // over the batch on record.
+        assert_eq!(
+            claim(&gate, &flagged(1), &two).await,
+            Err(IssueError::Issued)
+        );
+        decide(&dir, "test", &[first], Decision::Rejected).unwrap();
+        assert_eq!(claim(&gate, &github(1), &one).await, rejected);
+        // Another epoch starts with nobody held or decided.
+        assert!(overview(&dir, "next").unwrap().accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The batch past a limit trips the brake, which holds every new account,
+    /// over a restart and however long after, until it is resumed; a batch
+    /// on record is signed again and a released account issued throughout.
+    #[tokio::test]
+    async fn the_brake_trips_and_holds_until_resumed() {
+        use crate::gate_review::{decide, overview, resume};
+        let (gate, dir) = test_gate("brake", 1, closed_oembed().await);
+        let gate = gate
+            .with_limits(Limits {
+                per_10_minutes: Some(2),
+                per_hour: Some(3),
+            })
+            .unwrap()
+            .with_signin(signin(true))
+            .unwrap();
+        let batches: Vec<_> = (0..12).map(|_| requests(&gate)).collect();
+        let ask = |n: u8, now| (github(n), &batches[n as usize], now);
+        async fn at(gate: &Gate, (pass, batch, now): (Pass, &Vec<u8>, u64)) -> bool {
+            match claim_at(gate, &pass, batch, now).await {
+                Ok(_) => true,
+                Err(IssueError::Held) => false,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        // Passes here last to the end of the test.
+        let ask = |n, now| {
+            let (mut pass, batch, now) = ask(n, now);
+            pass.expires = NOW + 100_000;
+            (pass, batch, now)
+        };
+        assert!(!resume(&dir, "test").unwrap(), "nothing to resume");
+        assert!(at(&gate, ask(0, NOW)).await);
+        assert!(at(&gate, ask(1, NOW)).await);
+        // Signing again is not counted, and the first two leave the ten
+        // minutes but not the hour.
+        assert!(at(&gate, ask(0, NOW)).await);
+        assert!(at(&gate, ask(2, NOW + 600)).await);
+        assert!(!overview(&dir, "test").unwrap().tripped);
+        // The count is kept over a restart: a fourth in the hour trips.
+        let gate = reopen(gate, &dir);
+        assert!(!at(&gate, ask(3, NOW + 1_300)).await);
+        let listed = overview(&dir, "test").unwrap();
+        assert!(listed.tripped);
+        assert_eq!(listed.accounts[0].1.rules, [crate::gate_review::RATE_RULE]);
+        // Still tripped a day later, after a restart.
+        let gate = reopen(gate, &dir);
+        assert!(!at(&gate, ask(4, NOW + 90_000)).await);
+        assert!(at(&gate, ask(1, NOW + 90_000)).await);
+        decide(&dir, "test", &[github(3).account], Decision::Released).unwrap();
+        assert!(at(&gate, ask(3, NOW + 90_000)).await);
+        // Resumed: new accounts are issued again, one held meanwhile waits
+        // for its release, and the limits count afresh.
+        assert!(resume(&dir, "test").unwrap());
+        assert!(!at(&gate, ask(4, NOW + 90_000)).await);
+        assert!(at(&gate, ask(5, NOW + 90_000)).await);
+        assert!(at(&gate, ask(6, NOW + 90_000)).await);
+        // The third in ten minutes trips it again, though it was resumed.
+        assert!(!at(&gate, ask(7, NOW + 90_000)).await);
+        assert!(overview(&dir, "test").unwrap().tripped);
+        // A brake file that is lost forgets the trip, and the next trip
+        // still counts for the resume there was.
+        std::fs::remove_file(dir.join("gate-brake.json")).unwrap();
+        let gate = reopen(gate, &dir);
+        assert!(at(&gate, ask(8, NOW + 90_000)).await);
+        assert!(at(&gate, ask(9, NOW + 90_000)).await);
+        assert!(!at(&gate, ask(10, NOW + 90_000)).await);
+        assert!(!at(&gate, ask(11, NOW + 95_000)).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A gate that cannot read the operator's decisions issues nothing new.
+    #[tokio::test]
+    async fn unreadable_decisions_issue_nothing() {
+        let (gate, dir) = test_gate("decisions", 1, closed_oembed().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        std::fs::write(dir.join("gate-decisions.json"), "{").unwrap();
+        let requests = requests(&gate);
+        assert_eq!(
+            claim(&gate, &github(1), &requests).await,
+            Err(IssueError::Storage)
+        );
+        assert!(gate.issued.lock().await.accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without sign-in the brake works on the posts' authors, a pass sent
+    /// all the same is ignored, and with neither the gate keeps the two
+    /// files it always has.
+    #[tokio::test]
+    async fn a_gate_without_sign_in_issues_for_posts_alone() {
+        let (gate, dir) = test_gate("legacy", 1, two_posts().await);
+        let (alice, bob) = (requests(&gate), requests(&gate));
+        let claim = TokenClaim {
+            post: Some("https://x.com/alice/status/1"),
+            pass: Some("nonsense"),
+            secret: &SECRET,
+            requests: &alice,
+        };
+        assert!(gate.issue_tokens(caller(1), claim, true, NOW).await.is_ok());
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, [RECORD_FILE, KEY_FILE]);
+        let gate = gate
+            .with_limits(Limits {
+                per_10_minutes: Some(1),
+                per_hour: None,
+            })
+            .unwrap();
+        let post = "https://x.com/bob/status/2";
+        assert!(
+            gate.issue(caller(1), post, &SECRET, &bob, true)
+                .await
+                .is_ok()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Over HTTP: the status says where to sign in, and refusals of a pass
+    /// or its account open with their word, under the statuses whose text a
+    /// wallet shows.
+    #[tokio::test]
+    async fn refusals_of_an_account_open_with_a_word() {
+        use crate::bridge::{Bridge, BridgeConfig, router};
+        use glass_core::claim::sigil::PublisherKey;
+        use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+
+        let (gate, dir) = test_gate("words", 1, two_posts().await);
+        let gate = gate.with_signin(signin(true)).unwrap();
+        let requests = requests(&gate);
+        let key = |byte| secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
+        let bridge = Bridge::open(
+            BridgeConfig {
+                key: BridgeKey::new(key(3)),
+                receipt_key: glass_core::claim::sigil::ReceiptKey::L1(
+                    PublisherKey::new(key(9)).public(),
+                ),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+                lightning: "http://127.0.0.1:8160".into(),
+            },
+            Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
+            Default::default(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(gate)
+        .unwrap()
+        .with_clock(|| NOW);
+        let url = crate::testing::spawn_router(router(Arc::new(bridge))).await;
+        let client = reqwest::Client::new();
+        let status = client.get(format!("{url}/status")).send().await.unwrap();
+        let status: serde_json::Value =
+            serde_json::from_str(&status.text().await.unwrap()).unwrap();
+        assert_eq!(
+            status["gate"]["signin"],
+            serde_json::json!({ "issuer": "https://signin.example", "post": true })
+        );
+        let ask = |pass: Option<String>, post: Option<&str>| {
+            let request = client
+                .post(format!("{url}/tokens"))
+                .json(&serde_json::json!({
+                    "post": post,
+                    "pass": pass,
+                    "secret": hex::encode(SECRET),
+                    "requests": hex::encode(&requests),
+                }));
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let signed = |pass: Pass| Some(pass.sign(&service_key()).unwrap());
+        let mut expired = github(1);
+        expired.expires = NOW;
+        let mut elsewhere = github(1);
+        elsewhere.epoch = "last".into();
+        let bobs = Some("https://x.com/bob/status/2");
+        let rejected = flagged(4);
+        assert_eq!(
+            ask(signed(rejected.clone()), None).await,
+            (
+                422,
+                "account_held: this account is held for review; try again later".into()
+            )
+        );
+        crate::gate_review::decide(
+            &dir,
+            "test",
+            std::slice::from_ref(&rejected.account),
+            Decision::Rejected,
+        )
+        .unwrap();
+        for (pass, post, status, word) in [
+            (None, None, 422, "pass_required: "),
+            (Some("zz".into()), None, 400, "pass_malformed: "),
+            (signed(expired), None, 422, "pass_expired: "),
+            (signed(elsewhere), None, 422, "pass_invalid: "),
+            (
+                signed(pass(Provider::X, 3, "alice")),
+                bobs,
+                422,
+                "author_mismatch: ",
+            ),
+            (signed(rejected), None, 422, "account_rejected: "),
+        ] {
+            let (answered, text) = ask(pass, post).await;
+            assert_eq!(answered, status, "{text}");
+            assert!(text.starts_with(word), "{text}");
+        }
+        let (status, text) = ask(signed(github(1)), None).await;
+        assert_eq!(status, 200, "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

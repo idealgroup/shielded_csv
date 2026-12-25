@@ -728,8 +728,14 @@ caller bypasses the wallet or reuses a previous status.
   an address derived from that identity and the payment's note, so a
   request re-signed under another identity is refused. The service may
   re-sign the same request.
-  Lightning uses an ordinary Glass payment and no post token. Operator
-  policy must account for preconfirmation risk.
+  A Lightning payout is an ordinary Glass payment whose instructions must
+  carry a withdrawal token of the bridge's gate, or the gate does not bound
+  Lightning withdrawals. The service spends it at the bridge's internal
+  `POST /tokens/spend` ([post gate](../../API.md#post-gate)), with a spend
+  key the two share (`GLASS_BRIDGE_SPEND_KEY`), and reports
+  `token_required: true`. That route stays private: it is not in
+  `payout-routes.caddy`, and must not be added. Operator policy must account
+  for preconfirmation risk.
 
 Both providers must report `opens = "2026-12-25"` for date-based clients
 and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.
@@ -929,7 +935,28 @@ site hands the faucet the visitor's address instead of the edge's, on
 connections authenticated as this zone's
 ([Behind Cloudflare](#behind-cloudflare)).
 
-Sign-ins of the last six hours by network, then by browser fingerprint:
+With `[faucet.withdrawals]` on, each withdrawal sign-in is logged too, as
+`faucet: withdrawal sign-in record`, with its outcome, whether an earlier
+campaign enrolled the account, its points, the rules that hit and whether the
+account is flagged, now or since an earlier sign-in
+([every key](../../docs/wallet.md#faucet)). It holds the same client addresses
+and account ids. The service also keeps
+`/var/lib/glass-mainnet-faucet/faucet/withdrawals/`, which stays when a
+campaign ends: `account.key`; `first-seen.json`, keyed hashes of the accounts
+that waited and when each was first seen; and `flagged.json`, those of the
+accounts the rules flagged, since when and by which rules. Back the three up
+together: a faucet that finds either record without the key refuses to start,
+but one that lost only `flagged.json` starts with no account flagged. The last
+hour's sign-ins (account hashes, networks and browser fingerprints), which the
+rules compare with, are in memory only and forgotten at a restart. An
+operator-kept copy of an ended campaign's `issued.json` and `tokens.key`
+(`prior_records`) says who enrolled in it to anyone who reads both: keep it
+readable by `glass-mainnet-faucet` alone, and delete it once withdrawals are
+over.
+
+The commands below count both kinds of record; use `'faucet: sign-in record'`
+or `'withdrawal sign-in record'` for one of them. Sign-ins of the last six
+hours by network, then by browser fingerprint:
 
 ```sh
 journalctl -u glass-mainnet-faucet --since "-6h" -o cat | grep -F 'sign-in record' | grep -o ' net=[^ ]*' | sort | uniq -c | sort -rn | head

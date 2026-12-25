@@ -338,6 +338,15 @@ class RestartingWithCaddy(CaddySite):
                 self.assert_restarting(host, path)
         self.assert_own_answer('wallet.test', '/', 503, '{"error":"unavailable"}')
         self.assert_own_answer('faucet.test', '/elsewhere', 404, 'Not found')
+        # The bridge's internal route is not proxied, however it is spelled;
+        # the wallets' own token routes are.
+        for path in ('/bridge/tokens/spend', '/bridge/tokens/spend/', '/bridge/tokens/spend/x', '/bridge/tokens/spend?x',
+                     '/bridge//tokens/spend', '/bridge/tokens%2Fspend', '/bridge/tokens/sp%65nd'):
+            with self.subTest(path=path):
+                self.assert_own_answer('wallet.test', path, 404, 'Not found')
+        self.assertEqual(self.ask('wallet.test', '/bridge/tokens/spend', 'POST')[0], 404)
+        for path in ('/bridge/tokens', '/bridge/tokens/check'):
+            self.assert_restarting('wallet.test', path)
 
 
 if __name__ == '__main__':

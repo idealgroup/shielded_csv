@@ -61,7 +61,7 @@ mod proofs;
 #[cfg(test)]
 mod watch_tests;
 pub use crate::contacts::{ReceivedRequest, SentRequest};
-use crate::withdrawal_tokens::{self, Gate};
+use crate::withdrawal_tokens::{self, Gate, SignInProvider, TokenClaim};
 use crate::{
     CoinCode, Contest, ContestStep, Direction, LightningDestination, LightningPayment,
     LightningState, SentCoin, Status, Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
@@ -4818,14 +4818,27 @@ impl<P: AccountProver> WalletService<P> {
         withdrawal_tokens::post_code(&withdrawal_tokens::post_secret(&key, gate))
     }
 
-    /// Claim the post at `post` for `gate`'s tokens, each good for one
-    /// [`Self::withdraw_with`]. The bridge is shown the post's secret, which
+    /// Where this wallet's owner signs in with `provider` for the pass
+    /// `gate`'s tokens need ([`Gate::sign_in_url`]); `None` where it needs
+    /// none.
+    pub fn withdrawal_sign_in_url(&self, gate: &Gate, provider: SignInProvider) -> Option<String> {
+        gate.sign_in_url(provider, &self.withdrawal_post_code(gate))
+    }
+
+    /// Claim `gate`'s tokens with a post's address, a sign-in pass or both
+    /// ([`TokenClaim`]), each token good for one [`Self::withdraw_with`]. The bridge is shown the post's secret, which
     /// only this wallet's seed gives, and blinded token requests; every
     /// response is checked against the gate's published key. Asking again
-    /// with the same post returns the same tokens, spent ones included: the
-    /// caller keeps count of those it has used.
-    pub async fn withdrawal_tokens(&self, gate: &Gate, post: &str) -> Result<Vec<Vec<u8>>, Error> {
-        self.tokens_at(&self.withdraw_client()?, gate, post).await
+    /// with the same post, or a new pass of the same account, returns the
+    /// same tokens, spent ones included: the caller keeps count of those it
+    /// has used.
+    pub async fn withdrawal_tokens<'a>(
+        &self,
+        gate: &Gate,
+        claim: impl Into<TokenClaim<'a>>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        self.tokens_at(&self.withdraw_client()?, gate, claim.into())
+            .await
     }
 
     /// The post gate of the bridge withdrawal `payment` was made for
@@ -4853,17 +4866,17 @@ impl<P: AccountProver> WalletService<P> {
     /// was made for, under that bridge's `gate`
     /// ([`Self::withdrawal_bridge_gate`]): the tokens a claim it refused
     /// for its token can be retried with there.
-    pub async fn withdrawal_tokens_for(
+    pub async fn withdrawal_tokens_for<'a>(
         &self,
         payment: u64,
         gate: &Gate,
-        post: &str,
+        claim: impl Into<TokenClaim<'a>>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let withdrawal = self
             .wallet
             .withdrawal(payment)
             .ok_or(WalletError::NotAWithdrawal)?;
-        self.tokens_at(&self.bridge_of(withdrawal), gate, post)
+        self.tokens_at(&self.bridge_of(withdrawal), gate, claim.into())
             .await
     }
 
@@ -4871,12 +4884,16 @@ impl<P: AccountProver> WalletService<P> {
         &self,
         bridge: &BridgeClient,
         gate: &Gate,
-        post: &str,
+        claim: TokenClaim<'_>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let key = self.wallet.faucet_token_key();
         let requests = withdrawal_tokens::requests(&key, gate).map_err(Error::Tokens)?;
         let responses = bridge
-            .tokens(post, &withdrawal_tokens::post_secret(&key, gate), &requests)
+            .tokens(
+                claim,
+                &withdrawal_tokens::post_secret(&key, gate),
+                &requests,
+            )
             .await?;
         withdrawal_tokens::tokens(&key, gate, &responses).map_err(Error::Tokens)
     }
@@ -5031,6 +5048,55 @@ impl<P: AccountProver> WalletService<P> {
         metadata: Option<&str>,
         intent: Option<&str>,
         timeout: Duration,
+        sleep: S,
+    ) -> Result<LightningPayment, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.pay_lightning_with_token(
+            to,
+            amount,
+            fee_cap_sats,
+            None,
+            metadata,
+            intent,
+            timeout,
+            sleep,
+        )
+        .await
+    }
+
+    /// [`Self::pay_lightning_with_cap`] with the withdrawal token a service
+    /// that requires one ([`lightning::PayoutTerms::token_required`]) spends
+    /// at the bridge: the same tokens an on-chain withdrawal takes
+    /// ([`Self::withdraw_with`]). Without one such a payment is refused
+    /// ([`Error::TokenRequired`]) before anything is made, and so is one the
+    /// bridge says it would not take, or that another withdrawal of this
+    /// wallet has ([`Error::TokenRefused`]). A service that requires none is
+    /// sent none, and `token` stays unused.
+    ///
+    /// The token of a Lightning payment whose coin came back unpaid
+    /// ([`LightningState::Refunded`]) is taken again, for any destination,
+    /// amount and cap: the bridge has it spent for that payment's withdrawal
+    /// id, so the new payment goes under the same id
+    /// ([`Wallet::lightning_withdrawal`]), which the service pays at most
+    /// once. The token of one paid, or not known to have come back, is not.
+    ///
+    /// The token is saved with the payment's record. A retry under the
+    /// intent sends that one, with the same withdrawal id, whatever `token`
+    /// it gives; only if the bridge no longer takes it does `token` replace
+    /// it, which it can while no coin is made.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pay_lightning_with_token<S, F>(
+        &mut self,
+        to: &str,
+        amount: Value,
+        fee_cap_sats: u64,
+        token: Option<Vec<u8>>,
+        metadata: Option<&str>,
+        intent: Option<&str>,
+        timeout: Duration,
         mut sleep: S,
     ) -> Result<LightningPayment, Error>
     where
@@ -5135,6 +5201,17 @@ impl<P: AccountProver> WalletService<P> {
                 terms.min_sats, terms.max_sats
             )));
         }
+        let token = match terms.token_required {
+            true => Some(
+                self.checked_lightning_token(earlier.as_ref(), token)
+                    .await?,
+            ),
+            false => None,
+        };
+        let too_long = |instructions: &lightning::Instructions| {
+            instructions.encode().len() > crate::message::MAX_NOTE_BYTES
+        };
+        const TOO_LONG: &str = "the payout instructions are too long to send with the coin";
         let record = match earlier {
             Some(record) => {
                 // A restart signs the same standing request with a fresh
@@ -5149,6 +5226,18 @@ impl<P: AccountProver> WalletService<P> {
                     ))?;
                     parse_lightning_invoice(invoice, Some(network), now)
                         .map_err(|e| Error::Lightning(e.to_string()))?;
+                }
+                // Saved before the payment is made, as with a new record.
+                if let Some(token) = token
+                    && self.wallet.lightning_token(&record.payout) != Some(token.as_slice())
+                {
+                    let before = self.wallet.clone();
+                    self.wallet.set_lightning_token(&record.payout, token);
+                    if too_long(&self.wallet.lightning_instructions(&record)) {
+                        self.wallet = before;
+                        return Err(Error::Lightning(TOO_LONG.into()));
+                    }
+                    self.persist_or_restore(before).await?;
                 }
                 record
             }
@@ -5233,25 +5322,26 @@ impl<P: AccountProver> WalletService<P> {
                     state: LightningState::Recorded,
                     reason: None,
                 };
-                // Refused before anything is recorded: instructions that
-                // do not fit in a note could not be sent with the coin.
-                if record.instructions().encode().len() > crate::message::MAX_NOTE_BYTES {
-                    self.wallet = before;
-                    return Err(Error::Lightning(
-                        "the payout instructions are too long to send with the coin".into(),
-                    ));
-                }
                 // Saved before the payment is made: a retry under the same
                 // intent, after a restart even, makes it under this
                 // withdrawal, which the service pays once. A save that
                 // fails leaves the wallet as it was, without the address.
                 self.wallet.add_lightning_payment(record.clone());
+                if let Some(token) = token {
+                    self.wallet.set_lightning_token(&record.payout, token);
+                }
+                // Refused before anything is saved: instructions that do
+                // not fit in a note could not be sent with the coin.
+                if too_long(&self.wallet.lightning_instructions(&record)) {
+                    self.wallet = before;
+                    return Err(Error::Lightning(TOO_LONG.into()));
+                }
                 self.persist_or_restore(before).await?;
                 record
             }
         };
         let id = record.payout.clone();
-        let instructions = record.instructions();
+        let instructions = self.wallet.lightning_instructions(&record);
         let glass_intent = lightning_intent(&id);
         // The record is brought up to date in `pay`'s last save, and saved
         // with it: storage never holds the payment made but its record still
@@ -5334,6 +5424,60 @@ impl<P: AccountProver> WalletService<P> {
             .find(|p| p.payout == id)
             .cloned()
             .ok_or_else(|| Error::Lightning("the payment was not made".into()))
+    }
+
+    /// The token a Lightning payment is to be made with, which the bridge
+    /// says it would take now: the one `earlier`, its record, has, or else
+    /// `offered`. A coin sent with a token the bridge refuses only comes
+    /// back, so it is asked first, as for an on-chain withdrawal; its yes
+    /// reserves nothing.
+    async fn checked_lightning_token(
+        &self,
+        earlier: Option<&LightningPayment>,
+        offered: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let payout = earlier.map(|p| p.payout.as_str());
+        let kept = payout
+            .and_then(|payout| self.wallet.lightning_token(payout))
+            .map(<[u8]>::to_vec);
+        let offered = offered.filter(|token| Some(token) != kept.as_ref());
+        let bridge = self.withdraw_client()?;
+        let mut refused = Error::TokenRequired;
+        for token in kept.into_iter().chain(offered) {
+            if self.wallet.withdrawal_token_taken(&token, payout) {
+                refused = Error::TokenRefused(TOKEN_IN_USE.into());
+                continue;
+            }
+            // Another payment that has it, not refused above, came back:
+            // the bridge may well have the token spent, for the withdrawal
+            // id this payment then takes over.
+            let returned = self
+                .wallet
+                .lightning_with_token(&token)
+                .any(|p| Some(p.payout.as_str()) != payout);
+            let checked = match returned {
+                true => bridge.check_returned_token(&token).await,
+                false => bridge.check_token(&token).await,
+            };
+            match checked {
+                Ok(()) => return Ok(token),
+                Err(bridge::ClientError::Token(reason)) => refused = Error::TokenRefused(reason),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(refused)
+    }
+
+    /// Refuse `token` for an on-chain withdrawal if a Lightning payment has
+    /// it: one that came back too, as the bridge has its token spent.
+    fn refuse_lightning_token(&self, token: &[u8]) -> Result<(), Error> {
+        if self.wallet.returned_lightning_token(token) {
+            return Err(Error::TokenRefused(TOKEN_LIGHTNING_ONLY.into()));
+        }
+        match self.wallet.lightning_with_token(token).next() {
+            Some(_) => Err(Error::TokenRefused(TOKEN_IN_USE.into())),
+            None => Ok(()),
+        }
     }
 
     /// Discard the saved authorization for an unpaid attempt after the caller
@@ -5425,7 +5569,19 @@ impl<P: AccountProver> WalletService<P> {
                 && (p.payment.is_some()
                     || self.lightning_sent(&lightning_intent(&p.payout)).is_some())
         }) {
-            let lookup = (p.payout.clone(), p.state == LightningState::Refunding);
+            // Payments with a token may share a withdrawal id with others
+            // that came back: each is asked about by its refund address.
+            let refund = self
+                .wallet
+                .lightning_token(&p.payout)
+                .and_then(|_| self.parse_request(&p.refund).ok())
+                .map(|refund| hex::encode(refund.opening.address().0));
+            let lookup = LightningLookup {
+                payout: p.payout.clone(),
+                withdrawal: self.wallet.lightning_withdrawal(&p.payout).to_owned(),
+                refund,
+                was_refunding: p.state == LightningState::Refunding,
+            };
             match requests.iter_mut().find(|r| r.service == p.service) {
                 Some(request) => request.lookups.push(lookup),
                 None => requests.push(LightningStatusRequest {
@@ -5499,7 +5655,8 @@ impl<P: AccountProver> WalletService<P> {
             let state = match status {
                 None => None,
                 Some(status)
-                    if status.id != payment.payout || status.amount != payment.amount.0 =>
+                    if status.id != self.wallet.lightning_withdrawal(&payment.payout)
+                        || status.amount != payment.amount.0 =>
                 {
                     first_error.get_or_insert(lightning::ClientError::Malformed);
                     None
@@ -5726,6 +5883,9 @@ impl<P: AccountProver> WalletService<P> {
             // reserves nothing; a token another coin takes in between is
             // found out at the claim, which stays retryable.
             let token = token.as_deref().ok_or(Error::TokenRequired)?;
+            // Kept for a Lightning payment, which may yet send it: the
+            // bridge does not know that, so its yes would not tell.
+            self.refuse_lightning_token(token)?;
             match bridge.check_token(token).await {
                 Ok(()) => {}
                 Err(bridge::ClientError::Token(reason)) => {
@@ -5932,6 +6092,7 @@ impl<P: AccountProver> WalletService<P> {
         token: Vec<u8>,
     ) -> Result<bridge::Acknowledged, Error> {
         self.settle().await?;
+        self.refuse_lightning_token(&token)?;
         if !self.wallet.set_withdrawal_token(payment, token) {
             return Err(WalletError::NotAWithdrawal.into());
         }
@@ -10843,8 +11004,22 @@ pub struct LightningStatusRequest {
     /// The service's URL, as the payments recorded it.
     pub service: String,
     pub client: PayoutClient,
-    /// Withdrawal ids and whether each refund was pending when requested.
-    pub lookups: Vec<(String, bool)>,
+    pub lookups: Vec<LightningLookup>,
+}
+
+/// One Lightning payment to ask its payout service about.
+#[derive(Debug, Clone)]
+pub struct LightningLookup {
+    /// The payment's id in this wallet ([`LightningPayment::payout`]).
+    pub payout: String,
+    /// The withdrawal id the service knows it by
+    /// ([`Wallet::lightning_withdrawal`]).
+    pub withdrawal: String,
+    /// The refund address (hex) that tells its coin from others paid under
+    /// the id ([`PayoutClient::payout_to`]), where there can be others.
+    pub refund: Option<String>,
+    /// Whether its refund was pending when requested.
+    pub was_refunding: bool,
 }
 
 /// What a payout service said of one payout ([`fetch_lightning_statuses`]),
@@ -10856,7 +11031,7 @@ pub struct LightningStatusAnswer {
     pub was_refunding: bool,
     /// The URL of the service asked.
     pub service: String,
-    /// The withdrawal's id.
+    /// The payment's id in this wallet ([`LightningPayment::payout`]).
     pub id: String,
     pub status: Result<Option<lightning::PayoutStatus>, lightning::ClientError>,
 }
@@ -10881,15 +11056,17 @@ pub async fn fetch_lightning_statuses(
             client,
             lookups,
         } = request;
-        lookups.into_iter().map(move |(id, was_refunding)| {
+        lookups.into_iter().map(move |lookup| {
             let service = service.clone();
             let client = client.clone();
             async move {
-                let status = client.payout(&id).await;
+                let status = client
+                    .payout_to(&lookup.withdrawal, lookup.refund.as_deref())
+                    .await;
                 LightningStatusAnswer {
-                    was_refunding,
+                    was_refunding: lookup.was_refunding,
                     service,
-                    id,
+                    id: lookup.payout,
                     status,
                 }
             }
@@ -11035,6 +11212,7 @@ fn take_over_lightning<P: AccountProver>(
                 preimage: Some(hex::encode(preimage)),
                 fee_msat: Some(*fee_msat),
                 reason: None,
+                refund: None,
             };
             match verify_paid(ours, &status) {
                 Some(paid) => paid,
@@ -11051,6 +11229,13 @@ fn take_over_lightning<P: AccountProver>(
     record.reason = reason;
     true
 }
+
+/// Why a token this wallet gave another withdrawal is not taken for a new one.
+const TOKEN_IN_USE: &str = "this wallet has it for another withdrawal";
+
+/// Why the token of a Lightning payment that came back is not taken on-chain.
+const TOKEN_LIGHTNING_ONLY: &str =
+    "it was used for a Lightning payment that came back, and is good only for another";
 
 /// The intent a Lightning payment's Glass payment is made under
 /// ([`Recipient::intent`]): it names the withdrawal, so the payment is found again
@@ -11173,6 +11358,7 @@ mod tests {
             preimage: Some(hex::encode(preimage)),
             fee_msat: Some(0),
             reason: None,
+            refund: None,
         };
         let status =
             |invoice: &str, preimage: [u8; 32]| paid_to(Some(to("a@b.c", "[]")), invoice, preimage);
@@ -11547,6 +11733,7 @@ mod tests {
             preimage: None,
             fee_msat: None,
             reason: None,
+            refund: None,
         };
         let payments = service
             .apply_lightning_statuses(vec![answer("p", Ok(Some(status("sending"))))])
@@ -11601,6 +11788,7 @@ mod tests {
                 preimage: None,
                 fee_msat: None,
                 reason: Some(format!("{said} reason")),
+                refund: None,
             };
             let _ = service
                 .apply_lightning_statuses(vec![answer("p", Ok(Some(status)))])
@@ -11612,7 +11800,7 @@ mod tests {
                 service
                     .lightning_status_requests()
                     .iter()
-                    .any(|r| r.lookups.iter().any(|(id, _)| id == "p")),
+                    .any(|r| r.lookups.iter().any(|l| l.payout == "p")),
                 "{:?}",
                 p.state
             );
@@ -11687,7 +11875,7 @@ mod tests {
         let requests: Vec<(String, Vec<String>)> = service
             .lightning_status_requests()
             .into_iter()
-            .map(|r| (r.service, r.lookups.into_iter().map(|(id, _)| id).collect()))
+            .map(|r| (r.service, r.lookups.into_iter().map(|l| l.payout).collect()))
             .collect();
         assert_eq!(
             requests,
@@ -11705,6 +11893,7 @@ mod tests {
             preimage: None,
             fee_msat: None,
             reason: None,
+            refund: None,
         };
         // B's word on A's payment is passed over; A's own is kept.
         let payments = service
@@ -11732,6 +11921,122 @@ mod tests {
                 LightningState::Refunded
             ]
         );
+    }
+
+    /// The token of a Lightning payment is good again only once its coin
+    /// came back unpaid, only for another Lightning payment, and only under
+    /// the first one's withdrawal id, however many came back since.
+    #[tokio::test]
+    async fn a_token_pays_again_only_under_the_withdrawal_that_came_back() {
+        let mut service = service();
+        let token = vec![7; 146];
+        let mut add = |payout: &str| {
+            service.wallet.new_address();
+            let refund = service
+                .request_at(service.wallet.addresses_issued() - 1, None, None)
+                .unwrap();
+            service.wallet.add_lightning_payment(LightningPayment {
+                fee_cap_sats: 0,
+                payout: payout.into(),
+                to: LightningDestination::Invoice {
+                    invoice: "lntbs1".into(),
+                },
+                amount: Value(5),
+                network: "signet".into(),
+                service: "https://payouts.test".into(),
+                request: String::new(),
+                refund: refund.encode().unwrap(),
+                salt: String::new(),
+                intent: None,
+                payment: None,
+                state: LightningState::Recorded,
+                reason: None,
+            });
+            hex::encode(refund.opening.address().0)
+        };
+        let refunds = [add("p"), add("q"), add("r")];
+        let wallet = &mut service.wallet;
+        assert!(wallet.set_lightning_token("p", token.clone()));
+        assert_eq!(wallet.lightning_withdrawal("p"), "p");
+        let made = |wallet: &mut Wallet<_>, payout: &str, state| {
+            let record = wallet.lightning_payment_mut(payout).unwrap();
+            record.payment = Some(0);
+            record.state = state;
+        };
+        use LightningState::*;
+        let paid = Paid {
+            invoice: "lntbs1".into(),
+            preimage: [0; 32],
+            fee_msat: 0,
+        };
+        for state in [Recorded, Sending, Refunding, Lost, Kept, paid.clone()] {
+            made(wallet, "p", state.clone());
+            assert!(wallet.used_withdrawal_token(&token));
+            assert!(!wallet.returned_lightning_token(&token), "{state:?}");
+            assert!(wallet.withdrawal_token_taken(&token, None), "{state:?}");
+        }
+        made(wallet, "p", Refunded);
+        // Used, for an on-chain withdrawal, but good for a Lightning payment.
+        assert!(wallet.used_withdrawal_token(&token));
+        assert!(wallet.returned_lightning_token(&token));
+
+        assert!(wallet.set_lightning_token("q", token.clone()));
+        assert_eq!(wallet.lightning_withdrawal("q"), "p");
+        assert!(!wallet.returned_lightning_token(&token), "q has it");
+        // Another token takes the payment back to its own id, and one never
+        // made leaves the token as it was.
+        assert!(wallet.set_lightning_token("q", vec![8; 146]));
+        assert_eq!(wallet.lightning_withdrawal("q"), "q");
+        assert!(wallet.returned_lightning_token(&token));
+        assert!(wallet.set_lightning_token("q", token.clone()));
+
+        made(wallet, "q", Refunded);
+        assert!(wallet.set_lightning_token("r", token.clone()));
+        let record = wallet.lightning_payments()[2].clone();
+        let instructions = wallet.lightning_instructions(&record);
+        assert_eq!(instructions.withdrawal, "p");
+        assert_eq!(instructions.token, Some(hex::encode(&token)));
+        let mut dropped = wallet.clone();
+        dropped.drop_unpaid_lightning("r");
+        assert_eq!(dropped.lightning_withdrawal("r"), "r");
+        assert!(dropped.returned_lightning_token(&token));
+
+        // Asked about under the id the service knows, by its own refund
+        // address, and settled as itself.
+        made(wallet, "r", Sending);
+        let lookup = service.lightning_status_requests().remove(0).lookups;
+        assert_eq!(lookup.len(), 1);
+        assert_eq!(
+            (lookup[0].payout.as_str(), lookup[0].withdrawal.as_str()),
+            ("r", "p")
+        );
+        assert_eq!(lookup[0].refund.as_ref(), Some(&refunds[2]));
+        let status = |id: &str| lightning::PayoutStatus {
+            id: id.into(),
+            state: "refunded".into(),
+            amount: 5,
+            destination: None,
+            invoice: None,
+            preimage: None,
+            fee_msat: None,
+            reason: None,
+            refund: None,
+        };
+        assert!(
+            service
+                .apply_lightning_statuses(vec![answer("r", Ok(Some(status("r"))))])
+                .await
+                .is_err()
+        );
+        let payments = service
+            .apply_lightning_statuses(vec![answer("r", Ok(Some(status("p"))))])
+            .await
+            .unwrap();
+        assert_eq!(payments[2].state, Refunded);
+        assert!(service.wallet.returned_lightning_token(&token));
+        // A paid one ends it.
+        made(&mut service.wallet, "r", paid);
+        assert!(!service.wallet.returned_lightning_token(&token));
     }
 
     /// A refresh one of whose lookups is answered succeeds beside another
@@ -11769,6 +12074,7 @@ mod tests {
             preimage: None,
             fee_msat: None,
             reason: None,
+            refund: None,
         };
         let payments = service
             .apply_lightning_statuses(vec![
@@ -12542,7 +12848,15 @@ mod tests {
         let request = |service: &str, ids: &[&str]| LightningStatusRequest {
             service: service.into(),
             client: PayoutClient::with_transport(service, transport.clone()),
-            lookups: ids.iter().map(|id| (id.to_string(), false)).collect(),
+            lookups: ids
+                .iter()
+                .map(|id| LightningLookup {
+                    payout: id.to_string(),
+                    withdrawal: id.to_string(),
+                    refund: None,
+                    was_refunding: false,
+                })
+                .collect(),
         };
         // The stalled service is asked about first.
         let requests = vec![

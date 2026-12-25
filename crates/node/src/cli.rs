@@ -111,12 +111,12 @@ pub struct NodeArgs {
     /// — identical on every node.
     #[arg(long)]
     sequencing: Option<String>,
-    /// An offline task instead of running the services.
+    /// A task instead of running the services.
     #[command(subcommand)]
     command: Option<NodeCommand>,
 }
 
-/// The node's offline tasks.
+/// The node's tasks besides running.
 #[derive(clap::Subcommand, Debug)]
 pub enum NodeCommand {
     /// Generate the validator's service key and write its secret key file
@@ -124,6 +124,40 @@ pub enum NodeCommand {
     /// (`[validator] service_key`). Builds every active bottom subtree, about
     /// 82 s each in a release build, one after another.
     Keygen(KeygenArgs),
+    /// Review the accounts the bridge's gate holds, and resume its rate
+    /// brake. Works on the files under `[bridge] data_dir` of the node's
+    /// `--config` (given before `gate`), on the bridge's host, while the
+    /// bridge runs; it needs no restart. Run it as the bridge's user, so the
+    /// bridge can read what it writes.
+    #[command(subcommand)]
+    Gate(GateCommand),
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum GateCommand {
+    /// List the accounts held for review in this epoch, longest held first,
+    /// and say whether the brake is tripped.
+    Held {
+        /// List the accounts already released or rejected too.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Let held accounts have their tokens the next time they ask, flagged
+    /// or not and whether or not the brake is tripped.
+    Release {
+        /// The accounts, as `gate held` lists them.
+        #[arg(required = true)]
+        accounts: Vec<String>,
+    },
+    /// Refuse held accounts for the rest of the epoch, or until released.
+    Reject {
+        /// The accounts, as `gate held` lists them.
+        #[arg(required = true)]
+        accounts: Vec<String>,
+    },
+    /// Issue new batches again after the rate brake tripped. Accounts held
+    /// meanwhile stay held until released.
+    Resume,
 }
 
 #[derive(Args, Debug)]
@@ -208,6 +242,14 @@ impl Settings {
     }
 }
 
+struct GateSettings {
+    config: crate::gate::GateConfig,
+    signin: Option<crate::gate::Signin>,
+    limits: crate::gate::Limits,
+    /// What the Lightning payout service spends tokens with, if it may.
+    spend_key: Option<crate::spend::SpendKey>,
+}
+
 struct BridgeSettings {
     addr: String,
     data_dir: Option<PathBuf>,
@@ -217,7 +259,7 @@ struct BridgeSettings {
     /// The funded L1 key payouts are broadcast from; recorded only without.
     payout_key: Option<SecretKey>,
     /// The post gate, when new coins need a withdrawal token.
-    gate: Option<crate::gate::GateConfig>,
+    gate: Option<GateSettings>,
     /// The prover every claim is decided with, for this node's consensus.
     prover: NetworkProver,
     /// The Lightning payout service's URL, which the status names.
@@ -373,6 +415,12 @@ fn refuse_unsafe_mainnet(settings: &Settings) -> anyhow::Result<()> {
             .any(|demo| demo.public() == ours)
         {
             refuse("[bridge] secret is unset or a public demo or test key")?;
+        }
+        // Anyone could sign themselves passes for any number of accounts.
+        if let Some(signin) = bridge.gate.as_ref().and_then(|gate| gate.signin.as_ref())
+            && public_test_keys(funding).any(|demo| demo == signin.key.0)
+        {
+            refuse("[bridge.gate.signin] key is a public demo or test key")?;
         }
     }
     let loopback = reqwest::Url::parse(&settings.bitcoind.url)
@@ -589,6 +637,62 @@ fn keygen(args: KeygenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `glass node gate …`: the operator's side of [`crate::gate_review`].
+fn review_gate(command: GateCommand, bridge: &crate::config::BridgeSection) -> anyhow::Result<()> {
+    use crate::gate_review::{Decision, decide, overview, resume};
+    let (Some(epoch), Some(dir)) = (&bridge.gate.epoch, &bridge.data_dir) else {
+        anyhow::bail!(
+            "the config has no gate to review: it needs [bridge] data_dir and [bridge.gate] epoch"
+        );
+    };
+    let decide = |accounts: Vec<String>, decision, done: &str| -> anyhow::Result<()> {
+        decide(dir, epoch, &accounts, decision)?;
+        for account in accounts {
+            println!("{done} {account}");
+        }
+        Ok(())
+    };
+    match command {
+        GateCommand::Held { all } => {
+            let overview = overview(dir, epoch)?;
+            println!("account\tprovider\thandle\trules\theld since\trequests\tdecision");
+            for (account, held, decision) in &overview.accounts {
+                let decision = match decision {
+                    None => "-",
+                    Some(_) if !all => continue,
+                    Some(Decision::Released) => "released",
+                    Some(Decision::Rejected) => "rejected",
+                };
+                println!(
+                    "{account}\t{}\t{}\t{}\t{}\t{}\t{decision}",
+                    held.provider,
+                    held.handle,
+                    held.rules.join(","),
+                    held.since,
+                    held.requests,
+                );
+            }
+            if overview.tripped {
+                println!("the rate brake is tripped: new accounts are held until `gate resume`");
+            }
+            Ok(())
+        }
+        GateCommand::Release { accounts } => decide(accounts, Decision::Released, "released"),
+        GateCommand::Reject { accounts } => decide(accounts, Decision::Rejected, "rejected"),
+        GateCommand::Resume => {
+            println!(
+                "{}",
+                if resume(dir, epoch)? {
+                    "resumed: new batches are issued again"
+                } else {
+                    "the rate brake is not tripped"
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
 /// The fee policy `[publisher]` sets (see [`crate::da::fees`]): a floor of
 /// at least 1 sat/vB, a cap of at least the floor (default 10 sat/vB, or
 /// the floor if higher), a confirmation target of 1 to 1008 blocks, and the
@@ -691,11 +795,16 @@ fn ignored_settings(file: &Config, sequencing: Sequencing, da: &str) -> Vec<Stri
 }
 
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
-    if let Some(NodeCommand::Keygen(args)) = opts.command {
-        return keygen(args);
-    }
+    let gate_command = match opts.command {
+        Some(NodeCommand::Keygen(args)) => return keygen(args),
+        Some(NodeCommand::Gate(command)) => Some(command),
+        None => None,
+    };
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
+    if let Some(command) = gate_command {
+        return review_gate(command, &file.bridge);
+    }
     let genesis_deposit = file.genesis_deposit()?;
     let nonce = file.nonce()?;
     let proof_system = file.proof_system()?;
@@ -949,16 +1058,28 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                         "[bridge.gate] needs [bridge] data_dir: spent tokens are kept in the claim log"
                     );
                 }
-                Some(crate::gate::GateConfig {
-                    issuer: issuer.clone(),
-                    epoch,
-                    tokens: gate.tokens.unwrap_or(crate::gate::DEFAULT_TOKENS),
-                    require: gate.require.clone(),
-                    oembed: gate
-                        .oembed
-                        .clone()
-                        .unwrap_or_else(|| crate::gate::OEMBED.into()),
+                Some(GateSettings {
+                    config: crate::gate::GateConfig {
+                        issuer: issuer.clone(),
+                        epoch,
+                        tokens: gate.tokens.unwrap_or(crate::gate::DEFAULT_TOKENS),
+                        require: gate.require.clone(),
+                        oembed: gate
+                            .oembed
+                            .clone()
+                            .unwrap_or_else(|| crate::gate::OEMBED.into()),
+                    },
+                    signin: gate.signin()?,
+                    limits: gate.limits(),
+                    spend_key: crate::spend::SpendKey::load(gate.spend_key_file.as_deref())
+                        .context("[bridge.gate] spend_key_file")?,
                 })
+            }
+            None if file.bridge.gate.spend_key_file.is_some() => {
+                anyhow::bail!("[bridge.gate] spend_key_file needs issuer: the gate is off")
+            }
+            None if file.bridge.gate.signin()?.is_some() => {
+                anyhow::bail!("[bridge.gate.signin] needs [bridge.gate] issuer: the gate is off")
             }
             None => None,
         };
@@ -3167,9 +3288,21 @@ where
         );
         let gate = match (&cfg.gate, cfg.data_dir.as_deref()) {
             (Some(gate), Some(dir)) => {
-                let gate = crate::gate::Gate::open(gate.clone(), dir)?;
+                let settings = gate;
+                let mut gate = crate::gate::Gate::open(settings.config.clone(), dir)?
+                    .with_limits(settings.limits.clone())?;
+                if let Some(signin) = &settings.signin {
+                    gate = gate.with_signin(signin.clone())?;
+                }
+                let earner = match gate.signin() {
+                    None => "a post on X".to_owned(),
+                    Some(s) if s.post => {
+                        format!("a sign-in at {} (with a post for X accounts)", s.issuer)
+                    }
+                    Some(s) => format!("a sign-in at {}", s.issuer),
+                };
                 println!(
-                    "bridge: new withdrawals need a token; a post on X earns {} (epoch {})",
+                    "bridge: new withdrawals need a token; {earner} earns {} (epoch {})",
                     gate.config().tokens,
                     gate.config().epoch
                 );
@@ -3184,10 +3317,15 @@ where
             println!("bridge: new withdrawals are taken until the end of {closes} (UTC)");
         }
         let window = cfg.window;
+        let spend_key = cfg.gate.as_ref().and_then(|gate| gate.spend_key.clone());
+        if spend_key.is_some() {
+            println!("bridge: the Lightning payout service may spend tokens (POST /tokens/spend)");
+        }
         fn paying<S: glass_core::ledger::SigilStore>(
             bridge: Bridge<S, NetworkProver>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
+            spend_key: Option<crate::spend::SpendKey>,
             window: glass_core::claim::withdrawal::WithdrawalWindow,
         ) -> std::io::Result<Arc<Bridge<S, NetworkProver>>> {
             let bridge = bridge.with_window(window);
@@ -3195,8 +3333,12 @@ where
                 Some(payer) => bridge.with_payer(payer)?,
                 None => bridge,
             };
-            Ok(Arc::new(match gate {
+            let bridge = match gate {
                 Some(gate) => bridge.with_gate(gate)?,
+                None => bridge,
+            };
+            Ok(Arc::new(match spend_key {
+                Some(key) => bridge.with_spend_key(key)?,
                 None => bridge,
             }))
         }
@@ -3216,6 +3358,7 @@ where
                     )?,
                     payer,
                     gate,
+                    spend_key,
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
@@ -3236,6 +3379,7 @@ where
                     )?,
                     payer,
                     gate,
+                    spend_key,
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());

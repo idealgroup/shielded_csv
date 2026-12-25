@@ -53,6 +53,8 @@ import { contactRequestRows, paidIntroducedRows, requestMeta, requestTitle } fro
 import { ACTIVITY_CHIPS, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, dropSettled, dropUnsettled, faucetAskState, pendingGroup, pendingRows, sendingLabel, sendingRowLabel, sendingRows, sendingView, settleSending, waitingOnYou } from "./activity-view.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalDrafts, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, postText, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
+import { accountUsedUp, beginWithdrawSignIn, forgetWithdrawSignIn, lightningOnly, needsPost, offeredProviders, readWithdrawReturn, signedInBack, usedUpMessage, WITHDRAW_FRAGMENT_KEYS, withdrawReturn } from "./withdraw-sign-in.js";
+import { SignInUnlock } from "./withdraw-unlock.jsx";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit, useYieldingTop } from "./shell.jsx";
@@ -704,8 +706,13 @@ const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof 
 // when the page is (withdraw.js `createWithdrawalDrafts`).
 const withdrawalDrafts = createWithdrawalDrafts({ storage: localStorage });
 // The kept tokens of `gate`, brought in line with what the wallet `view`
-// names knows.
-const settleWithdrawalTokens = (view, gate) => settleTokens({ tokens: withdrawalTokens, owner: ownerOf(view), gate, used: (token) => wallet.withdrawals.used(view, token), lock: tokenLock, held: tokenHeld });
+// names knows. A Lightning payment recorded and never made would keep its
+// token for nothing: it is dropped first, wherever one can have a token.
+const settleWithdrawalTokens = async (view, gate) => {
+  const owner = ownerOf(view);
+  if (withdrawalTokens.reserved(owner, gate).length || (gate.signin && withdrawalTokens.all(owner, gate).length)) await wallet.lightning.releaseUnpaid?.(view).catch(() => {});
+  return settleTokens({ tokens: withdrawalTokens, owner: ownerOf(view), gate, used: (token) => wallet.withdrawals.used(view, token), lock: tokenLock, held: tokenHeld });
+};
 
 function historyDescription(tx) {
   // A send still with the wallet says so ("Sending…"), nothing else.
@@ -714,7 +721,7 @@ function historyDescription(tx) {
   if (tx.receivedTip) return [tx.receivedTip.claimed ? CLAIMED_TIP : "", tx.memo && !isCrypticPaymentString(tx.memo) ? tx.memo : ""].filter(Boolean).join(" · ");
   // The bridge will not take this claim's token and none is kept to try:
   // the row says what finishes it, and offers it.
-  if (tx.withdrawal?.needsToken) return "A post on X is needed to finish this";
+  if (tx.withdrawal?.needsToken) return tx.withdrawal.needsSignIn ? "A sign-in is needed to finish this" : "A post on X is needed to finish this";
   // Until the withdrawal's own payment is published there is nothing for
   // the bridge to act on: the row says that, not that a payout is asked for.
   if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
@@ -1176,6 +1183,11 @@ if (NAMES) {
   if (returned) pendingClaim = { returned, started, begun };
   else if (isClaimLink(location.hash)) pendingClaim = { start: true };
 }
+// A sign-in for withdrawals coming back (`#withdraw=…`, withdraw-sign-in.js),
+// read before the address bar is cleared; taken up once a wallet is open
+// (`resumeWithdrawal`). Its pass is kept here alone until then.
+let pendingWithdrawReturn = null;
+try { pendingWithdrawReturn = readWithdrawReturn({ hash: location.hash, session: sessionStorage, local: localStorage }); } catch {}
 // The address the page was opened at, link and all: a load again that the
 // boot asks for itself puts it back first (`loadAgain`), so a link taken
 // out of the address bar below is read again, not lost.
@@ -1191,6 +1203,7 @@ let pendingProtocolPayment = protocolPayload();
 clearProtocolPayload(giftKept ? ["pay", "gift", "contact"] : ["pay", "contact"]);
 // The tip, claim and sign-in fragments, where tips are on.
 if (NAMES) clearProtocolPayload(FRAGMENT_KEYS);
+if (pendingWithdrawReturn) clearProtocolPayload(WITHDRAW_FRAGMENT_KEYS);
 // The Report an issue link (`/#report`), where the wallet server takes
 // reports (report.jsx): the page opens over the login screen or the wallet.
 // It carries nothing else; it is taken out of the address bar as it is read.
@@ -1208,6 +1221,7 @@ const reportLinkListeners = new Set();
 addEventListener("hashchange", (event) => {
   if (protocolPayload() || giftFromLink(location.href) || linkParam(new URL(location.href), "contact")) location.reload();
   else if (NAMES && (isClaimLink(location.hash) || signInReturn(location.hash))) location.reload();
+  else if (withdrawReturn(location.hash)) location.reload();
   // Read from the address the link went to (`newURL`), which this event carries.
   else if (REPORT && isReportLink(event.newURL ?? location.href)) {
     clearProtocolPayload(["report"]);
@@ -3359,10 +3373,26 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               return fail(uiError(e, "This Lightning invoice is for another network"));
             }
           }
+          // A service that takes withdrawal tokens takes the bridge's: its
+          // gate is read, and the kept tokens settled, as for a Bitcoin
+          // address.
+          let gated = null;
+          if (terms.token_required) {
+            try {
+              gated = await wallet.withdrawals.status(sendView);
+              if (read !== reads.current) return;
+              if (gated.gate) await settleWithdrawalTokens(gated.view, gated.gate).catch(() => {});
+            } catch (e) {
+              if (read === reads.current) fail(uiError(e, "The bridge cannot be reached"));
+              return;
+            }
+            if (read !== reads.current) return;
+            if (!gated.gate) return fail("Lightning withdrawals need a token this network's bridge does not give");
+          }
           // The payment is asked of the wallet that answered, under the
           // view it answered with, and refused if another has been
           // installed since.
-          setPayout(terms);
+          setPayout(gated ? { ...terms, bridge: gated } : terms);
         },
         (e) => {
           if (read !== reads.current) return;
@@ -4621,7 +4651,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // terms were answered with: the address, or the canonical invoice.
   // A Lightning address goes with its payment details as shown here, and is
   // paid only while it gives the same.
-  const lightningPayment = () => ({ lightning: { to: recipient.withdraw, amount: recipientSats, ...(requested == null && feeCap ? { budget: sats } : {}), feeCap, view: payout.view, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+  const lightningPayment = () => ({ lightning: { to: recipient.withdraw, amount: recipientSats, ...(requested == null && feeCap ? { budget: sats } : {}), feeCap, view: payout.view, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}), ...(payout.bridge ? { gate: payout.bridge.gate, owner: payout.bridge.owner } : {}) } });
+  // The bridge whose gate the unlock step is for: the one asked for a
+  // waiting withdrawal or a Bitcoin address, or for a Lightning payment
+  // whose service takes its tokens.
+  const unlockBridge = !start.unlock && recipient?.lightning ? payout?.bridge ?? null : bridge;
+  // Whether what it unlocks can be a Lightning payment, which can also take
+  // the token of one that came back. A sign-in back for a new withdrawal
+  // (no `payment`) does not say which it is: the slide asks again.
+  const unlockLightning = start.unlock ? start.unlock.payment == null : !!recipient?.lightning;
 
   // The post checked. Read through a ref when the check answers, so it
   // sees Send as it is then. Only the first answer while the withdrawal
@@ -4635,6 +4673,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // For a waiting withdrawal there is nothing more to do here: Activity
     // claims it with the new token.
     if (start.unlock) {
+      // Back from a sign-in for a new withdrawal: the App opens Send filled
+      // in with it (`continueWithdrawal`), for a slide of its own.
+      if (start.unlock.payment == null) return onUnlocked?.();
       withdrawalDrafts.clear(bridge?.owner);
       onUnlocked?.();
       return onDone();
@@ -4643,8 +4684,11 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // earned, with no second slide. From the pad, where a refusal's reason
     // shows; an invoice that expired meanwhile moves on to the first step.
     // Submit once the review is shown again (`unlockedSend`).
+    // Lightning's routing fee is quoted again on the review, so it is slid
+    // for again, with that quote shown.
+    const quoted = !!recipient?.lightning;
     go("pad");
-    setUnlockedSend(true);
+    if (!quoted) setUnlockedSend(true);
   };
   const [unlockedSend, setUnlockedSend] = useState(false);
   // Post on X or Copy text: the user is going to X, and this withdrawal is
@@ -4655,10 +4699,12 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // and leaving it drops it; another flow leaves it alone.
   const prefilled = useRef(start.prefilled === true);
   const keepPostStep = () => {
-    if (!bridge?.owner) return;
+    if (!unlockBridge?.owner) return;
     prefilled.current = true;
     onPrefilled?.();
-    withdrawalDrafts.save(bridge.owner, start.unlock ? { unlock: start.unlock.payment } : { to: recipient.withdraw, amount: sats });
+    // The new withdrawal a sign-in came back for is kept already.
+    if (start.unlock && start.unlock.payment == null) return;
+    withdrawalDrafts.save(unlockBridge.owner, start.unlock ? { unlock: start.unlock.payment } : { to: recipient.withdraw, amount: sats });
   };
   useEffect(() => {
     if (!unlockedSend) return;
@@ -4683,16 +4729,16 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const slidPayment = (unlocked = false) => {
     if (mode === "list") return listPayment();
     if (!ready()) return null;
-    if (recipient.lightning) return { payment: lightningPayment() };
     if (recipient.withdraw) {
-      // A bridge with a post gate takes one token with each withdrawal;
-      // with none kept, the post that earns them comes first.
-      if (!unlocked && bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
+      // A bridge with a post gate takes one token with each withdrawal, and
+      // so may the Lightning payout service (`payout.bridge`); with none
+      // kept, the post or sign-in that earns them comes first.
+      if (!unlocked && unlockBridge?.gate && !withdrawalTokens.left(unlockBridge.owner, unlockBridge.gate, { lightning: unlockLightning })) {
         go("unlock");
         awaitingPost.current = {};
         return null;
       }
-      return { payment: withdrawal() };
+      return { payment: recipient.lightning ? lightningPayment() : withdrawal() };
     }
     // The pad slid for is the one shown: ready() found it decided.
     const entry = { ...payments[at], address, amount: sats, recipient, tell, attach, shown: termsShown({ address, recipient, listed: payments[at].listed }) };
@@ -4928,7 +4974,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Leaving the post step: back to the review, or out of Send when the
   // step is all Send opened for.
   const leaveUnlock = () => {
-    if (prefilled.current) withdrawalDrafts.clear(bridge?.owner);
+    if (prefilled.current) withdrawalDrafts.clear(unlockBridge?.owner);
     if (start.unlock) { cancelRead(); onDone(); }
     else go("pad");
   };
@@ -5026,7 +5072,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       // header's box.
       <Fade instantExit key={mode} className="absolute inset-0 z-10 grid place-items-center pb-4">
         <Steps
-          items={["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]}
+          items={start.signIn || unlockBridge?.gate?.signin
+            ? ["Choose an account below", "Sign in and come back here", start.unlock?.payment != null ? "Your waiting withdrawal is claimed" : "Slide again to withdraw"]
+            : ["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]}
         />
         {!closeRef && <span className="absolute right-0 top-0"><FlatClose label="Close" onClick={leaveUnlock} /></span>}
       </Fade>
@@ -5322,13 +5370,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 ? () => onTakeBackGift(given, sendView) : undefined} />
           </Fade>
         )}
-        {mode === "unlock" && bridge?.gate && (
+        {mode === "unlock" && unlockBridge?.gate && (
           <Fade instantExit key="unlock" className="flex flex-1 flex-col">
             {/* Its checks answer for the attempt it was opened for. */}
-            <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} onLeaving={keepPostStep} />
+            <UnlockWithdrawals bridge={unlockBridge} lightning={unlockLightning} back={start.signIn ?? null} onUnlocked={unlockFor(awaitingPost.current)} onLeaving={keepPostStep} />
           </Fade>
         )}
-        {mode === "unlock" && !bridge?.gate && (
+        {mode === "unlock" && !unlockBridge?.gate && (
           <Fade instantExit key="unlock-loading" className="flex flex-1 flex-col items-center justify-center gap-3">
             {recipientError ? (
               <>
@@ -5422,7 +5470,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   type. Its line is kept while the bridge is asked, so the
                   pad does not move when the fee arrives. */}
               {onchainTo && <p className="pb-2 text-[12px]">{onchainFee || " "}</p>}
-              {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
+              {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically{payout?.bridge ? ", and you can try again, over Lightning only" : ""}.</p>}
               {status && <Notice>{status}</Notice>}
               </div>
             </div>
@@ -5734,7 +5782,42 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
 // finish; it is told the post, not where a withdrawal will go.
 // `onLeaving`: Post on X or Copy text, after which the user goes to X and
 // may come back to a reloaded page; the withdrawal is kept for it then.
-function UnlockWithdrawals({ bridge, onUnlocked, onLeaving }) {
+// At a gate that asks for a sign-in it is `SignInUnlock` (withdraw-unlock.jsx)
+// instead; `back` is how a sign-in came back to this step, if one did.
+// `lightning`: what it unlocks can be a Lightning payment.
+function UnlockWithdrawals({ back = null, ...step }) {
+  return step.bridge.gate.signin ? <SignInStep back={back} {...step} /> : <PostStep {...step} />;
+}
+
+function SignInStep({ bridge, lightning, back, onUnlocked, onLeaving }) {
+  const { gate, post_code: code, owner, view, payment } = bridge;
+  // The post's address is kept as a claimed one's is, with no token yet, so
+  // a sign-in after a wait finds it. A write keeps every token's marks.
+  const keep = (post, tokens = []) => tokenLock(() => withdrawalTokens.save(owner, gate, post ?? withdrawalTokens.post(owner, gate), tokens));
+  return (
+    <SignInUnlock
+      gate={gate} code={code} l1={wallet.withdrawals.l1} back={back} waiting={payment != null}
+      used={accountUsedUp(withdrawalTokens, owner, gate, { lightning })} onlyLightning={() => lightningOnly(withdrawalTokens, owner, gate)} savedPost={withdrawalTokens.post(owner, gate)}
+      offered={() => offeredProviders(gate.signin.issuer)}
+      explain={(e) => sentence(uiError(e, "Withdrawals could not be unlocked"))}
+      onSignIn={(provider, post) => beginWithdrawSignIn({
+        gate, provider, post, view, payment, keep, session: sessionStorage, local: localStorage,
+        url: () => wallet.withdrawals.signInUrl(view, gate, provider),
+        go: (url) => location.assign(url),
+      })}
+      onUnlock={async (provider, post, pass) => {
+        const wanted = needsPost(gate, provider) ? post : null;
+        await keep(wanted, await wallet.withdrawals.tokens(view, gate, wanted, payment, pass));
+        // A restored wallet knows which of them its withdrawals used.
+        await settleWithdrawalTokens(view, gate);
+        return withdrawalTokens.left(owner, gate, { lightning }) > 0;
+      }}
+      onUnlocked={onUnlocked} onLeaving={onLeaving}
+    />
+  );
+}
+
+function PostStep({ bridge, lightning, onUnlocked, onLeaving }) {
   const { gate, post_code: code, owner, view, payment } = bridge;
   const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
   const { copy, status: copyStatus } = useCopyToClipboard();
@@ -5757,7 +5840,7 @@ function UnlockWithdrawals({ bridge, onUnlocked, onLeaving }) {
       await settleWithdrawalTokens(view, gate);
       // One account earns one batch: with all of it used here, the post
       // has nothing more to give until the bridge's next campaign.
-      if (!withdrawalTokens.left(owner, gate)) setError("This post's withdrawals are used up");
+      if (!withdrawalTokens.left(owner, gate, { lightning })) setError(usedUpMessage(gate, lightningOnly(withdrawalTokens, owner, gate)));
       else onUnlocked();
     } catch (e) {
       const said = uiError(e, "The post could not be checked");
@@ -9575,6 +9658,8 @@ export function App() {
   // The withdrawals whose claim the bridge refused for its token with no
   // kept token left to try, by payment id: Activity offers to unlock.
   const [needingToken, setNeedingToken] = useState([]);
+  // Those of them whose bridge's gate asks for a sign-in.
+  const [needingSignIn, setNeedingSignIn] = useState([]);
   // The escrowed tips this wallet sent (`GlassWallet.tips`), so Activity
   // shows their state; every tip's label is its payment's own (`tipHandle`).
   const [tipBook, setTipBook] = useState({ tips: [] });
@@ -9599,10 +9684,10 @@ export function App() {
   useStoredBy(TIP_SENT_KEY, setSavedTipSent, {});
   const tipSentTimesShown = useMemo(() => tipSentTimes(savedTipSent), [savedTipSent]);
   const shownTransfers = useMemo(() => {
-    const marked = transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } }
+    const marked = transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true, ...(needingSignIn.includes(t.id) ? { needsSignIn: true } : {}) } }
       : t.direction === "INCOMING" && t.coin && payees[`coin:${t.coin}`] === "gift" ? { ...t, giftClaimed: true } : t));
     return NAMES ? markReceivedTips(markTips(marked, tipBook.tips), tipAccounts, tipSentTimesShown) : marked;
-  }, [transfers, needingToken, tipBook, tipAccounts, payees, tipSentTimesShown]);
+  }, [transfers, needingToken, needingSignIn, tipBook, tipAccounts, payees, tipSentTimesShown]);
   const contactRequests = useMemo(
     () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, mailboxPayments: book.mailboxPayments, hidden: hiddenRequests }),
     [book.sent, book.received, shownRequested, shownTransfers, book.mailboxPayments, hiddenRequests],
@@ -10270,6 +10355,7 @@ export function App() {
       const now = Date.now();
       if (!withdrawalCheckDue(before, now, withdrawalsChecked.current)) return;
       withdrawalsChecked.current = { checked: now, retried: now };
+      const signedGates = new Set();
       const list = await claimWithdrawals({
         list: (token, payment) => wallet.withdrawals.list(view, token, payment),
         // The gate of the bridge `withdrawal` was made for, which its
@@ -10277,6 +10363,7 @@ export function App() {
         gate: async (withdrawal) => {
           const status = await wallet.withdrawals.status(view, withdrawal.id);
           if (!status.gate) return null;
+          if (status.gate.signin) signedGates.add(String(withdrawal.id));
           await settleWithdrawalTokens(view, status.gate);
           return { gate: status.gate, owner: ownerOf(view) };
         },
@@ -10286,6 +10373,8 @@ export function App() {
       });
       const stuck = list.filter((w) => w.needs_token).map((w) => String(w.id));
       setNeedingToken((prev) => (prev.join() === stuck.join() ? prev : stuck));
+      const signing = stuck.filter((id) => signedGates.has(id));
+      setNeedingSignIn((prev) => (prev.join() === signing.join() ? prev : signing));
       // Activity shows a change at once; the next check is a while off.
       if (list.some((w) => before.some((b) => b.id === w.id && b.state !== w.state))) setTimeout(() => refreshRef.current?.(), 0);
     } catch {}
@@ -10489,9 +10578,22 @@ export function App() {
   // destination and amount, to go on as any withdrawal does from there (a
   // waiting withdrawal's Unlock, in Activity), unless Send or Unlock is
   // open already.
+  // A sign-in for withdrawals that came back goes first: its unlock step
+  // opens in Activity with how it came back, its pass used at once if this
+  // tab began it for this wallet, and the withdrawal kept is taken up after.
   const resumeWithdrawal = useRef(() => {});
   resumeWithdrawal.current = () => {
     if (screen !== "wallet" || !balanceRead || !walletView) return;
+    if (pendingWithdrawReturn) {
+      const signIn = signedInBack(pendingWithdrawReturn, (view) => sameWallet(keptView(view), walletView));
+      pendingWithdrawReturn = null;
+      forgetWithdrawSignIn({ session: sessionStorage, local: localStorage });
+      if (wallet.withdrawals.configured) {
+        setActivityShown({ panel: "unlock", wallet: walletView, payment: signIn.payment, prefilled: true, signIn });
+        showTab("activity");
+        return;
+      }
+    }
     if (currentTab.current === "send" || (currentTab.current === "activity" && activityView === "unlock")) return;
     const draft = withdrawalDrafts.read(ownerOf(walletView));
     if (!draft) return;
@@ -11310,7 +11412,7 @@ export function App() {
         // is one another tab withdrew to meanwhile: Retry opens Send on it
         // again, where the warning and its choice now show. A refusal that
         // finds Send still open takes it back to that step itself.
-        detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : e?.scriptReused ? `${ADDRESS_USED_WARNING} Nothing was sent.` : uiError(e, "Could not withdraw"),
+        detail: landing ? "" : e?.noTokens ? `${usedUpMessage(gate, lightningOnly(withdrawalTokens, owner, gate))}. Nothing was sent.` : e?.scriptReused ? `${ADDRESS_USED_WARNING} Nothing was sent.` : uiError(e, "Could not withdraw"),
         actionLabel: "Retry",
         action: () => {
           setFailure(null);
@@ -11324,10 +11426,34 @@ export function App() {
   // service's quote, which pays the Lightning address or invoice within
   // seconds or pays the coins back. Once the payment is made, Activity
   // follows it (`checkLightning`).
-  const sendLightning = async ({ to, amount, view, metadata, feeCap, budget }, report) => {
+  // Where the service takes a withdrawal token (`gate`), one is taken for it
+  // from the kept ones as a Bitcoin withdrawal's is, and the withdrawal kept
+  // at the unlock step is dropped, and kept again, as `sendWithdrawal` does.
+  const sendLightning = async ({ to, amount, view, metadata, feeCap, budget, gate = null, owner }, told) => {
+    const total = budget ?? amount;
+    const kept = gate && withdrawalDrafts.read(owner);
+    if (kept && kept.unlock == null) withdrawalDrafts.clear(owner);
+    const keepAgain = () => {
+      if (kept?.to === to && kept.amount === total && !withdrawalDrafts.read(owner)) withdrawalDrafts.save(owner, { to, amount: total });
+    };
+    const report = (notice, outcome) => {
+      if (outcome === "not-made") keepAgain();
+      told(notice, outcome);
+    };
     try {
       await opened;
-      const payment = await wallet.lightning.pay(view, to, amount, metadata, feeCap, budget);
+      const pay = (token) => wallet.lightning.pay(view, to, amount, metadata, feeCap, budget, ...(token ? [token] : []));
+      const payment = await (gate ? withdrawWithTokens({
+        withdraw: pay,
+        used: (token) => wallet.withdrawals.used(view, token),
+        tokens: withdrawalTokens,
+        owner,
+        gate,
+        lock: tokenLock,
+        hold: tokenHold,
+        verify: true,
+        lightning: true,
+      }) : pay());
       if (payment.recovered) {
         report({ key: Date.now(), title: "Earlier payment found", detail: "Activity shows the earlier payment for this amount. You can start a separate payment from Send." }, "unknown");
       }
@@ -11336,7 +11462,7 @@ export function App() {
     } catch (e) {
       // Another wallet was installed before this one's turn came: nothing
       // was spent, and the wallet on screen now did not ask for this.
-      if (e?.walletChanged) return;
+      if (e?.walletChanged) return keepAgain();
       // An earlier attempt of these terms whose outcome was never heard,
       // asked under address details that changed since: nothing was made
       // now, and a separate payment is started only on the payer's word.
@@ -11358,7 +11484,7 @@ export function App() {
       // What this attempt made is the wallet's to say (`paymentOutcome`):
       // a payment it made is followed from Activity, whatever went wrong
       // after it, and one whose outcome is unknown is not offered again.
-      const outcome = e?.paymentOutcome ?? "unknown";
+      const outcome = e?.noTokens ? "not-made" : e?.paymentOutcome ?? "unknown";
       if (outcome === "made") {
         refresh();
         return;
@@ -11372,8 +11498,8 @@ export function App() {
       report({
         key: Date.now(),
         landing,
-        title: landing ? "Last payment still landing" : `Paying ${formatBtc(amount)} over Lightning failed`,
-        detail: landing ? "" : uiError(e, "Could not pay over Lightning"),
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : `Paying ${formatBtc(amount)} over Lightning failed`,
+        detail: landing ? "" : e?.noTokens ? `${usedUpMessage(gate)}. Nothing was sent.` : uiError(e, "Could not pay over Lightning"),
         actionLabel: "Retry",
         action: () => {
           setFailure(null);
@@ -11854,11 +11980,21 @@ export function App() {
   useBackSteps(screen === "wallet" && !!activeTipBatch);
   useBackSteps(screen === "wallet" && NAMES && claimOpen && !!shownClaim);
 
+  // Unlocked after a sign-in for a new withdrawal: Send opens filled in with
+  // the one kept as the user left for it, on its review, to be slid for. No
+  // approval was kept, so nothing goes out by itself.
+  const continueWithdrawal = () => {
+    const draft = walletView && withdrawalDrafts.read(ownerOf(walletView));
+    setActivityView("history");
+    if (draft?.to) openSend(draft.to, draft.amount, null, { prefilled: true, retried: true });
+    else openSend();
+  };
+
   const renderSend = (inActivity) => (
     <SendFlow
       inActivity={inActivity}
       closeRef={inActivity ? undefined : sendClose}
-      start={inActivity ? { unlock: { payment: activityShown.payment }, prefilled: activityShown.prefilled === true } : sendStart}
+      start={inActivity ? { unlock: { payment: activityShown.payment }, prefilled: activityShown.prefilled === true, signIn: activityShown.signIn ?? null } : sendStart}
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
@@ -11882,7 +12018,7 @@ export function App() {
       // opened (`givenBy`).
       onGiftLink={(secret, view) => takeGift(secret, view, null)}
       onDone={() => { setActivityView("history"); showActivity("sent"); }}
-      onUnlocked={claimAfterUnlock}
+      onUnlocked={inActivity && activityShown.payment == null ? continueWithdrawal : claimAfterUnlock}
       onPrefilled={inActivity ? undefined : () => { sendPrefilled.current = true; }}
       tipped={tipped}
       profiles={xProfiles}

@@ -4346,6 +4346,21 @@ tokens (`glass_wallet::withdrawal_tokens`). The post secret and every token's
 nonce and blind derive from the seed, the issuer, the epoch and the gate's
 key, so a restored wallet writes the same code and gets the same tokens from
 the post it already made; the caller keeps count of the tokens it has used.
+Where the gate names a sign-in service (`gate.signin`,
+[API](../API.md#sign-in)), the tokens are claimed with a sign-in pass: alone,
+or for an X account with the post too unless `signin.post` is false
+(`TokenClaim`). `WalletService::withdrawal_sign_in_url` gives the address to
+sign in at, which carries the post code, so the pass is good for this wallet
+only. The bridge's refusals of an account or a pass are
+`bridge::ClientError::Account`, told by their word (`AccountRefusal`), and
+every other refusal of a claim stays `ClientError::Post`. A restored wallet
+signs in again with the same account and gets the same tokens; for X it gives
+the post it already made again. The wallet neither keeps nor logs a pass.
+Signing in tells the operator which account withdrew: the pass carries the
+account's handle. The tokens are blinded, so the bridge cannot link one to
+the account by its value, but it sees when each account asked and when each
+withdrawal came, and with one token an account and few users that is often
+enough to match them.
 Each response's proof is checked against the gate's published key, which
 like the policy is unsigned and rests on the endpoint's transport. The token
 is kept with the withdrawal in the keyfile until the bridge acknowledges the
@@ -4371,7 +4386,10 @@ on a claim the wallet would not accept from that bridge is spent for nothing.
 wallet's `withdrawals` offers a replacement token to one named withdrawal
 only, and reports each withdrawal's `bridge` so the token offered is one
 kept for that bridge's gate ([web app](../web/README.md#withdraw)).
-The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` and
+The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` (at a
+gate with sign-in `withdrawal-tokens [<post>] --pass <hex>`: `withdrawal-code`
+prints the address to open in a browser for each provider, and the pass is
+the `pass` value in the address the browser comes back to) and
 `wallet withdraw --token <hex>`; `wallet withdrawals --token <hex> [--payment
 <id>]` gives a replacement token to a withdrawal the bridge has not
 acknowledged, since repeating `withdraw` would make another coin. Without
@@ -4518,6 +4536,39 @@ and optionally an intent, the caller's name for the payment:
    recipient, so serving the same request at a new URL does not move the
    payment there. An unnamed unpaid record can be discarded.
 
+Where the service's terms say `token_required`, the payment needs a
+withdrawal token of the bridge's gate, the same tokens an on-chain withdrawal
+takes ([withdrawals](#withdrawals)): `WalletService::pay_lightning_with_token`,
+and `withdraw --token` in the CLI. Without one it fails as
+`Error::TokenRequired`, before anything is made. The wallet asks the bridge
+whether it would take the token (`POST /tokens/check`) before it records the
+payment, since a coin sent with a refused one only comes back
+(`Error::TokenRefused`); the yes reserves nothing. The token is saved with the
+payment's record and goes in its instructions, so a retry under the intent
+sends the same token with the same withdrawal id, whatever token it is given;
+the one given replaces it only if the bridge no longer takes it and no coin is
+made. `Wallet::used_withdrawal_token` counts it from the record on, and the
+wallet gives it to no other withdrawal, on-chain or Lightning; dropping a
+payment never made frees it. The keyfile holds it
+among the notes, under a hash of the payment's id no coin has, so its format
+is unchanged and a keyfile saved before there were such tokens opens as it
+is. A service that requires none is sent none.
+
+A payment that failed and came back does not cost the account its withdrawal.
+The bridge has the token spent for that payment's withdrawal id, and spends
+it again for that id alone. So once every payment with the token is
+`Refunded` (`Wallet::returned_lightning_token`), a new one may take it, to any
+destination, amount and fee cap, and goes under the first one's withdrawal id
+(`Wallet::lightning_withdrawal`, kept among the notes like the token) with a
+refund address and record of its own. The service pays an id at most once, so
+however often it is tried again one attempt is paid. A token whose payment was
+paid, or is recorded, sending, coming back, lost or kept, is refused. For such
+a retry the bridge's answer that the token is spent is passed over, since it
+does not say for what; a token in truth spent for something else gets the coin
+returned. The token is good for Lightning only: the bridge refuses it on-chain,
+and so does the wallet, even where the service returned the coin before it
+spent the token, which the wallet is not told.
+
 From there the wallet may close. The service pays Lightning as soon as it
 holds the coin preconfirmed, which is seconds after the payment, so a
 pasted invoice practically never expires and an address never does: it is
@@ -4540,7 +4591,9 @@ refused once (`PaymentInterrupted`), as after any `pay`; its record reads
 
 `WalletService::refresh_lightning` asks where each payment not yet paid or
 paid back stands (`GET /payouts/{id}`), at the service it was made through
-(`LightningPayment::service`), and keeps it:
+(`LightningPayment::service`), and keeps it. One with a withdrawal token is
+asked about by its refund address too, and an answer that is not of that coin
+is not taken: an earlier coin under the same id reads `refunded`. The states:
 `Sending`, `Paid`, `Refunding`, `Refunded`, `Lost` or `Kept`, with the
 service's reason (why the last attempt failed, the coins are coming back, or
 the coin is kept). `Lost` is the service's `lost`: its wallet dropped the coin
@@ -4674,7 +4727,7 @@ balance; a payer who discloses its payout note discloses the instructions in
 it.
 
 The CLI pays Lightning with `wallet withdraw --to <address or invoice>
---amount <sats> [--intent <name>]`, taking whatever details the address
+--amount <sats> [--intent <name>] [--token <hex>]`, taking whatever details the address
 gives. It asks the service for a fee quote first, with the signed amount of
 an invoice that names one, which must be `--amount`, and `--amount` itself
 otherwise: a fixed invoice's payee receives its amount and the cap is added
@@ -4809,6 +4862,26 @@ tokens of the last window no longer verify. `/status` gives the window under
 way as the campaign, with `repeat: true`. `created_before` stays the one
 fixed date. Without `campaign_repeat` (the default) there is one campaign,
 as described.
+
+**A campaign beside withdrawals.** A campaign can run while the faucet also
+signs accounts in for withdrawals (`[faucet.withdrawals]`, below), and be for
+new accounts only. `campaign_providers` names the logins it takes, by default
+every one configured: with `["x"]`, GitHub stays configured for withdrawal
+sign-ins while a campaign login with it is refused `404`, as one not
+configured is, and `/status` leaves it out of `providers`. The list may name
+only configured logins and may not be empty with a campaign. With
+`new_accounts_only = true`, which needs the withdrawal service with
+`prior_records`, an account that enrolled in that earlier campaign is turned
+away (`?faucet=enrolled_before`) and nothing is put on record. That is
+checked as soon as the provider has given the account, before its age and
+activity and before GitHub is asked for contributions. It recognises accounts, not
+people: someone who enrolled with GitHub before is new with an X account.
+Whenever the withdrawal service is on, a new enrolment also counts as when
+the account was first seen there, so its `wait_days` run from enrolling; an
+account seen earlier keeps that time. This is written out before the
+enrolment, and if it cannot be the sign-in fails and enrols nothing. An
+account already enrolled when the service was turned on is not marked by
+signing in again.
 
 **Claim tokens.** An account signs in once. The sign-in pays nothing: it
 enrols the account for the rest of the campaign and entitles one wallet to
@@ -5017,7 +5090,9 @@ run to its end, so one cut short (the request that began it went away
 while it waited) is finished by the next tick or request. Without the secret the nullifiers
 cannot be tested against an account id, so nothing the faucet stores says who
 enrolled (its log's sign-in records still do, for as long as the host keeps
-the log), and no token verifies. The faucet keeps running: welcomes are
+the log, and an operator who kept a copy of the records and the secret can
+still test it: [withdrawal sign-in](#faucet), `prior_records`), and no token
+verifies. The faucet keeps running: welcomes are
 still paid from what is left of their budget, and proofs of payouts already
 made are still delivered and recovered.
 
@@ -5170,9 +5245,9 @@ counts are kept nowhere but in the sign-in record.
 **Sign-in record.** So that an operator can tell a farm from real users,
 block the network it comes from and see how many past sign-ins a stricter
 gate would have refused, every campaign sign-in the provider
-verified and the gate answered (past it, or turned away as `inactive` or
-`young`) is logged as one line, `faucet: sign-in record provider=<github|x>
-outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM-DD|->`
+verified and the gate answered (past it, or turned away as `inactive`,
+`young` or `enrolled_before`) is logged as one line, `faucet: sign-in record provider=<github|x>
+outcome=<verified|inactive|young|enrolled_before> new=<true|false|-> created=<YYYY-MM-DD|->`
 followed by the numbers the provider's gate reads, `prior_contributions=`
 and `recent_contributions=` (those of the year before the cutoff) for GitHub
 and `followers=` and `posts=` for X, each `-` where it was not read. `new`
@@ -5192,7 +5267,8 @@ the account last changed), `followers=`, `following=`, `repos=` and `gists=`
 (public ones), and `profile=`, the public profile fields that are not blank,
 as letters in this order: `n` name, `c` company, `w` blog, `l` location, `e`
 email, `b` bio, `t` X username, or `none`. For X: `following=`, `listed=` and
-`likes=`. A provider's line has only its own keys.
+`likes=`. (X is also asked for the bio and picture address, for the
+withdrawal sign-in's rules alone; neither is kept or logged.) A provider's line has only its own keys.
 
 Last comes where the sign-in came from. `addr=` is the client's address at
 the callback, `net=` its network (an IPv4 `/24`, an IPv6 `/48`) and
@@ -5226,6 +5302,126 @@ API](../API.md)). Together the two show where each minimum lies to within a
 bucket; that gives nothing away, since the minimums are configuration an
 operator may publish, and the callback's `inactive` answer still names no
 threshold.
+
+**Withdrawal sign-in.** With `[faucet.withdrawals]` (`audience` and `epoch`
+set), the faucet is also the sign-in service whose passes a bridge's gate
+issues withdrawal tokens for ([HTTP API](../API.md#sign-in)). It uses the
+same X and GitHub logins and callback URLs, and works whether or not a
+campaign is running. A wallet starts at `GET
+/withdraw/login/{provider}?code=<its post code>` and comes back to `[faucet]
+app` with the outcome in the fragment, `#withdraw=<outcome>&provider=…`, which
+no server is sent. A sign-in from another site is refused as a campaign's is.
+The pass is bound to the post code, so only the wallet with that code's
+secret can use it, and expires after ten minutes. It names the account by a
+keyed hash of the provider and the account's id, and by its handle.
+
+The service signs with a secp256k1 key from `GLASS_FAUCET_WITHDRAWALS_KEY` (or
+`key`), never logged: whoever holds it can sign a pass for any number of
+accounts. At start the faucet prints the public key and issuer for
+`[bridge.gate.signin]`; the issuer is `[faucet] url` without a trailing
+slash, and must match exactly, as must `audience` and `epoch` the gate's own.
+
+A sign-in is judged in this order, and the first that applies is its outcome:
+
+1. `young`: the account was made on or after `created_before` (by default
+   `[faucet] created_before`), or, with a cutoff set, gives no date.
+2. `unknown`: a GitHub account that is no *existing user*. An existing user is
+   an account enrolled in an earlier campaign, by the copy of that campaign's
+   records at `prior_records` (below). GitHub is offered only with them.
+3. `inactive`: below a minimum that is set. X accounts are held to
+   `[faucet.x] min_followers` and `min_posts`; GitHub accounts to
+   `[faucet.withdrawals.github]`, not the campaign's: `min_followers`,
+   `min_prior_contributions` and `min_recent_contributions` (counted as for a
+   campaign, above, before this section's cutoff) and `min_merged_elsewhere`,
+   merged pull requests in public repositories the account does not own (one
+   GraphQL search with the user's token). A repository of an organisation the
+   account controls counts as not its own. Unlike a campaign's, these
+   are counted at every sign-in, and a count that cannot be read is `failed`,
+   never a pass.
+4. `wait`, with `at=` the Unix time from which a pass is given: any other
+   account waits `wait_days` (default 7) from its first sign-in that got this
+   far, or from enrolling in a campaign while this service was on, if that
+   was earlier. Existing users never wait.
+5. `pass`, with the signed pass.
+
+Every sign-in whose account the provider gave is also scored by rules, on how
+it arrived and what the account looks like. A sign-in with `hold_at` points
+(default 2) flags its account, whatever the outcome, `wait` included. The
+flag stays: every pass the account gets from then on names the rules that
+flagged it, with any that hit this time, and the bridge holds the account
+until its operator [reviews it](../API.md#sign-in). Signing in again with a
+clean score does not clear it, and nothing in the faucet does: the bridge's
+operator releases or rejects the account there. A flag that cannot be put on
+record makes the sign-in `failed`.
+
+| Rule | Points | Hits when (defaults) |
+|---|---|---|
+| `same-network` | 2 | 2 or more other accounts signed in from the same `/24` or `/48` in the last 10 minutes |
+| `same-browser` | 2 | 2 or more other accounts had the same `User-Agent` and `Accept-Language` in the last 60 minutes |
+| `sorted-stock` | 2 | the last other account signed in at most 10 minutes earlier and was made within 61 days of this one |
+| `hosting-network` | 1 | the address is a hosting provider's, a VPN's or a Tor exit, by the lists at `ip_intel` |
+| `too-fast` | 1 | the login took under 3 seconds |
+| `few-followers` | 1 | fewer than 25 followers on X, or none on GitHub |
+| `lopsided` | 1 | X: follows 100 or more, and more than 10 times its followers |
+| `no-engagement` | 1 | X: fewer than 10 likes given, and on no list |
+| `dormant` | 1 | X: fewer than 20 posts on an account older than 730 days |
+| `empty-profile` | 1 | X: the default picture or no bio; GitHub: no public profile field filled |
+| `generated-handle` | 1 | the handle is letters followed by 5 or more digits |
+
+A rule whose input is missing does not hit, and an account's own earlier
+sign-ins never count against it. The thresholds are set under
+`[faucet.withdrawals.rules]`. `ip_intel` is the file the web app reads as
+`IP_INTEL_FILE` ([its captcha](../web/README.md#captcha)), with the same
+meaning: operators marked as carrying many ordinary users are never flagged.
+It is looked at again at most once a minute; without it, or while it has
+never been readable, `hosting-network` does not hit.
+
+These rules are heuristics. They raise what a farm must spend and hold odd
+sign-ins for a person to look at; they do not prove that an account is a real
+person's, or that two accounts are different people's. The first accounts of
+a run pass before there is anything to compare them with, a farm that spreads
+its sign-ins over networks, browsers and days is not seen by the run rules,
+and real users who share a network or browser build, or who happen to sign in
+after an account of like age, can be held. The rules are readable in the
+pass, so whoever is flagged can tell, and can come back with another account.
+
+What the service keeps is in `<data_dir>/withdrawals/`, apart from the
+campaign's records and not deleted when a campaign ends. `account.key`, 32
+random bytes made at the first start, keys the hash that names an account;
+if it is lost while either of the other two remains, the faucet refuses to start,
+because under a new key every account could earn tokens again.
+`first-seen.json` is `{ "accounts": { "<account hash>": <Unix seconds> } }`,
+the accounts that have waited or are waiting, those that enrolled in a
+campaign meanwhile included, and `flagged.json` is
+`{ "accounts": { "<account hash>": { "first": <Unix seconds>, "rules":
+["<rule>", …] } } }`, the flagged ones, when each first was and by which
+rules. All are owner-only; whoever has the key and a record can test whether
+an account id is on it. The sign-ins the run rules
+compare with (the last hour's, or as long as the longest rule looks back, at
+most 10 000) are in memory only, so after a restart those rules start with
+nothing to compare.
+
+`prior_records` is a directory with a copy of an ended campaign's
+`issued.json` and `tokens.key`, read once at start and never written; the
+faucet refuses to start if either is missing or malformed. The faucet still
+deletes its own records and secret when a campaign ends, so an operator who
+wants existing users recognised must copy the two files before that. The copy
+undoes, for whoever can read it, what the deletion is for: with both files
+anyone can test whether an account id enrolled, and a copy of a campaign
+still running can mint its tokens. Keep it readable by the faucet alone and
+delete it once withdrawals are over.
+
+Each sign-in the provider verified is logged as `faucet: withdrawal sign-in
+record provider=<github|x> outcome=<pass|wait|young|inactive|unknown|failed>
+existing=<true|false> points=<n> rules=<names, comma-separated|-> flagged=<true|false|->
+created=<YYYY-MM-DD|->`, then the numbers, other counts and origin of a
+campaign's sign-in record (above), with `merged_elsewhere=` after GitHub's.
+`existing` is whether the account is in `prior_records`, `rules` those that
+hit this time, and `flagged` whether the account is flagged, by this sign-in
+or an earlier one (`-` when that could not be put on record). It names the account
+by its numeric id and holds the client's address, and has no handle, post
+code or pass. `/status` counts these sign-ins as `verified`, `failed` and
+`denied` with the others, but not in `inactive`, `young` or `activity`.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

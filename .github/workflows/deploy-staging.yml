@@ -7,7 +7,8 @@
 # A manual dispatch with reset_staging_network=true installs the binaries, app,
 # config, units and Caddy site from deploy/staging and starts a fresh network.
 # The validator sequences it, the faucet runs a campaign with GitHub and X
-# sign-ins, and the gated bridge and Lightning payout service pay withdrawals.
+# sign-ins, and the bridge and Lightning payout service pay withdrawals behind
+# a gate that takes a sign-in at the faucet.
 #
 # Signing secrets stay on the host. The release supplies public MORPS data.
 # /etc/glass-faucet-test/node.env (GLASS_DA_SECRET,
@@ -15,12 +16,37 @@
 # /var/lib/glass-faucet-test/validator-key/validator-service.key (made
 # offline by `glass node keygen`, mode 600) and its leaf stores in
 # /var/lib/glass-faucet-test/validator and /etc/glass-faucet-test/faucet.env
-# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET), and, for Report an
+# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET,
+# GLASS_FAUCET_WITHDRAWALS_KEY), the withdrawal spend key
+# /etc/glass-faucet-test/lightning/spend.key, and, for Report an
 # issue, /etc/glass-faucet-test/app.env (REPORT_GITHUB_APP_ID,
 # REPORT_GITHUB_INSTALLATION_ID, REPORT_GITHUB_PRIVATE_KEY_B64), which the
 # operator places by hand; without it reports are off. It also expects the
 # `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
 # /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
+#
+# Withdrawal sign-in. Once, before the first deploy with [bridge.gate.signin],
+# the operator makes its two secrets on the host, in a root bash shell. The spend
+# key, which the bridge and the Lightning payout service share:
+#
+#   (umask 077; openssl rand -hex 32 > /etc/glass-faucet-test/lightning/spend.key)
+#   chown root:glass-faucet-test /etc/glass-faucet-test/lightning/spend.key
+#   chmod 640 /etc/glass-faucet-test/lightning/spend.key
+#
+# And the faucet's pass key, added to faucet.env (which must end in a newline).
+# The last command prints its public half and nothing secret:
+#
+#   (umask 077; printf 'GLASS_FAUCET_WITHDRAWALS_KEY=%s\n' "$(openssl rand -hex 32)" >> /etc/glass-faucet-test/faucet.env)
+#   printf '302e0201010420%sa00706052b8104000a' "$(sed -n 's/^GLASS_FAUCET_WITHDRAWALS_KEY=//p' /etc/glass-faucet-test/faucet.env)" \
+#     | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+#     | openssl ec -inform DER -pubout -conv_form compressed -outform DER 2>/dev/null \
+#     | tail -c 32 | od -An -v -tx1 | tr -d ' \n'; echo
+#
+# Those 64 digits are the Environment variable STAGING_WITHDRAWAL_PASS_KEY. The
+# faucet logs the same key when it starts; under any other the bridge refuses
+# every pass. Held accounts and the rate brake are the operator's to decide
+# with `glass node ... gate` on the host, as glass-faucet-test: the command
+# is in deploy/staging/glass_coins.toml, [bridge.gate].
 #
 # Every explicit reset starts a new network. The job gives the config a DA
 # marker no staging network has had and a scan start height just below the
@@ -54,7 +80,8 @@
 # Settings, all on the `staging` Environment so that this job can reach no
 # other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY
 # (the pinned host key), STAGING_VALIDATOR_SERVICE_KEY (public, 98 hex
-# digits) and the DEPLOY_SSH_KEY secret (a private key in
+# digits), STAGING_WITHDRAWAL_PASS_KEY (public, 64 hex digits; "Withdrawal
+# sign-in" above) and the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys there). The job runs on the runner labelled
 # `chat-demo`, which needs Nix for the wallet's wasm32 C toolchain.
 #
@@ -173,10 +200,12 @@ jobs:
       - name: Build the web app
         env:
           STAGING_VALIDATOR_SERVICE_KEY: ${{ vars.STAGING_VALIDATOR_SERVICE_KEY }}
+          STAGING_WITHDRAWAL_PASS_KEY: ${{ vars.STAGING_WITHDRAWAL_PASS_KEY }}
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
           [[ "$STAGING_VALIDATOR_SERVICE_KEY" =~ ^[0-9a-fA-F]{98}$ ]] || exit 1
-          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" -e "s#STAGING_VALIDATOR_SERVICE_KEY#$STAGING_VALIDATOR_SERVICE_KEY#g" \
+          [[ "$STAGING_WITHDRAWAL_PASS_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::the staging Environment variable STAGING_WITHDRAWAL_PASS_KEY must be the faucet's public pass key, 64 hex digits"; exit 1; }
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" -e "s#STAGING_VALIDATOR_SERVICE_KEY#$STAGING_VALIDATOR_SERVICE_KEY#g" -e "s#STAGING_WITHDRAWAL_PASS_KEY#$STAGING_WITHDRAWAL_PASS_KEY#g" \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy
           python3 deploy/cloudflare_site.py deploy/staging/site.caddy
           python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json "${GITHUB_SHA::7}"
@@ -250,9 +279,12 @@ jobs:
             unit=glass-faucet-test-node
             id glass-faucet-test >/dev/null 2>&1 || { echo "the host has no glass-faucet-test user: set staging up first"; exit 1; }
             [ -s /etc/glass-faucet-test/node.env ] || { echo "the host has no /etc/glass-faucet-test/node.env: set staging up first"; exit 1; }
-            for file in bridge.macaroon ca.cert; do
+            for file in bridge.macaroon ca.cert spend.key; do
               runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
             done
+            # The withdrawal gate's secrets. No value is printed.
+            runuser -u glass-faucet-test -- grep -Eqx "[[:graph:]]{32,}" /etc/glass-faucet-test/lightning/spend.key || { echo "the staging spend.key must hold at least 32 visible ASCII characters"; exit 1; }
+            grep -Eqsx "GLASS_FAUCET_WITHDRAWALS_KEY=\"?[0-9a-fA-F]{64}\"?" /etc/glass-faucet-test/faucet.env || { echo "/etc/glass-faucet-test/faucet.env must set GLASS_FAUCET_WITHDRAWALS_KEY to 32 bytes of hex"; exit 1; }
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
             # The marker goes on the record before the config that carries
             # it is installed, as the comment at the top of this file says.
@@ -391,22 +423,37 @@ jobs:
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"
           curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
-          curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
+          curl -fsS "https://$FAUCET_HOST/faucet/status" | python3 -c '
+          import json, sys
+          if not json.load(sys.stdin).get("withdrawals"):
+              sys.exit("staging faucet must offer the withdrawal sign-in")
+          '
           curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
           import json, sys
           status = json.load(sys.stdin)
-          if not status.get("gate"):
+          gate = status.get("gate")
+          if not gate:
               sys.exit("staging bridge must advertise the post gate")
+          if (gate.get("signin") or {}).get("issuer") != sys.argv[1]:
+              sys.exit("staging bridge must take sign-ins at the staging faucet")
+          if gate.get("tokens") != 1:
+              sys.exit("staging bridge must issue one token per account")
           if not status.get("lightning"):
               sys.exit("staging bridge must name the Lightning payout service")
-          '
+          ' "https://$FAUCET_HOST/faucet"
+          # The Lightning payout service spends tokens there over loopback.
+          spend=$(curl --max-time 10 -sS -o /dev/null -w '%{http_code}' -X POST "https://$DEPLOY_HOST/bridge/tokens/spend")
+          [ "$spend" = 404 ] || { echo "::error::the bridge's internal /tokens/spend must answer 404 over HTTPS, not $spend"; exit 1; }
           # LND unavailability can delay the payout service's HTTP listener.
           # Check the advertised network whenever the service answers.
           if lightning_status=$(curl --max-time 5 -fsS "https://$DEPLOY_HOST/lightning/status"); then
             python3 -c '
           import json, sys
-          if json.load(sys.stdin).get("network") != "signet":
+          status = json.load(sys.stdin)
+          if status.get("network") != "signet":
               sys.exit("staging payout service must pay Lightning on Signet")
+          if status.get("token_required") is not True:
+              sys.exit("staging payout service must require a withdrawal token")
           ' <<< "$lightning_status"
             if ! curl --max-time 5 -fsS -o /dev/null "https://$DEPLOY_HOST/lightning/health"; then
               echo "::warning::The staging Lightning service is holding payouts."

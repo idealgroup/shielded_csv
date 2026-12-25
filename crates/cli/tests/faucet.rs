@@ -28,7 +28,9 @@ use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_morps::network::NetworkProver;
-use glass_node::config::{FaucetSection, ProviderSection};
+use glass_node::config::{
+    FaucetSection, ProviderSection, WithdrawalRules, WithdrawalsGithubSection, WithdrawalsSection,
+};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
@@ -254,7 +256,9 @@ const REFUSED: u64 = 7_403;
 /// A mock OAuth provider: `/authorize` signs in whoever `user` names at
 /// once, `/token` checks the PKCE verifier against the challenge, and
 /// `/user` answers GitHub's way, refusing [`REFUSED`]'s. `/graphql` counts
-/// contributions GitHub's way, from `contributions`.
+/// contributions GitHub's way, from `contributions`, and merged pull
+/// requests, from `merged`. Under `/x` the same, but `/x/user` answers X's
+/// way ([`x_user`]).
 #[derive(Clone, Default)]
 struct Provider {
     /// Code → (user, PKCE challenge).
@@ -262,6 +266,8 @@ struct Provider {
     /// User → how `/graphql` answers for them; a user not here has made
     /// no contribution.
     contributions: Arc<StdMutex<HashMap<u64, Contributions>>>,
+    /// User → how many of their pull requests were merged elsewhere.
+    merged: Arc<StdMutex<HashMap<u64, u64>>>,
     /// Every query `/graphql` was asked, with the user whose token asked.
     queries: Arc<StdMutex<Vec<(u64, String)>>>,
 }
@@ -325,11 +331,57 @@ struct Authorize {
 struct TokenForm {
     code: String,
     code_verifier: String,
-    client_secret: String,
+    /// GitHub's way; X's credentials are in a Basic header.
+    client_secret: Option<String>,
 }
+
+/// The user info of the mock's X account `user`: one no profile rule of the
+/// withdrawal sign-in hits, made 200 days before the next account, but with
+/// an empty profile from [`BLANK`] on, and made after today from [`YOUNG`]
+/// on.
+fn x_user(user: u64) -> serde_json::Value {
+    let created = match user {
+        YOUNG.. => "2999-01-01".into(),
+        _ => date(14_000 + 200 * (user % 10) as u32),
+    };
+    serde_json::json!({ "data": {
+        "id": user.to_string(),
+        "created_at": format!("{created}T00:00:00.000Z"),
+        "username": format!("Some_One{user}"),
+        "description": if user >= BLANK { "" } else { "a bio" },
+        "profile_image_url": "https://pbs.example/profile_images/1/x_normal.jpg",
+        "public_metrics": {
+            "followers_count": 200, "following_count": 100, "tweet_count": 500,
+            "listed_count": 1, "like_count": 100,
+        },
+    } })
+}
+
+/// The first of the mock's X accounts with an empty bio.
+const BLANK: u64 = 5_000;
 
 fn provider_router(provider: Provider) -> Router {
     Router::new()
+        .route(
+            "/x/authorize",
+            get(|State(p): State<Provider>, Query(q): Query<Authorize>| async move {
+                assert_eq!((&*q.code_challenge_method, q.prompt), ("S256", None));
+                let code = format!("code-{}", q.state);
+                p.codes
+                    .lock()
+                    .unwrap()
+                    .insert(code.clone(), (q.user, q.code_challenge));
+                Redirect::to(&format!("{}?code={code}&state={}", q.redirect_uri, q.state))
+            }),
+        )
+        .route(
+            "/x/user",
+            get(|headers: HeaderMap| async move {
+                let auth = headers[header::AUTHORIZATION].to_str().unwrap();
+                let user = auth.strip_prefix("Bearer token-").unwrap();
+                Json(x_user(user.parse().unwrap()))
+            }),
+        )
         .route(
             "/authorize",
             get(|State(p): State<Provider>, Query(q): Query<Authorize>| async move {
@@ -351,7 +403,7 @@ fn provider_router(provider: Provider) -> Router {
                     return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid_grant"}))).into_response();
                 };
                 let verifier = PkceCodeVerifier::new(f.code_verifier);
-                if f.client_secret != "shh"
+                if f.client_secret.is_some_and(|secret| secret != "shh")
                     || PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str() != challenge
                 {
                     return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid_grant"}))).into_response();
@@ -382,6 +434,14 @@ fn provider_router(provider: Provider) -> Router {
                 let auth = headers[header::AUTHORIZATION].to_str().unwrap();
                 let user = auth.strip_prefix("Bearer token-").unwrap().parse::<u64>().unwrap();
                 let query = body["query"].as_str().unwrap().to_owned();
+                if query.contains("search(") {
+                    assert_eq!(
+                        body["variables"]["q"],
+                        "is:pr is:merged is:public author:someone -user:someone"
+                    );
+                    let merged = p.merged.lock().unwrap().get(&user).copied().unwrap_or(0);
+                    return Json(serde_json::json!({"data": {"search": {"issueCount": merged}}})).into_response();
+                }
                 let spans = spans_asked(&query).len() - 1;
                 p.queries.lock().unwrap().push((user, query));
                 let answer = p.contributions.lock().unwrap().get(&user).copied();
@@ -4510,4 +4570,689 @@ async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending()
     drop(faucet);
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The bridge a withdrawal sign-in here is for.
+const AUDIENCE: &str = "https://bridge.test";
+/// The post secret of the wallet that signs in.
+const POST_SECRET: [u8; 32] = [7; 32];
+
+/// A faucet with no campaign, serving the withdrawal sign-in `withdrawals`
+/// with X and GitHub logins at the mock `provider`.
+struct Withdrawing {
+    faucet: Arc<Faucet>,
+    server: tokio::task::JoinHandle<()>,
+    browser: Browser,
+}
+
+impl Withdrawing {
+    fn section(
+        data_dir: PathBuf,
+        provider: &str,
+        withdrawals: WithdrawalsSection,
+    ) -> FaucetSection {
+        let login = |user_info: &str, auth: &str| ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}{auth}")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}{user_info}")),
+            ..Default::default()
+        };
+        FaucetSection {
+            app: Some("https://app.test/".into()),
+            data_dir: Some(data_dir),
+            created_before: Some(date(today())),
+            github: ProviderSection {
+                graphql_url: Some(format!("{provider}/graphql")),
+                ..login("/user", "/authorize")
+            },
+            x: login("/x/user", "/x/authorize"),
+            withdrawals: WithdrawalsSection {
+                audience: Some(AUDIENCE.into()),
+                epoch: Some("test".into()),
+                key: Some("05".repeat(32)),
+                ..withdrawals
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn start(nodes: &Nodes, section: FaucetSection) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let section = FaucetSection {
+            url: Some(url.clone()),
+            ..section
+        };
+        let faucet = Arc::new(
+            Faucet::open(nodes.network.clone(), PROVER, &section, None)
+                .await
+                .unwrap(),
+        );
+        let router = glass_cli::faucet::router(faucet.clone());
+        Self {
+            faucet,
+            server: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+            browser: Browser {
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                faucet: url,
+            },
+        }
+    }
+
+    /// Stop it, letting go of its files.
+    async fn stop(self) {
+        self.server.abort();
+        let _ = self.server.await;
+        drop(self.browser);
+        let stopped = async {
+            while Arc::strong_count(&self.faucet) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("the faucet is stopped");
+    }
+
+    /// Start a sign-in with `provider` as `user`: the cookie and callback.
+    async fn begin(&self, provider: &str, user: u64) -> (String, String) {
+        let Browser { http, faucet } = &self.browser;
+        let code = glass_node::gate::post_code(&POST_SECRET);
+        let response = http
+            .get(format!("{faucet}/withdraw/login/{provider}?code={code}"))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let authorize = format!("{}&user={user}", location(&response));
+        let response = http.get(authorize).send().await.unwrap();
+        (cookie, location(&response))
+    }
+
+    /// Sign in with `provider` as `user`: what the app gets back.
+    async fn sign_in(&self, provider: &str, user: u64) -> HashMap<String, String> {
+        let (cookie, callback) = self.begin(provider, user).await;
+        self.fragment(&callback, &cookie).await
+    }
+
+    /// Sign in to the campaign with `provider` as `user`, for the token
+    /// requests of a wallet of that user's own: the `faucet=` outcome.
+    async fn enrol(&self, provider: &str, user: u64) -> String {
+        let (issuer, _, days) = self.browser.keys().await;
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&user.to_le_bytes());
+        let tokens = hex::encode(faucet_tokens::requests(&key, &issuer, provider, &days).unwrap());
+        let (cookie, callback) = self.browser.sign_in_with(provider, &tokens, user).await;
+        let back = self.browser.finish(&callback, &cookie).await;
+        let query = back.strip_prefix("https://app.test/?faucet=").unwrap();
+        query.split('&').next().unwrap().to_owned()
+    }
+
+    async fn fragment(&self, callback: &str, cookie: &str) -> HashMap<String, String> {
+        let back = self.browser.finish(callback, cookie).await;
+        let fragment = back.strip_prefix("https://app.test/#").unwrap();
+        oauth2::url::form_urlencoded::parse(fragment.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    /// The pass of a sign-in that got one, as the bridge's gate reads it.
+    async fn pass(&self, provider: &str, user: u64) -> glass_node::pass::Pass {
+        let back = self.sign_in(provider, user).await;
+        assert_eq!(back["withdraw"], "pass");
+        assert_eq!(back["provider"], provider);
+        let key = SecretKey::from_slice(&[5; 32]).unwrap();
+        let key = key.x_only_public_key(secp256k1::SECP256K1).0;
+        let now = unix_now();
+        let pass = glass_node::pass::Pass::verify(
+            &back["pass"],
+            &glass_node::pass::Expected {
+                key: &glass_core::resource::id::PublicKey(key),
+                issuer: &self.browser.faucet,
+                audience: AUDIENCE,
+                epoch: "test",
+                code: &glass_node::gate::post_code(&POST_SECRET),
+                now,
+            },
+        )
+        .unwrap();
+        assert!((now + 595..=now + 600).contains(&pass.expires));
+        assert_eq!(pass.provider.to_string(), provider);
+        pass
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn outcome(outcome: &str, provider: &str) -> HashMap<String, String> {
+    [("withdraw", outcome), ("provider", provider)]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into()
+}
+
+/// An operator's copy, in `dir`, of the records of a campaign that enrolled
+/// `accounts`.
+async fn prior_records(dir: &std::path::Path, accounts: &[(&str, u64)]) {
+    use glass_cli::faucet::tokens::{Secret, nullifier};
+    let file = glass_wallet::storage::FileStorage::open(dir.join("tokens.key")).unwrap();
+    let secret = Secret::open(&file).await.unwrap();
+    let accounts: serde_json::Map<_, _> = accounts
+        .iter()
+        .map(|(provider, id)| {
+            let enrolled = serde_json::json!({ "start": 1, "requests": "00" });
+            (nullifier(&secret, provider, &id.to_string()), enrolled)
+        })
+        .collect();
+    let issued = serde_json::json!({ "accounts": accounts }).to_string();
+    std::fs::write(dir.join("issued.json"), issued).unwrap();
+}
+
+/// No thresholds that the pace of a test would meet.
+fn unhurried() -> WithdrawalRules {
+    WithdrawalRules {
+        fast_seconds: 0,
+        ..Default::default()
+    }
+}
+
+/// With no campaign at all: an X account an earlier campaign enrolled gets a
+/// pass at once, one it did not waits from its first sign-in, over a
+/// restart, and then gets one naming the same account; a young account and
+/// a login for something else than a post code get none.
+#[tokio::test]
+async fn a_withdrawal_sign_in_passes_earlier_users_and_has_others_wait() {
+    let dir = std::env::temp_dir().join(format!("glass-withdraw-x-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("x", 1)]).await;
+    let section = || {
+        let withdrawals = WithdrawalsSection {
+            prior_records: Some(prior.clone()),
+            rules: unhurried(),
+            ..Default::default()
+        };
+        Withdrawing::section(dir.join("faucet"), &provider, withdrawals)
+    };
+    let faucet = Withdrawing::start(&nodes, section()).await;
+    let status = faucet.browser.status().await;
+    assert_eq!(
+        status["withdrawals"],
+        serde_json::json!({ "providers": ["github", "x"], "wait_days": 7 })
+    );
+    assert!(status["campaign"].is_null());
+
+    let pass = faucet.pass("x", 1).await;
+    assert_eq!(pass.handle, "some_one1");
+    assert!(pass.hold.is_empty());
+
+    // The wait runs from the first sign-in, not a later one.
+    let before = unix_now();
+    let back = faucet.sign_in("x", 2).await;
+    let at: u64 = back["at"].parse().unwrap();
+    assert!((before..=unix_now()).contains(&(at - 7 * 86_400)));
+    assert_eq!((&*back["withdraw"], &*back["provider"]), ("wait", "x"));
+    assert!(!back.contains_key("pass"));
+    assert_eq!(faucet.sign_in("x", 2).await["at"], at.to_string());
+    assert_eq!(faucet.sign_in("x", YOUNG).await, outcome("young", "x"));
+
+    // Turned away at X, and a callback used again.
+    let (cookie, callback) = faucet.begin("x", 1).await;
+    let state = callback.split("state=").nth(1).unwrap();
+    assert!(state.starts_with("withdraw.x."), "{state}");
+    let denied = format!(
+        "{}/callback/x?error=access_denied&state={state}",
+        faucet.browser.faucet
+    );
+    let answer = faucet.fragment(&denied, &cookie).await;
+    assert_eq!(answer, outcome("denied", "x"));
+    let answer = faucet.fragment(&denied, &cookie).await;
+    assert_eq!(answer, outcome("expired", "x"));
+
+    // What starts no login.
+    let code = glass_node::gate::post_code(&POST_SECRET);
+    for (path, site, status) in [
+        (
+            format!("x?code={code}"),
+            "cross-site",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "x?code=shielded-1".into(),
+            "same-origin",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("other?code={code}"),
+            "same-origin",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let url = format!("{}/withdraw/login/{path}", faucet.browser.faucet);
+        let request = faucet.browser.http.get(url).header("sec-fetch-site", site);
+        assert_eq!(request.send().await.unwrap().status(), status);
+    }
+    faucet.stop().await;
+
+    // Seven days later, by its record: only the waiting account is on it.
+    let seen = dir.join("faucet/withdrawals/first-seen.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
+    let accounts = record["accounts"].as_object_mut().unwrap();
+    assert_eq!(accounts.len(), 1);
+    let (account, first) = accounts.iter_mut().next().unwrap();
+    let account = account.clone();
+    *first = (at - 14 * 86_400).into();
+    std::fs::write(&seen, record.to_string()).unwrap();
+    let faucet = Withdrawing::start(&nodes, section()).await;
+    let waited = faucet.pass("x", 2).await;
+    assert_eq!(waited.account, account);
+    // The other account's key is the same after a restart too.
+    assert_eq!(faucet.pass("x", 1).await.account, pass.account);
+    faucet.stop().await;
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// GitHub is for accounts the earlier campaign enrolled, which must meet
+/// the withdrawal's own minimums; a count GitHub will not give is no pass.
+#[tokio::test]
+async fn a_github_withdrawal_sign_in_needs_an_earlier_user_who_meets_the_minimums() {
+    let dir = std::env::temp_dir().join(format!("glass-withdraw-gh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("github", 1), ("x", 2)]).await;
+    let withdrawals = WithdrawalsSection {
+        prior_records: Some(prior),
+        github: WithdrawalsGithubSection {
+            min_prior_contributions: Some(3),
+            min_recent_contributions: Some(1),
+            min_merged_elsewhere: Some(2),
+            ..Default::default()
+        },
+        rules: unhurried(),
+        ..Default::default()
+    };
+    let section = Withdrawing::section(dir.join("faucet"), &provider, withdrawals);
+    let faucet = Withdrawing::start(&nodes, section).await;
+
+    // The same number at X is another account; no count is asked for it.
+    assert_eq!(
+        faucet.sign_in("github", 2).await,
+        outcome("unknown", "github")
+    );
+    assert!(mock.queries.lock().unwrap().is_empty());
+    let answer = |answer| mock.contributions.lock().unwrap().insert(1, answer);
+    let inactive = outcome("inactive", "github");
+    assert_eq!(faucet.sign_in("github", 1).await, inactive);
+    answer(Contributions::Dormant(5));
+    assert_eq!(faucet.sign_in("github", 1).await, inactive);
+    answer(Contributions::Errors);
+    assert_eq!(
+        faucet.sign_in("github", 1).await,
+        outcome("failed", "github")
+    );
+    answer(Contributions::Counts {
+        repositories: 3,
+        issues: 0,
+        pull_requests: 0,
+        reviews: 0,
+        commits: 0,
+    });
+    assert_eq!(faucet.sign_in("github", 1).await, inactive);
+    mock.merged.lock().unwrap().insert(1, 2);
+    let pass = faucet.pass("github", 1).await;
+    assert_eq!(pass.handle, "someone");
+    // The mock's GitHub accounts were all made on one day.
+    assert_eq!(pass.hold, ["sorted-stock"]);
+    let status = faucet.browser.status().await;
+    let github = &status["sign_ins"]["providers"]["github"];
+    assert_eq!(
+        (&github["verified"], &github["failed"]),
+        (&5.into(), &1.into())
+    );
+
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A sign-in the rules give `hold_at` points gets a pass naming them.
+#[tokio::test]
+async fn a_flagged_withdrawal_sign_in_gets_a_pass_that_is_held() {
+    let dir = std::env::temp_dir().join(format!("glass-withdraw-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let withdrawals = WithdrawalsSection {
+        wait_days: Some(0),
+        rules: WithdrawalRules {
+            // However slow the test, a sign-in counts as too fast.
+            fast_seconds: 3_600,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let section = Withdrawing::section(dir.join("faucet"), &provider, withdrawals);
+    let faucet = Withdrawing::start(&nodes, section).await;
+    // Without prior records GitHub is not offered.
+    let status = faucet.browser.status().await;
+    assert_eq!(status["withdrawals"]["providers"], serde_json::json!(["x"]));
+
+    // One point holds nothing; made on the day of the account before it,
+    // or with an empty profile too, it does.
+    assert!(faucet.pass("x", 1).await.hold.is_empty());
+    assert_eq!(
+        faucet.pass("x", 11).await.hold,
+        ["sorted-stock", "too-fast"]
+    );
+    assert_eq!(
+        faucet.pass("x", BLANK + 5).await.hold,
+        ["too-fast", "empty-profile"]
+    );
+
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A flag stays with its account: over a wait, a restart and a cleaner
+/// sign-in, and one that cannot be put on record lets no pass out.
+#[tokio::test]
+async fn a_flagged_account_stays_held_however_it_signs_in_later() {
+    let dir = std::env::temp_dir().join(format!("glass-withdraw-flag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let section = |wait_days, fast_seconds| {
+        let withdrawals = WithdrawalsSection {
+            wait_days: Some(wait_days),
+            rules: WithdrawalRules {
+                fast_seconds,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Withdrawing::section(dir.join("faucet"), &provider, withdrawals)
+    };
+    let both = ["too-fast", "empty-profile"];
+
+    // Flagged at a sign-in that only starts the wait.
+    let faucet = Withdrawing::start(&nodes, section(7, 3_600)).await;
+    assert_eq!(faucet.sign_in("x", BLANK).await["withdraw"], "wait");
+    // One whose flag cannot be written out fails, and so does its retry.
+    let blocked = dir.join("faucet/withdrawals/flagged.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let failed = outcome("failed", "x");
+    assert_eq!(faucet.sign_in("x", BLANK + 5).await, failed);
+    assert_eq!(faucet.sign_in("x", BLANK + 5).await, failed);
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(faucet.sign_in("x", BLANK + 5).await["withdraw"], "wait");
+    faucet.stop().await;
+
+    // With the wait over, and one point only: held for both rules all the
+    // same, every time.
+    let faucet = Withdrawing::start(&nodes, section(0, 0)).await;
+    for user in [BLANK, BLANK + 5, BLANK] {
+        assert_eq!(faucet.pass("x", user).await.hold, both);
+    }
+    // The same one point flags no account that was not flagged before.
+    assert!(faucet.pass("x", BLANK + 9).await.hold.is_empty());
+    faucet.stop().await;
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The configuration is checked before the faucet makes anything.
+#[tokio::test]
+async fn a_withdrawal_sign_in_is_configured_whole_or_refused() {
+    let dir = std::env::temp_dir().join(format!("glass-withdraw-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    type Change = fn(&mut WithdrawalsSection);
+    for (change, says) in [
+        ((|w| w.epoch = None) as Change, "both audience and epoch"),
+        (|w| w.key = Some("05".into()), "not a private key"),
+        (
+            |w| w.prior_records = Some("/no/such/dir".into()),
+            "tokens.key",
+        ),
+        (|w| w.created_before = Some("soon".into()), "is not a date"),
+        (|w| w.rules.hold_at = 0, "hold_at"),
+        (
+            |w| w.providers = Some(vec![glass_node::pass::Provider::Github]),
+            "needs prior_records",
+        ),
+    ] {
+        let mut section =
+            Withdrawing::section(dir.join("faucet"), "http://127.0.0.1:1", Default::default());
+        section.url = Some("http://127.0.0.1:1".into());
+        section.courier = Some("http://127.0.0.1:1".into());
+        change(&mut section.withdrawals);
+        let error = Faucet::open(offline_network(), PROVER, &section, None)
+            .await
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains(says), "{error}");
+        assert!(!error.contains("0505"), "{error}");
+    }
+    assert!(!dir.exists());
+}
+
+/// Past the current second, so that what is stamped next is later.
+async fn next_second() {
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+}
+
+/// A campaign for X alone beside the withdrawal sign-in: GitHub still signs
+/// in for a withdrawal and nothing else, and an account that enrols waits
+/// from then on, or from when it was first seen before that. One the
+/// campaign had no place for starts no wait.
+#[tokio::test]
+async fn a_campaign_beside_withdrawals_takes_its_own_logins_and_starts_the_wait() {
+    let dir = std::env::temp_dir().join(format!("glass-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("github", 1), ("x", 1)]).await;
+    let withdrawals = WithdrawalsSection {
+        prior_records: Some(prior),
+        rules: unhurried(),
+        ..Default::default()
+    };
+    let section = campaign(FaucetSection {
+        campaign_providers: Some(vec![glass_node::pass::Provider::X]),
+        new_accounts_only: Some(true),
+        enrolment_cap: Some(2),
+        ..Withdrawing::section(dir.join("faucet"), &provider, withdrawals)
+    });
+    let faucet = Withdrawing::start(&nodes, section).await;
+    let status = faucet.browser.status().await;
+    assert_eq!(status["providers"], serde_json::json!(["x"]));
+    assert_eq!(
+        status["withdrawals"]["providers"],
+        serde_json::json!(["github", "x"])
+    );
+
+    // As a login that is not configured, but still good for a withdrawal.
+    for name in ["github", "other"] {
+        let url = format!("{}/login/{name}?tokens=&first=0", faucet.browser.faucet);
+        let response = faucet.browser.http.get(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.text().await.unwrap(), "no such login");
+    }
+    faucet.pass("github", 1).await;
+
+    let wait = async |user| {
+        let back = faucet.sign_in("x", user).await;
+        assert_eq!(back["withdraw"], "wait");
+        back["at"].parse::<u64>().unwrap()
+    };
+    // Seen at a withdrawal sign-in before it enrols.
+    let seen = wait(2).await;
+    next_second().await;
+    assert_eq!(faucet.enrol("x", 1).await, "enrolled_before");
+    assert_eq!(faucet.enrol("x", 2).await, "issued");
+    let before = unix_now();
+    assert_eq!(faucet.enrol("x", 3).await, "issued");
+    let after = unix_now();
+    assert_eq!(faucet.enrol("x", 4).await, "full");
+    let record = std::fs::read(dir.join("faucet/withdrawals/first-seen.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["accounts"].as_object().unwrap().len(), 2);
+    next_second().await;
+    assert_eq!(wait(2).await, seen);
+    let enrolled = wait(3).await - 7 * 86_400;
+    assert!((before..=after).contains(&enrolled));
+
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// With `new_accounts_only` an account the earlier campaign enrolled is
+/// turned away, before GitHub is asked for its contributions; without it
+/// the account enrols as any other.
+#[tokio::test]
+async fn a_campaign_for_new_accounts_refuses_those_enrolled_before() {
+    let dir = std::env::temp_dir().join(format!("glass-new-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("github", 1), ("x", 2)]).await;
+    let section = |new_accounts_only| {
+        let withdrawals = WithdrawalsSection {
+            prior_records: Some(prior.clone()),
+            ..Default::default()
+        };
+        let mut section = Withdrawing::section(dir.join("faucet"), &provider, withdrawals);
+        section.github.min_prior_contributions = Some(1);
+        campaign(FaucetSection {
+            new_accounts_only,
+            ..section
+        })
+    };
+    let faucet = Withdrawing::start(&nodes, section(Some(true))).await;
+    let status = faucet.browser.status().await;
+    assert_eq!(status["providers"], serde_json::json!(["github", "x"]));
+    assert_eq!(faucet.enrol("github", 1).await, "enrolled_before");
+    assert!(mock.queries.lock().unwrap().is_empty());
+    assert_eq!(faucet.enrol("x", 2).await, "enrolled_before");
+    // The same numbers at the other provider are other accounts.
+    assert_eq!(faucet.enrol("github", 2).await, "inactive");
+    assert_eq!(mock.queries.lock().unwrap().len(), 1);
+    assert_eq!(faucet.enrol("x", 1).await, "issued");
+    let status = faucet.browser.status().await;
+    assert_eq!(status["enrolled"], 1);
+    // The provider gave the account: verified, and not inactive.
+    let x = &status["sign_ins"]["providers"]["x"];
+    assert_eq!((&x["verified"], &x["inactive"]), (&2.into(), &0.into()));
+    faucet.stop().await;
+
+    let faucet = Withdrawing::start(&nodes, section(None)).await;
+    assert_eq!(faucet.enrol("x", 2).await, "issued");
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// An enrolment whose wait cannot be put on record is none, and can be
+/// tried again.
+#[tokio::test]
+async fn an_enrolment_that_cannot_start_the_wait_fails() {
+    let dir = std::env::temp_dir().join(format!("glass-unmarked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let section = campaign(Withdrawing::section(
+        dir.join("faucet"),
+        &provider,
+        Default::default(),
+    ));
+    let faucet = Withdrawing::start(&nodes, section).await;
+    let blocked = dir.join("faucet/withdrawals/first-seen.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(faucet.enrol("x", 1).await, "failed");
+    assert_eq!(faucet.browser.status().await["enrolled"], 0);
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(faucet.enrol("x", 1).await, "issued");
+    assert_eq!(faucet.browser.status().await["enrolled"], 1);
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A campaign's logins and its rule for new accounts are checked before the
+/// faucet makes anything.
+#[tokio::test]
+async fn a_campaign_beside_withdrawals_is_configured_whole_or_refused() {
+    let dir = std::env::temp_dir().join(format!("glass-beside-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("x", 1)]).await;
+    type Change = fn(&mut FaucetSection);
+    for (change, says) in [
+        (
+            (|s| s.withdrawals.prior_records = None) as Change,
+            "new_accounts_only needs",
+        ),
+        // The records are not read with the service off.
+        (
+            |s| (s.withdrawals.audience, s.withdrawals.epoch) = (None, None),
+            "new_accounts_only needs",
+        ),
+        (
+            |s| s.campaign_providers = Some(Vec::new()),
+            "campaign_providers is empty",
+        ),
+        (
+            |s| {
+                s.github.client_id = None;
+                s.github.client_secret = None;
+                s.campaign_providers = Some(vec![glass_node::pass::Provider::Github]);
+            },
+            "campaign_providers names github",
+        ),
+    ] {
+        let withdrawals = WithdrawalsSection {
+            prior_records: Some(prior.clone()),
+            ..Default::default()
+        };
+        let mut section = campaign(FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            courier: Some("http://127.0.0.1:1".into()),
+            new_accounts_only: Some(true),
+            ..Withdrawing::section(dir.join("faucet"), "http://127.0.0.1:1", withdrawals)
+        });
+        change(&mut section);
+        let error = Faucet::open(offline_network(), PROVER, &section, None)
+            .await
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains(says), "{error}");
+    }
+    assert!(!dir.join("faucet").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

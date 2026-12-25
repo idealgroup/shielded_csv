@@ -5,9 +5,10 @@
 # a rehearsal of the mainnet network, with its 2 s block time and its
 # commit-reveal witness carrier (`da_publish`, as on the demo network); the
 # faucet runs a repeating campaign with GitHub and X sign-ins ([faucet]); a bridge
-# pays withdrawals behind a post gate ([bridge]); a Lightning payout service pays
-# Lightning for coins ([lightning]); and the faucet serves the names service,
-# for tips to X handles ([names]). The services bind on
+# pays withdrawals behind a gate that takes an X or GitHub sign-in at the faucet
+# and a post ([bridge.gate], [faucet.withdrawals]); a Lightning payout service pays
+# Lightning for coins, behind the same gate ([lightning]); and the faucet serves
+# the names service, for tips to X handles ([names]). The services bind on
 # loopback, ports 9480-9575, beside whatever else the host runs; Caddy serves
 # them over HTTPS under the paths the app's network.json names
 # (deploy/staging/site.caddy). The workflow puts the site's host name in
@@ -17,9 +18,15 @@
 # No key is in this file. The node reads GLASS_DA_SECRET (a funded Mutinynet
 # key) and GLASS_BRIDGE_PAYOUT_SECRET from /etc/glass-faucet-test/node.env,
 # and the validator's service key from its key file ([validator]
-# service_key_file), and the faucet its OAuth client secrets
-# from /etc/glass-faucet-test/faucet.env. Both files are made on the host by
-# hand and no deploy reads or writes them.
+# service_key_file), and the faucet its OAuth client secrets and
+# GLASS_FAUCET_WITHDRAWALS_KEY, the key it signs withdrawal passes with
+# ([faucet.withdrawals]), from /etc/glass-faucet-test/faucet.env. The bridge and the
+# Lightning payout service share the spend key in
+# /etc/glass-faucet-test/lightning/spend.key: at least 32 visible ASCII
+# characters, readable by glass-faucet-test. These files are made on the host
+# by hand and no deploy writes them; a deploy only checks that the last two
+# secrets are there. The commands that make them are in
+# .github/workflows/deploy-staging.yml, "Withdrawal sign-in".
 #
 # Staging rehearses the carrier and validator cadence. Its Mutinynet backend
 # uses a fixed fee rate, so it cannot rehearse Bitcoin Core fee estimation
@@ -143,8 +150,10 @@ addr = "127.0.0.1:9560"
 # start without it.
 lightning = "https://DEPLOY_HOST/lightning"
 depth = 1
-min_value = 800
-max_value = 20000
+# One withdrawal, in satoshis. The gate gives an account one token, so max_value
+# is also the most one account takes in an epoch.
+min_value = 600
+max_value = 1050
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # New withdrawals, Bitcoin and Lightning, are taken from the campaign's first
 # day (00:00 UTC) on, with no closing day.
@@ -156,18 +165,41 @@ opens = "2026-12-07"
 # name any of them.
 data_dir = "/var/lib/glass-faucet-test/bridge-v12"
 
-# A withdrawal takes a token, and a public post earns a batch of them. Posts
-# are looked up at the stand-in for X the host runs
+# A withdrawal, Bitcoin or Lightning, takes a token. An account that signs in at
+# the faucet ([bridge.gate.signin]) earns one per epoch; an X account must also
+# make a public post, by the handle that signed in, and a GitHub account
+# makes none. Posts are looked up at the stand-in for X the host runs
 # (deploy/staging/x-standin.mjs), which answers for posts made on its own
-# page and asks X for any other. A new `epoch` lets every account earn again.
+# page and asks X for any other. A new `epoch` lets every account earn again, and
+# turning sign-in on or off needs one; [faucet.withdrawals] names the same.
 # The gate keeps its signing key and issuance record in the bridge store, so
 # a fresh store directory rejects earlier tokens and takes a new epoch.
 [bridge.gate]
 issuer = "https://DEPLOY_HOST/bridge"
-epoch = "staging-4"
-tokens = 8
+epoch = "staging-5"
+tokens = 1
+post = true
+# The rate brake, over all accounts: one batch more than either holds every new
+# account until the operator resumes. On the host, as the bridge's user:
+#   runuser -u glass-faucet-test -- /opt/glass-faucet-test/glass node --config /opt/glass-faucet-test/glass_coins.toml gate held
+# and in place of `held`, `release <account>` or `reject <account>` for an
+# account it lists, or `resume` to let the brake go (API.md, "Review and the
+# rate brake").
+max_per_10_minutes = 20
+max_per_hour = 100
+# Turns on POST /tokens/spend, where the Lightning payout service spends
+# tokens. Internal: site.caddy answers 404 for it.
+spend_key_file = "/etc/glass-faucet-test/lightning/spend.key"
 require = ["@ShieldedCSV"]
 oembed = "http://127.0.0.1:9570/oembed"
+
+# The faucet's withdrawal sign-in, whose passes the gate takes. The workflow
+# fills the key from the staging Environment's STAGING_WITHDRAWAL_PASS_KEY: the
+# x-only public key (64 hex digits) of GLASS_FAUCET_WITHDRAWALS_KEY, which the
+# faucet also prints when it starts.
+[bridge.gate.signin]
+issuer = "https://FAUCET_HOST/faucet"
+key = "STAGING_WITHDRAWAL_PASS_KEY"
 
 # Lightning (glass lightning, glass-faucet-test-lightning.service): a wallet of its own
 # takes coins paid to its quotes and the funded Mutinynet LND on the staging
@@ -181,9 +213,14 @@ data_dir = "/var/lib/glass-faucet-test/lightning"
 courier = "https://DEPLOY_HOST/courier"
 network = "signet"
 min_sats = 100
-max_sats = 20000
+# As the bridge's max_value: one token is one withdrawal on either rail.
+max_sats = 1050
 daily_sats = 500000
 retry_secs = 600
+# A coin pays only with a withdrawal token, which the service spends at the
+# bridge's own listener with the key the two share.
+bridge = "http://127.0.0.1:9560"
+spend_key_file = "/etc/glass-faucet-test/lightning/spend.key"
 
 [lightning.lnd]
 endpoint = "https://127.0.0.1:8081"
@@ -252,6 +289,28 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 # sending either: staging shows it before a deployment with real minimums.
 min_followers = 0
 min_posts = 0
+
+# The withdrawal sign-in (docs/wallet.md, "Withdrawal sign-in"): signs the passes
+# [bridge.gate] takes, with GLASS_FAUCET_WITHDRAWALS_KEY from faucet.env.
+# audience and epoch are the gate's issuer and epoch, exactly.
+[faucet.withdrawals]
+audience = "https://DEPLOY_HOST/bridge"
+epoch = "staging-5"
+# The app's address lists, which its ip-intel timer writes as the same user.
+ip_intel = "/var/lib/glass-faucet-test-app/ip-intel.txt"
+# Days an account waits from its first withdrawal sign-in. A staging value, so
+# that a tester sees the wait and its end; production is meant to use 7.
+wait_days = 1
+# GitHub is offered only with prior_records: a directory with a copy of a
+# finished window's issued.json and tokens.key, whose accounts never wait. The
+# faucet deletes both files at the window's end, so copy them on the window's
+# last day, as root, once new sign-ins no longer matter:
+#   install -d -o glass-faucet-test -g glass-faucet-test -m 700 /var/lib/glass-faucet-test-prior
+#   install -o glass-faucet-test -g glass-faucet-test -m 600 /var/lib/glass-faucet-test/faucet/wallet/issued.json /var/lib/glass-faucet-test/faucet/wallet/tokens.key /var/lib/glass-faucet-test-prior/
+# Then uncomment the line and deploy once that window is over. Until then the
+# copy can mint the window's tokens, and at any time it tells who enrolled:
+# delete it when withdrawals are over.
+#prior_records = "/var/lib/glass-faucet-test-prior"
 
 # Tips to X handles (docs/wallet.md, Names and tips): the faucet serves the
 # names service under /names on its own address, which Caddy proxies at

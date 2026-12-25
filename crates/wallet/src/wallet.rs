@@ -540,8 +540,9 @@ pub enum WithdrawalOutcome {
 /// coin's note, which the service pays on over Lightning or pays back ([`crate::WalletService::pay_lightning`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightningPayment {
-    /// The withdrawal's id, chosen by this wallet: how the service knows the
-    /// payment, and the status it is asked for.
+    /// The payment's id, chosen by this wallet. It is also the withdrawal id
+    /// the service knows it by, but for a payment made again with the token
+    /// of one that came back ([`Wallet::lightning_withdrawal`]).
     pub payout: String,
     pub to: LightningDestination,
     /// Maximum routing fee approved in whole sats, reserved with the recipient amount.
@@ -578,7 +579,9 @@ pub struct LightningPayment {
 
 impl LightningPayment {
     /// The instructions its payment to the service carries, sealed with
-    /// the coin as its note.
+    /// the coin as its note, but for its withdrawal token and the withdrawal
+    /// id that goes with it, which the wallet keeps apart
+    /// ([`Wallet::lightning_instructions`]).
     pub fn instructions(&self) -> crate::lightning::Instructions {
         crate::lightning::Instructions {
             withdrawal: self.payout.clone(),
@@ -594,6 +597,7 @@ impl LightningPayment {
                 LightningDestination::Invoice { .. } => None,
             },
             salt: self.salt.clone(),
+            token: None,
         }
     }
 
@@ -616,6 +620,25 @@ impl LightningPayment {
                 LightningDestination::Invoice { invoice } => invoice.eq_ignore_ascii_case(to),
             }
     }
+}
+
+/// The key a Lightning payment's withdrawal token is kept under among the
+/// notes: a hash of its payout id under a tag of its own, so no coin's
+/// identifier.
+fn lightning_token_key(payout: &str) -> [u8; 32] {
+    glass_core::hash::hash(
+        glass_core::hash::Untagged,
+        &[b"glass lightning withdrawal token", payout.as_bytes()],
+    )
+}
+
+/// The key the withdrawal id of a Lightning payment made again after its coin
+/// came back is kept under among the notes, as [`lightning_token_key`] is.
+fn lightning_withdrawal_key(payout: &str) -> [u8; 32] {
+    glass_core::hash::hash(
+        glass_core::hash::Untagged,
+        &[b"glass lightning retried withdrawal", payout.as_bytes()],
+    )
 }
 
 /// Where a Lightning payment goes.
@@ -1020,7 +1043,13 @@ struct SavedAccount<P: AccountProver> {
     app_data: Vec<u8>,
     /// The Lightning payments made through the Lightning payout service.
     lightning: Vec<LightningPayment>,
-    /// Notes sent or received with coins, by coin identifier.
+    /// Notes sent or received with coins, by coin identifier; and the
+    /// withdrawal token of each Lightning payment that has one, under
+    /// [`lightning_token_key`], and the withdrawal id of each made again with
+    /// a returned one's token, under [`lightning_withdrawal_key`]. Bincode
+    /// names no fields, so a field for either in [`LightningPayment`] would
+    /// leave every keyfile of this format unreadable; an entry here is one
+    /// any build of it reads.
     notes: BTreeMap<[u8; 32], Vec<u8>>,
     /// The issued indices whose mailboxes take note-derived coins.
     noted_addresses: BTreeSet<u32>,
@@ -3533,10 +3562,120 @@ impl<P: AccountProver> Wallet<P> {
     /// a coin was made with it, or a claim retried with it. Such a token is
     /// not to go with another withdrawal, whatever the bridge made of it.
     /// The record is in the keyfile and the backup, so it survives a
-    /// restore and is the same for every holder of the keyfile.
+    /// restore and is the same for every holder of the keyfile. So is a
+    /// token a Lightning payment was recorded with, paid or not yet
+    /// ([`Self::set_lightning_token`]); if its coin came back, the token may
+    /// still pay another Lightning payment, and nothing else
+    /// ([`Self::returned_lightning_token`]).
     pub fn used_withdrawal_token(&self, token: &[u8]) -> bool {
+        self.withdrawal_token_claimed(token) || self.lightning_with_token(token).next().is_some()
+    }
+
+    /// Whether `token` went with an on-chain withdrawal.
+    fn withdrawal_token_claimed(&self, token: &[u8]) -> bool {
         let id = glass_core::hash::hash(glass_core::hash::Untagged, &[token]);
         self.withdrawals.iter().any(|w| w.token_ids.contains(&id))
+    }
+
+    /// The Lightning payments that have `token`, oldest first.
+    pub(crate) fn lightning_with_token<'a>(
+        &'a self,
+        token: &[u8],
+    ) -> impl Iterator<Item = &'a LightningPayment> {
+        self.lightning
+            .iter()
+            .filter(move |p| self.lightning_token(&p.payout) == Some(token))
+    }
+
+    /// Whether `token` cannot go with the Lightning payment of payout `but`,
+    /// or with a new one: it went with an on-chain withdrawal, or with
+    /// another Lightning payment that did not end with its coin returned.
+    /// One paid, under way, or of an outcome not known keeps its token.
+    pub(crate) fn withdrawal_token_taken(&self, token: &[u8], but: Option<&str>) -> bool {
+        self.withdrawal_token_claimed(token)
+            || self
+                .lightning_with_token(token)
+                .any(|p| Some(p.payout.as_str()) != but && p.state != LightningState::Refunded)
+    }
+
+    /// Whether `token` can pay a Lightning payment though one was made with
+    /// it: every one was returned unpaid ([`LightningState::Refunded`]). The
+    /// bridge has the token spent for their withdrawal id, unless the
+    /// service refused their coins before it asked, so it is good for that
+    /// id alone: for no on-chain withdrawal, and for a Lightning payment
+    /// only under the same id, which [`Self::set_lightning_token`] gives it.
+    pub fn returned_lightning_token(&self, token: &[u8]) -> bool {
+        self.returned_withdrawal(token, None).is_some()
+    }
+
+    /// The withdrawal id `token` is good for ([`Self::returned_lightning_token`]),
+    /// passing over the Lightning payment of payout `but`.
+    fn returned_withdrawal(&self, token: &[u8], but: Option<&str>) -> Option<&str> {
+        if self.withdrawal_token_taken(token, but) {
+            return None;
+        }
+        self.lightning_with_token(token)
+            .find(|p| Some(p.payout.as_str()) != but)
+            .map(|p| self.lightning_withdrawal(&p.payout))
+    }
+
+    /// The withdrawal id the payout service and the bridge know the
+    /// Lightning payment of payout `payout` by: its own, or that of the
+    /// returned payment it was made again for. The service pays an id once,
+    /// so however often it is made again, at most one of them is paid.
+    pub fn lightning_withdrawal<'a>(&'a self, payout: &'a str) -> &'a str {
+        self.notes
+            .get(&lightning_withdrawal_key(payout))
+            .and_then(|id| std::str::from_utf8(id).ok())
+            .unwrap_or(payout)
+    }
+
+    /// Keep `token` with the Lightning payment of payout `payout`, in place
+    /// of any it had: every retry sends it. With the token of payments that
+    /// were returned goes their withdrawal id
+    /// ([`Self::returned_lightning_token`]), the only one the bridge still
+    /// takes it for. False if there is no such payment, or it is made, its
+    /// token sent with it.
+    pub fn set_lightning_token(&mut self, payout: &str, token: Vec<u8>) -> bool {
+        let unpaid = self
+            .lightning
+            .iter()
+            .any(|p| p.payout == payout && p.payment.is_none());
+        if unpaid {
+            let key = lightning_withdrawal_key(payout);
+            match self.returned_withdrawal(&token, Some(payout)) {
+                Some(id) => {
+                    let id = id.as_bytes().to_vec();
+                    self.notes.insert(key, id);
+                }
+                None => {
+                    self.notes.remove(&key);
+                }
+            }
+            self.notes.insert(lightning_token_key(payout), token);
+        }
+        unpaid
+    }
+
+    /// The withdrawal token kept with the Lightning payment of payout
+    /// `payout`, for good once it is made.
+    pub fn lightning_token(&self, payout: &str) -> Option<&[u8]> {
+        self.notes
+            .get(&lightning_token_key(payout))
+            .map(Vec::as_slice)
+    }
+
+    /// The whole instructions of `payment`, its withdrawal token and id
+    /// included: what its coin's note holds.
+    pub fn lightning_instructions(
+        &self,
+        payment: &LightningPayment,
+    ) -> crate::lightning::Instructions {
+        crate::lightning::Instructions {
+            withdrawal: self.lightning_withdrawal(&payment.payout).to_owned(),
+            token: self.lightning_token(&payment.payout).map(hex::encode),
+            ..payment.instructions()
+        }
     }
 
     /// The Lightning payments made through the Lightning payout service, oldest first.
@@ -3554,10 +3693,15 @@ impl<P: AccountProver> Wallet<P> {
         self.lightning.iter_mut().find(|p| p.payout == payout)
     }
 
-    /// Forget a recorded Lightning payment whose payment was never made.
+    /// Forget a recorded Lightning payment whose payment was never made, and
+    /// its withdrawal token, which never left this wallet but to be checked.
     pub fn drop_unpaid_lightning(&mut self, payout: &str) {
         self.lightning
             .retain(|p| p.payout != payout || p.payment.is_some());
+        if !self.lightning.iter().any(|p| p.payout == payout) {
+            self.notes.remove(&lightning_token_key(payout));
+            self.notes.remove(&lightning_withdrawal_key(payout));
+        }
     }
 
     /// The note that goes, or came, with coin `coin`: what a payment of this

@@ -67,14 +67,18 @@
 //!   `{ error, reason }` is a claim refused for its token: missing
 //!   (`token_required`), not this epoch's (`token_invalid`), or spent
 //!   (`token_spent`).
-//! - `POST /tokens` — the withdrawal tokens a post on X earns (JSON
-//!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate;
+//! - `POST /tokens` — the withdrawal tokens a post on X or a sign-in earns
+//!   (JSON `{ post?, pass?, secret, requests }` to `{ responses }`); `404`
+//!   without a gate; a refusal for the sign-in pass or its account opens
+//!   with a word ([`IssueError::word`]);
 //!   outside the withdrawal window `422` for a new batch, while a batch on
 //!   record is signed again, so a restored wallet recovers its tokens.
 //! - `POST /tokens/check` — whether a withdrawal token would admit a new
 //!   coin now: `204`, or `403` refused as there (`422` outside the window,
 //!   when no new coin is to be made; a claim for a coin made in time goes
 //!   to `POST /gated-claims` with its token all the same).
+//! - `POST /tokens/spend` — internal, only with a spend key ([`crate::spend`]):
+//!   the Lightning payout service spends a token for a withdrawal it pays.
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown. An acknowledged completed
@@ -103,10 +107,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::gate::{Gate, IssueError, TOKEN_LEN};
+use crate::gate::{Gate, IssueError, TOKEN_LEN, TokenClaim};
+use crate::pass::PassError;
 use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex};
+use crate::spend::{SpendKey, SpendRequest, Spends};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
@@ -375,6 +381,9 @@ struct Store<P: AccountProver = Mock> {
     signing_order: Vec<Digest>,
     /// The nonces of the withdrawal tokens claims were admitted with.
     spent: HashSet<String>,
+    /// The tokens spent for withdrawals this bridge holds no claim for
+    /// ([`Bridge::spend_token`]), in a file of their own.
+    spends: Spends,
     /// The resolved close of each closing day, with its ledger point on an
     /// undated backend ([`LogEntry::Closed`]).
     closed: BTreeMap<String, Option<u64>>,
@@ -390,6 +399,7 @@ impl<P: AccountProver> Default for Store<P> {
             write_failed: false,
             signing_order: Vec::new(),
             spent: HashSet::new(),
+            spends: Spends::default(),
             closed: BTreeMap::new(),
             _lock: None,
         }
@@ -514,6 +524,7 @@ impl<P: AccountProver> Store<P> {
         #[cfg(not(unix))]
         let _ = existed;
         store.file = Some(file);
+        store.spends = Spends::open(dir)?;
         Ok(store)
     }
 
@@ -648,6 +659,11 @@ impl<P: AccountProver> Store<P> {
         } else {
             self.records.push(record);
         }
+    }
+
+    /// Whether the token of `nonce` is spent, on a claim or otherwise.
+    fn token_spent(&self, nonce: &str) -> bool {
+        self.spent.contains(nonce) || self.spends.get(nonce).is_some()
     }
 
     fn find(&self, key: &Digest) -> Option<&Record<P>> {
@@ -906,6 +922,9 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     payer: Option<Payer>,
     /// The post gate; without one any verified claim is admitted.
     gate: Option<Gate>,
+    /// What the Lightning payout service spends tokens with
+    /// ([`Self::with_spend_key`]); without one it cannot.
+    spend_key: Option<SpendKey>,
     /// The days new coins are admitted on; always, by default.
     window: WithdrawalWindow,
     /// Unix seconds, which the window is judged at: the system's, by
@@ -999,6 +1018,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             store: std::sync::Mutex::new(store),
             payer: None,
             gate: None,
+            spend_key: None,
             window: WithdrawalWindow::default(),
             clock: Arc::new(now),
             paying: Mutex::new(()),
@@ -1036,6 +1056,20 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             ));
         }
         self.gate = Some(gate);
+        Ok(self)
+    }
+
+    /// Let whoever holds `key`, the Lightning payout service, spend this
+    /// bridge's tokens ([`Self::spend_token`], `POST /tokens/spend`). The
+    /// gate comes first ([`Self::with_gate`]): without one there are none.
+    pub fn with_spend_key(mut self, key: SpendKey) -> io::Result<Self> {
+        if self.gate.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a spend key needs a gated bridge",
+            ));
+        }
+        self.spend_key = Some(key);
         Ok(self)
     }
 
@@ -1285,7 +1319,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
 
     /// Whether `token` would admit a coin this bridge holds no claim for,
     /// as things stand: a token of this gate's epoch that no claim has been
-    /// admitted with. A wallet asks before it makes a coin, since a coin
+    /// admitted with and no Lightning payout spent ([`Self::spend_token`]). A wallet asks before it makes a coin, since a coin
     /// made with a token the bridge will not take is spent all the same.
     /// Nothing is reserved: of two wallets told yes for one token, the
     /// second to claim is refused. Always `Ok` without a gate, but outside
@@ -1300,10 +1334,51 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             .await
             .map(hex::encode)
             .ok_or(SubmitError::BadToken)?;
-        if self.store.lock().unwrap().spent.contains(&nonce) {
+        if self.store.lock().unwrap().token_spent(&nonce) {
             return Err(SubmitError::TokenSpent);
         }
         Ok(())
+    }
+
+    /// Spend `token` for `withdrawal`, one the Lightning payout service
+    /// pays: durably recorded before this answers, and from then on refused
+    /// to every claim and every other withdrawal. For the same withdrawal it
+    /// is `Ok` again, so the service may ask again after a lost answer.
+    ///
+    /// The withdrawal window is not asked here: the service judges a coin by
+    /// when it took it, which may be before the close while this is after.
+    pub async fn spend_token(
+        &self,
+        token: &[u8],
+        withdrawal: &[u8; 16],
+    ) -> Result<(), SubmitError> {
+        let gate = self.gate.as_ref().ok_or(SubmitError::BadToken)?;
+        let nonce = gate
+            .verify(token)
+            .await
+            .map(hex::encode)
+            .ok_or(SubmitError::BadToken)?;
+        let withdrawal = hex::encode(withdrawal);
+        // One lock for both records, held from the check to the write: a
+        // claim and a spend of one token cannot both go through.
+        let mut store = self.store.lock().unwrap();
+        if store.write_failed {
+            return Err(SubmitError::Storage);
+        }
+        if store.spends.get(&nonce) == Some(withdrawal.as_str()) {
+            return Ok(());
+        }
+        if store.token_spent(&nonce) {
+            return Err(SubmitError::TokenSpent);
+        }
+        store.spends.record(nonce, withdrawal).map_err(|e| {
+            // Whether the spend is in the file is not known, so nothing is
+            // admitted until a restart reads it: a claim could otherwise
+            // take the same token.
+            store.write_failed = true;
+            eprintln!("bridge: cannot record a spent token: {e}");
+            SubmitError::Storage
+        })
     }
 
     /// The L1 key payouts are made from, if this bridge makes them.
@@ -1471,7 +1546,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             let nonce = nonce
                 .ok_or(SubmitError::TokenRequired)?
                 .ok_or(SubmitError::BadToken)?;
-            if store.spent.contains(&nonce) {
+            if store.token_spent(&nonce) {
                 return Err(SubmitError::TokenSpent);
             }
             Some(nonce)
@@ -2359,12 +2434,28 @@ struct GateResponse {
     tokens: usize,
     /// Text a post must contain besides the wallet's code.
     require: Vec<String>,
+    /// The sign-in service whose pass `POST /tokens` needs, when it needs
+    /// one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signin: Option<SigninResponse>,
+}
+
+#[derive(Serialize)]
+struct SigninResponse {
+    /// The service's public URL.
+    issuer: String,
+    /// Whether an X account must also make the post; a GitHub account never
+    /// does.
+    post: bool,
 }
 
 #[derive(Deserialize)]
 struct TokensRequest {
-    /// The post's address on X.
-    post: String,
+    /// The post's address on X, where the gate wants a post.
+    post: Option<String>,
+    /// The sign-in pass ([`crate::pass`]), where the gate has a sign-in
+    /// service.
+    pass: Option<String>,
     /// The post secret, hex: what the post's code derives from.
     secret: String,
     /// The token requests, hex, one after another.
@@ -2516,7 +2607,12 @@ where
     S: SigilStore + Send + 'static,
     P: BridgeProver,
 {
+    let spending = match bridge.spend_key {
+        Some(_) => Router::new().route("/tokens/spend", post(spend_token::<S, P>)),
+        None => Router::new(),
+    };
     Router::new()
+        .merge(spending)
         .route("/health", get(health::<S, P>))
         .route("/status", get(status::<S, P>))
         .route("/claims", post(submit::<S, P>))
@@ -2649,6 +2745,10 @@ where
             key: hex::encode(gate.public_key()),
             tokens: gate.config().tokens,
             require: gate.config().require.clone(),
+            signin: gate.signin().map(|signin| SigninResponse {
+                issuer: signin.issuer.clone(),
+                post: signin.post,
+            }),
         }),
         opens: bridge.window.opens(),
         closes: bridge.window.closes(),
@@ -2711,6 +2811,45 @@ where
     }
 }
 
+/// `POST /tokens/spend`: the Lightning payout service spends a token for a
+/// withdrawal it is about to take ([`Bridge::spend_token`]). Internal: the
+/// route exists only with a spend key, answers `401` to a request that does
+/// not carry it, and belongs behind no public proxy.
+async fn spend_token<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    S: SigilStore + Send + 'static,
+    P: BridgeProver,
+{
+    let given = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|value| value.as_bytes());
+    if !bridge
+        .spend_key
+        .as_ref()
+        .is_some_and(|key| key.authorizes(given))
+    {
+        return (StatusCode::UNAUTHORIZED, "not the bridge's spend key").into_response();
+    }
+    let request = serde_json::from_slice::<SpendRequest>(&body)
+        .ok()
+        .and_then(|request| {
+            let withdrawal: [u8; 16] = hex::decode(request.withdrawal).ok()?.try_into().ok()?;
+            Some((hex::decode(request.token).ok()?, withdrawal))
+        });
+    let Some((token, withdrawal)) = request else {
+        return (StatusCode::BAD_REQUEST, "not a token and a withdrawal").into_response();
+    };
+    match bridge.spend_token(&token, &withdrawal).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // Besides the token's refusals only `Storage` comes here.
+        Err(e) => refusal(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 /// `e` answered with `status` and its reason as text; a refusal for the
 /// withdrawal token, though, with `403` and `{ "error": word, "reason":
 /// text }` ([`SubmitError::token_refusal`]). The status is the bridge's own
@@ -2729,12 +2868,14 @@ fn refusal(status: StatusCode, e: SubmitError) -> Response {
     }
 }
 
-/// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
-/// is counted against the request's [`Caller`]. Outside the withdrawal
+/// `POST /tokens`: the withdrawal tokens a post or a sign-in earns. A lookup
+/// of the post is counted against the request's [`Caller`]. Outside the withdrawal
 /// window no new batch is issued (`422`, the window's reason), but a batch
 /// the gate has on record is signed again as at any time: a restored wallet
 /// gets back the tokens for coins it made in time, whose claims are judged
-/// by their publication, not by the window ([`Bridge::submit_with`]).
+/// by their publication, not by the window ([`Bridge::submit_with`]). A
+/// refusal for the sign-in pass or its account is `word: reason`
+/// ([`IssueError::word`]), under the statuses whose text wallets show.
 async fn tokens<S, P>(
     State(bridge): State<SharedBridge<S, P>>,
     caller: Caller,
@@ -2757,8 +2898,14 @@ where
         return (StatusCode::BAD_REQUEST, "malformed secret or requests").into_response();
     };
     let fresh = shut.is_none();
+    let claim = TokenClaim {
+        post: request.post.as_deref(),
+        pass: request.pass.as_deref(),
+        secret: &secret,
+        requests: &requests,
+    };
     match gate
-        .issue(caller, &request.post, &secret, &requests, fresh)
+        .issue_tokens(caller, claim, fresh, (bridge.clock)())
         .await
     {
         Ok(responses) => Json(TokensResponse {
@@ -2778,7 +2925,17 @@ where
             let shut = shut.map_or_else(|| IssueError::Shut.to_string(), |shut| shut.to_string());
             (StatusCode::UNPROCESSABLE_ENTITY, shut).into_response()
         }
-        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        Err(e) => {
+            let status = match e {
+                IssueError::Pass(PassError::Malformed) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let text = match e.word() {
+                Some(word) => format!("{word}: {e}"),
+                None => e.to_string(),
+            };
+            (status, text).into_response()
+        }
     }
 }
 
@@ -6376,6 +6533,186 @@ mod tests {
             post("gated-claims", vec![0; 3]).await,
             (400, "not a token and a withdrawal claim".into())
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The Lightning payout service spends a token at the bridge once, and
+    /// again only for the same withdrawal. Spent there a token admits no
+    /// claim, and one a claim took is not spent there; both stand when the
+    /// bridge opens again. Over HTTP only the key's holder may, and without
+    /// a key there is no route.
+    #[tokio::test]
+    async fn a_token_is_spent_once_over_claims_and_lightning() {
+        use crate::gate::{Gate, GateConfig};
+        use crate::spend::{Spend, SpendClient, SpendKey};
+        let dir = temp_dir("token-spend");
+        let secret = "k".repeat(32);
+        let key = || SpendKey::new(&secret).unwrap();
+        let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let (opening_2, coin_2) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let claim = |index, opening: &WithdrawalOpening| WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending_at(
+                &vrpc,
+                IDSeed([5; 32]),
+                &[coin, coin_2],
+                index,
+                B,
+            ))),
+            opening: opening.clone(),
+        };
+        let (first, second) = (claim(0, &opening), claim(1, &opening_2));
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let open = || async {
+            let gate = GateConfig {
+                issuer: "https://bridge.example".into(),
+                epoch: "test".into(),
+                tokens: 1,
+                require: Vec::new(),
+                oembed: "http://127.0.0.1:9/oembed".into(),
+            };
+            Bridge::open(
+                config(1),
+                vrpc.clone(),
+                PublicationIndex::default(),
+                Some(&dir),
+            )
+            .await
+            .unwrap()
+            .with_gate(Gate::open(gate, &dir).unwrap())
+            .unwrap()
+        };
+
+        let bridge = open().await;
+        let gate = bridge.gate().unwrap();
+        let (paid, claimed) = (gate.mint().await, gate.mint().await);
+        let (one, two) = ([1; 16], [0xab; 16]);
+        assert_eq!(bridge.spend_token(&paid, &one).await, Ok(()));
+        assert_eq!(bridge.spend_token(&paid, &one).await, Ok(()));
+        let spent = Err(SubmitError::TokenSpent);
+        assert_eq!(bridge.spend_token(&paid, &two).await, spent);
+        assert_eq!(bridge.check_token(&paid).await, spent);
+        assert!(
+            bridge
+                .submit_with(first.clone(), Some(&claimed))
+                .await
+                .unwrap()
+                .new
+        );
+        assert_eq!(bridge.spend_token(&claimed, &two).await, spent);
+        assert_eq!(
+            bridge.submit_with(second.clone(), Some(&paid)).await,
+            Err(SubmitError::TokenSpent)
+        );
+        drop(bridge);
+
+        // Opened again with no key: the spends stand, and there is no route.
+        let bridge = open().await;
+        assert_eq!(bridge.spend_token(&paid, &one).await, Ok(()));
+        assert_eq!(bridge.spend_token(&paid, &two).await, spent);
+        assert_eq!(bridge.spend_token(&claimed, &two).await, spent);
+        let http = reqwest::Client::new();
+        let post = |url: &str, bearer: Option<&str>, body: serde_json::Value| {
+            let mut request = http.post(format!("{url}/tokens/spend")).json(&body);
+            if let Some(bearer) = bearer {
+                request = request.bearer_auth(bearer);
+            }
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let fresh = bridge.gate().unwrap().mint().await;
+        let body = |token: &[u8]| serde_json::json!({ "token": hex::encode(token), "withdrawal": hex::encode(two) });
+        let keyless = Arc::new(bridge);
+        let served = tokio::spawn({
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = router(keyless.clone());
+            let request = post(&url, Some(&secret), body(&fresh));
+            async move {
+                tokio::select! {
+                    answer = request => answer,
+                    _ = async { axum::serve(listener, app).await } => unreachable!(),
+                }
+            }
+        });
+        assert_eq!(served.await.unwrap().0, 404);
+        assert_eq!(keyless.check_token(&fresh).await, Ok(()));
+
+        let bridge = Arc::into_inner(keyless)
+            .expect("no longer served")
+            .with_spend_key(key())
+            .unwrap();
+        let url = crate::testing::spawn_router(router(Arc::new(bridge))).await;
+        for bearer in [None, Some("wrong"), Some(&secret[1..])] {
+            assert_eq!(post(&url, bearer, body(&fresh)).await.0, 401, "{bearer:?}");
+        }
+        assert_eq!(
+            post(&url, Some(&secret), serde_json::json!({ "token": "" }))
+                .await
+                .0,
+            400
+        );
+        let named = |error: SubmitError| {
+            serde_json::json!({ "error": error.token_refusal(), "reason": error.to_string() })
+                .to_string()
+        };
+        assert_eq!(
+            post(&url, Some(&secret), body(&claimed)).await,
+            (403, named(SubmitError::TokenSpent))
+        );
+        assert_eq!(
+            post(&url, Some(&secret), body(&[0; TOKEN_LEN])).await,
+            (403, named(SubmitError::BadToken))
+        );
+        let client = SpendClient::new(&url, key()).unwrap();
+        let spend =
+            async |token: &[u8], id: [u8; 16]| client.spend(token, &hex::encode(id)).await.unwrap();
+        assert_eq!(spend(&fresh, two).await, Spend::Spent, "still unspent");
+        assert_eq!(spend(&fresh, two).await, Spend::Spent);
+        assert_eq!(spend(&fresh, one).await, Spend::AlreadySpent);
+        assert_eq!(spend(&claimed, one).await, Spend::AlreadySpent);
+        assert_eq!(spend(&[0; TOKEN_LEN], one).await, Spend::Invalid);
+        let wrong = SpendClient::new(&url, SpendKey::new(&"w".repeat(32)).unwrap()).unwrap();
+        assert!(wrong.spend(&fresh, &hex::encode(two)).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A spend that could not be written is not answered as made, and
+    /// admits nothing more until the bridge opens again.
+    #[tokio::test]
+    async fn a_spend_that_cannot_be_written_stops_admissions() {
+        use crate::gate::{Gate, GateConfig};
+        let dir = temp_dir("token-spend-unwritten");
+        let gate = GateConfig {
+            issuer: "https://bridge.example".into(),
+            epoch: "test".into(),
+            tokens: 1,
+            require: Vec::new(),
+            oembed: "http://127.0.0.1:9/oembed".into(),
+        };
+        let bridge = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(range_vrpc())),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(Gate::open(gate, &dir).unwrap())
+        .unwrap();
+        let token = bridge.gate().unwrap().mint().await;
+        // A directory where the record goes: it cannot be opened.
+        std::fs::create_dir(dir.join(crate::spend::SPENDS_FILE)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                bridge.spend_token(&token, &[1; 16]).await,
+                Err(SubmitError::Storage)
+            );
+        }
+        assert!(bridge.store.lock().unwrap().write_failed);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
