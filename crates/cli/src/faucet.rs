@@ -96,6 +96,11 @@
 //! login and its callback, kept apart from campaign sign-ins: they take no
 //! enrolment and are not held to the campaign's rules.
 //!
+//! With `[faucet.withdrawals]`, it also serves `GET
+//! /withdraw/login/{provider}?code=C`, the sign-in service whose passes a
+//! bridge's gate issues withdrawal tokens for ([`withdraw`]), through the
+//! same logins and callbacks and with rules and records of its own.
+//!
 //! With `[faucet] welcome_addr`, the faucet also welcomes new wallets, on a
 //! listener of its own that binds only a loopback address, for the wallet
 //! app's server on the same host (web/server.js) and nothing public:
@@ -141,6 +146,7 @@
 //! faucet can pay none.
 
 pub mod tokens;
+mod withdraw;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -363,7 +369,7 @@ const PROVIDERS: [Defaults; 2] = [
         name: "x",
         auth_url: "https://x.com/i/oauth2/authorize",
         token_url: "https://api.x.com/2/oauth2/token",
-        userinfo_url: "https://api.x.com/2/users/me?user.fields=created_at,public_metrics",
+        userinfo_url: "https://api.x.com/2/users/me?user.fields=created_at,public_metrics,description,profile_image_url",
         scopes: &["users.read", "tweet.read"],
         user_id: "/data/id",
         created: "/data/created_at",
@@ -489,6 +495,7 @@ impl Provider {
         for (key, at) in self.seen.counts {
             seen.push((*key, count(at).map(|count| count.to_string())));
         }
+        let mut blank = withdraw::blank_x_profile(info);
         if !self.seen.profile.is_empty() {
             let filled: String = self
                 .seen
@@ -497,6 +504,8 @@ impl Provider {
                 .filter(|(_, at)| text(at).is_some_and(|text| !text.trim().is_empty()))
                 .map(|(letter, _)| letter)
                 .collect();
+            let said = |(_, at): &(char, &str)| info.pointer(at).is_some();
+            blank = (self.seen.profile.iter().any(said)).then_some(filled.is_empty());
             let filled = if filled.is_empty() {
                 "none".into()
             } else {
@@ -512,6 +521,7 @@ impl Provider {
             followers: self.followers.and_then(count),
             posts: self.posts.and_then(count),
             seen,
+            blank,
         })
     }
 
@@ -587,6 +597,10 @@ struct Account {
     /// record and as written there, in the record's order; `None` where the
     /// provider did not say.
     seen: Vec<(&'static str, Option<String>)>,
+    /// Whether its public profile looks never filled in, if the provider
+    /// said: on X the default picture or no bio, on GitHub no field at all.
+    /// For a withdrawal sign-in's rules alone.
+    blank: Option<bool>,
 }
 
 /// A login under way, by its `state`.
@@ -613,10 +627,13 @@ enum LoginKind {
     /// the CLI started it ([`NamesLoginQuery::cli`]), and it ends at a page
     /// showing the code ([`crate::names::cli_page`]), not at the app.
     Names { cli: bool },
+    /// A withdrawal sign-in ([`withdraw`]), for a pass bound to the wallet's
+    /// post `code`.
+    Withdraw { code: String, start: SignInStart },
 }
 
 /// What `GET /login/{provider}` learns of the browser starting a campaign
-/// sign-in, held in memory with the login until its callback.
+/// or withdrawal sign-in, held in memory with the login until its callback.
 #[derive(Debug, Clone, Copy)]
 struct SignInStart {
     addr: Option<IpAddr>,
@@ -649,7 +666,7 @@ impl SignInStart {
     }
 }
 
-/// Where a campaign sign-in came from, as its record has it
+/// Where a campaign or withdrawal sign-in came from, as its record has it
 /// ([`SignInRecord`]).
 #[derive(Debug, Clone, Copy)]
 struct SignInOrigin {
@@ -661,6 +678,21 @@ struct SignInOrigin {
     lang: Option<[u8; 4]>,
     /// Whole seconds from the login's start to its callback.
     secs: u64,
+}
+
+impl SignInOrigin {
+    /// How a sign-in's record ends: the origin, and the account's `id`.
+    fn pairs(&self, id: &str) -> [(&'static str, String); 7] {
+        [
+            ("addr", known(self.addr.map(|addr| addr.to_string()))),
+            ("net", known(self.addr.map(network_of))),
+            ("start_net", known(self.start_addr.map(network_of))),
+            ("agent", known(self.agent.map(hex::encode))),
+            ("lang", known(self.lang.map(hex::encode))),
+            ("secs", self.secs.to_string()),
+            ("id", known(numeric_id(id).map(str::to_owned))),
+        ]
+    }
 }
 
 /// A coarse fingerprint of the request header `name`: the first 4 bytes of
@@ -734,7 +766,13 @@ impl Logins {
 /// for choosing the app to go back to when no login is on record for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Started {
-    Names { cli: bool },
+    Names {
+        cli: bool,
+    },
+    /// With the login the state names.
+    Withdraw {
+        provider: Option<&'static str>,
+    },
     Faucet,
 }
 
@@ -743,6 +781,13 @@ impl Started {
         if state.is_some_and(|state| state.starts_with(NAMES_STATE)) {
             Started::Names {
                 cli: state.is_some_and(|state| state.starts_with(NAMES_CLI_STATE)),
+            }
+        } else if let Some(rest) = state.and_then(|state| state.strip_prefix(withdraw::STATE)) {
+            Started::Withdraw {
+                provider: PROVIDERS
+                    .iter()
+                    .map(|p| p.name)
+                    .find(|name| rest.split('.').next() == Some(name)),
             }
         } else {
             Started::Faucet
@@ -1382,6 +1427,8 @@ pub struct Faucet {
     secure: bool,
     /// The names service, when `[names]` is enabled.
     names: Option<Arc<Names>>,
+    /// The withdrawal sign-in, when `[faucet.withdrawals]` is on.
+    withdrawals: Option<withdraw::Withdrawals>,
 }
 
 /// One campaign or window: its token secret, the keys published, and its
@@ -1599,10 +1646,13 @@ struct StatusBody {
     request: String,
     /// How sign-ins have fared at each provider since the faucet started.
     sign_ins: SignInsStatus,
+    /// The withdrawal sign-in, when it is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withdrawals: Option<withdraw::WithdrawalsStatus>,
 }
 
 /// How sign-ins have ended at one provider, counted at the callback of
-/// both a campaign's and a names service's sign-in.
+/// a campaign's, a names service's and a withdrawal sign-in.
 #[derive(Clone, Default, Serialize)]
 struct SignInCount {
     /// The provider verified the account, whatever the campaign or names
@@ -1611,7 +1661,8 @@ struct SignInCount {
     /// The code exchange or the user-info lookup failed, or, for a
     /// campaign's sign-in, the user info lacked a count one of the
     /// provider's activity minimums needs, or GitHub's contributions could
-    /// not be counted.
+    /// not be counted (nor, for a withdrawal sign-in, what its own minimums
+    /// need).
     failed: u64,
     /// The provider sent the user back without a code: cancelled there.
     denied: u64,
@@ -1837,13 +1888,11 @@ impl SignInRecord {
     /// of a few fixed words or letters, so the line is bounded and holds no
     /// text a client or provider chose.
     fn line(&self) -> String {
-        let known = |value: Option<String>| value.unwrap_or_else(|| "-".into());
         let outcome = match self.gate {
             Gate::Passed => "verified",
             Gate::Inactive => "inactive",
             Gate::Young => "young",
         };
-        let origin = &self.origin;
         let mut pairs = vec![
             ("provider", self.provider.to_owned()),
             ("outcome", outcome.to_owned()),
@@ -1856,18 +1905,20 @@ impl SignInRecord {
         for (key, value) in &self.seen {
             pairs.push((key, known(value.clone())));
         }
-        pairs.extend([
-            ("addr", known(origin.addr.map(|addr| addr.to_string()))),
-            ("net", known(origin.addr.map(network_of))),
-            ("start_net", known(origin.start_addr.map(network_of))),
-            ("agent", known(origin.agent.map(hex::encode))),
-            ("lang", known(origin.lang.map(hex::encode))),
-            ("secs", origin.secs.to_string()),
-            ("id", known(numeric_id(&self.id).map(str::to_owned))),
-        ]);
-        let pairs: Vec<_> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        format!("sign-in record {}", pairs.join(" "))
+        pairs.extend(self.origin.pairs(&self.id));
+        format!("sign-in record {}", key_values(&pairs))
     }
+}
+
+/// A record's value, or `-` where it is not known.
+fn known(value: Option<String>) -> String {
+    value.unwrap_or_else(|| "-".into())
+}
+
+/// `pairs` as a record's line has them.
+fn key_values(pairs: &[(&str, String)]) -> String {
+    let pairs: Vec<_> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    pairs.join(" ")
 }
 
 /// An account's `id` as the sign-in record has it: only if it is at most 20
@@ -2094,6 +2145,9 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
     if faucet.names.is_some() {
         router = router.route("/names/login/{provider}", get(names_login));
     }
+    if faucet.withdrawals.is_some() {
+        router = router.route("/withdraw/login/{provider}", get(withdraw::login));
+    }
     let mut router = router
         // The routes above; the claim's own limit is on its route.
         .layer(glass_node::rpc::timeout())
@@ -2280,6 +2334,7 @@ impl Faucet {
         );
 
         let data_dir = data_dir(section);
+        let withdrawals = withdraw::Prepared::read(section, url, &providers, &data_dir)?;
         // The names service's configuration is checked, its data directory
         // against the faucet's own and every other service's, before the
         // faucet creates, locks or sets aside anything: a refused
@@ -2341,7 +2396,7 @@ impl Faucet {
             }
         };
         anyhow::ensure!(
-            providers.is_empty() || schedule.is_some() || names.is_some(),
+            providers.is_empty() || schedule.is_some() || names.is_some() || withdrawals.is_some(),
             "[faucet] campaign_start is required with a login provider: claims are paid during \
              a campaign"
         );
@@ -2355,6 +2410,10 @@ impl Faucet {
                 )
                 .await?,
             )),
+            None => None,
+        };
+        let withdrawals = match withdrawals {
+            Some(prepared) => Some(prepared.open(&data_dir).await?),
             None => None,
         };
         let cutoff = match &section.created_before {
@@ -2573,6 +2632,7 @@ impl Faucet {
             app,
             secure: url.starts_with("https://"),
             names,
+            withdrawals,
         })
     }
 
@@ -2838,6 +2898,9 @@ impl Faucet {
         let Some(provider) = self.provider(provider).filter(|p| p.name == login.provider) else {
             return match login.kind {
                 LoginKind::Names { cli } => self.back_names_for(cli, NamesOutcome::Expired, None),
+                LoginKind::Withdraw { .. } => {
+                    Back::To(self.back_withdraw(Some(login.provider), &withdraw::Outcome::Expired))
+                }
                 LoginKind::Faucet { .. } => Back::To(self.back_url(Outcome::Expired)),
             };
         };
@@ -2865,6 +2928,13 @@ impl Faucet {
             LoginKind::Names { cli } => {
                 let (outcome, signed_in) = self.finish_names(provider, login.verifier, query).await;
                 self.back_names_for(cli, outcome, signed_in.as_ref())
+            }
+            LoginKind::Withdraw { code, start } => {
+                let origin = start.finished(addr, now);
+                let outcome = self
+                    .finish_withdraw(provider, login.verifier, query, code, origin)
+                    .await;
+                Back::To(self.back_withdraw(Some(provider.name), &outcome))
             }
         }
     }
@@ -2910,12 +2980,20 @@ impl Faucet {
 
     /// Back from a login with no record to say what it was: to the wallet
     /// app with `names` where its state says a names sign-in started it (a
-    /// result page saying so where it says the CLI started it), else to the
+    /// result page saying so where it says the CLI started it), with the
+    /// withdrawal sign-in's own answer where it says that did, else to the
     /// faucet's with `faucet`. Only the choice between the configured apps
     /// and a page with no code is the state's.
     fn back_unknown(&self, started: Started, names: NamesOutcome, faucet: Outcome) -> Back {
         match started {
             Started::Names { cli } => self.back_names_for(cli, names, None),
+            Started::Withdraw { provider } => {
+                let outcome = match faucet {
+                    Outcome::Expired => withdraw::Outcome::Expired,
+                    _ => withdraw::Outcome::Failed,
+                };
+                Back::To(self.back_withdraw(provider, &outcome))
+            }
             Started::Faucet => Back::To(self.back_url(faucet)),
         }
     }
@@ -3346,30 +3424,10 @@ impl Faucet {
     ) -> anyhow::Result<Contributed> {
         let spans = contribution_spans(created, cutoff);
         let recent = recent_span(created, cutoff);
-        let response = self
-            .http
-            .post(url)
-            .bearer_auth(token.secret())
-            .header(header::ACCEPT, "application/json")
-            .json(&serde_json::json!({ "query": contributions_query(&spans, &recent) }))
-            .send()
-            .await
-            .context("counting the contributions")?;
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!(
-                "the contributions answered {status}: {}",
-                error_excerpt(response).await
-            );
-        }
-        let answer: serde_json::Value =
-            response.json().await.context("reading the contributions")?;
-        if let Some(errors) = answer.get("errors").filter(|errors| !errors.is_null()) {
-            anyhow::bail!(
-                "the contributions answered errors: {}",
-                excerpt(errors.to_string().as_bytes())
-            );
-        }
+        let query = serde_json::json!({ "query": contributions_query(&spans, &recent) });
+        let answer = self
+            .graphql(url, token, &query, "the contributions")
+            .await?;
         let counted = |alias: &str| -> anyhow::Result<u64> {
             let mut total = 0u64;
             for field in CONTRIBUTIONS {
@@ -3392,9 +3450,48 @@ impl Faucet {
         })
     }
 
+    /// The answer of the GraphQL API at `url` to `query`, asked with the
+    /// user's `token` for `what`. An answer with `errors` is an error, as is
+    /// a refusal, logged by its bounded excerpt.
+    async fn graphql(
+        &self,
+        url: &str,
+        token: &AccessToken,
+        query: &serde_json::Value,
+        what: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token.secret())
+            .header(header::ACCEPT, "application/json")
+            .json(query)
+            .send()
+            .await
+            .with_context(|| format!("counting {what}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "{what} answered {status}: {}",
+                error_excerpt(response).await
+            );
+        }
+        let answer: serde_json::Value = response
+            .json()
+            .await
+            .with_context(|| format!("reading {what}"))?;
+        if let Some(errors) = answer.get("errors").filter(|errors| !errors.is_null()) {
+            anyhow::bail!(
+                "{what} answered errors: {}",
+                excerpt(errors.to_string().as_bytes())
+            );
+        }
+        Ok(answer)
+    }
+
     /// The signed-in account, and the token it was read with: the code
     /// exchanged for a token, which reads the provider's user info. The
-    /// token is for a campaign sign-in's [`Self::prior_activity`]; it is
+    /// token is for counting what GitHub's minimums need; it is
     /// never kept or logged.
     async fn account(
         &self,
@@ -4555,7 +4652,25 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         enrolled,
         request: faucet.request.clone(),
         sign_ins: faucet.sign_ins.status(),
+        withdrawals: faucet.withdrawals.as_ref().map(|w| w.status()),
     })
+}
+
+/// The answer to a login another site started. A user already signed in at
+/// the provider may pass its login at once, so a link on another site would
+/// spend their enrolment on its own requests. A browser too old to send the
+/// header is let through.
+fn refuse_other_site(headers: &HeaderMap) -> Option<Response> {
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "same-site")
+        .then(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "a login starts from the wallet or faucet page",
+            )
+                .into_response()
+        })
 }
 
 /// Start a login with `provider` for the wallet's token requests.
@@ -4566,18 +4681,8 @@ async fn login(
     headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> Response {
-    // A user already signed in at the provider may pass its login at once,
-    // so a link on another site would spend their enrolment on its own requests.
-    // A browser too old to send the header is let through.
-    if headers
-        .get("sec-fetch-site")
-        .is_some_and(|site| site != "same-origin" && site != "same-site")
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            "a login starts from the wallet or faucet page",
-        )
-            .into_response();
+    if let Some(refused) = refuse_other_site(&headers) {
+        return refused;
     }
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
@@ -4856,7 +4961,7 @@ mod tests {
             .unwrap();
         assert!(
             x.userinfo_url
-                .ends_with("user.fields=created_at,public_metrics")
+                .ends_with("user.fields=created_at,public_metrics,description,profile_image_url")
         );
         let (followers, posts) = (x.min_followers.unwrap(), x.min_posts.unwrap());
         assert_eq!(
@@ -6203,6 +6308,7 @@ mod tests {
             followers: None,
             posts: None,
             seen: Vec::new(),
+            blank: None,
         };
 
         // Account 1's sign-in, verified by X, waits for the campaign's

@@ -63,12 +63,7 @@ impl Secret {
     /// The secret `file` holds, or a new one written to it.
     pub async fn open(file: &FileStorage) -> anyhow::Result<Self> {
         match file.load().await.map_err(|e| anyhow::anyhow!(e))? {
-            Some(bytes) => Ok(Secret(
-                bytes
-                    .try_into()
-                    .ok()
-                    .context("the faucet's token secret is not 32 bytes")?,
-            )),
+            Some(bytes) => Self::from_bytes(bytes),
             None => {
                 let secret: [u8; 32] = rand::rng().random();
                 file.save(&secret).await.map_err(|e| anyhow::anyhow!(e))?;
@@ -77,14 +72,24 @@ impl Secret {
         }
     }
 
+    /// The secret a copy of a token secret's file holds.
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
+        Ok(Secret(
+            bytes
+                .try_into()
+                .ok()
+                .context("the faucet's token secret is not 32 bytes")?,
+        ))
+    }
+
     #[cfg(test)]
-    fn test(byte: u8) -> Self {
+    pub(super) fn test(byte: u8) -> Self {
         Secret([byte; 32])
     }
 
     /// `HMAC-SHA256(secret, label ‖ 0x00 ‖ parts…)`, each part behind its
     /// length.
-    fn mac(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
+    pub(super) fn mac(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
         let mut mac =
             Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a key of any length");
         mac.update(label.as_bytes());

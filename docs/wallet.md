@@ -5017,7 +5017,9 @@ run to its end, so one cut short (the request that began it went away
 while it waited) is finished by the next tick or request. Without the secret the nullifiers
 cannot be tested against an account id, so nothing the faucet stores says who
 enrolled (its log's sign-in records still do, for as long as the host keeps
-the log), and no token verifies. The faucet keeps running: welcomes are
+the log, and an operator who kept a copy of the records and the secret can
+still test it: [withdrawal sign-in](#faucet), `prior_records`), and no token
+verifies. The faucet keeps running: welcomes are
 still paid from what is left of their budget, and proofs of payouts already
 made are still delivered and recovered.
 
@@ -5192,7 +5194,8 @@ the account last changed), `followers=`, `following=`, `repos=` and `gists=`
 (public ones), and `profile=`, the public profile fields that are not blank,
 as letters in this order: `n` name, `c` company, `w` blog, `l` location, `e`
 email, `b` bio, `t` X username, or `none`. For X: `following=`, `listed=` and
-`likes=`. A provider's line has only its own keys.
+`likes=`. (X is also asked for the bio and picture address, for the
+withdrawal sign-in's rules alone; neither is kept or logged.) A provider's line has only its own keys.
 
 Last comes where the sign-in came from. `addr=` is the client's address at
 the callback, `net=` its network (an IPv4 `/24`, an IPv6 `/48`) and
@@ -5226,6 +5229,124 @@ API](../API.md)). Together the two show where each minimum lies to within a
 bucket; that gives nothing away, since the minimums are configuration an
 operator may publish, and the callback's `inactive` answer still names no
 threshold.
+
+**Withdrawal sign-in.** With `[faucet.withdrawals]` (`audience` and `epoch`
+set), the faucet is also the sign-in service whose passes a bridge's gate
+issues withdrawal tokens for ([HTTP API](../API.md#sign-in)). It uses the
+same X and GitHub logins and callback URLs, and works whether or not a
+campaign is running. A wallet starts at `GET
+/withdraw/login/{provider}?code=<its post code>` and comes back to `[faucet]
+app` with the outcome in the fragment, `#withdraw=<outcome>&provider=…`, which
+no server is sent. A sign-in from another site is refused as a campaign's is.
+The pass is bound to the post code, so only the wallet with that code's
+secret can use it, and expires after ten minutes. It names the account by a
+keyed hash of the provider and the account's id, and by its handle.
+
+The service signs with a secp256k1 key from `GLASS_FAUCET_WITHDRAWALS_KEY` (or
+`key`), never logged: whoever holds it can sign a pass for any number of
+accounts. At start the faucet prints the public key and issuer for
+`[bridge.gate.signin]`; the issuer is `[faucet] url` without a trailing
+slash, and must match exactly, as must `audience` and `epoch` the gate's own.
+
+A sign-in is judged in this order, and the first that applies is its outcome:
+
+1. `young`: the account was made on or after `created_before` (by default
+   `[faucet] created_before`), or, with a cutoff set, gives no date.
+2. `unknown`: a GitHub account that is no *existing user*. An existing user is
+   an account enrolled in an earlier campaign, by the copy of that campaign's
+   records at `prior_records` (below). GitHub is offered only with them.
+3. `inactive`: below a minimum that is set. X accounts are held to
+   `[faucet.x] min_followers` and `min_posts`; GitHub accounts to
+   `[faucet.withdrawals.github]`, not the campaign's: `min_followers`,
+   `min_prior_contributions` and `min_recent_contributions` (counted as for a
+   campaign, above, before this section's cutoff) and `min_merged_elsewhere`,
+   merged pull requests in public repositories the account does not own (one
+   GraphQL search with the user's token). A repository of an organisation the
+   account controls counts as not its own. Unlike a campaign's, these
+   are counted at every sign-in, and a count that cannot be read is `failed`,
+   never a pass.
+4. `wait`, with `at=` the Unix time from which a pass is given: any other
+   account waits `wait_days` (default 7) from its first sign-in that got this
+   far. Existing users never wait.
+5. `pass`, with the signed pass.
+
+Every sign-in whose account the provider gave is also scored by rules, on how
+it arrived and what the account looks like. A sign-in with `hold_at` points
+(default 2) flags its account, whatever the outcome, `wait` included. The
+flag stays: every pass the account gets from then on names the rules that
+flagged it, with any that hit this time, and the bridge holds the account
+until its operator [reviews it](../API.md#sign-in). Signing in again with a
+clean score does not clear it, and nothing in the faucet does: the bridge's
+operator releases or rejects the account there. A flag that cannot be put on
+record makes the sign-in `failed`.
+
+| Rule | Points | Hits when (defaults) |
+|---|---|---|
+| `same-network` | 2 | 2 or more other accounts signed in from the same `/24` or `/48` in the last 10 minutes |
+| `same-browser` | 2 | 2 or more other accounts had the same `User-Agent` and `Accept-Language` in the last 60 minutes |
+| `sorted-stock` | 2 | the last other account signed in at most 10 minutes earlier and was made within 61 days of this one |
+| `hosting-network` | 1 | the address is a hosting provider's, a VPN's or a Tor exit, by the lists at `ip_intel` |
+| `too-fast` | 1 | the login took under 3 seconds |
+| `few-followers` | 1 | fewer than 25 followers on X, or none on GitHub |
+| `lopsided` | 1 | X: follows 100 or more, and more than 10 times its followers |
+| `no-engagement` | 1 | X: fewer than 10 likes given, and on no list |
+| `dormant` | 1 | X: fewer than 20 posts on an account older than 730 days |
+| `empty-profile` | 1 | X: the default picture or no bio; GitHub: no public profile field filled |
+| `generated-handle` | 1 | the handle is letters followed by 5 or more digits |
+
+A rule whose input is missing does not hit, and an account's own earlier
+sign-ins never count against it. The thresholds are set under
+`[faucet.withdrawals.rules]`. `ip_intel` is the file the web app reads as
+`IP_INTEL_FILE` ([its captcha](../web/README.md#captcha)), with the same
+meaning: operators marked as carrying many ordinary users are never flagged.
+It is looked at again at most once a minute; without it, or while it has
+never been readable, `hosting-network` does not hit.
+
+These rules are heuristics. They raise what a farm must spend and hold odd
+sign-ins for a person to look at; they do not prove that an account is a real
+person's, or that two accounts are different people's. The first accounts of
+a run pass before there is anything to compare them with, a farm that spreads
+its sign-ins over networks, browsers and days is not seen by the run rules,
+and real users who share a network or browser build, or who happen to sign in
+after an account of like age, can be held. The rules are readable in the
+pass, so whoever is flagged can tell, and can come back with another account.
+
+What the service keeps is in `<data_dir>/withdrawals/`, apart from the
+campaign's records and not deleted when a campaign ends. `account.key`, 32
+random bytes made at the first start, keys the hash that names an account;
+if it is lost while either of the other two remains, the faucet refuses to start,
+because under a new key every account could earn tokens again.
+`first-seen.json` is `{ "accounts": { "<account hash>": <Unix seconds> } }`,
+the accounts that have waited or are waiting, and `flagged.json` is
+`{ "accounts": { "<account hash>": { "first": <Unix seconds>, "rules":
+["<rule>", …] } } }`, the flagged ones, when each first was and by which
+rules. All are owner-only; whoever has the key and a record can test whether
+an account id is on it. The sign-ins the run rules
+compare with (the last hour's, or as long as the longest rule looks back, at
+most 10 000) are in memory only, so after a restart those rules start with
+nothing to compare.
+
+`prior_records` is a directory with a copy of an ended campaign's
+`issued.json` and `tokens.key`, read once at start and never written; the
+faucet refuses to start if either is missing or malformed. The faucet still
+deletes its own records and secret when a campaign ends, so an operator who
+wants existing users recognised must copy the two files before that. The copy
+undoes, for whoever can read it, what the deletion is for: with both files
+anyone can test whether an account id enrolled, and a copy of a campaign
+still running can mint its tokens. Keep it readable by the faucet alone and
+delete it once withdrawals are over.
+
+Each sign-in the provider verified is logged as `faucet: withdrawal sign-in
+record provider=<github|x> outcome=<pass|wait|young|inactive|unknown|failed>
+existing=<true|false> points=<n> rules=<names, comma-separated|-> flagged=<true|false|->
+created=<YYYY-MM-DD|->`, then the numbers, other counts and origin of a
+campaign's sign-in record (above), with `merged_elsewhere=` after GitHub's.
+`existing` is whether the account is in `prior_records`, `rules` those that
+hit this time, and `flagged` whether the account is flagged, by this sign-in
+or an earlier one (`-` when that could not be put on record). It names the account
+by its numeric id and holds the client's address, and has no handle, post
+code or pass. `/status` counts these sign-ins as `verified`, `failed` and
+`denied` with the others, but not in `inactive`, `young` or `activity`.
 
 **Claims.** `POST /redeem` takes a token and a payment request naming the
 network's courier, checks the token, and pays the request what its kind is

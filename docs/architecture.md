@@ -203,7 +203,10 @@ custody, one escrow account per tip, credited from the tip's coin proof,
 whose keyfiles it keeps under `[names] data_dir` until the handle's wallet
 has claimed and credited them or their senders take them back ([names and
 tips](wallet.md#names-and-tips)). The wallet side is
-`glass_wallet::names` and `crates/wallet/src/tips.rs`.
+`glass_wallet::names` and `crates/wallet/src/tips.rs`. With
+`[faucet.withdrawals]` the faucet is also the **withdrawal sign-in**
+(`crates/cli/src/faucet/withdraw.rs`), the service that signs the passes a
+bridge's gate takes ([withdrawal sign-in](wallet.md#faucet)).
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

@@ -449,8 +449,8 @@ data_dir = ".data/faucet"
 # The campaign: the days sign-ins and claims are taken on. An account that
 # signs in on one of them gets a first token, paid first_amount on any day of
 # the campaign, and one token for each day after its sign-in, paid amount on
-# its day. Required with a login provider, unless [names] is enabled (its
-# sign-ins need no campaign). When the campaign is over the
+# its day. Required with a login provider, unless [names] or
+# [faucet.withdrawals] is on (their sign-ins need no campaign). When the campaign is over the
 # faucet deletes its token secret and its records of who enrolled.
 #campaign_start = "2026-12-01"
 # Fixed UTC hour for the first and each subsequent day (0 to 23).
@@ -508,7 +508,69 @@ data_dir = ".data/faucet"
 #client_secret = "0123456789abcdef0123456789abcdef0123456789abcdef01"
 #auth_url = "https://x.com/i/oauth2/authorize"
 #token_url = "https://api.x.com/2/oauth2/token"
-#userinfo_url = "https://api.x.com/2/users/me?user.fields=created_at"
+#userinfo_url = "https://api.x.com/2/users/me?user.fields=created_at,public_metrics,description,profile_image_url"
+
+# The withdrawal sign-in: signs the passes a bridge's gate asks for
+# ([bridge.gate.signin]), for an X or GitHub sign-in with the logins above
+# (the same callback URLs). Works with or without a campaign. On once
+# audience and epoch are set. At start the faucet prints the public key to put
+# in [bridge.gate.signin] key; issuer there is [faucet] url (without a
+# trailing slash). Its rules are heuristics that raise the cost of farming and
+# hold odd sign-ins for a person to look at: no proof an account is a person.
+[faucet.withdrawals]
+# The gate's [bridge.gate] issuer and epoch, exactly
+#audience = "https://bridge.example"
+#epoch = "2026-12"
+# The key passes are signed with (hex); better in the environment:
+# GLASS_FAUCET_WITHDRAWALS_KEY. Whoever holds it can sign any pass.
+#key = "0505050505050505050505050505050505050505050505050505050505050505"
+# The logins offered (default: those configured, GitHub only with
+# prior_records)
+#providers = ["x", "github"]
+# A directory with a copy of an ended campaign's issued.json and tokens.key.
+# The faucet deletes its own when the campaign ends, so copy them before. An
+# account enrolled there never waits, and GitHub takes only such accounts.
+# Only read; anyone who can read both can test who enrolled.
+#prior_records = "/var/lib/glass-faucet-prior"
+# Days any other account waits from its first withdrawal sign-in (default 7)
+#wait_days = 7
+# An account must have been made before this date (default: [faucet]
+# created_before)
+#created_before = "2026-02-01"
+# The web app's IP_INTEL_FILE (web/ip-intel-update.mjs writes it), for the
+# hosting-network rule; the faucet's user must be able to read it
+#ip_intel = "/var/lib/glasscoins/app/ip-intel.txt"
+
+# What a GitHub account must show; unset: nothing. X's are [faucet.x]
+# min_followers and min_posts. The contributions are those of [faucet.github],
+# before created_before above.
+[faucet.withdrawals.github]
+#min_prior_contributions = 10
+#min_recent_contributions = 1
+#min_followers = 1
+# Merged pull requests in public repositories the account does not own
+#min_merged_elsewhere = 1
+
+# When each rule hits, all shown at their defaults (docs/wallet.md, "Withdrawal
+# sign-in"). A sign-in with hold_at points or more flags its account for good:
+# the bridge holds every pass it gets for its operator.
+[faucet.withdrawals.rules]
+#hold_at = 2
+#network_accounts = 2
+#network_minutes = 10
+#browser_accounts = 2
+#browser_minutes = 60
+#stock_minutes = 10
+#stock_days = 61
+#fast_seconds = 3
+#few_followers_x = 25
+#few_followers_github = 1
+#lopsided_following = 100
+#lopsided_ratio = 10
+#engagement_likes = 10
+#dormant_posts = 20
+#dormant_days = 730
+#handle_digits = 5
 
 # The names service, served by `glass faucet` under /names on its addr: an X
 # account signs in (with [faucet.x], at the same callback URL) to bind its
