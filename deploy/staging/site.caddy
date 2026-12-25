@@ -124,6 +124,12 @@ DEPLOY_HOST {
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:9540
 	}
+	# Where the Lightning payout service spends withdrawal tokens, on the
+	# bridge's loopback address alone (API.md, Post gate). Caddy tries the
+	# longer path first, so this never reaches the proxy below.
+	handle /bridge/tokens/spend* {
+		respond "Not found" 404
+	}
 	handle_path /bridge/* {
 		reverse_proxy 127.0.0.1:9560
 	}

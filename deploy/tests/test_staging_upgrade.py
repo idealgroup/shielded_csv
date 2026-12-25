@@ -15,6 +15,7 @@ from deploy_test_support import ROOT, workflow_step
 WORKFLOW = 'deploy-staging.yml'
 STAGING = ROOT / 'deploy/staging'
 NETWORK = 'ab' * 32
+SPEND_KEY, PASS_KEY = '5e' * 32, '9a' * 32
 ADDRESS = 'cd' * 32
 OLD_MARKER = '8bf6'
 OLD_NONCE = 'ef' * 32
@@ -59,6 +60,12 @@ class StagingUpgrade(unittest.TestCase):
         (self.stage / 'site.caddy').write_text('new site')
         (self.stage / 'x-standin.mjs').write_text('new stand-in')
         self.config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test/', f'{self.data}/')
+        # The secrets made on the host by hand.
+        self.spend_key = self.base / 'etc/spend.key'
+        self.spend_key.write_text(f'{SPEND_KEY}\n')
+        self.faucet_env = self.base / 'etc/faucet.env'
+        self.faucet_env.write_text(f'GLASS_FAUCET_X_SECRET=x\nGLASS_FAUCET_WITHDRAWALS_KEY={PASS_KEY}\n')
+        self.config = self.config.replace('/etc/glass-faucet-test/lightning/spend.key', str(self.spend_key))
         installed = re.sub(r'(?m)^nonce = ".*"$', f'nonce = "{OLD_NONCE}"', self.config)
         installed = installed.replace('d3b6', OLD_MARKER).replace('3599933', '3633993')
         self.installed.write_text(installed.replace('FAUCET_ADDRESS', ADDRESS))
@@ -158,7 +165,7 @@ fi
                **changes}
         result = subprocess.run(['bash', str(STAGING / 'upgrade.sh'), str(self.stage), str(self.install),
                                  str(self.units), str(self.caddy), env['USER'], str(self.permit), str(self.bin / 'caddy'),
-                                 str(self.sdk_list)],
+                                 str(self.sdk_list), str(self.faucet_env)],
                                 text=True, capture_output=True, env=env, timeout=15)
         self.assertEqual({str(path.relative_to(self.data)): path.read_text()
                           for path in self.data.rglob('*') if path.is_file()}, self.durable)
@@ -201,6 +208,31 @@ fi
         self.assertIn('changed during the build', result.stderr)
         self.assertFalse(self.calls.exists())
         self.assert_installed_release()
+
+    def refused_for_a_secret(self, says):
+        result = self.upgrade()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(says, result.stderr)
+        for secret in [SPEND_KEY, PASS_KEY]:
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertFalse(self.calls.exists(), 'nothing is stopped')
+        self.assert_installed_release()
+
+    def test_a_missing_spend_key_is_refused_before_services_stop(self):
+        self.spend_key.unlink()
+        self.refused_for_a_secret('spend key file')
+
+    def test_a_short_spend_key_is_refused_before_services_stop(self):
+        self.spend_key.write_text(SPEND_KEY[:31] + '\n')
+        self.refused_for_a_secret('at least 32 visible ASCII characters')
+
+    def test_a_faucet_env_without_the_pass_key_is_refused_before_services_stop(self):
+        self.faucet_env.write_text(f'GLASS_FAUCET_X_SECRET=x\n#GLASS_FAUCET_WITHDRAWALS_KEY={PASS_KEY}\n')
+        self.refused_for_a_secret('must set GLASS_FAUCET_WITHDRAWALS_KEY')
+
+    def test_a_missing_faucet_env_is_refused_before_services_stop(self):
+        self.faucet_env.unlink()
+        self.refused_for_a_secret('must set GLASS_FAUCET_WITHDRAWALS_KEY')
 
     def test_changed_data_paths_require_operator_action(self):
         result = self.prepare(self.config.replace('bridge-v12', 'bridge-v13'))
@@ -287,24 +319,38 @@ fi
     def test_https_warns_on_lightning_outage_and_rejects_the_wrong_network(self):
         self.write_stub('curl', """
 case ${!#} in
-  */bridge/status) echo '{"gate":true,"lightning":"https://staging.example.org/lightning"}' ;;
+  */bridge/status)
+    printf '{"gate":{"tokens":%s,"signin":{"issuer":"%s"}},"lightning":"https://staging.example.org/lightning"}\n' \
+      "$TOKENS" "$ISSUER" ;;
+  */bridge/tokens/spend) printf %s "$SPEND" ;;
+  */faucet/status) printf '{"withdrawals":%s}\n' "$WITHDRAWALS" ;;
   */lightning/status)
     if [[ $LIGHTNING == offline ]]; then exit 22; fi
-    printf '{"network":"%s"}\n' "$LIGHTNING" ;;
+    printf '{"network":"%s","token_required":%s}\n' "$LIGHTNING" "$REQUIRED" ;;
 esac
 """)
         step = workflow_step('Check HTTPS', WORKFLOW)
-        for lightning in ('offline', 'signet', 'mainnet'):
-            with self.subTest(lightning=lightning):
+        good = {'LIGHTNING': 'signet', 'TOKENS': '1', 'ISSUER': 'https://faucet.example.org/faucet', 'SPEND': '404',
+                'WITHDRAWALS': '{"providers":["x"],"wait_days":1}', 'REQUIRED': 'true'}
+        for changed, says in [
+            ({}, None), ({'LIGHTNING': 'offline'}, None),
+            ({'LIGHTNING': 'mainnet'}, 'must pay Lightning on Signet'),
+            ({'REQUIRED': 'false'}, 'must require a withdrawal token'),
+            ({'TOKENS': '8'}, 'one token per account'),
+            ({'ISSUER': 'https://staging.example.org/faucet'}, 'sign-ins at the staging faucet'),
+            ({'WITHDRAWALS': 'null'}, 'must offer the withdrawal sign-in'),
+            ({'SPEND': '401'}, 'must answer 404 over HTTPS, not 401'),
+        ]:
+            with self.subTest(changed=changed):
                 env = {**os.environ, 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
                        'DEPLOY_HOST': 'staging.example.org', 'FAUCET_HOST': 'faucet.example.org',
-                       'LIGHTNING': lightning}
+                       **good, **changed}
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step],
                                         text=True, capture_output=True, env=env, timeout=10)
-                self.assertEqual(result.returncode, 1 if lightning == 'mainnet' else 0, result.stderr)
-                self.assertEqual('unavailable over HTTPS' in result.stdout, lightning == 'offline')
-                if lightning == 'mainnet':
-                    self.assertIn('must pay Lightning on Signet', result.stderr)
+                self.assertEqual(result.returncode, 1 if says else 0, result.stderr)
+                self.assertEqual('unavailable over HTTPS' in result.stdout, changed.get('LIGHTNING') == 'offline')
+                if says:
+                    self.assertIn(says, result.stdout + result.stderr)
 
     def test_only_the_dispatch_input_resets_staging(self):
         source = (ROOT / '.github/workflows' / WORKFLOW).read_text()

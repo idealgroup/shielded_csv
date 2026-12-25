@@ -333,6 +333,13 @@ class PublicWallet(unittest.TestCase):
         # Staging shares the answer, not the cap.
         self.assertNotIn("unhealthy_request_count", (DEPLOY / "staging/site.caddy").read_text())
 
+    def test_the_bridges_internal_spend_route_is_not_public(self):
+        routes = (PUBLIC / "payout-routes.caddy").read_text()
+        self.assertIn("/bridge/tokens/check", routes)
+        self.assertNotIn("/bridge/tokens/spend", routes)
+        # Nor does a wildcard take it in.
+        self.assertNotRegex(routes, r"/bridge/\*|/bridge/tokens/?\*")
+
     def test_requires_explicit_withdrawal_mode(self):
         for mode in [None, "", "unknown"]:
             with self.subTest(mode=mode):

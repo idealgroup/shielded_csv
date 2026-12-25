@@ -136,7 +136,7 @@ class DeployAutomation(unittest.TestCase):
         cloudflare = re.search(r'(?m)^python3 deploy/cloudflare_site\.py .*$', step).group()
         self.assertLess(step.index(sed), step.index(cloudflare))
         env = {'PATH': '/usr/bin:/bin', 'STAGING_VALIDATOR_SERVICE_KEY': SERVICE_KEY,
-               'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
+               'STAGING_WITHDRAWAL_PASS_KEY': 'a7' * 32, 'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
                'FAUCET_HOST': faucet_host(self.dev), 'GITHUB_SHA': '65d314904aa1b2c3d4e5f60718293a4b5c6d7e8f'}
         import sys
         with tempfile.TemporaryDirectory() as temporary:
@@ -176,6 +176,13 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(network['names'], 'https://dev-faucet.shieldedcsv.com/faucet/names')
         names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
         self.assertIn('app = "https://dev-wallet.shieldedcsv.com/"', names)
+        # The bridge takes the passes the faucet signs, by its name and key.
+        signin = config.split('\n[bridge.gate.signin]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('issuer = "https://dev-faucet.shieldedcsv.com/faucet"\n', signin)
+        self.assertIn(f'key = "{"a7" * 32}"\n', signin)
+        self.assertNotIn('STAGING_WITHDRAWAL_PASS_KEY', config)
+        withdrawals = config.split('\n[faucet.withdrawals]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('audience = "https://dev-wallet.shieldedcsv.com/bridge"\n', withdrawals)
         # Cloudflare's ranges and CA are filled in and the proxies paired.
         self.assertNotRegex(caddy, 'CLOUDFLARE_(PEERS|ORIGIN_CA)')
         self.assertEqual(caddy.count('vars_regexp {http.request.remote.host} ^(?:173[.]245[.]'), 2)
@@ -183,6 +190,18 @@ class DeployAutomation(unittest.TestCase):
         for text in [caddy, config]:
             self.assertNotIn('FAUCET_HOST', text)
             self.assertNotIn('DEPLOY_HOST', text)
+
+    def test_staging_refuses_a_missing_or_malformed_pass_key(self):
+        step = workflow_step('Build the web app', 'deploy-staging.yml')
+        checks = step[:step.index('sed -i ')]
+        for key, accepted in [('a7' * 32, True), ('', False), ('a7' * 31, False), ('a7' * 33, False),
+                              ('STAGING_WITHDRAWAL_PASS_KEY', False)]:
+            with self.subTest(key=key):
+                result = subprocess.run(['bash', '-e', '-c', checks], capture_output=True, text=True, env={
+                    'PATH': '/usr/bin:/bin', 'STAGING_VALIDATOR_SERVICE_KEY': SERVICE_KEY,
+                    'STAGING_WITHDRAWAL_PASS_KEY': key})
+                self.assertEqual(result.returncode == 0, accepted, result.stdout)
+                self.assertEqual('STAGING_WITHDRAWAL_PASS_KEY must be' in result.stdout, not accepted)
 
     def test_staging_heredoc_extraction_preserves_the_remote_payload(self):
         script = workflow_step('Install and restart the node', 'deploy-staging.yml')

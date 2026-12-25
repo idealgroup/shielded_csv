@@ -12,6 +12,8 @@ permit=${6:-/run/glass-faucet-test-node/first-start}
 caddy=${7:-/usr/local/bin/caddy}
 # The wallet module builds published, which only root writes (keep-sdk-builds.sh).
 sdk_list=${8:-/etc/glass-faucet-test/sdk-builds}
+# The faucet's secrets, made on the host by hand.
+faucet_env=${9:-/etc/glass-faucet-test/faucet.env}
 config=$root/glass_coins.toml
 site=$caddy_dir/conf.d/faucet-test.caddy
 node=glass-faucet-test-node
@@ -120,6 +122,13 @@ lightning_dir=$(setting "$config" lightning data_dir)
     || fail "The existing Lightning wallet has an unfinished rotation."
 grep -q '^import /etc/caddy/conf.d/' "$caddy_dir/Caddyfile" \
     || fail "The host Caddyfile must import /etc/caddy/conf.d."
+# The withdrawal gate's secrets, before anything stops. No value is printed.
+spend_key=$(setting "$candidate" bridge.gate spend_key_file)
+[[ $spend_key == /* ]] && as_service test -r "$spend_key" \
+    && as_service grep -Eqx '[[:graph:]]{32,}' "$spend_key" \
+    || fail "The withdrawal spend key file ${spend_key:-(unset)} must be readable by $user and hold at least 32 visible ASCII characters."
+grep -Eqsx 'GLASS_FAUCET_WITHDRAWALS_KEY="?[0-9a-fA-F]{64}"?' "$faucet_env" \
+    || fail "$faucet_env must set GLASS_FAUCET_WITHDRAWALS_KEY to 32 bytes of hex."
 
 transaction=$(mktemp -d "$root/.release.XXXXXXXXXX")
 restore=

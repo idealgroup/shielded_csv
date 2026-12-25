@@ -8,7 +8,9 @@ PartOf=glass-faucet-test-node.service
 [Service]
 User=glass-faucet-test
 # The OAuth client secrets, GLASS_FAUCET_GITHUB_SECRET and
-# GLASS_FAUCET_X_SECRET, made on the host by hand; no deploy writes this file.
+# GLASS_FAUCET_X_SECRET, and the withdrawal pass key,
+# GLASS_FAUCET_WITHDRAWALS_KEY, made on the host by hand; no deploy writes
+# this file.
 EnvironmentFile=-/etc/glass-faucet-test/faucet.env
 ExecStart=/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml
 # The CLI wallet's keyfile ([wallet] keyfile), unused by the faucet, goes
