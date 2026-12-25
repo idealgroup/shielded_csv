@@ -389,6 +389,10 @@ pub struct GateSection {
     pub max_per_10_minutes: Option<usize>,
     /// The same, in any hour.
     pub max_per_hour: Option<usize>,
+    /// File holding the key the Lightning payout service spends tokens with
+    /// (`POST /tokens/spend`, [`crate::spend`]); or set
+    /// `GLASS_BRIDGE_SPEND_KEY`. With neither there is no such route.
+    pub spend_key_file: Option<PathBuf>,
     /// The sign-in service whose passes tokens are issued for.
     #[serde(default)]
     pub signin: SigninSection,
@@ -744,6 +748,14 @@ pub struct LightningSection {
     /// failed before it pays the coins back (default 600). A pasted invoice
     /// that expires first is paid back at its expiry.
     pub retry_secs: Option<u64>,
+    /// The gated bridge's internal URL: `https`, or `http` on a loopback
+    /// address. With it a coin pays only with a withdrawal token, which the
+    /// service spends there; needs the bridge's spend key. Unset, no token
+    /// is asked for.
+    pub bridge: Option<String>,
+    /// File holding the bridge's spend key (`[bridge.gate] spend_key_file`);
+    /// or set `GLASS_BRIDGE_SPEND_KEY`.
+    pub spend_key_file: Option<PathBuf>,
     /// The LND node that pays. Required.
     #[serde(default)]
     pub lnd: LndSection,

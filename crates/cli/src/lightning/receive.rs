@@ -1,7 +1,28 @@
 //! Taking coins in: pulling the mailboxes, and deciding on receipt what
 //! each coin is for.
 
+use std::sync::atomic::Ordering;
+
+use glass_node::gate::TOKEN_LEN;
+
 use super::*;
+
+const BAD_TOKEN: &str = "the coin's withdrawal token is not one the bridge takes";
+
+/// A coin whose token is to be spent before it is decided.
+struct Ask {
+    coin: Digest,
+    token: Vec<u8>,
+    withdrawal: String,
+}
+
+/// The token `text` spells in hex, if it is one's length: anything else the
+/// bridge need not be asked about.
+fn read_token(text: &str) -> Option<Vec<u8>> {
+    hex::decode(text)
+        .ok()
+        .filter(|token| token.len() == TOKEN_LEN)
+}
 
 /// Log that coin `coin` was taken in at `at` ([`Entry::Arrived`]), durably,
 /// unless the log already holds it: its first time stands.
@@ -39,11 +60,62 @@ impl Payouts {
     /// close but first verified after it goes back, which loses its payer
     /// nothing. A coin the wallet holds with no time logged (saved by a
     /// version that logged none) is timed at this pull.
+    ///
+    /// Where tokens are required ([`Self::with_tokens`]), a coin that would
+    /// pay has its token spent for its withdrawal first, and only then is
+    /// decided; one with no token, or one the bridge refuses, goes back. If
+    /// the bridge does not answer the coin stays undecided until a later
+    /// pull. The bridge takes a second spend for the same withdrawal as the
+    /// first, so a stop between the spend and the record costs nothing. If
+    /// what a coin is judged on changes while the bridge is asked, so that
+    /// it goes back after all, its token stays spent.
     pub async fn receive(&self) {
         let mut wallet = self.wallet.lock().await;
         if let Err(e) = wallet.receive(Origin::Courier).await {
             eprintln!("lightning: pulling the mailboxes: {e}");
         }
+        let mut answers = HashMap::new();
+        let mut down = false;
+        // Each coin that would pay and carries a token is asked about at the
+        // bridge with no lock held, then judged again from the start: what
+        // it was judged on may have changed meanwhile.
+        while let Some(ask) = self.decide_due(&wallet, &answers, down) {
+            drop(wallet);
+            let tokens = self.tokens.as_ref().expect("asked only with a bridge");
+            let answer = tokens.spend(&ask.token, &ask.withdrawal).await;
+            let was_down = self.tokens_down.swap(answer.is_err(), Ordering::Relaxed);
+            match answer {
+                Ok(answer) => {
+                    answers.insert(ask.coin, answer);
+                    if was_down {
+                        eprintln!("lightning: the bridge spends withdrawal tokens again");
+                    }
+                }
+                Err(e) => {
+                    down = true;
+                    if !was_down {
+                        eprintln!(
+                            "lightning: coins with a withdrawal token wait until the bridge \
+                             answers: {e:#}"
+                        );
+                    }
+                }
+            }
+            wallet = self.wallet.lock().await;
+        }
+    }
+
+    /// Decide and record every coin `wallet` holds that is not decided yet,
+    /// up to the first whose token the bridge must be asked to spend: that
+    /// one is returned, undecided. `answers` holds what the bridge said of
+    /// the coins asked about in this pull. With the bridge `down`, the coins
+    /// that need it are passed over, for the next pull.
+    fn decide_due(
+        &self,
+        wallet: &WalletService<NetworkProver>,
+        answers: &HashMap<Digest, Spend>,
+        down: bool,
+    ) -> Option<Ask> {
         // Credited coins first, in the order the wallet received them, then
         // those still pending: a coin credited was received before one that
         // has not landed yet, so the earlier coin is the one that pays. Each
@@ -67,13 +139,13 @@ impl Payouts {
         let now = self.now();
         let mut book = self.book.lock().unwrap();
         let mut present = self.present.lock().unwrap();
-        *present = held(&wallet);
-        *self.credited.lock().unwrap() = credited(&wallet);
+        *present = held(wallet);
+        *self.credited.lock().unwrap() = credited(wallet);
         // Any coin held with no time logged is timed now.
         for (coin, ..) in &coins {
             if let Err(e) = arrive(&mut book, *coin, now) {
                 eprintln!("lightning: could not log a coin taken in: {e}");
-                return;
+                return None;
             }
         }
         for (coin, amount, paid, credited) in coins {
@@ -91,13 +163,47 @@ impl Payouts {
             }
             let derived = note.is_some_and(|note| wallet.wallet().derived_from_note(paid, note));
             let arrived = book.arrived(&coin).unwrap_or(now);
-            let entry = self.decide(&book, &present, coin, amount, note, derived, arrived, now);
+            let mut entry = self.decide(&book, &present, coin, amount, note, derived, arrived, now);
+            // Only a coin that would pay needs its token spent: one that
+            // goes back whatever its token is leaves it unspent.
+            if self.tokens.is_some()
+                && let Entry::Received {
+                    withdrawal: Some(withdrawal),
+                    returned: returned @ None,
+                    ..
+                } = &mut entry
+            {
+                let token = note
+                    .and_then(Instructions::decode)
+                    .and_then(|instructions| instructions.token);
+                let refused = match token.map(|token| read_token(&token)) {
+                    None => Some("the coin came with no withdrawal token"),
+                    Some(None) => Some(BAD_TOKEN),
+                    Some(Some(token)) => match answers.get(&coin) {
+                        None if down => continue,
+                        None => {
+                            return Some(Ask {
+                                coin,
+                                token,
+                                withdrawal: withdrawal.to_ascii_lowercase(),
+                            });
+                        }
+                        Some(Spend::Spent) => None,
+                        Some(Spend::AlreadySpent) => {
+                            Some("the coin's withdrawal token was already spent")
+                        }
+                        Some(Spend::Invalid) => Some(BAD_TOKEN),
+                    },
+                };
+                *returned = refused.map(str::to_owned);
+            }
             if let Err(e) = book.record(entry) {
                 eprintln!("lightning: could not log a coin received: {e}");
-                return;
+                return None;
             }
             present.insert(coin);
         }
+        None
     }
 
     /// What a new coin of `amount` with `note` is for: its instructions read

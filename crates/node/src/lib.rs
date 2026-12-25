@@ -19,6 +19,7 @@ pub mod publications;
 pub mod publisher;
 pub mod rpc;
 mod scan_journal;
+pub mod spend;
 pub mod validator;
 pub mod vrpc;
 

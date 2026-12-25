@@ -46,6 +46,23 @@
 //! under the same lock, the service checks that no other coin of the
 //! withdrawal is paid or being paid.
 //!
+//! With `[lightning] bridge` set, a coin pays only with a withdrawal token
+//! ([`Instructions::token`]) of that bridge's gate, spent there for its
+//! withdrawal id before the coin is decided ([`Payouts::receive`]): the same
+//! token admits an on-chain claim, and the bridge's record is the one place
+//! that says it is spent. A coin that would go back anyway spends none.
+//! While the bridge cannot be asked, a coin that would pay waits undecided.
+//! The bridge spends a token again for the same withdrawal id only, so a
+//! payer whose coin came back unpaid tries again under that id: a returned
+//! coin no longer stands for its withdrawal, and a later one may pay it. An
+//! id is still paid at most once. A coin paid, being paid, of an attempt
+//! whose outcome is not known, or due back but not yet being returned
+//! stands, so no other is taken to pay ([`Payouts::receive`]); a coin whose
+//! refund is logged is never sent for again, that refund failing included,
+//! since its retry window is over; and before any send, under the lock the
+//! attempt is logged under, no other coin of the id may be paid or being
+//! paid.
+//!
 //! A coin that pays is paid over Lightning once the service holds it
 //! preconfirmed (its handoff verified, with the receipt of the network's
 //! publisher, which this demo's operator also runs): a pasted invoice as it
@@ -92,10 +109,11 @@
 //!
 //! ```text
 //! GET /health                200, or 503 with the reason while payouts and refunds are held
-//! GET /status                { network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused? }
+//! GET /status                { network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused?, token_required? }
 //! GET /address/{address}     { address, min_msat, max_msat, metadata }: a Lightning address's terms
 //! POST /fee-quote            { to, sats } → { fee_cap_sats }: the routing fee cap to fund
-//! GET /payouts/{withdrawal}  { id, state, amount, destination, invoice?, preimage?, fee_msat?, reason? }
+//! GET /payouts/{withdrawal}?refund={address}
+//!                            { id, state, amount, destination, invoice?, preimage?, fee_msat?, reason?, refund? }
 //! ```
 //!
 //! The trust is the operator's: between the payment and the Lightning
@@ -130,6 +148,7 @@ use glass_morps::network::NetworkProver;
 use glass_node::config::{Config, LIGHTNING_ADDR, LightningSection};
 use glass_node::lightning::{Listing, Lnd, LndConfig, Payment, base64_std};
 use glass_node::lnurl::{self, AddressInvoice, Lnurl};
+use glass_node::spend::{Spend, SpendClient, SpendKey};
 use glass_wallet::lightning::Instructions;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{Error, Origin, RatchetOutcome, Recipient};
@@ -329,6 +348,21 @@ impl Payments for Lnd {
     }
     async fn record_of(&self, hash: &Digest) -> anyhow::Result<Option<String>> {
         Lnd::record_of(self, hash, PAYOUT_RECORD).await
+    }
+}
+
+/// Where withdrawal tokens are spent: the bridge, or a stand-in in tests.
+#[async_trait]
+pub trait Tokens: Send + Sync {
+    /// Spend `token` for `withdrawal`: once, but as often as asked for the
+    /// same withdrawal. An error is an unknown outcome, asked again later.
+    async fn spend(&self, token: &[u8], withdrawal: &str) -> anyhow::Result<Spend>;
+}
+
+#[async_trait]
+impl Tokens for SpendClient {
+    async fn spend(&self, token: &[u8], withdrawal: &str) -> anyhow::Result<Spend> {
+        SpendClient::spend(self, token, withdrawal).await
     }
 }
 
@@ -701,6 +735,10 @@ pub struct PayoutStatus {
     /// the last attempt failed, while it is not paid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The refund address the status was asked for, if it was
+    /// ([`Payouts::payout_to`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund: Option<String>,
 }
 
 /// What `GET /status` tells.
@@ -730,6 +768,10 @@ pub struct ServiceStatus {
     /// a paused service.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// A coin pays only with a withdrawal token of the bridge's gate in its
+    /// instructions; told only when so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub token_required: bool,
 }
 
 /// Why a lookup was not answered.
@@ -751,6 +793,12 @@ pub struct Payouts {
     book: Arc<std::sync::Mutex<Book>>,
     payments: Arc<dyn Payments>,
     addresses: Arc<dyn Addresses>,
+    /// Where the token a coin must carry is spent ([`Self::with_tokens`]);
+    /// without it no coin needs one.
+    tokens: Option<Arc<dyn Tokens>>,
+    /// The bridge did not answer the last spend asked of it, so its silence
+    /// is printed once.
+    tokens_down: std::sync::atomic::AtomicBool,
     policy: Policy,
     courier: String,
     /// The standing request, encoded.
@@ -965,6 +1013,8 @@ impl Payouts {
             book,
             payments,
             addresses,
+            tokens: None,
+            tokens_down: Default::default(),
             policy,
             courier,
             request,
@@ -988,6 +1038,13 @@ impl Payouts {
         self
     }
 
+    /// Pay a coin only with a withdrawal token in its instructions, spent
+    /// through `tokens` ([`Self::receive`]).
+    pub fn with_tokens(mut self, tokens: Arc<dyn Tokens>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
     /// Open `[lightning]`: its wallet in `data_dir`, made if need be, and its
     /// LND node. `[lightning] courier`, when set, is the wallet's courier:
     /// the one its standing request names, its refunds are delivered
@@ -996,6 +1053,13 @@ impl Payouts {
         let section = &file.lightning;
         let lightning = lightning_network(section)?;
         let lnd = lnd_config(section)?;
+        let tokens = token_spender(section)?;
+        if tokens.is_none() && file.bridge.gate.issuer.is_some() {
+            eprintln!(
+                "lightning: warning: [bridge.gate] is on but [lightning] bridge is unset: coins \
+                 are paid out over Lightning without a withdrawal token"
+            );
+        }
         // On Mutinynet the BOLT11 prefix is Signet's, so LND's tip is also
         // checked against the DA backend's chain.
         let chain = match (file.da.as_deref(), lightning) {
@@ -1041,7 +1105,7 @@ impl Payouts {
             window: file.bridge.window()?,
         };
         let prover = NetworkProver::new(&network.consensus, file.morps_keys()?.as_deref())?;
-        Self::open_in(
+        let payouts = Self::open_in(
             network,
             prover,
             &data_dir,
@@ -1049,7 +1113,11 @@ impl Payouts {
             Arc::new(Lnurl::new()),
             policy,
         )
-        .await
+        .await?;
+        Ok(match tokens {
+            Some(tokens) => payouts.with_tokens(Arc::new(tokens)),
+            None => payouts,
+        })
     }
 
     fn now(&self) -> u64 {
@@ -1068,6 +1136,7 @@ impl Payouts {
             opens: self.policy.window.opens(),
             closes: self.policy.window.closes(),
             paused: self.hold(),
+            token_required: self.tokens.is_some(),
         }
     }
 
@@ -1354,11 +1423,27 @@ impl Payouts {
     /// Where withdrawal `id` stands: as the coin that pays it does, or else
     /// its first coin.
     pub fn payout(&self, id: &str) -> Option<PayoutStatus> {
+        self.payout_to(id, None)
+    }
+
+    /// [`Self::payout`], of the withdrawal's coins that go back to the
+    /// address `refund` (hex) alone, if it is given: a withdrawal whose coin
+    /// was returned may be paid by a later coin, and a wallet asking about
+    /// that one must not be told what became of the first.
+    pub fn payout_to(&self, id: &str, refund: Option<&str>) -> Option<PayoutStatus> {
         let now = self.now();
         let book = self.book.lock().unwrap();
         let present = self.present.lock().unwrap();
         let credited = self.credited.lock().unwrap();
-        let coins: Vec<&Coin> = book.withdrawal(id).collect();
+        let goes_to = |coin: &Coin, address: &str| {
+            coin.refund
+                .as_ref()
+                .is_some_and(|refund| hex::encode(refund.opening.address().0) == address)
+        };
+        let coins: Vec<&Coin> = book
+            .withdrawal(id)
+            .filter(|coin| refund.is_none_or(|address| goes_to(coin, address)))
+            .collect();
         let coin = coins
             .iter()
             .find(|coin| coin.paid.is_some())
@@ -1373,6 +1458,7 @@ impl Payouts {
             // In lower case, as the wallet names it, whatever case it was
             // asked in.
             id: id.to_ascii_lowercase(),
+            refund: refund.map(str::to_owned),
             state: coin.state(now, retry, held, landed),
             amount: coin.recipient_amount(),
             destination: coin.destination.clone(),
@@ -1483,6 +1569,29 @@ fn lightning_network(section: &LightningSection) -> anyhow::Result<LightningNetw
         ),
         None => anyhow::bail!("[lightning] network is required: signet or regtest"),
     }
+}
+
+/// The bridge `[lightning] bridge` names, to spend tokens at; `None` when it
+/// names none, and coins then need no token.
+fn token_spender(section: &LightningSection) -> anyhow::Result<Option<SpendClient>> {
+    let Some(bridge) = &section.bridge else {
+        anyhow::ensure!(
+            section.spend_key_file.is_none(),
+            "[lightning] spend_key_file needs bridge, the URL tokens are spent at"
+        );
+        return Ok(None);
+    };
+    let key = SpendKey::load(section.spend_key_file.as_deref())
+        .context("[lightning] spend_key_file")?
+        .with_context(|| {
+            format!(
+                "[lightning] bridge needs the bridge's spend key: set spend_key_file or {}",
+                glass_node::spend::SPEND_KEY_ENV
+            )
+        })?;
+    SpendClient::new(bridge, key)
+        .context("[lightning] bridge")
+        .map(Some)
 }
 
 fn lnd_config(section: &LightningSection) -> anyhow::Result<LndConfig> {

@@ -246,6 +246,8 @@ struct GateSettings {
     config: crate::gate::GateConfig,
     signin: Option<crate::gate::Signin>,
     limits: crate::gate::Limits,
+    /// What the Lightning payout service spends tokens with, if it may.
+    spend_key: Option<crate::spend::SpendKey>,
 }
 
 struct BridgeSettings {
@@ -1069,7 +1071,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     },
                     signin: gate.signin()?,
                     limits: gate.limits(),
+                    spend_key: crate::spend::SpendKey::load(gate.spend_key_file.as_deref())
+                        .context("[bridge.gate] spend_key_file")?,
                 })
+            }
+            None if file.bridge.gate.spend_key_file.is_some() => {
+                anyhow::bail!("[bridge.gate] spend_key_file needs issuer: the gate is off")
             }
             None if file.bridge.gate.signin()?.is_some() => {
                 anyhow::bail!("[bridge.gate.signin] needs [bridge.gate] issuer: the gate is off")
@@ -3310,10 +3317,15 @@ where
             println!("bridge: new withdrawals are taken until the end of {closes} (UTC)");
         }
         let window = cfg.window;
+        let spend_key = cfg.gate.as_ref().and_then(|gate| gate.spend_key.clone());
+        if spend_key.is_some() {
+            println!("bridge: the Lightning payout service may spend tokens (POST /tokens/spend)");
+        }
         fn paying<S: glass_core::ledger::SigilStore>(
             bridge: Bridge<S, NetworkProver>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
+            spend_key: Option<crate::spend::SpendKey>,
             window: glass_core::claim::withdrawal::WithdrawalWindow,
         ) -> std::io::Result<Arc<Bridge<S, NetworkProver>>> {
             let bridge = bridge.with_window(window);
@@ -3321,8 +3333,12 @@ where
                 Some(payer) => bridge.with_payer(payer)?,
                 None => bridge,
             };
-            Ok(Arc::new(match gate {
+            let bridge = match gate {
                 Some(gate) => bridge.with_gate(gate)?,
+                None => bridge,
+            };
+            Ok(Arc::new(match spend_key {
+                Some(key) => bridge.with_spend_key(key)?,
                 None => bridge,
             }))
         }
@@ -3342,6 +3358,7 @@ where
                     )?,
                     payer,
                     gate,
+                    spend_key,
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
@@ -3362,6 +3379,7 @@ where
                     )?,
                     payer,
                     gate,
+                    spend_key,
                     window,
                 )?;
                 bridge::spawn_settler(bridge.clone());

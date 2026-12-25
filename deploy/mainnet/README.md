@@ -728,8 +728,14 @@ caller bypasses the wallet or reuses a previous status.
   an address derived from that identity and the payment's note, so a
   request re-signed under another identity is refused. The service may
   re-sign the same request.
-  Lightning uses an ordinary Glass payment and no post token. Operator
-  policy must account for preconfirmation risk.
+  A Lightning payout is an ordinary Glass payment whose instructions must
+  carry a withdrawal token of the bridge's gate, or the gate does not bound
+  Lightning withdrawals. The service spends it at the bridge's internal
+  `POST /tokens/spend` ([post gate](../../API.md#post-gate)), with a spend
+  key the two share (`GLASS_BRIDGE_SPEND_KEY`), and reports
+  `token_required: true`. That route stays private: it is not in
+  `payout-routes.caddy`, and must not be added. Operator policy must account
+  for preconfirmation risk.
 
 Both providers must report `opens = "2026-12-25"` for date-based clients
 and `opens_at = "2026-12-25T08:00:00Z"` for the exact first instant.

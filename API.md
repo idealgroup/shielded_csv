@@ -538,6 +538,31 @@ few others are withdrawing.
 
 `gate.key` and `gate.json` (the handle hashes and the SHA-256 of each
 account's requests) live under `[bridge] data_dir`, which the gate requires.
+**Lightning.** `POST /tokens/spend` lets the [Lightning payout
+service](#lightning-payout-service) spend the same tokens, so one token buys
+one withdrawal whichever way it is paid. **It is internal**: it exists only
+with a spend key set (`[bridge.gate] spend_key_file`, or
+`GLASS_BRIDGE_SPEND_KEY`: at least 32 visible ASCII characters, shared with
+that service), and no public proxy should route it. The request carries
+`Authorization: Bearer <spend key>` and JSON `{ token, withdrawal }`, both hex:
+the token (146 bytes) and the Lightning withdrawal's id (16 bytes).
+
+| Answer | Meaning |
+|---|---|
+| `204` | The token is spent for that withdrawal, by this request or an earlier one: asking again after a lost answer is safe. |
+| `403` `{ "error": "token_spent", "reason" }` | Spent for another withdrawal, or by an on-chain claim. |
+| `403` `{ "error": "token_invalid", "reason" }` | Not a token of this gate's epoch. |
+| `401` | No spend key, or the wrong one. |
+| `400` | The body is not a token and a withdrawal. |
+| `500` | The spend could not be written. The bridge admits no new claim or spend until it is restarted, as after a claim it could not write. |
+
+Such spends are kept in `token-spends.jsonl` beside the claim log, one line of
+nonce and withdrawal each, synced before the answer, and `POST /tokens/check`
+and `POST /gated-claims` refuse a token in it as `token_spent`. Keep it with
+the claim log: without it, or under a bridge too old to read it, those tokens
+could be spent again on-chain. The withdrawal window is not judged here: the
+service judges a coin by when it took it.
+
 Spent token nonces are kept in `withdrawals.jsonl`, in the `claimed` record
 that admitted the coin, so no failure can spend a token without a claim or
 admit a claim without one. Deleting `gate.key` and `gate.json` when an epoch
@@ -1145,13 +1170,13 @@ bridge.
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` while payouts and refunds may be made; `503` with the reason as text while they are held: a pause (below), the wallet not yet known to be current, LND's payments not yet looked through to their end by the last completed pass, or the payout log not writable (from a failed write until restart). `/status` names the same reason as `paused`. |
-| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused? }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the largest routing fee cap the service accepts, how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, the standing request, the [withdrawal window](#bridge)'s first and last days (`[bridge] opens` and `closes`, `YYYY-MM-DD` in UTC) when they are set, and why payouts are paused when they are. A wallet makes no Lightning payment through the service outside the window or while it is paused. |
+| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused?, token_required? }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the largest routing fee cap the service accepts, how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, the standing request, the [withdrawal window](#bridge)'s first and last days (`[bridge] opens` and `closes`, `YYYY-MM-DD` in UTC) when they are set, why payouts are paused when they are, and `token_required: true` when a coin pays only with a [withdrawal token](#post-gate) in its instructions (absent otherwise). A wallet makes no Lightning payment through the service outside the window or while it is paused. |
 | `GET /address/{address}` | `{ address, min_msat, max_msat, metadata }`: a Lightning address's terms from its LNURL-pay service (the address lower-cased; its metadata verbatim), for a wallet to check and show before it pays. `422` with the reason as text when it does not resolve; `503` while 8 lookups are already under way, so that public lookups hold up no payment. For wallets that cannot ask the service themselves: a browser reads one only when its CORS headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin` twice. |
 | `POST /fee-quote` | Send `{to, sats}` with the signed invoice amount or the total budget for an amountless destination. Returns `{fee_cap_sats}`, at most `fee_limit_sats`: the cheapest of LND's read-only graph estimates (no payment or probe is sent) to the payee and, for each of the invoice's first three route hints of at most three hops, to the hint's entry node plus the hint hops' own fees (BOLT 7 integer arithmetic), rounded up to sats once. A hint that starts at the service's own node costs only its later hops' fees, as the node pays itself none. A payee reached only by a private channel is not in the public graph, so its invoice's route hints are the only way to price it. `422` with the reason when no candidate has a route or the recipient amount would fall outside the payout limits. The wallet funds recipient amount plus the approved cap, and the payment is sent under a fee limit of that cap (at most `fee_limit_sats`). Unused reserve returns to the refund request after settlement. A coin whose instructions carry no cap is sent with no routing fee allowance: it is paid only over a route that charges none, and otherwise retried and returned. |
-| `GET /payouts/{withdrawal}` | `{ id, state, amount, destination?, invoice?, preimage?, fee_msat?, reason? }`, `Cache-Control: no-store` (on the `404` of a payout not known yet too, whose coin may arrive a moment later), by the coin that pays the withdrawal or else its first coin. `state` is `sending`, `paid` (with the invoice paid, its preimage and the routing fee in millisatoshis), `refunding` (once the coin can go back: credited, and due back, or its refund being made), `refunded` (its coin handed to the courier), `lost` (the payment to the service never landed) or `kept` (it cannot be returned: the operator's). A coin due back while still pending stays `sending`, its `reason` saying it goes back once the payment to the service lands: it may yet never land, and be `lost`, so its payer is not told it is coming back before it can. `reason` is why the coin is being returned or the last attempt failed, while it is not paid. `404` until a coin under the withdrawal arrives. |
+| `GET /payouts/{withdrawal}` | `{ id, state, amount, destination?, invoice?, preimage?, fee_msat?, reason? }`, `Cache-Control: no-store` (on the `404` of a payout not known yet too, whose coin may arrive a moment later), by the coin that pays the withdrawal or else its first coin. With `?refund=<address>`, the hex address a coin's refund request pays, only coins that go back there are looked at, and the answer names it as `refund`: a withdrawal whose coin was returned can be tried again with another coin, and each has a refund address of its own. `state` is `sending`, `paid` (with the invoice paid, its preimage and the routing fee in millisatoshis), `refunding` (once the coin can go back: credited, and due back, or its refund being made), `refunded` (its coin handed to the courier), `lost` (the payment to the service never landed) or `kept` (it cannot be returned: the operator's). A coin due back while still pending stays `sending`, its `reason` saying it goes back once the payment to the service lands: it may yet never land, and be `lost`, so its payer is not told it is coming back before it can. `reason` is why the coin is being returned or the last attempt failed, while it is not paid. `404` until a coin under the withdrawal arrives. |
 
 **Instructions.** A coin's note is JSON `{ withdrawal, to, fee_cap_sats?, amount, network,
-refund, metadata_hash?, salt }` (`glass_wallet::lightning::Instructions`):
+refund, metadata_hash?, salt, token? }` (`glass_wallet::lightning::Instructions`):
 `withdrawal` 16 random bytes in hex, chosen by the wallet, which names the
 payout (the bytes, in whatever letter case: the service keeps and answers the
 id in lower case, and finds it by either spelling); `to` a Lightning address (lower-cased) or a canonical BOLT11 invoice;
@@ -1165,9 +1190,35 @@ SHA-256 in hex of its LNURL-pay metadata as the payer took it, which keeps the
 note small whatever the metadata holds; and `salt`, 32 random bytes in hex,
 chosen by the wallet with the withdrawal and sent again on every retry of it,
 so the note, and the address it derives, cannot be guessed from the rest
-however few destinations it could name. Instructions without a salt are not
+however few destinations it could name; and, where `/status` says
+`token_required`, `token`, a [withdrawal token](#post-gate) in hex. Instructions without a salt are not
 read. The status of a withdrawal names its destination, so its id is the
 only thing that reads it.
+
+**Withdrawal tokens.** With `[lightning] bridge` set, the gated bridge's
+internal URL (`https`, or `http` on a loopback address), and that bridge's
+spend key (`[lightning] spend_key_file` or `GLASS_BRIDGE_SPEND_KEY`; without
+one the service does not start), a coin pays only with a token of the
+bridge's gate, which the service spends there for the coin's withdrawal
+(`POST /tokens/spend`, [Post gate](#post-gate)) before it decides the coin. A
+coin with no token, or one the bridge refuses as spent or not its own, is
+returned with that reason. A coin that would go back for any other reason
+(its amount, the day's cap, the window) spends no token. While the bridge
+does not answer, a coin with a token stays undecided, asked about again on
+every pull, and its status is `404`; it is neither paid nor returned until
+the bridge answers, judged by the window at the time it was taken in. The
+bridge answers a second spend for the same withdrawal as the first, so a stop
+between the spend and the log's record of the coin costs nothing. A token
+stays spent whatever becomes of the coin after it: if Lightning fails and the
+coin goes back, if its sigil never lands, or if the day's cap fills while the
+bridge is being asked. It is spent for that withdrawal, though, and a
+withdrawal whose coins were all returned unpaid can be paid by a later coin:
+one with the same id and token, and any destination, amount and cap. An id is
+still paid at most once: while a coin of it is paid, being paid, of an attempt
+whose outcome is not known, or due back and not yet being returned, any other
+is returned (`another coin was paid for this withdrawal`). Without `[lightning] bridge` no token is asked for,
+and the service pays withdrawals a gated bridge's tokens do not bound: it
+warns so at startup when its config also has `[bridge.gate] issuer`.
 
 **Bound coins.** The standing request carries the service wallet's account
 identity (record 15, [payment requests](docs/protocol.md#payment-requests)),

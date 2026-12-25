@@ -339,6 +339,13 @@ data_dir = ".data/bridge"
 #daily_sats = 500000
 # Seconds a failing Lightning payment is retried before the coins are paid back
 #retry_secs = 600
+# With a gated bridge ([bridge.gate]): its internal URL, https or loopback
+# http. A coin then pays only with a withdrawal token, which the service
+# spends there. Unset, no token is asked for, and the gate does not bound
+# Lightning withdrawals.
+#bridge = "http://127.0.0.1:8150"
+# The bridge's spend key, as in [bridge.gate]; or set GLASS_BRIDGE_SPEND_KEY
+#spend_key_file = "/path/to/spend.key"
 # The LND node that pays: HTTPS except on loopback (e.g. an SSH tunnel). Keep
 # LND's identity AND payment database: recovery looks a payment up by its
 # hash, so deleting payment history is unsafe.
@@ -378,6 +385,10 @@ data_dir = ".data/bridge"
 # accounts are held for review until `glass node --config <file> gate resume`.
 #max_per_10_minutes = 30
 #max_per_hour = 100
+# File holding the key the Lightning payout service spends tokens with, at
+# least 32 characters (openssl rand -hex 32); or set GLASS_BRIDGE_SPEND_KEY.
+# It turns on POST /tokens/spend, which no public proxy should route.
+#spend_key_file = "/path/to/spend.key"
 
 # The sign-in service: with both set, tokens need a pass it signed for the
 # wallet's X or GitHub account, and one account earns one batch per epoch.

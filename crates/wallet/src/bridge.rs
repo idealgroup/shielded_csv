@@ -209,15 +209,21 @@ struct WireRefusal {
 /// taken for one: a token passed over as spent would be lost to the wallet
 /// though the bridge would still take it.
 fn refused_for_token(response: Response) -> Result<Vec<u8>, ClientError> {
-    if response.status == 403
-        && let Ok(refusal) = serde_json::from_slice::<WireRefusal>(&response.body)
-        && TOKEN_REFUSALS.contains(&refusal.error.as_str())
-    {
+    if let Some(refusal) = token_refusal(&response) {
         return Err(ClientError::Token(crate::rpc::service_text(
             &refusal.reason,
         )));
     }
     body(response)
+}
+
+/// The bridge's own refusal for the withdrawal token in `response`, if it is
+/// one ([`refused_for_token`]).
+fn token_refusal(response: &Response) -> Option<WireRefusal> {
+    (response.status == 403)
+        .then(|| serde_json::from_slice::<WireRefusal>(&response.body).ok())
+        .flatten()
+        .filter(|refusal| TOKEN_REFUSALS.contains(&refusal.error.as_str()))
 }
 
 fn digest(s: &str) -> Result<Digest, ClientError> {
@@ -458,8 +464,25 @@ impl BridgeClient {
     /// (`POST /tokens/check`): `Ok` if so, [`ClientError::Token`] with the
     /// bridge's reason if not. The answer reserves nothing.
     pub async fn check_token(&self, token: &[u8]) -> Result<(), ClientError> {
-        let response = self
-            .http
+        refused_for_token(self.token_check(token).await?).map(|_| ())
+    }
+
+    /// [`Self::check_token`] for a token the Lightning payout service may
+    /// have spent for the withdrawal it is to be used for again
+    /// ([`crate::Wallet::returned_lightning_token`]): that the bridge calls
+    /// it spent is no refusal. It does not say what for, so one spent for
+    /// something else passes too; the service's own spend finds that out,
+    /// and returns the coin.
+    pub async fn check_returned_token(&self, token: &[u8]) -> Result<(), ClientError> {
+        let response = self.token_check(token).await?;
+        if token_refusal(&response).is_some_and(|refusal| refusal.error == "token_spent") {
+            return Ok(());
+        }
+        refused_for_token(response).map(|_| ())
+    }
+
+    async fn token_check(&self, token: &[u8]) -> Result<Response, TransportError> {
+        self.http
             .transport()
             .post(
                 &self.http.url("tokens/check"),
@@ -467,8 +490,7 @@ impl BridgeClient {
                 token.to_vec(),
                 MAX_RESPONSE_BYTES,
             )
-            .await?;
-        refused_for_token(response).map(|_| ())
+            .await
     }
 
     /// Submit `claim`. The bridge verifies it and answers with its

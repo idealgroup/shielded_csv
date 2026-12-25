@@ -2183,6 +2183,18 @@ pub async fn pay_lightning(
     timeout: u64,
     intent: Option<&str>,
 ) -> anyhow::Result<glass_wallet::LightningPayment> {
+    pay_lightning_with_token(wallet, to, amount, timeout, None, intent).await
+}
+
+/// [`pay_lightning`], with the withdrawal token a gated service needs.
+async fn pay_lightning_with_token(
+    wallet: &mut WalletService<NetworkProver>,
+    to: &str,
+    amount: u64,
+    timeout: u64,
+    token: Option<Vec<u8>>,
+    intent: Option<&str>,
+) -> anyhow::Result<glass_wallet::LightningPayment> {
     let cost = lightning_cost(wallet, to, amount, intent).await?;
     // A retry answered with a payment already made shows that payment's
     // terms below, not what it is about to pay.
@@ -2205,10 +2217,11 @@ pub async fn pay_lightning(
         );
     }
     let payment = wallet
-        .pay_lightning_with_cap(
+        .pay_lightning_with_token(
             to,
             Value(cost.recipient),
             cost.fee_cap_sats,
+            token,
             None,
             intent,
             Duration::from_secs(timeout),
@@ -2223,7 +2236,10 @@ pub async fn pay_lightning(
         payment.to.text(),
         payment.payment.map_or("?".into(), |id| id.to_string())
     );
-    println!("  withdrawal:  {}", payment.payout);
+    println!(
+        "  withdrawal:  {}",
+        wallet.wallet().lightning_withdrawal(&payment.payout)
+    );
     println!("  fee cap:     {} sats", payment.fee_cap_sats);
     let handed_over = payment.payment.is_some_and(|id| {
         wallet
@@ -2271,7 +2287,7 @@ async fn withdraw(
     let lightning = invoice.to_ascii_lowercase().starts_with("ln")
         || (invoice.contains('@') && !invoice.contains(char::is_whitespace));
     if lightning {
-        return pay_lightning(wallet, invoice, amount, timeout, intent)
+        return pay_lightning_with_token(wallet, invoice, amount, timeout, token, intent)
             .await
             .map(|_| ());
     }

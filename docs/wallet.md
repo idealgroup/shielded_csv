@@ -4518,6 +4518,41 @@ and optionally an intent, the caller's name for the payment:
    recipient, so serving the same request at a new URL does not move the
    payment there. An unnamed unpaid record can be discarded.
 
+Where the service's terms say `token_required`, the payment needs a
+withdrawal token of the bridge's gate, the same tokens an on-chain withdrawal
+takes ([withdrawals](#withdrawals)): `WalletService::pay_lightning_with_token`,
+and `withdraw --token` in the CLI. Without one it fails as
+`Error::TokenRequired`, before anything is made. The wallet asks the bridge
+whether it would take the token (`POST /tokens/check`) before it records the
+payment, since a coin sent with a refused one only comes back
+(`Error::TokenRefused`); the yes reserves nothing. The token is saved with the
+payment's record and goes in its instructions, so a retry under the intent
+sends the same token with the same withdrawal id, whatever token it is given;
+the one given replaces it only if the bridge no longer takes it and no coin is
+made. `Wallet::used_withdrawal_token` counts it from the record on, and the
+wallet gives it to no other withdrawal, on-chain or Lightning; dropping a
+payment never made frees it. It stays counted as used when the service
+returns the coin, though the service spends no token for a coin it refuses on
+other grounds: the wallet is not told which it was. The keyfile holds it
+among the notes, under a hash of the withdrawal id no coin has, so its format
+is unchanged and a keyfile saved before there were such tokens opens as it
+is. A service that requires none is sent none.
+
+A payment that failed and came back does not cost the account its withdrawal.
+The bridge has the token spent for that payment's withdrawal id, and spends
+it again for that id alone. So once every payment with the token is
+`Refunded` (`Wallet::returned_lightning_token`), a new one may take it, to any
+destination, amount and fee cap, and goes under the first one's withdrawal id
+(`Wallet::lightning_withdrawal`, kept among the notes like the token) with a
+refund address and record of its own. The service pays an id at most once, so
+however often it is tried again one attempt is paid. A token whose payment was
+paid, or is recorded, sending, coming back, lost or kept, is refused. For such
+a retry the bridge's answer that the token is spent is passed over, since it
+does not say for what; a token in truth spent for something else gets the coin
+returned. The token is good for Lightning only: the bridge refuses it on-chain,
+and so does the wallet, even where the service returned the coin before it
+spent the token, which the wallet is not told.
+
 From there the wallet may close. The service pays Lightning as soon as it
 holds the coin preconfirmed, which is seconds after the payment, so a
 pasted invoice practically never expires and an address never does: it is
@@ -4540,7 +4575,9 @@ refused once (`PaymentInterrupted`), as after any `pay`; its record reads
 
 `WalletService::refresh_lightning` asks where each payment not yet paid or
 paid back stands (`GET /payouts/{id}`), at the service it was made through
-(`LightningPayment::service`), and keeps it:
+(`LightningPayment::service`), and keeps it. One with a withdrawal token is
+asked about by its refund address too, and an answer that is not of that coin
+is not taken: an earlier coin under the same id reads `refunded`. The states:
 `Sending`, `Paid`, `Refunding`, `Refunded`, `Lost` or `Kept`, with the
 service's reason (why the last attempt failed, the coins are coming back, or
 the coin is kept). `Lost` is the service's `lost`: its wallet dropped the coin
@@ -4674,7 +4711,7 @@ balance; a payer who discloses its payout note discloses the instructions in
 it.
 
 The CLI pays Lightning with `wallet withdraw --to <address or invoice>
---amount <sats> [--intent <name>]`, taking whatever details the address
+--amount <sats> [--intent <name>] [--token <hex>]`, taking whatever details the address
 gives. It asks the service for a fee quote first, with the signed amount of
 an invoice that names one, which must be `--amount`, and `--amount` itself
 otherwise: a fixed invoice's payee receives its amount and the cap is added

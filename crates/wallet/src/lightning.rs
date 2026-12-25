@@ -49,6 +49,10 @@ pub struct PayoutTerms {
     pub opens: Option<String>,
     #[serde(default)]
     pub closes: Option<String>,
+    /// The service pays a coin only with a withdrawal token of the bridge's
+    /// gate in its instructions ([`Instructions::token`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_required: bool,
 }
 
 impl PayoutTerms {
@@ -111,7 +115,9 @@ pub const MAX_INVOICE_CHARS: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instructions {
     /// The withdrawal this coin pays: 16 random bytes in hex, chosen by the
-    /// wallet. The service pays one coin under it; any other is returned.
+    /// wallet. The service pays one coin under it, and returns any other;
+    /// once one was returned unpaid, a later coin may pay under it
+    /// ([`crate::Wallet::lightning_withdrawal`]).
     /// Its status is `GET /payouts/{withdrawal}`.
     pub withdrawal: String,
     /// A Lightning address (lower-cased) or a canonical BOLT11 invoice.
@@ -141,6 +147,11 @@ pub struct Instructions {
     /// be guessed from the rest, however few the destinations it could be.
     /// Required: instructions without one are not read.
     pub salt: String,
+    /// The withdrawal token (hex) the service spends at the bridge for this
+    /// withdrawal, where it requires one ([`PayoutTerms::token_required`]).
+    /// A service that knows none passes over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -195,6 +206,10 @@ pub struct PayoutStatus {
     /// ([`crate::rpc::service_text`]).
     #[serde(default, deserialize_with = "reason")]
     pub reason: Option<String>,
+    /// The refund address (hex) the status was asked for, if it was
+    /// ([`PayoutClient::payout_to`]): it is of the coin that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund: Option<String>,
 }
 
 fn reason<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -355,18 +370,37 @@ impl PayoutClient {
 
     /// Payout `id`; `None` if the service holds none.
     pub async fn payout(&self, id: &str) -> Result<Option<PayoutStatus>, ClientError> {
+        self.payout_to(id, None).await
+    }
+
+    /// Payout `id` as it stands for the coin that goes back to the address
+    /// `refund` (hex): several coins can have been paid under one id, each
+    /// after the last was returned, and each names a refund address of its
+    /// own. An answer that does not say it is of that coin is refused
+    /// ([`ClientError::Malformed`]): the last one's `refunded` would settle
+    /// a payment still under way.
+    pub async fn payout_to(
+        &self,
+        id: &str,
+        refund: Option<&str>,
+    ) -> Result<Option<PayoutStatus>, ClientError> {
+        let query = refund.map_or(String::new(), |r| format!("?refund={}", segment(r)));
         let response = self
             .http
             .transport()
             .get(
-                &self.http.url(&format!("payouts/{}", segment(id))),
+                &self.http.url(&format!("payouts/{}{query}", segment(id))),
                 MAX_RESPONSE_BYTES,
             )
             .await?;
         if response.status == 404 {
             return Ok(None);
         }
-        json(response).map(Some)
+        let status: PayoutStatus = json(response)?;
+        if refund.is_some() && status.refund.as_deref() != refund {
+            return Err(ClientError::Malformed);
+        }
+        Ok(Some(status))
     }
 }
 

@@ -188,7 +188,9 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   sealed with the coin as its note; once the service
   holds the coin preconfirmed it pays the BOLT11 invoice, or a fresh invoice from a Lightning
   address (`crates/node/src/lnurl.rs`, under SSRF limits), and returns the coin to the wallet's
-  refund request if Lightning keeps failing. Each step is logged before it takes effect, and a
+  refund request if Lightning keeps failing. With `[lightning] bridge` a coin pays only with a
+  withdrawal token, spent at the bridge's internal `POST /tokens/spend` (`crates/node/src/spend.rs`),
+  so one token is one withdrawal whichever way it is paid. Each step is logged before it takes effect, and a
   payment is looked up by its hash after a lost answer or a restart, never sent twice
   ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
   both sides is `glass_core::lightning`, which commits to nothing on the ledger.

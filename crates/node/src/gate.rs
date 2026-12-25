@@ -969,7 +969,7 @@ impl Gate {
     }
 
     /// The nonce of `token`, if it is a token of this gate's epoch. Whether
-    /// the nonce is spent is the bridge's claim log's to say.
+    /// the nonce is spent is the bridge's to say.
     pub async fn verify(&self, token: &[u8]) -> Option<[u8; 32]> {
         if token.len() != TOKEN_LEN {
             return None;
@@ -1053,6 +1053,23 @@ pub fn post_text(html: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+impl Gate {
+    /// A fresh token of this gate, issued to no account: for tests of what
+    /// becomes of tokens once issued.
+    pub(crate) async fn mint(&self) -> Vec<u8> {
+        let challenge = challenge(&self.config.issuer, &self.config.epoch);
+        let (request, state) =
+            TokenRequest::<Suite>::new(self.key.0.get_public_key(), &challenge).unwrap();
+        let response = Server::<Suite>::new()
+            .issue_token_response(&self.key, request)
+            .await
+            .unwrap();
+        let token: PrivateToken<Suite> = response.issue_token(&state).unwrap();
+        token.tls_serialize_detached().unwrap()
+    }
 }
 
 #[cfg(test)]
