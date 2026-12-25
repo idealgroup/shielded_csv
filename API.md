@@ -440,10 +440,10 @@ own clock; the bridge decides by its own clock and its own ledger.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, opens?, closes?, closed_at?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, the [withdrawal window](#bridge)'s first and last days (`YYYY-MM-DD`, UTC) when they are set and, on the in-memory backend, its closing ledger point (`closed_at`, a ledger block ordinal) once the close is resolved, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
+| `GET /status` | `{ bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, opens?, closes?, closed_at?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require, signin? }` when it has one (`signin`, present when tokens need a [sign-in](#sign-in), is `{ issuer, post }`: the sign-in service's URL, and whether an X account must make the post too; a GitHub account never does), the [withdrawal window](#bridge)'s first and last days (`YYYY-MM-DD`, UTC) when they are set and, on the in-memory backend, its closing ledger point (`closed_at`, a ledger block ordinal) once the close is resolved, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
 | `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (a repeat of an acknowledged claim, or any claim for a recorded payout, returning the stored acknowledgement and outcome without judging it again, another write or a payout; a repeat of an expired or rejected claim is refused with `422`), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim; and, for a coin the bridge holds no claim for, a claim before the withdrawal window opens, or after its deadline for a coin not published by it (or a pending coin whose publication is not found yet), and the same deadline for the replacements of a claim first admitted after it. `503` for a coin the bridge holds no claim for, after the deadline while the close is not resolved or the coin's publication is not yet dated here: whether it was published by the deadline cannot be told yet, so it is neither admitted nor refused, to be claimed again. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` with JSON `{ "error": word, "reason": text }` when the token is not this epoch's (`token_invalid`) or is spent (`token_spent`), and on `POST /claims` when a new coin comes with none (`token_required`): a status of its own, so a wallet knows the claim may be made again with another token, and a word, since a proxy, CDN or firewall in front of the bridge answers `403` too, which says nothing of the token. A wallet takes only a `403` with one of these words for a refusal of its token; any other `403` is an ordinary failure, after which the claim is made again with the token it has (see [refusals for the token](#refusals-for-the-token)). A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
-| `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests, or the day is outside the withdrawal window and the requests are not the account's batch on record (requests no account has on record are refused before the post is looked up; the account's own are signed again, as at any time, so a restored wallet recovers its tokens after the close); `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
+| `POST /tokens` | JSON `{ post?, pass?, secret, requests }`: the address of a post on X, the [sign-in pass](#sign-in), the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `post` is needed on a gate without sign-in, and with it for a pass of an X account while `signin.post` is true; `pass` on a gate with sign-in; each is ignored where it is not needed. `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests, or the day is outside the withdrawal window and the requests are not the account's batch on record (requests no account has on record are refused before the post is looked up; the account's own are signed again, as at any time, so a restored wallet recovers its tokens after the close); `422`, or `400` for `pass_malformed`, with `word: reason` as text when the pass or its account is refused, the word one of [these](#refusals-for-the-account); `503` the post could not be looked up or the issuance judged or recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with `{ "error", "reason" }` as on `POST /gated-claims` (`token_invalid`, `token_spent`) when it is not this epoch's or is spent; `422` outside the withdrawal window, when no token would admit a new coin, a recovered one included: the claim of a coin made in time is not checked here but sent with its token, and judged by its publication. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
 | `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }` with the same states as `POST /claims`. `404` unknown. See payout evidence below. |
 | `GET /payouts` | Every on-chain payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
@@ -488,7 +488,8 @@ network with a fresh data directory and keep the previous store intact.
 
 With `[bridge.gate] issuer` set a coin the bridge holds no claim for needs a
 **withdrawal token**, and a public post on X earns a batch of them
-(`crates/node/src/gate.rs`). The gate is there for publicity. It is not a
+(`crates/node/src/gate.rs`), or, with a sign-in service configured, a
+[sign-in](#sign-in) does. A post alone is there for publicity. It is not a
 defence against farming: a token carries no value, it lets a coin the wallet
 already holds be claimed. What bounds payouts is the payout key's balance and
 the policy's `min_value` and `max_value`.
@@ -541,7 +542,96 @@ Spent token nonces are kept in `withdrawals.jsonl`, in the `claimed` record
 that admitted the coin, so no failure can spend a token without a claim or
 admit a claim without one. Deleting `gate.key` and `gate.json` when an epoch
 is over leaves nothing that can be tested against a handle. A different
-`epoch` sets the old record aside.
+`epoch` sets the old record aside. With sign-in or a rate limit there are
+[more files](#review-and-the-rate-brake), to be deleted with them.
+
+#### Sign-in
+
+With `[bridge.gate.signin]` `issuer` and `key` set, `POST /tokens` needs a
+**sign-in pass**: a sign-in service's signed word that the wallet's owner
+signed in with an X or GitHub account. The service checks the sign-in and
+applies its own account rules; the bridge checks only the pass. So the gate
+is as good as the service's checks and the secrecy of its key, no better, and
+all of this is unaudited software for test funds only.
+
+A pass is `hex(σ ‖ body)`: a 64-byte BIP340 signature by `key` (x-only, 32
+bytes) over the tagged hash `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ body)`, `tag`
+the string `scsv/withdrawal-pass`, and then the body, at most 4096 bytes of
+UTF-8 JSON, an object with exactly these fields (`crates/node/src/pass.rs`,
+which signs and verifies it and has a fixed test vector):
+
+| Field | |
+| --- | --- |
+| `issuer` | The sign-in service's URL, equal to `[bridge.gate.signin] issuer`. |
+| `audience` | The gate's `issuer`. |
+| `epoch` | The gate's `epoch`. |
+| `provider` | `"x"` or `"github"`. |
+| `account` | 32 bytes as 64 lower-case hex digits: a hash of the provider and the account's permanent ID under a key only the service has, the same at every sign-in. |
+| `handle` | The account's handle or login, lower case: 1 to 39 of `a-z0-9_-`. |
+| `code` | The wallet's post code, which binds the pass to the wallet with its secret. |
+| `expires` | Unix seconds; the pass is refused from then on. About ten minutes after the sign-in. |
+| `hold` | The names of the service's rules that flagged the account, at most 16, each 1 to 32 of `a-z0-9_-`; `[]` when none did. |
+
+The signature is checked over the body's bytes as received, before they are
+parsed. The batch is filed in `gate.json` under `account` instead of a handle
+hash: one account has one batch per epoch, and the same requests are signed
+again whenever they come with a valid pass. An X account must still make the
+post, whose author must be `handle`, unless `[bridge.gate] post = false`; a
+GitHub account makes none, and its pass alone earns the tokens. An epoch run
+without sign-in has its record by handle and not by account, so turning
+sign-in on or off within an epoch lets an account that has its batch earn
+another: start a new `epoch` with it.
+
+#### Review and the rate brake
+
+An account whose pass has a non-empty `hold` is issued nothing: it is listed
+for the operator and answered `account_held` until released. A batch already
+on record is signed again whatever the pass says.
+
+`[bridge.gate] max_per_10_minutes` and `max_per_hour` cap the new batches
+issued over all accounts, on a gate with or without sign-in. The batch that
+would be one more trips the brake, which stays tripped over restarts: every
+account that would be issued a new batch is held instead, under the rule
+`rate`. Batches of released accounts do not count, so releasing many does not
+trip it. The operator, on the bridge's host, as its user and while it runs:
+
+```sh
+glass node --config glass_coins.toml gate held [--all]
+glass node --config glass_coins.toml gate release <account>...
+glass node --config glass_coins.toml gate reject <account>...
+glass node --config glass_coins.toml gate resume
+```
+
+`held` prints one tab-separated line for each account not yet decided (all of
+them with `--all`): account, provider, handle, rules, when it was first held
+(Unix seconds), the SHA-256 of its requests, and the decision. A released
+account is issued its batch the next time it asks with a valid pass, flagged
+or not and brake or not; a rejected one is refused, its batch on record
+included, for the rest of the epoch or until released. `resume` lets the
+brake go and starts its count afresh; accounts held meanwhile stay held until
+released.
+
+Three more files are kept beside `gate.json` (`crates/node/src/gate_review.rs`):
+`gate-held.json` (the held accounts, **with their handles in clear**) and
+`gate-brake.json` (the times of the last hour's batches and the number of
+trips), written by the bridge, and `gate-decisions.json`, written by the
+commands and read by the bridge at each decision. If it cannot be read,
+nothing is issued (`503`).
+
+#### Refusals for the account
+
+`POST /tokens` answers these as text, `word: reason`: the word is fixed, the
+reason a line for people. Its other refusals are a reason alone.
+
+| Word | Status | |
+| --- | --- | --- |
+| `pass_required` | `422` | The gate has a sign-in service and no pass came: sign in. |
+| `pass_malformed` | `400` | Not a pass, or a field outside its limits. |
+| `pass_expired` | `422` | Sign in again. |
+| `pass_invalid` | `422` | Not signed by the service's key, or for another service, bridge, epoch or wallet; the reason says which. |
+| `author_mismatch` | `422` | The post is not by the account that signed in. |
+| `account_held` | `422` | Held for the operator's review: try again later. |
+| `account_rejected` | `422` | The operator refused the account. |
 
 ### Refusals for the token
 

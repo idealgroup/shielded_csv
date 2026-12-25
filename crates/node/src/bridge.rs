@@ -67,8 +67,10 @@
 //!   `{ error, reason }` is a claim refused for its token: missing
 //!   (`token_required`), not this epoch's (`token_invalid`), or spent
 //!   (`token_spent`).
-//! - `POST /tokens` — the withdrawal tokens a post on X earns (JSON
-//!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate;
+//! - `POST /tokens` — the withdrawal tokens a post on X or a sign-in earns
+//!   (JSON `{ post?, pass?, secret, requests }` to `{ responses }`); `404`
+//!   without a gate; a refusal for the sign-in pass or its account opens
+//!   with a word ([`IssueError::word`]);
 //!   outside the withdrawal window `422` for a new batch, while a batch on
 //!   record is signed again, so a restored wallet recovers its tokens.
 //! - `POST /tokens/check` — whether a withdrawal token would admit a new
@@ -103,7 +105,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::gate::{Gate, IssueError, TOKEN_LEN};
+use crate::gate::{Gate, IssueError, TOKEN_LEN, TokenClaim};
+use crate::pass::PassError;
 use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex};
@@ -2359,12 +2362,28 @@ struct GateResponse {
     tokens: usize,
     /// Text a post must contain besides the wallet's code.
     require: Vec<String>,
+    /// The sign-in service whose pass `POST /tokens` needs, when it needs
+    /// one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signin: Option<SigninResponse>,
+}
+
+#[derive(Serialize)]
+struct SigninResponse {
+    /// The service's public URL.
+    issuer: String,
+    /// Whether an X account must also make the post; a GitHub account never
+    /// does.
+    post: bool,
 }
 
 #[derive(Deserialize)]
 struct TokensRequest {
-    /// The post's address on X.
-    post: String,
+    /// The post's address on X, where the gate wants a post.
+    post: Option<String>,
+    /// The sign-in pass ([`crate::pass`]), where the gate has a sign-in
+    /// service.
+    pass: Option<String>,
     /// The post secret, hex: what the post's code derives from.
     secret: String,
     /// The token requests, hex, one after another.
@@ -2649,6 +2668,10 @@ where
             key: hex::encode(gate.public_key()),
             tokens: gate.config().tokens,
             require: gate.config().require.clone(),
+            signin: gate.signin().map(|signin| SigninResponse {
+                issuer: signin.issuer.clone(),
+                post: signin.post,
+            }),
         }),
         opens: bridge.window.opens(),
         closes: bridge.window.closes(),
@@ -2729,12 +2752,14 @@ fn refusal(status: StatusCode, e: SubmitError) -> Response {
     }
 }
 
-/// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
-/// is counted against the request's [`Caller`]. Outside the withdrawal
+/// `POST /tokens`: the withdrawal tokens a post or a sign-in earns. A lookup
+/// of the post is counted against the request's [`Caller`]. Outside the withdrawal
 /// window no new batch is issued (`422`, the window's reason), but a batch
 /// the gate has on record is signed again as at any time: a restored wallet
 /// gets back the tokens for coins it made in time, whose claims are judged
-/// by their publication, not by the window ([`Bridge::submit_with`]).
+/// by their publication, not by the window ([`Bridge::submit_with`]). A
+/// refusal for the sign-in pass or its account is `word: reason`
+/// ([`IssueError::word`]), under the statuses whose text wallets show.
 async fn tokens<S, P>(
     State(bridge): State<SharedBridge<S, P>>,
     caller: Caller,
@@ -2757,8 +2782,14 @@ where
         return (StatusCode::BAD_REQUEST, "malformed secret or requests").into_response();
     };
     let fresh = shut.is_none();
+    let claim = TokenClaim {
+        post: request.post.as_deref(),
+        pass: request.pass.as_deref(),
+        secret: &secret,
+        requests: &requests,
+    };
     match gate
-        .issue(caller, &request.post, &secret, &requests, fresh)
+        .issue_tokens(caller, claim, fresh, (bridge.clock)())
         .await
     {
         Ok(responses) => Json(TokensResponse {
@@ -2778,7 +2809,17 @@ where
             let shut = shut.map_or_else(|| IssueError::Shut.to_string(), |shut| shut.to_string());
             (StatusCode::UNPROCESSABLE_ENTITY, shut).into_response()
         }
-        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        Err(e) => {
+            let status = match e {
+                IssueError::Pass(PassError::Malformed) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let text = match e.word() {
+                Some(word) => format!("{word}: {e}"),
+                None => e.to_string(),
+            };
+            (status, text).into_response()
+        }
     }
 }
 

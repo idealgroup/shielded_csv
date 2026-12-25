@@ -327,7 +327,8 @@ pub struct BridgeSection {
     pub payout_secret: Option<String>,
     /// The post gate ([`crate::gate`]): with its `issuer` set, a coin the
     /// bridge holds no claim for is admitted only with a withdrawal token,
-    /// and tokens are issued for a public post on X. Needs `data_dir`.
+    /// and tokens are issued for a public post on X, a sign-in, or both.
+    /// Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
 }
@@ -378,6 +379,67 @@ pub struct GateSection {
     pub require: Vec<String>,
     /// The oEmbed endpoint posts are looked up at; default X's.
     pub oembed: Option<String>,
+    /// With a sign-in service, whether an X account must also make the post;
+    /// default true. A GitHub account never makes one. Without a sign-in
+    /// service the post is all there is, and false is refused.
+    pub post: Option<bool>,
+    /// The most new batches of tokens issued in any ten minutes, over all
+    /// accounts, before the brake trips and new accounts are held for review
+    /// until `glass node gate resume`; no limit when unset.
+    pub max_per_10_minutes: Option<usize>,
+    /// The same, in any hour.
+    pub max_per_hour: Option<usize>,
+    /// The sign-in service whose passes tokens are issued for.
+    #[serde(default)]
+    pub signin: SigninSection,
+}
+
+impl GateSection {
+    /// The sign-in service set, if one is: `issuer` and `key` go together.
+    pub fn signin(&self) -> anyhow::Result<Option<crate::gate::Signin>> {
+        let post = self.post.unwrap_or(true);
+        let (issuer, key) = match (&self.signin.issuer, &self.signin.key) {
+            (Some(issuer), Some(key)) => (issuer, key),
+            (None, None) if post => return Ok(None),
+            (None, None) => anyhow::bail!(
+                "[bridge.gate] post = false needs [bridge.gate.signin]: nothing else would earn \
+                 tokens"
+            ),
+            _ => anyhow::bail!("[bridge.gate.signin] needs both issuer and key"),
+        };
+        let key = hex::decode(key)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .and_then(|bytes| glass_core::resource::id::PublicKey::from_bytes(bytes).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[bridge.gate.signin] key must be an x-only public key: 32 bytes of hex"
+                )
+            })?;
+        Ok(Some(crate::gate::Signin {
+            issuer: issuer.clone(),
+            key,
+            post,
+        }))
+    }
+
+    pub fn limits(&self) -> crate::gate::Limits {
+        crate::gate::Limits {
+            per_10_minutes: self.max_per_10_minutes,
+            per_hour: self.max_per_hour,
+        }
+    }
+}
+
+/// `[bridge.gate.signin]`: the sign-in service whose passes
+/// ([`crate::pass`]) the gate issues tokens for.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigninSection {
+    /// The service's public URL, as its passes name it.
+    pub issuer: Option<String>,
+    /// The public key it signs passes with: x-only, 32 bytes of hex.
+    pub key: Option<String>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -927,6 +989,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_gates_sign_in_service_is_named_whole_or_not_at_all() {
+        let gate = |toml: &str| toml::from_str::<GateSection>(toml).unwrap().signin();
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        assert!(gate("").unwrap().is_none());
+        let service = format!("[signin]\nissuer = \"https://s.example\"\nkey = \"{key}\"");
+        assert!(gate(&service).unwrap().unwrap().post);
+        let alone = gate(&format!("post = false\n{service}")).unwrap().unwrap();
+        assert!(!alone.post);
+        for bad in [
+            "post = false".to_owned(),
+            format!("[signin]\nkey = \"{key}\""),
+            "[signin]\nissuer = \"https://s.example\"".to_owned(),
+            service.replace(key, "ab"),
+        ] {
+            assert!(gate(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// The staging site's config (`deploy/staging/glass_coins.toml`), which
     /// every push to main is deployed with: it parses, so an option main
     /// renames or removes fails here and not at the deploy, and it carries
@@ -1106,6 +1187,10 @@ mod tests {
         assert!(full.bridge.gate.tokens.is_some());
         assert!(!full.bridge.gate.require.is_empty());
         assert!(full.bridge.gate.oembed.is_some());
+        assert!(full.bridge.gate.post.is_some());
+        assert!(full.bridge.gate.signin().unwrap().is_some());
+        assert!(full.bridge.gate.max_per_10_minutes.is_some());
+        assert!(full.bridge.gate.max_per_hour.is_some());
         assert!(full.lightning.addr.is_some());
         assert!(full.lightning.lnd.endpoint.is_some());
         assert!(full.lightning.lnd.fee_limit_sats.is_some());

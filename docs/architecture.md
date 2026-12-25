@@ -176,7 +176,11 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   The bridge pays no Lightning: that is the Lightning payout service's.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
-  ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
+  ([API](../API.md#post-gate)): a publicity gate, not a limit on value. With
+  `[bridge.gate.signin]` it is issued for a sign-in with X or GitHub instead, which a separate
+  service vouches for with a signed pass (`crates/node/src/pass.rs`), and the operator reviews
+  flagged accounts with `glass node gate` (`crates/node/src/gate_review.rs`). The gate is then
+  as good as that service's checks, and still no limit on value.
 
 - **Lightning payout** (`crates/cli/src/lightning/`, `glass lightning`) — a separate process with a Glass
   wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`, `[lightning.lnd]`).

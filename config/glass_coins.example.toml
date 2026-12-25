@@ -354,7 +354,8 @@ data_dir = ".data/bridge"
 # one public post on X that carries the wallet's code and every `require`
 # text. One account earns one batch per `epoch`; issuance is blind, so a
 # token does not say which post earned it. Needs `data_dir`, where the gate
-# keeps `gate.key` and `gate.json`: delete both when the epoch is over.
+# keeps `gate.key` and `gate*.json`: delete them all when the epoch is over.
+# With [bridge.gate.signin] below a wallet must sign in to earn the tokens.
 [bridge.gate]
 # The bridge's public URL: the name its tokens are bound to; setting it turns
 # the gate on
@@ -368,6 +369,26 @@ data_dir = ".data/bridge"
 #require = ["@ShieldedCSV"]
 # The oEmbed endpoint posts are looked up at; default https://publish.x.com/oembed
 #oembed = "https://publish.x.com/oembed"
+# With a sign-in service: whether an X account must also make the post, by
+# the handle that signed in; default true. A GitHub account never makes one.
+# Without a sign-in service false is refused.
+#post = true
+# The rate brake: the most new batches of tokens issued in any ten minutes and
+# in any hour, over all accounts; unset, no limit. One more trips it, and new
+# accounts are held for review until `glass node --config <file> gate resume`.
+#max_per_10_minutes = 30
+#max_per_hour = 100
+
+# The sign-in service: with both set, tokens need a pass it signed for the
+# wallet's X or GitHub account, and one account earns one batch per epoch.
+# A pass is only as good as the service's own checks. Accounts it flags are
+# held: `glass node --config <file> gate held`, `release <account>`,
+# `reject <account>`, while the bridge runs. Turn it on with a new `epoch`.
+[bridge.gate.signin]
+# The service's public URL, as its passes name it
+#issuer = "http://127.0.0.1:8140"
+# The public key it signs passes with: x-only, 32 bytes of hex
+#key = "37b6c7ffbfde1eb80d8e1bb0f535ae1867f3725bebf03b3e0890cb1c2bc8401f"
 
 [wallet]
 # Wallet keyfile path
