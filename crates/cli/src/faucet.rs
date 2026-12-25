@@ -816,6 +816,9 @@ pub enum Outcome {
     Expired,
     /// The provider did not sign the user in.
     Denied,
+    /// The account enrolled in an earlier campaign, and this one is for new
+    /// accounts only.
+    EnrolledBefore,
     /// The account was made on or after the faucet's cutoff date.
     Young,
     /// The account has fewer followers or posts than X's `min_followers`
@@ -840,6 +843,7 @@ impl Outcome {
             Outcome::Closed => "closed",
             Outcome::Expired => "expired",
             Outcome::Denied => "denied",
+            Outcome::EnrolledBefore => "enrolled_before",
             Outcome::Young => "young",
             Outcome::Inactive { .. } => "inactive",
             Outcome::Request => "request",
@@ -1360,6 +1364,10 @@ pub struct Faucet {
     names_origin: Option<String>,
     logins: std::sync::Mutex<Logins>,
     providers: Vec<Provider>,
+    /// Those of `providers` the campaign takes sign-ins from.
+    campaign_providers: Vec<&'static str>,
+    /// Whether an account the earlier campaign enrolled is turned away.
+    new_accounts_only: bool,
     /// How sign-ins at `providers` have ended since the faucet started.
     sign_ins: SignIns,
     /// The day an account must have been made before to sign in, and that
@@ -1613,6 +1621,7 @@ struct WelcomeBody {
 struct StatusBody {
     amount: u64,
     balance: u64,
+    /// The logins the campaign takes sign-ins from.
     providers: Vec<&'static str>,
     /// The name this faucet's tokens are issued under.
     issuer: String,
@@ -1782,6 +1791,8 @@ enum Gate {
     Inactive,
     /// Turned away as `young`.
     Young,
+    /// Turned away as `enrolled_before`.
+    EnrolledBefore,
 }
 
 /// Sign-ins counted in the buckets of one [`Scale`]; serialized as
@@ -1815,8 +1826,9 @@ impl Serialize for Tally {
 /// [`SignInCount::activity`]: for sign-ins past the gate (`passed`, also
 /// those whose enrolment record then could not be written) and turned away
 /// as `inactive`, a [`Tally`] by the name of each number the gate reads.
-/// Young sign-ins are not counted: the cutoff, not activity, turned them
-/// away. Together the two show where a minimum lies to within a bucket.
+/// Those turned away as `young` or `enrolled_before` are not counted: not
+/// activity turned them away. Together the two show where a minimum lies to
+/// within a bucket.
 #[derive(Clone, Default, Serialize)]
 struct Activity {
     passed: BTreeMap<&'static str, Tally>,
@@ -1846,7 +1858,7 @@ impl Activity {
         let tallies = match gate {
             Gate::Passed => &mut self.passed,
             Gate::Inactive => &mut self.inactive,
-            Gate::Young => return,
+            Gate::Young | Gate::EnrolledBefore => return,
         };
         for (scale, value) in numbers {
             if let (Some(value), Some(tally)) = (value, tallies.get_mut(scale.name)) {
@@ -1879,7 +1891,7 @@ struct SignInRecord {
 
 impl SignInRecord {
     /// The record as one line of `key=value` pairs: `sign-in record
-    /// provider=<name> outcome=<verified|inactive|young>
+    /// provider=<name> outcome=<verified|inactive|young|enrolled_before>
     /// new=<true|false|-> created=<YYYY-MM-DD|->`, `<number>=<count|->` for
     /// each number the gate reads, the provider's [`Seen`], then
     /// `addr=<address|-> net=<network|-> start_net=<network|->
@@ -1892,6 +1904,7 @@ impl SignInRecord {
             Gate::Passed => "verified",
             Gate::Inactive => "inactive",
             Gate::Young => "young",
+            Gate::EnrolledBefore => "enrolled_before",
         };
         let mut pairs = vec![
             ("provider", self.provider.to_owned()),
@@ -2333,8 +2346,36 @@ impl Faucet {
             "[names] signs accounts in with X: set client_id and client_secret in [faucet.x]"
         );
 
+        let campaign_providers: Vec<_> = match &section.campaign_providers {
+            Some(chosen) => {
+                let chosen: Vec<_> = chosen.iter().map(|p| p.to_string()).collect();
+                for name in &chosen {
+                    anyhow::ensure!(
+                        providers.iter().any(|p| p.name == name),
+                        "[faucet] campaign_providers names {name}, whose login is not configured \
+                         in [faucet.{name}]"
+                    );
+                }
+                anyhow::ensure!(
+                    !chosen.is_empty() || section.campaign_start.is_none(),
+                    "[faucet] campaign_providers is empty: the campaign needs a login"
+                );
+                let names = providers.iter().map(|p| p.name);
+                names
+                    .filter(|name| chosen.iter().any(|chosen| chosen == name))
+                    .collect()
+            }
+            None => providers.iter().map(|p| p.name).collect(),
+        };
+
         let data_dir = data_dir(section);
         let withdrawals = withdraw::Prepared::read(section, url, &providers, &data_dir)?;
+        let new_accounts_only = section.new_accounts_only.unwrap_or(false);
+        anyhow::ensure!(
+            !new_accounts_only || withdrawals.as_ref().is_some_and(|w| w.has_prior()),
+            "[faucet] new_accounts_only needs [faucet.withdrawals] on, with prior_records: they \
+             say who enrolled before"
+        );
         // The names service's configuration is checked, its data directory
         // against the faucet's own and every other service's, before the
         // faucet creates, locks or sets aside anything: a refused
@@ -2597,6 +2638,8 @@ impl Faucet {
             logins: Default::default(),
             sign_ins: SignIns::new(providers.iter().map(|p| (p.name, p.gate))),
             providers,
+            campaign_providers,
+            new_accounts_only,
             cutoff,
             // The token and user-info calls follow no redirect, as the
             // oauth2 crate asks of its HTTP client.
@@ -2643,6 +2686,19 @@ impl Faucet {
 
     fn provider(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// The login `name`, if the campaign takes sign-ins from it.
+    fn campaign_provider(&self, name: &str) -> Option<&Provider> {
+        self.provider(name)
+            .filter(|p| self.campaign_providers.contains(&p.name))
+    }
+
+    /// Whether the campaign is not for the account `id` of `provider`,
+    /// enrolled in the earlier one.
+    fn enrolled_before(&self, provider: &str, id: &str) -> bool {
+        let service = self.withdrawals.as_ref().filter(|_| self.new_accounts_only);
+        service.is_some_and(|service| service.enrolled_before(provider, id))
     }
 
     /// The login cookie, `Secure` when the faucet is served over https.
@@ -3104,7 +3160,10 @@ impl Faucet {
         // The campaign's activity minimums read counts from the user info:
         // without one a set minimum needs, the provider has not given what
         // the sign-in needs, so it fails and counts as failed, not verified.
+        // An account turned away for having enrolled before needs none, and
+        // GitHub is not asked for its contributions.
         let active = match &account {
+            Ok((account, _)) if self.enrolled_before(provider.name, &account.id) => Some(false),
             Ok((account, _)) => provider
                 .active(account)
                 .inspect_err(|(what, at)| {
@@ -3198,10 +3257,10 @@ impl Faucet {
     }
 
     /// The campaign's answer to a sign-in `provider` verified for
-    /// `account`: too young for the campaign's cutoff, counted as `young`;
-    /// then, past it, too
-    /// little activity for the provider's minimums (not `active`), counted
-    /// as `inactive`; or [`Self::admit`]. Nothing is put on record for an
+    /// `account`: enrolled in the earlier campaign, when this one is for new
+    /// accounts only; else too young for the campaign's cutoff, counted as
+    /// `young`; then, past it, too little activity for the provider's
+    /// minimums (not `active`), counted as `inactive`; or [`Self::admit`]. Nothing is put on record for an
     /// account turned away, and user info without a creation date the
     /// cutoff needs fails the sign-in. Every other answer is put in the
     /// sign-in record ([`Self::record_sign_in`]), with `prior`, the
@@ -3218,6 +3277,10 @@ impl Faucet {
         first: u32,
         origin: SignInOrigin,
     ) -> Outcome {
+        if self.enrolled_before(provider.name, &account.id) {
+            self.record_sign_in(provider, account, prior, Gate::EnrolledBefore, None, origin);
+            return Outcome::EnrolledBefore;
+        }
         if let Some((cutoff, _)) = &self.cutoff {
             let Some(created) = account.created else {
                 eprintln!(
@@ -3304,7 +3367,10 @@ impl Faucet {
 
     /// [`Self::admit`] on `today`. A sign-in whose requests were made in
     /// a window since ended (begun just before midnight) is for keys that
-    /// window had, and is turned away as one after a campaign's end is.
+    /// window had, and is turned away as one after a campaign's end is. With
+    /// the withdrawal sign-in on, a new enrolment is also when it first saw
+    /// the account, put on record there before the enrolment is, or the
+    /// sign-in fails.
     async fn admit_on(
         &self,
         today: u32,
@@ -3323,9 +3389,15 @@ impl Faucet {
         let nullifier = tokens::nullifier(&live.secret, provider, user);
         let allowed = self.enrolment.allowed(&campaign, today);
         let cap = self.enrolment.cap.unwrap_or(u32::MAX);
+        let seen = async {
+            if let Some(service) = &self.withdrawals {
+                service.mark_seen(provider, user, now()).await?;
+            }
+            Ok(())
+        };
         match live
             .issuer
-            .admit(&nullifier, requests, first, allowed, cap)
+            .admit_after(seen, &nullifier, requests, first, allowed, cap)
             .await
         {
             Ok(Ok(new)) => Outcome::Issued { provider, new },
@@ -4646,7 +4718,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
             && faucet.balance.load(Ordering::Relaxed) >= reserved,
         amount: faucet.amount.0,
         balance: faucet.balance.load(Ordering::Relaxed),
-        providers: faucet.providers.iter().map(|p| p.name).collect(),
+        providers: faucet.campaign_providers.clone(),
         welcome_amount: faucet.welcome_addr.map(|_| faucet.welcome_amount.0),
         welcomed: faucet.welcome_settled.load(Ordering::Relaxed),
         enrolled,
@@ -4684,7 +4756,7 @@ async fn login(
     if let Some(refused) = refuse_other_site(&headers) {
         return refused;
     }
-    let Some(provider) = faucet.provider(&provider) else {
+    let Some(provider) = faucet.campaign_provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
     let now = faucet.clock.at(now());
@@ -5312,6 +5384,9 @@ mod tests {
         for named in ["some_handle", "Some Name"] {
             assert!(!line.contains(named), "{named}");
         }
+        let gate = (Gate::EnrolledBefore, None);
+        let line = record_line(&plain_provider("x"), &x, None, gate, origin);
+        assert!(line.starts_with("sign-in record provider=x outcome=enrolled_before new=- "));
     }
 
     /// Whatever user info lacks, or has as another kind of value, is `-` in

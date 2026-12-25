@@ -16,7 +16,8 @@
 //!   and one whose counts cannot be read `failed`: unlike a campaign's, a
 //!   count that is missing never passes;
 //! - an account that is no existing user waits `wait_days` from the first
-//!   sign-in that got this far ([`FirstSeen`]);
+//!   sign-in that got this far, or from its enrolment in a campaign run
+//!   beside the service, if earlier ([`FirstSeen`]);
 //! - any other gets a pass.
 //!
 //! Every sign-in is also scored by rules ([`History::score`]), whatever its
@@ -774,6 +775,11 @@ impl Prepared {
         }))
     }
 
+    /// Whether there are records of an earlier campaign.
+    pub(super) fn has_prior(&self) -> bool {
+        self.prior.is_some()
+    }
+
     /// Open the service's own records under `data_dir`, making them at the
     /// first start.
     pub(super) async fn open(self, data_dir: &FilePath) -> anyhow::Result<Withdrawals> {
@@ -884,6 +890,12 @@ impl Withdrawals {
             "glass faucet withdrawal account",
             &[provider.as_bytes(), id.as_bytes()],
         ))
+    }
+
+    /// Whether the earlier campaign enrolled the account `id` of `provider`.
+    pub(super) fn enrolled_before(&self, provider: &str, id: &str) -> bool {
+        let prior = self.config.prior.as_ref();
+        prior.is_some_and(|prior| prior.enrolled(provider, id))
     }
 
     /// Record that the account `id` of `provider` was seen at `at` (Unix
@@ -1016,11 +1028,7 @@ impl Faucet {
         let key = service.account_key(provider.name, &account.id);
         let mut record = Record {
             provider: provider.name,
-            existing: service
-                .config
-                .prior
-                .as_ref()
-                .is_some_and(|prior| prior.enrolled(provider.name, &account.id)),
+            existing: service.enrolled_before(provider.name, &account.id),
             score: service.score(kind, &account, &key, &origin, at),
             flagged: None,
             prior: None,

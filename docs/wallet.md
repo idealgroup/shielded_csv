@@ -4847,6 +4847,26 @@ way as the campaign, with `repeat: true`. `created_before` stays the one
 fixed date. Without `campaign_repeat` (the default) there is one campaign,
 as described.
 
+**A campaign beside withdrawals.** A campaign can run while the faucet also
+signs accounts in for withdrawals (`[faucet.withdrawals]`, below), and be for
+new accounts only. `campaign_providers` names the logins it takes, by default
+every one configured: with `["x"]`, GitHub stays configured for withdrawal
+sign-ins while a campaign login with it is refused `404`, as one not
+configured is, and `/status` leaves it out of `providers`. The list may name
+only configured logins and may not be empty with a campaign. With
+`new_accounts_only = true`, which needs the withdrawal service with
+`prior_records`, an account that enrolled in that earlier campaign is turned
+away (`?faucet=enrolled_before`) and nothing is put on record. That is
+checked as soon as the provider has given the account, before its age and
+activity and before GitHub is asked for contributions. It recognises accounts, not
+people: someone who enrolled with GitHub before is new with an X account.
+Whenever the withdrawal service is on, a new enrolment also counts as when
+the account was first seen there, so its `wait_days` run from enrolling; an
+account seen earlier keeps that time. This is written out before the
+enrolment, and if it cannot be the sign-in fails and enrols nothing. An
+account already enrolled when the service was turned on is not marked by
+signing in again.
+
 **Claim tokens.** An account signs in once. The sign-in pays nothing: it
 enrols the account for the rest of the campaign and entitles one wallet to
 its claim tokens, and a claim is a token redeemed with a payment request and
@@ -5209,9 +5229,9 @@ counts are kept nowhere but in the sign-in record.
 **Sign-in record.** So that an operator can tell a farm from real users,
 block the network it comes from and see how many past sign-ins a stricter
 gate would have refused, every campaign sign-in the provider
-verified and the gate answered (past it, or turned away as `inactive` or
-`young`) is logged as one line, `faucet: sign-in record provider=<github|x>
-outcome=<verified|inactive|young> new=<true|false|-> created=<YYYY-MM-DD|->`
+verified and the gate answered (past it, or turned away as `inactive`,
+`young` or `enrolled_before`) is logged as one line, `faucet: sign-in record provider=<github|x>
+outcome=<verified|inactive|young|enrolled_before> new=<true|false|-> created=<YYYY-MM-DD|->`
 followed by the numbers the provider's gate reads, `prior_contributions=`
 and `recent_contributions=` (those of the year before the cutoff) for GitHub
 and `followers=` and `posts=` for X, each `-` where it was not read. `new`
@@ -5304,7 +5324,8 @@ A sign-in is judged in this order, and the first that applies is its outcome:
    never a pass.
 4. `wait`, with `at=` the Unix time from which a pass is given: any other
    account waits `wait_days` (default 7) from its first sign-in that got this
-   far. Existing users never wait.
+   far, or from enrolling in a campaign while this service was on, if that
+   was earlier. Existing users never wait.
 5. `pass`, with the signed pass.
 
 Every sign-in whose account the provider gave is also scored by rules, on how
@@ -5354,7 +5375,8 @@ random bytes made at the first start, keys the hash that names an account;
 if it is lost while either of the other two remains, the faucet refuses to start,
 because under a new key every account could earn tokens again.
 `first-seen.json` is `{ "accounts": { "<account hash>": <Unix seconds> } }`,
-the accounts that have waited or are waiting, and `flagged.json` is
+the accounts that have waited or are waiting, those that enrolled in a
+campaign meanwhile included, and `flagged.json` is
 `{ "accounts": { "<account hash>": { "first": <Unix seconds>, "rules":
 ["<rule>", …] } } }`, the flagged ones, when each first was and by which
 rules. All are owner-only; whoever has the key and a record can test whether

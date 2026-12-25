@@ -4682,6 +4682,19 @@ impl Withdrawing {
         self.fragment(&callback, &cookie).await
     }
 
+    /// Sign in to the campaign with `provider` as `user`, for the token
+    /// requests of a wallet of that user's own: the `faucet=` outcome.
+    async fn enrol(&self, provider: &str, user: u64) -> String {
+        let (issuer, _, days) = self.browser.keys().await;
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&user.to_le_bytes());
+        let tokens = hex::encode(faucet_tokens::requests(&key, &issuer, provider, &days).unwrap());
+        let (cookie, callback) = self.browser.sign_in_with(provider, &tokens, user).await;
+        let back = self.browser.finish(&callback, &cookie).await;
+        let query = back.strip_prefix("https://app.test/?faucet=").unwrap();
+        query.split('&').next().unwrap().to_owned()
+    }
+
     async fn fragment(&self, callback: &str, cookie: &str) -> HashMap<String, String> {
         let back = self.browser.finish(callback, cookie).await;
         let fragment = back.strip_prefix("https://app.test/#").unwrap();
@@ -5042,4 +5055,204 @@ async fn a_withdrawal_sign_in_is_configured_whole_or_refused() {
         assert!(!error.contains("0505"), "{error}");
     }
     assert!(!dir.exists());
+}
+
+/// Past the current second, so that what is stamped next is later.
+async fn next_second() {
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+}
+
+/// A campaign for X alone beside the withdrawal sign-in: GitHub still signs
+/// in for a withdrawal and nothing else, and an account that enrols waits
+/// from then on, or from when it was first seen before that. One the
+/// campaign had no place for starts no wait.
+#[tokio::test]
+async fn a_campaign_beside_withdrawals_takes_its_own_logins_and_starts_the_wait() {
+    let dir = std::env::temp_dir().join(format!("glass-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("github", 1), ("x", 1)]).await;
+    let withdrawals = WithdrawalsSection {
+        prior_records: Some(prior),
+        rules: unhurried(),
+        ..Default::default()
+    };
+    let section = campaign(FaucetSection {
+        campaign_providers: Some(vec![glass_node::pass::Provider::X]),
+        new_accounts_only: Some(true),
+        enrolment_cap: Some(2),
+        ..Withdrawing::section(dir.join("faucet"), &provider, withdrawals)
+    });
+    let faucet = Withdrawing::start(&nodes, section).await;
+    let status = faucet.browser.status().await;
+    assert_eq!(status["providers"], serde_json::json!(["x"]));
+    assert_eq!(
+        status["withdrawals"]["providers"],
+        serde_json::json!(["github", "x"])
+    );
+
+    // As a login that is not configured, but still good for a withdrawal.
+    for name in ["github", "other"] {
+        let url = format!("{}/login/{name}?tokens=&first=0", faucet.browser.faucet);
+        let response = faucet.browser.http.get(url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.text().await.unwrap(), "no such login");
+    }
+    faucet.pass("github", 1).await;
+
+    let wait = async |user| {
+        let back = faucet.sign_in("x", user).await;
+        assert_eq!(back["withdraw"], "wait");
+        back["at"].parse::<u64>().unwrap()
+    };
+    // Seen at a withdrawal sign-in before it enrols.
+    let seen = wait(2).await;
+    next_second().await;
+    assert_eq!(faucet.enrol("x", 1).await, "enrolled_before");
+    assert_eq!(faucet.enrol("x", 2).await, "issued");
+    let before = unix_now();
+    assert_eq!(faucet.enrol("x", 3).await, "issued");
+    let after = unix_now();
+    assert_eq!(faucet.enrol("x", 4).await, "full");
+    let record = std::fs::read(dir.join("faucet/withdrawals/first-seen.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["accounts"].as_object().unwrap().len(), 2);
+    next_second().await;
+    assert_eq!(wait(2).await, seen);
+    let enrolled = wait(3).await - 7 * 86_400;
+    assert!((before..=after).contains(&enrolled));
+
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// With `new_accounts_only` an account the earlier campaign enrolled is
+/// turned away, before GitHub is asked for its contributions; without it
+/// the account enrols as any other.
+#[tokio::test]
+async fn a_campaign_for_new_accounts_refuses_those_enrolled_before() {
+    let dir = std::env::temp_dir().join(format!("glass-new-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let mock = Provider::default();
+    let provider = spawn_router(provider_router(mock.clone())).await;
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("github", 1), ("x", 2)]).await;
+    let section = |new_accounts_only| {
+        let withdrawals = WithdrawalsSection {
+            prior_records: Some(prior.clone()),
+            ..Default::default()
+        };
+        let mut section = Withdrawing::section(dir.join("faucet"), &provider, withdrawals);
+        section.github.min_prior_contributions = Some(1);
+        campaign(FaucetSection {
+            new_accounts_only,
+            ..section
+        })
+    };
+    let faucet = Withdrawing::start(&nodes, section(Some(true))).await;
+    let status = faucet.browser.status().await;
+    assert_eq!(status["providers"], serde_json::json!(["github", "x"]));
+    assert_eq!(faucet.enrol("github", 1).await, "enrolled_before");
+    assert!(mock.queries.lock().unwrap().is_empty());
+    assert_eq!(faucet.enrol("x", 2).await, "enrolled_before");
+    // The same numbers at the other provider are other accounts.
+    assert_eq!(faucet.enrol("github", 2).await, "inactive");
+    assert_eq!(mock.queries.lock().unwrap().len(), 1);
+    assert_eq!(faucet.enrol("x", 1).await, "issued");
+    let status = faucet.browser.status().await;
+    assert_eq!(status["enrolled"], 1);
+    // The provider gave the account: verified, and not inactive.
+    let x = &status["sign_ins"]["providers"]["x"];
+    assert_eq!((&x["verified"], &x["inactive"]), (&2.into(), &0.into()));
+    faucet.stop().await;
+
+    let faucet = Withdrawing::start(&nodes, section(None)).await;
+    assert_eq!(faucet.enrol("x", 2).await, "issued");
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// An enrolment whose wait cannot be put on record is none, and can be
+/// tried again.
+#[tokio::test]
+async fn an_enrolment_that_cannot_start_the_wait_fails() {
+    let dir = std::env::temp_dir().join(format!("glass-unmarked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let section = campaign(Withdrawing::section(
+        dir.join("faucet"),
+        &provider,
+        Default::default(),
+    ));
+    let faucet = Withdrawing::start(&nodes, section).await;
+    let blocked = dir.join("faucet/withdrawals/first-seen.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(faucet.enrol("x", 1).await, "failed");
+    assert_eq!(faucet.browser.status().await["enrolled"], 0);
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(faucet.enrol("x", 1).await, "issued");
+    assert_eq!(faucet.browser.status().await["enrolled"], 1);
+    faucet.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A campaign's logins and its rule for new accounts are checked before the
+/// faucet makes anything.
+#[tokio::test]
+async fn a_campaign_beside_withdrawals_is_configured_whole_or_refused() {
+    let dir = std::env::temp_dir().join(format!("glass-beside-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prior = dir.join("prior");
+    prior_records(&prior, &[("x", 1)]).await;
+    type Change = fn(&mut FaucetSection);
+    for (change, says) in [
+        (
+            (|s| s.withdrawals.prior_records = None) as Change,
+            "new_accounts_only needs",
+        ),
+        // The records are not read with the service off.
+        (
+            |s| (s.withdrawals.audience, s.withdrawals.epoch) = (None, None),
+            "new_accounts_only needs",
+        ),
+        (
+            |s| s.campaign_providers = Some(Vec::new()),
+            "campaign_providers is empty",
+        ),
+        (
+            |s| {
+                s.github.client_id = None;
+                s.github.client_secret = None;
+                s.campaign_providers = Some(vec![glass_node::pass::Provider::Github]);
+            },
+            "campaign_providers names github",
+        ),
+    ] {
+        let withdrawals = WithdrawalsSection {
+            prior_records: Some(prior.clone()),
+            ..Default::default()
+        };
+        let mut section = campaign(FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            courier: Some("http://127.0.0.1:1".into()),
+            new_accounts_only: Some(true),
+            ..Withdrawing::section(dir.join("faucet"), "http://127.0.0.1:1", withdrawals)
+        });
+        change(&mut section);
+        let error = Faucet::open(offline_network(), PROVER, &section, None)
+            .await
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains(says), "{error}");
+    }
+    assert!(!dir.join("faucet").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

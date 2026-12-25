@@ -477,6 +477,12 @@ data_dir = ".data/faucet"
 # starts its window afresh too, deleting its secret and records at the next
 # start. Default false: one campaign.
 #campaign_repeat = true
+# The logins the campaign takes sign-ins from (default: every one configured
+# below). One left out still serves [names] and [faucet.withdrawals].
+#campaign_providers = ["x"]
+# Turn away an account that enrolled in the earlier campaign whose records are
+# at [faucet.withdrawals] prior_records, which this needs (default false)
+#new_accounts_only = true
 # Paid for an enrolment's first token (default: amount)
 #first_amount = 800
 # Pay day tokens (default true). False refuses them at /redeem as "paused",
@@ -543,7 +549,8 @@ data_dir = ".data/faucet"
 # account enrolled there never waits, and GitHub takes only such accounts.
 # Only read; anyone who can read both can test who enrolled.
 #prior_records = "/var/lib/glass-faucet-prior"
-# Days any other account waits from its first withdrawal sign-in (default 7)
+# Days any other account waits from when it was first seen: its first
+# withdrawal sign-in, or enrolling in a campaign run meanwhile (default 7)
 #wait_days = 7
 # An account must have been made before this date (default: [faucet]
 # created_before)

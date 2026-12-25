@@ -561,6 +561,14 @@ pub struct FaucetSection {
     /// `welcome_budget` is released anew in each. Default false: one
     /// campaign.
     pub campaign_repeat: Option<bool>,
+    /// The logins the campaign takes sign-ins from; each must be
+    /// configured. One left out still serves names and withdrawal sign-ins.
+    /// Defaults to every one that is configured.
+    pub campaign_providers: Option<Vec<crate::pass::Provider>>,
+    /// Refuse a campaign sign-in by an account enrolled in the earlier
+    /// campaign at `[faucet.withdrawals] prior_records`, which this needs
+    /// (default false).
+    pub new_accounts_only: Option<bool>,
     /// What an enrolment's first token pays, on any day of the campaign
     /// (default: `amount`).
     pub first_amount: Option<u64>,
@@ -621,8 +629,9 @@ pub struct WithdrawalsSection {
     /// `tokens.key`, copied by the operator before the faucet deleted them:
     /// who enrolled in it. Only read. GitHub needs it.
     pub prior_records: Option<PathBuf>,
-    /// Days from an account's first withdrawal sign-in to its first pass,
-    /// unless it is in `prior_records` (default 7).
+    /// Days from when an account was first seen, at a withdrawal sign-in or
+    /// on enrolling in a campaign, to its first pass, unless it is in
+    /// `prior_records` (default 7).
     pub wait_days: Option<u32>,
     /// An account must have been made before this date (`YYYY-MM-DD`);
     /// defaults to `[faucet] created_before`.
@@ -1390,6 +1399,8 @@ mod tests {
         assert!(full.faucet.campaign_start.is_some());
         assert!(full.faucet.campaign_days.is_some());
         assert!(full.faucet.campaign_repeat.is_some());
+        assert!(full.faucet.campaign_providers.is_some());
+        assert!(full.faucet.new_accounts_only.is_some());
         assert!(full.faucet.first_amount.is_some());
         assert!(full.faucet.daily_claims.is_some());
         assert!(full.faucet.created_before.is_some());

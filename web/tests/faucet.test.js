@@ -332,6 +332,14 @@ test("an account turned away for too little activity is told so, with no thresho
   assert.equal(readFaucetOutcome("?faucet=unknown").note, "The sign-in failed");
 });
 
+test("an account that joined an earlier campaign is told this one is for new accounts", () => {
+  assert.deepEqual({ ...outcomeReader()("?faucet=enrolled_before") }, {
+    state: "failed",
+    note: "This account already joined an earlier campaign, and this one is for new accounts only",
+    refused: true,
+  });
+});
+
 test("a GitHub account turned away for too little activity is told what counts", () => {
   const readFaucetOutcome = outcomeReader();
   const github = "This GitHub account shows too little public activity: the faucet counts repositories, issues, "
